@@ -429,6 +429,7 @@ struct InstallExecutableSheet: View {
         detectedElectronMarkers = detection.markers
         if detection.detected {
             chromiumCompatMode = detection.recommendedMode
+            backend = GraphicsBackend(rawValue: detection.recommendedBackend.rawValue) ?? .wineNative
         }
     }
 
@@ -647,7 +648,10 @@ struct InstallExecutableSheet: View {
         let title = exeURL.deletingPathExtension().lastPathComponent
         let iconOut = store.iconDestinationPath(for: itemID)
         let gotIcon = await service.extractIcon(exeHostPath: exeURL.path, outPngPath: iconOut)
-        let detectedCompat = ChromiumCompatibility.detectElectronOrChromium(forExecutable: exeURL).recommendedMode
+        let detection = ChromiumCompatibility.detectElectronOrChromium(forExecutable: exeURL)
+        let resolvedBackend: GraphicsBackend = detection.detected
+            ? (GraphicsBackend(rawValue: detection.recommendedBackend.rawValue) ?? .wineNative)
+            : backend
         let item = LibraryItem(
             id: itemID,
             title: title,
@@ -659,8 +663,8 @@ struct InstallExecutableSheet: View {
             selectedBottle: selectedBottle,
             wineRoot: wineRoot,
             winePrefix: mode == .customWine ? effectivePrefixPath : "",
-            graphicsBackend: backend,
-            chromiumCompatMode: detectedCompat,
+            graphicsBackend: resolvedBackend,
+            chromiumCompatMode: detection.recommendedMode,
             locale: localeCode
         )
         store.add(item)
@@ -756,14 +760,19 @@ struct InstallExecutableSheet: View {
             let itemID = UUID()
             var iconPath = ""
             var detectedCompat: ChromiumCompatMode = .off
+            var resolvedBackend: GraphicsBackend = backend
             if let hostExe = sc.targetHostPath, !hostExe.isEmpty {
                 let iconOut = store.iconDestinationPath(for: itemID)
                 if await service.extractIcon(exeHostPath: hostExe, outPngPath: iconOut) {
                     iconPath = iconOut
                 }
-                detectedCompat = ChromiumCompatibility.detectElectronOrChromium(
+                let detection = ChromiumCompatibility.detectElectronOrChromium(
                     forExecutable: URL(fileURLWithPath: hostExe)
-                ).recommendedMode
+                )
+                detectedCompat = detection.recommendedMode
+                if detection.detected {
+                    resolvedBackend = GraphicsBackend(rawValue: detection.recommendedBackend.rawValue) ?? .wineNative
+                }
             }
             let item = LibraryItem(
                 id: itemID,
@@ -777,7 +786,7 @@ struct InstallExecutableSheet: View {
                 selectedBottle: selectedBottle,
                 wineRoot: wineRoot,
                 winePrefix: mode == .customWine ? resp.root : "",
-                graphicsBackend: backend,
+                graphicsBackend: resolvedBackend,
                 chromiumCompatMode: detectedCompat,
                 locale: localeCode
             )
@@ -1175,6 +1184,9 @@ struct ImportFolderSheet: View {
         detectedElectronMarkers = detection.markers
         if detection.detected && chromiumCompatMode == .off {
             chromiumCompatMode = detection.recommendedMode
+            if backend == .d3dmetal {
+                backend = GraphicsBackend(rawValue: detection.recommendedBackend.rawValue) ?? .wineNative
+            }
         }
     }
 
@@ -1376,20 +1388,21 @@ struct EditLibraryItemSheet: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        if draft.chromiumCompatMode == .off && !detectedDraftElectronMarkers.isEmpty {
+                        if (draft.chromiumCompatMode == .off || draft.graphicsBackend == .d3dmetal) && !detectedDraftElectronMarkers.isEmpty {
                             HStack(spacing: 8) {
                                 Image(systemName: "sparkles")
                                     .foregroundStyle(Color.accentColor)
                                 Text(l10n.t(
-                                    "检测到 Electron / Chromium 特征（\(detectedDraftElectronMarkers.joined(separator: ", "))），建议开启「禁用 DirectComposition」。",
-                                    "Detected Electron / Chromium markers (\(detectedDraftElectronMarkers.joined(separator: ", "))); Disable DirectComposition is recommended."
+                                    "检测到 Electron / Chromium 特征（\(detectedDraftElectronMarkers.joined(separator: ", "))），建议使用 WineD3D + 软件渲染兜底。",
+                                    "Detected Electron / Chromium markers (\(detectedDraftElectronMarkers.joined(separator: ", "))); WineD3D + Software Rendering Fallback is recommended."
                                 ))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: 4)
                                 Button(l10n.t("一键开启", "Enable")) {
-                                    draft.chromiumCompatMode = .disableDirectComposition
+                                    draft.chromiumCompatMode = .softwareFallback
+                                    draft.graphicsBackend = .wineNative
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.mini)
@@ -1906,7 +1919,10 @@ struct BatchScanSheet: View {
                 let id = UUID()
                 let iconOut = store.iconDestinationPath(for: id)
                 let okIcon = await service.extractIcon(exeHostPath: rec.path, outPngPath: iconOut)
-                let detectedCompat = ChromiumCompatibility.detectElectronOrChromium(atDirectory: hit.folderURL).recommendedMode
+                let detection = ChromiumCompatibility.detectElectronOrChromium(atDirectory: hit.folderURL)
+                let resolvedBackend: GraphicsBackend = detection.detected
+                    ? (GraphicsBackend(rawValue: detection.recommendedBackend.rawValue) ?? .wineNative)
+                    : .d3dmetal
                 store.add(LibraryItem(
                     id: id,
                     title: hit.folderURL.lastPathComponent,
@@ -1917,8 +1933,8 @@ struct BatchScanSheet: View {
                     runnerMode: .customWine,
                     wineRoot: wineRoot,
                     winePrefix: selectedPrefixPath,
-                    graphicsBackend: .d3dmetal,
-                    chromiumCompatMode: detectedCompat,
+                    graphicsBackend: resolvedBackend,
+                    chromiumCompatMode: detection.recommendedMode,
                     linkedSourceFolder: hit.folderURL.path
                 ))
             }

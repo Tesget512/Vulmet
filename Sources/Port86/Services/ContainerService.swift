@@ -218,6 +218,34 @@ extension BackendService {
         return res.exitCode == 0
     }
 
+    func cleanConflictingFonts(
+        prefixPath: String,
+        wineRoot: String?
+    ) async -> Bool {
+        lastError = nil
+        var args = ["prefix", "fonts", "--prefix", prefixPath, "--clean-conflicts", "--json"]
+        if let wineRoot, !wineRoot.isEmpty {
+            args += ["--wine", wineRoot]
+        }
+        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
+        let res = await runCLIStreaming(
+            arguments: args,
+            operation: OperationRequest(
+                kind: .fontSetup,
+                title: "清理冲突字库",
+                cancellable: true
+            )
+        )
+        if res.exitCode != 0 {
+            lastError = res.stderr.isEmpty ? res.stdout : res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        await refreshPrefixes()
+        if prefixPath == selectedPrefixPath {
+            await refreshPrefixFonts(prefixPath: prefixPath)
+        }
+        return res.exitCode == 0
+    }
+
     func importWindowsFontsDirectory(
         prefixPath: String?,
         wineRoot: String?,

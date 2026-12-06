@@ -14,7 +14,7 @@ public enum ChromiumCompatMode: String, Codable, CaseIterable, Identifiable, Sen
         case .disableDirectComposition:
             return ["--disable-direct-composition", "--disable-gpu-vsync"]
         case .softwareFallback:
-            return ["--in-process-gpu", "--disable-gpu", "--disable-gpu-compositing"]
+            return ["--no-sandbox", "--disable-gpu", "--in-process-gpu", "--disable-gpu-compositing"]
         }
     }
 }
@@ -29,7 +29,11 @@ public struct ElectronDetectionResult: Equatable, Sendable {
     }
 
     public var recommendedMode: ChromiumCompatMode {
-        detected ? .disableDirectComposition : .off
+        detected ? .softwareFallback : .off
+    }
+
+    public var recommendedBackend: GraphicsBackendKind {
+        detected ? .wine : .d3dmetal
     }
 }
 

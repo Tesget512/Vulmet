@@ -962,9 +962,9 @@ extension ChromiumCompatMode {
         case .off:
             return l10n.t("关闭", "Off")
         case .disableDirectComposition:
-            return l10n.t("禁用 DirectComposition（推荐）", "Disable DirectComposition (Recommended)")
+            return l10n.t("禁用 DirectComposition", "Disable DirectComposition")
         case .softwareFallback:
-            return l10n.t("软件渲染兜底", "Software Rendering Fallback")
+            return l10n.t("软件渲染兜底（推荐）", "Software Rendering Fallback (Recommended)")
         }
     }
 
@@ -992,8 +992,8 @@ extension ChromiumCompatMode {
             )
         case .softwareFallback:
             return l10n.t(
-                "注入 --in-process-gpu --disable-gpu --disable-gpu-compositing，用于 GPU 合成异常时的纯软件兜底。",
-                "Injects --in-process-gpu --disable-gpu --disable-gpu-compositing as a software rendering fallback."
+                "注入 --no-sandbox --disable-gpu --in-process-gpu --disable-gpu-compositing 并配合 WineD3D，彻底规避 Electron/Chromium 在 D3DMetal-x86 下的黑块与切页残影。",
+                "Injects --no-sandbox --disable-gpu --in-process-gpu --disable-gpu-compositing (paired with WineD3D) to eliminate Electron/Chromium loading and page-switch artifacts."
             )
         }
     }

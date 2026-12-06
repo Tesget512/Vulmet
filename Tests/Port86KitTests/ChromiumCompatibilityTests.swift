@@ -10,7 +10,7 @@ final class ChromiumCompatibilityTests: XCTestCase {
         )
         XCTAssertEqual(
             ChromiumCompatMode.softwareFallback.launchArguments,
-            ["--in-process-gpu", "--disable-gpu", "--disable-gpu-compositing"]
+            ["--no-sandbox", "--disable-gpu", "--in-process-gpu", "--disable-gpu-compositing"]
         )
     }
 
@@ -21,7 +21,7 @@ final class ChromiumCompatibilityTests: XCTestCase {
         )
         XCTAssertEqual(
             merged,
-            ["--in-process-gpu", "--lang=zh-CN", "--disable-gpu", "--disable-gpu-compositing"]
+            ["--in-process-gpu", "--lang=zh-CN", "--no-sandbox", "--disable-gpu", "--disable-gpu-compositing"]
         )
 
         let unchanged = ChromiumCompatibility.mergeLaunchArguments(
@@ -42,6 +42,7 @@ final class ChromiumCompatibilityTests: XCTestCase {
         let plainRes = ChromiumCompatibility.detectElectronOrChromium(atDirectory: plainDir)
         XCTAssertFalse(plainRes.detected)
         XCTAssertEqual(plainRes.recommendedMode, .off)
+        XCTAssertEqual(plainRes.recommendedBackend, .d3dmetal)
 
         let electronDir = tmp.appendingPathComponent("electron-vn")
         let resourcesDir = electronDir.appendingPathComponent("resources")
@@ -52,7 +53,8 @@ final class ChromiumCompatibilityTests: XCTestCase {
         )
         XCTAssertTrue(electronRes.detected)
         XCTAssertEqual(electronRes.markers, ["resources/app.asar"])
-        XCTAssertEqual(electronRes.recommendedMode, .disableDirectComposition)
+        XCTAssertEqual(electronRes.recommendedMode, .softwareFallback)
+        XCTAssertEqual(electronRes.recommendedBackend, .wine)
 
         let chromiumDir = tmp.appendingPathComponent("chromium-app")
         try FileManager.default.createDirectory(at: chromiumDir, withIntermediateDirectories: true)
@@ -60,6 +62,7 @@ final class ChromiumCompatibilityTests: XCTestCase {
         let chromiumRes = ChromiumCompatibility.detectElectronOrChromium(atDirectory: chromiumDir)
         XCTAssertTrue(chromiumRes.detected)
         XCTAssertEqual(chromiumRes.markers, ["chrome_elf.dll"])
-        XCTAssertEqual(chromiumRes.recommendedMode, .disableDirectComposition)
+        XCTAssertEqual(chromiumRes.recommendedMode, .softwareFallback)
+        XCTAssertEqual(chromiumRes.recommendedBackend, .wine)
     }
 }

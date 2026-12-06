@@ -887,6 +887,14 @@ struct ContainersView: View {
                         )
                     }
                 }
+                Button(l10n.t("清理冲突字库", "Clean Conflicts")) {
+                    Task {
+                        _ = await service.cleanConflictingFonts(
+                            prefixPath: prefix.path,
+                            wineRoot: prefix.wineRoot
+                        )
+                    }
+                }
                 Spacer(minLength: 0)
             }
             .controlSize(.small)
