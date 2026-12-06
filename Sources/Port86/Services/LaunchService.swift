@@ -412,7 +412,7 @@ extension BackendService {
 
     func spawnWineProcess(itemID: UUID, args: [String]) {
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.executableURL = BackendService.resolvedPython3URL()
         proc.arguments = [cliScriptPath] + args
         proc.environment = buildCLIEnvironment()
         proc.standardInput = FileHandle.nullDevice

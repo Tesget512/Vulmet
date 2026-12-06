@@ -124,15 +124,18 @@ struct StatusPill: View {
         HStack(spacing: 6) {
             Circle()
                 .fill(ok ? Color.green : Color.orange)
-                .frame(width: 7, height: 7)
+                .frame(width: 6, height: 6)
             Text(label)
                 .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
                 .lineLimit(1)
         }
         .fixedSize(horizontal: true, vertical: false)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(Capsule().fill((ok ? Color.green : Color.orange).opacity(0.15)))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(
+            Capsule().fill((ok ? Color.green : Color.orange).opacity(0.12))
+        )
     }
 }
 
@@ -146,7 +149,10 @@ struct BadgeChip: View {
             .lineLimit(1)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
-            .background(Capsule().fill(tint.opacity(0.16)))
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(tint.opacity(0.11))
+            )
             .foregroundStyle(tint)
     }
 }

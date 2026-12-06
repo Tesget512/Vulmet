@@ -17,10 +17,18 @@ public enum AppRoute: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
+    case general
     case engines
     case layers
     case cache
     case diagnostics
+
+    public var id: String { rawValue }
+}
+
+public enum LibraryViewMode: String, CaseIterable, Identifiable, Sendable {
+    case grid
+    case list
 
     public var id: String { rawValue }
 }

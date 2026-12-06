@@ -9,8 +9,12 @@ final class AppRouteTests: XCTestCase {
     func testSettingsContainsOnlyGlobalSections() {
         XCTAssertEqual(
             SettingsSection.allCases,
-            [.engines, .layers, .cache, .diagnostics]
+            [.general, .engines, .layers, .cache, .diagnostics]
         )
+    }
+
+    func testLibraryViewModesCoverGridAndList() {
+        XCTAssertEqual(LibraryViewMode.allCases, [.grid, .list])
     }
 
     func testContainerSelectionSeparatesPrefixAndBottleNamespaces() {

@@ -945,7 +945,7 @@ extension BackendService {
 
         let result: CLIResult = await withCheckedContinuation { continuation in
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.executableURL = BackendService.resolvedPython3URL()
             proc.arguments = [script] + args
             proc.environment = env
             proc.standardInput = FileHandle.nullDevice

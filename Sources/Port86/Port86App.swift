@@ -30,20 +30,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
-        DispatchQueue.main.async {
-            for window in NSApplication.shared.windows {
-                window.minSize = NSSize(width: 980, height: 660)
-                let cur = window.frame
-                if cur.width < 1100 || cur.height < 740 {
-                    let targetW = max(cur.width, 1120)
-                    let targetH = max(cur.height, 750)
-                    window.setFrame(
-                        NSRect(x: cur.origin.x, y: cur.origin.y - (targetH - cur.height), width: targetW, height: targetH),
-                        display: true
-                    )
-                }
-            }
-        }
     }
 
     func application(_ sender: NSApplication, open urls: [URL]) {
@@ -63,112 +49,106 @@ struct Port86App: App {
     @StateObject private var service = BackendService()
     @StateObject private var libraryStore = LibraryStore()
     @StateObject private var l10n = L10n()
-    @State private var selectedRoute: AppRoute = .library
+    @State private var selectedRoute: AppRoute? = .library
 
     var body: some Scene {
         WindowGroup("Port86") {
-            HStack(spacing: 0) {
-                sidebar
-                Divider()
-                detailArea
-            }
-            .frame(minWidth: 980, minHeight: 660)
+            MainWindowView(
+                service: service,
+                libraryStore: libraryStore,
+                selectedRoute: $selectedRoute
+            )
             .environmentObject(l10n)
-            .task {
-                OpenURLRouter.shared.handler = { urls in
-                    selectedRoute = .library
-                    service.handleIncomingURLs(urls)
+        }
+        .windowToolbarStyle(.unified)
+        .defaultSize(width: 1180, height: 760)
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button(l10n.t("设置…", "Settings…")) {
+                    service.requestedSettingsSection = .general
+                    selectedRoute = .settings
                 }
-                let extra = Array(Set(libraryStore.items.compactMap {
-                    $0.runnerMode == .customWine && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
-                }))
-                await service.refreshAll(extraPrefixes: extra)
+                .keyboardShortcut(",", modifiers: .command)
             }
-            .onChange(of: service.requestedTab) { _, nextTab in
-                guard let nextTab else { return }
-                selectedRoute = switch nextTab {
-                case .library: .library
-                case .containers: .containers
-                case .settings, .cache, .doctor: .settings
+            CommandMenu(l10n.t("导航", "Navigate")) {
+                Button(l10n.t("游戏库", "Library")) {
+                    selectedRoute = .library
                 }
-                service.requestedTab = nil
+                .keyboardShortcut("1", modifiers: .command)
+
+                Button(l10n.t("容器", "Containers")) {
+                    selectedRoute = .containers
+                }
+                .keyboardShortcut("2", modifiers: .command)
+
+                Button(l10n.t("设置", "Settings")) {
+                    selectedRoute = .settings
+                }
+                .keyboardShortcut("3", modifiers: .command)
+
+                Divider()
+
+                Button(l10n.t("刷新全部", "Refresh All")) {
+                    let extra = Array(Set(libraryStore.items.compactMap {
+                        $0.runnerMode == .customWine && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
+                    }))
+                    Task { await service.refreshAll(extraPrefixes: extra) }
+                }
+                .keyboardShortcut("r", modifiers: .command)
             }
         }
-        .defaultSize(width: 1140, height: 760)
+    }
+}
+
+private struct MainWindowView: View {
+    @ObservedObject var service: BackendService
+    @ObservedObject var libraryStore: LibraryStore
+    @Binding var selectedRoute: AppRoute?
+    @EnvironmentObject private var l10n: L10n
+
+    private var activeRoute: AppRoute {
+        selectedRoute ?? .library
+    }
+
+    var body: some View {
+        NavigationSplitView {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 184, ideal: 204, max: 240)
+        } detail: {
+            detailArea
+        }
+        .navigationSplitViewStyle(.balanced)
+        .frame(minWidth: 980, minHeight: 660)
+        .task {
+            OpenURLRouter.shared.handler = { urls in
+                selectedRoute = .library
+                service.handleIncomingURLs(urls)
+            }
+            let extra = Array(Set(libraryStore.items.compactMap {
+                $0.runnerMode == .customWine && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
+            }))
+            await service.refreshAll(extraPrefixes: extra)
+        }
+        .onChange(of: service.requestedTab) { _, nextTab in
+            guard let nextTab else { return }
+            selectedRoute = switch nextTab {
+            case .library: .library
+            case .containers: .containers
+            case .settings, .cache, .doctor: .settings
+            }
+            service.requestedTab = nil
+        }
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Port86")
-                    .font(.headline.bold())
-                    .lineLimit(1)
-                Text(l10n.t("Windows 软件与游戏中心", "Windows Apps & Games"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+        List(selection: $selectedRoute) {
+            ForEach(AppRoute.allCases) { route in
+                Label(routeTitle(route), systemImage: route.systemImage)
+                    .badge(route == .library && service.runningSessionCount > 0 ? service.runningSessionCount : 0)
+                    .tag(route)
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 14)
-
-            Divider()
-                .padding(.horizontal, 10)
-
-            VStack(spacing: 4) {
-                ForEach(AppRoute.allCases) { route in
-                    Button {
-                        selectedRoute = route
-                    } label: {
-                        HStack(spacing: 9) {
-                            Image(systemName: route.systemImage)
-                                .frame(width: 18, alignment: .center)
-                            Text(routeTitle(route))
-                                .font(.body.weight(selectedRoute == route ? .semibold : .regular))
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(selectedRoute == route ? Color.accentColor.opacity(0.20) : Color.clear)
-                        )
-                        .foregroundStyle(selectedRoute == route ? Color.accentColor : Color.primary)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 8)
-
-            Spacer(minLength: 0)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Divider()
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(l10n.t("界面语言 / Language", "Language / 语言"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Picker("", selection: $l10n.language) {
-                        ForEach(AppLanguage.allCases) { lang in
-                            Text(lang.displayName).tag(lang)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                }
-                Text("macOS 26 x86_64 · Metal 3")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .padding(12)
         }
-        .frame(width: 204)
-        .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .listStyle(.sidebar)
     }
 
     private var detailArea: some View {
@@ -176,7 +156,7 @@ struct Port86App: App {
             if let err = service.lastError, !err.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(.orange)
                     Text(err)
                         .font(.caption)
                         .lineLimit(2)
@@ -189,7 +169,7 @@ struct Port86App: App {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.16))
+                .background(Color.orange.opacity(0.12))
                 Divider()
             }
 
@@ -198,7 +178,7 @@ struct Port86App: App {
                 onCancel: service.cancelOperation
             )
 
-            switch selectedRoute {
+            switch activeRoute {
             case .library:
                 LibraryView(service: service, store: libraryStore)
             case .containers:
@@ -208,7 +188,6 @@ struct Port86App: App {
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private func routeTitle(_ route: AppRoute) -> String {

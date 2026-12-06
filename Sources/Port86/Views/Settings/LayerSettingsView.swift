@@ -9,54 +9,40 @@ struct LayerSettingsView: View {
     @State private var pendingRemoveKind: String?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Spacer()
-                    Button {
-                        Task {
-                            await service.refreshLayers()
-                            await service.fetchLayerReleases(kind: "dxvk")
-                            await service.fetchLayerReleases(kind: "dxmt")
-                        }
-                    } label: {
-                        Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
+        Group {
+            switch service.layersState {
+            case .loading where service.graphicsLayers.isEmpty:
+                ProgressView(l10n.t("正在读取图形转译层…", "Loading graphics layers…"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case let .failed(message):
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(message)
+                        .font(.caption)
+                        .textSelection(.enabled)
+                    Button(l10n.t("重试", "Retry")) {
+                        Task { await service.refreshLayers() }
                     }
-                    .controlSize(.small)
                 }
-
-                if service.isInstallingLayer {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(service.layerDownloadStatusText.isEmpty
-                             ? l10n.t("正在安装图形转译层…", "Installing graphics layer…")
-                             : service.layerDownloadStatusText)
-                            .font(.caption)
-                        ProgressView(value: service.layerDownloadProgress)
-                            .progressViewStyle(.linear)
-                    }
-                    .padding(10)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-                }
-
-                switch service.layersState {
-                case .loading where service.graphicsLayers.isEmpty:
-                    ProgressView(l10n.t("正在读取图形转译层…", "Loading graphics layers…"))
-                        .frame(maxWidth: .infinity, minHeight: 180)
-                case let .failed(message):
-                    VStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(message)
-                            .font(.caption)
-                            .textSelection(.enabled)
-                        Button(l10n.t("重试", "Retry")) {
-                            Task { await service.refreshLayers() }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            default:
+                Form {
+                    if service.isInstallingLayer {
+                        Section(l10n.t("安装进度", "Installation Progress")) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(service.layerDownloadStatusText.isEmpty
+                                     ? l10n.t("正在安装图形转译层…", "Installing graphics layer…")
+                                     : service.layerDownloadStatusText)
+                                    .font(.caption)
+                                ProgressView(value: service.layerDownloadProgress)
+                                    .progressViewStyle(.linear)
+                            }
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 180)
-                default:
-                    d3dMetalCard
-                    layerCard(
+
+                    d3dMetalSection
+                    layerSection(
                         kind: "dxvk",
                         title: "DXVK-macOS",
                         subtitle: l10n.t(
@@ -65,7 +51,7 @@ struct LayerSettingsView: View {
                         ),
                         releases: service.dxvkReleases
                     )
-                    layerCard(
+                    layerSection(
                         kind: "dxmt",
                         title: "DXMT",
                         subtitle: l10n.t(
@@ -75,8 +61,22 @@ struct LayerSettingsView: View {
                         releases: service.dxmtReleases
                     )
                 }
+                .formStyle(.grouped)
             }
-            .padding(18)
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    Task {
+                        await service.refreshLayers()
+                        await service.fetchLayerReleases(kind: "dxvk")
+                        await service.fetchLayerReleases(kind: "dxmt")
+                    }
+                } label: {
+                    Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
+                }
+                .help(l10n.t("刷新图形转译层与 Releases", "Refresh Graphics Layers & Releases"))
+            }
         }
         .confirmationDialog(
             l10n.t("移除图形转译层？", "Remove Graphics Layer?"),
@@ -106,17 +106,18 @@ struct LayerSettingsView: View {
         }
     }
 
-    private var d3dMetalCard: some View {
+    private var d3dMetalSection: some View {
         let layer = service.graphicsLayers.first(where: { $0.kind == "d3dmetal" })
-        return GroupBox {
+        let fallbackVersion = service.doctorResponse.map { "AIRCONV v\($0.airconvVersion)" } ?? "AIRCONV v137"
+        return Section(l10n.t("内置主力转译层", "Built-in Primary Layer")) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text("D3DMetal-x86")
                             .font(.headline)
                         BadgeChip(
-                            text: layer?.version ?? "AIRCONV v135",
-                            tint: .blue
+                            text: layer?.version ?? fallbackVersion,
+                            tint: .accentColor
                         )
                     }
                     Text(l10n.t(
@@ -132,18 +133,17 @@ struct LayerSettingsView: View {
                     ok: layer?.installed ?? true
                 )
             }
-            .padding(6)
         }
     }
 
-    private func layerCard(
+    private func layerSection(
         kind: String,
         title: String,
         subtitle: String,
         releases: [GcenxRelease]
     ) -> some View {
         let layer = service.graphicsLayers.first(where: { $0.kind == kind })
-        return GroupBox {
+        return Section(title) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
@@ -214,7 +214,7 @@ struct LayerSettingsView: View {
                     }
                 }
             }
-            .padding(6)
+            .padding(.vertical, 2)
         }
     }
 

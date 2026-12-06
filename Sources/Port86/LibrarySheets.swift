@@ -1162,10 +1162,17 @@ struct EditLibraryItemSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Label(l10n.t("编辑程序配置：\(draft.title)", "Configure: \(draft.title)"), systemImage: "slider.horizontal.3")
-                    .font(.headline)
-                    .lineLimit(1)
+            HStack(spacing: 12) {
+                LibraryItemIcon(item: draft, size: 32)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(draft.title.isEmpty ? l10n.t("编辑程序配置", "Configure Program") : draft.title)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Text(l10n.t("程序配置", "Program Settings"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
                 Picker("", selection: $selectedTab) {
                     Text(l10n.t("通用", "General")).tag(LibraryItemConfigTab.general)
                     Text(l10n.t("运行器与图形", "Runner & Graphics")).tag(LibraryItemConfigTab.runner)
@@ -1173,198 +1180,122 @@ struct EditLibraryItemSheet: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 330)
-                Spacer()
-                Button(l10n.t("取消", "Cancel")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                .frame(width: 310)
             }
-            .padding(14)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if selectedTab == .general {
-                        GroupBox(l10n.t("基本信息", "General")) {
-                            VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Text(l10n.t("名称：", "Title:")).font(.caption).frame(width: 84, alignment: .leading)
-                                TextField("", text: $draft.title).textFieldStyle(.roundedBorder)
+            Form {
+                if selectedTab == .general {
+                    Section(l10n.t("基本信息", "General")) {
+                        TextField(l10n.t("名称", "Title"), text: $draft.title)
+                        Picker(l10n.t("分类", "Category"), selection: $draft.category) {
+                            ForEach(AppCategory.allCases) { c in Text(c.title(l10n)).tag(c) }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    Section(l10n.t("路径与启动参数", "Executable & Arguments")) {
+                        LabeledContent(l10n.t("可执行文件", "Executable")) {
+                            HStack(spacing: 6) {
+                                TextField("", text: $draft.exePath)
+                                    .font(.caption.monospaced())
+                                    .labelsHidden()
+                                Button(l10n.t("浏览…", "Browse…")) { browseExecutable() }
+                                    .controlSize(.small)
                             }
-                            HStack(spacing: 8) {
-                                Text(l10n.t("分类：", "Category:")).font(.caption).frame(width: 84, alignment: .leading)
-                                Picker("", selection: $draft.category) {
-                                    ForEach(AppCategory.allCases) { c in Text(c.title(l10n)).tag(c) }
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.segmented)
-                                .frame(width: 220)
+                        }
+                        LabeledContent(l10n.t("工作目录", "Work Dir")) {
+                            HStack(spacing: 6) {
+                                TextField("", text: $draft.workingDir)
+                                    .font(.caption.monospaced())
+                                    .labelsHidden()
+                                Button(l10n.t("浏览…", "Browse…")) { browseWorkingDirectory() }
+                                    .controlSize(.small)
                             }
-                            HStack(spacing: 8) {
-                                Text(l10n.t("可执行文件：", "Executable:")).font(.caption).frame(width: 84, alignment: .leading)
-                                TextField("", text: $draft.exePath).textFieldStyle(.roundedBorder).font(.caption.monospaced())
-                                Button(l10n.t("浏览…", "Browse…")) {
-                                    browseExecutable()
-                                }
-                                .controlSize(.small)
-                            }
-                            HStack(spacing: 8) {
-                                Text(l10n.t("工作目录：", "Work Dir:")).font(.caption).frame(width: 84, alignment: .leading)
-                                TextField("", text: $draft.workingDir).textFieldStyle(.roundedBorder).font(.caption.monospaced())
-                                Button(l10n.t("浏览…", "Browse…")) {
-                                    browseWorkingDirectory()
-                                }
-                                .controlSize(.small)
-                            }
-                            HStack(spacing: 8) {
-                                Text(l10n.t("启动参数：", "Arguments:")).font(.caption).frame(width: 84, alignment: .leading)
-                                TextField("", text: $draft.arguments).textFieldStyle(.roundedBorder).font(.caption.monospaced())
-                            }
-                            HStack(spacing: 8) {
-                                Text(l10n.t("图标：", "Icon:")).font(.caption).frame(width: 84, alignment: .leading)
-                                Button(l10n.t("从 .exe 提取", "Extract from .exe")) {
-                                    Task {
-                                        if let host = service.resolveHostPath(forPath: draft.exePath, item: draft) {
-                                            let dst = store.iconDestinationPath(for: draft.id)
-                                            if await service.extractIcon(exeHostPath: host, outPngPath: dst) {
-                                                draft.iconPath = dst
-                                            }
+                        }
+                        TextField(l10n.t("启动参数", "Arguments"), text: $draft.arguments)
+                            .font(.caption.monospaced())
+                    }
+
+                    Section(l10n.t("图标", "Icon")) {
+                        HStack(spacing: 8) {
+                            LibraryItemIcon(item: draft, size: 40)
+                            Button(l10n.t("从 .exe 提取", "Extract from .exe")) {
+                                Task {
+                                    if let host = service.resolveHostPath(forPath: draft.exePath, item: draft) {
+                                        let dst = store.iconDestinationPath(for: draft.id)
+                                        if await service.extractIcon(exeHostPath: host, outPngPath: dst) {
+                                            draft.iconPath = dst
                                         }
                                     }
                                 }
-                                .controlSize(.small)
-                                Button(l10n.t("选择图片…", "Choose Image…")) {
-                                    let p = NSOpenPanel()
-                                    p.allowedContentTypes = [.png, .icns, .jpeg]
-                                    if p.runModal() == .OK, let u = p.url { draft.iconPath = u.path }
-                                }
-                                .controlSize(.small)
-                                if !draft.iconPath.isEmpty {
-                                    Button(l10n.t("清除图标", "Clear")) { draft.iconPath = "" }.controlSize(.small)
+                            }
+                            Button(l10n.t("选择图片…", "Choose Image…")) {
+                                let p = NSOpenPanel()
+                                p.allowedContentTypes = [.png, .icns, .jpeg]
+                                if p.runModal() == .OK, let u = p.url { draft.iconPath = u.path }
+                            }
+                            if !draft.iconPath.isEmpty {
+                                Button(l10n.t("清除", "Clear"), role: .destructive) { draft.iconPath = "" }
+                            }
+                            Spacer()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if selectedTab == .runner {
+                    Section(l10n.t("运行器与容器", "Runner & Container")) {
+                        Picker(l10n.t("运行模式", "Mode"), selection: $draft.runnerMode) {
+                            ForEach(LaunchTargetMode.allCases) { m in Text(m.title(l10n)).tag(m) }
+                        }
+                        .pickerStyle(.segmented)
+
+                        if draft.runnerMode == .crossoverBottle {
+                            Picker(l10n.t("CrossOver 容器", "Bottle"), selection: $draft.selectedBottle) {
+                                ForEach(service.bottlesResponse?.bottles ?? []) { b in Text(b.bottle).tag(b.bottle) }
+                            }
+                        } else {
+                            Picker(l10n.t("Wine 引擎", "Wine Engine"), selection: $draft.wineRoot) {
+                                ForEach(service.detectedWineEngines) { e in Text(e.pickerLabel(l10n)).tag(e.wineRoot) }
+                            }
+                            Picker(l10n.t("Wine 容器", "Container"), selection: $draft.winePrefix) {
+                                ForEach(service.prefixes) { p in Text(p.name).tag(p.path) }
+                                if !draft.winePrefix.isEmpty && !service.prefixes.contains(where: { $0.path == draft.winePrefix }) {
+                                    Text(draft.winePrefix).tag(draft.winePrefix)
                                 }
                             }
-                            }
-                            .padding(6)
                         }
                     }
 
-                    if selectedTab == .runner {
-                        GroupBox(l10n.t("运行器、区域设置 (Locale) 与图形后端", "Runner, Locale & Graphics Backend")) {
-                            VStack(alignment: .leading, spacing: 8) {
-                            Picker("", selection: $draft.runnerMode) {
-                                ForEach(LaunchTargetMode.allCases) { m in Text(m.title(l10n)).tag(m) }
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.segmented)
+                    Section(l10n.t("图形后端与区域设置", "Graphics & Locale")) {
+                        GraphicsBackendPickerView(
+                            selection: $draft.graphicsBackend,
+                            runnerMode: draft.runnerMode,
+                            service: service,
+                            onNavigateToLayers: { dismiss() }
+                        )
 
-                            if draft.runnerMode == .crossoverBottle {
-                                Picker(l10n.t("容器：", "Bottle:"), selection: $draft.selectedBottle) {
-                                    ForEach(service.bottlesResponse?.bottles ?? []) { b in Text(b.bottle).tag(b.bottle) }
-                                }
-                            } else {
-                                Picker(l10n.t("Wine 引擎：", "Engine:"), selection: $draft.wineRoot) {
-                                    ForEach(service.detectedWineEngines) { e in Text(e.pickerLabel(l10n)).tag(e.wineRoot) }
-                                }
-                                Picker(l10n.t("Wine 容器：", "Prefix:"), selection: $draft.winePrefix) {
-                                    ForEach(service.prefixes) { p in Text(p.name).tag(p.path) }
-                                    if !draft.winePrefix.isEmpty && !service.prefixes.contains(where: { $0.path == draft.winePrefix }) {
-                                        Text(draft.winePrefix).tag(draft.winePrefix)
-                                    }
-                                }
+                        Picker(l10n.t("区域设置 (Locale)", "Locale"), selection: $draft.locale) {
+                            ForEach(AppLocaleOption.all) { opt in
+                                Text(l10n.t(opt.labelZh, opt.labelEn)).tag(opt.code)
                             }
-
-                            HStack(alignment: .top, spacing: 8) {
-                                Text(l10n.t("图形渲染：", "Backend:")).font(.caption).frame(width: 84, alignment: .leading).padding(.top, 4)
-                                GraphicsBackendPickerView(
-                                    selection: $draft.graphicsBackend,
-                                    runnerMode: draft.runnerMode,
-                                    service: service,
-                                    onNavigateToLayers: { dismiss() }
-                                )
-                            }
-
-                            Picker(l10n.t("快捷区域设置：", "Locale:"), selection: $draft.locale) {
-                                ForEach(AppLocaleOption.all) { opt in
-                                    Text(l10n.t(opt.labelZh, opt.labelEn)).tag(opt.code)
-                                }
-                            }
-
-                            Text(l10n.t(
-                                "提示：检测到 Locale Emulator 进程注入失败（Wine 下常见）；建议检查游戏目录配置文件关闭内置 LE，或将启动文件改为游戏本体 .exe + 配合同目录代理 DLL 覆写与上方原生区域设置。",
-                                "Tip: If Locale Emulator process injection fails (common under Wine), disable built-in LE in the game's config file, or launch the original .exe with proxy DLL overrides below and native Locale settings above."
-                            ))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            }
-                            .padding(6)
                         }
                     }
 
-                    if selectedTab == .advanced {
-                        GroupBox(l10n.t("DLL 覆写 (WINEDLLOVERRIDES — 汉化补丁 / Mod 注入)", "DLL Overrides (Patch / Mod Hooks)")) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 6) {
-                                Text(l10n.t("快捷预设：", "Presets:")).font(.caption).foregroundStyle(.secondary)
-                                ForEach([("winmm", "n,b"), ("version", "n,b"), ("dinput8", "n,b"), ("dsound", "n,b")], id: \.0) { dll, mode in
-                                    Button("+ \(dll)=\(mode)") {
-                                        draft.dllOverrides[dll] = mode
-                                    }
-                                    .controlSize(.mini)
-                                }
-                            }
-
-                            ForEach(draft.dllOverrides.keys.sorted(), id: \.self) { dll in
-                                HStack {
-                                    Text("\(dll) = \(draft.dllOverrides[dll] ?? "")")
-                                        .font(.caption.monospaced())
-                                    Spacer()
-                                    Button(role: .destructive) {
-                                        draft.dllOverrides.removeValue(forKey: dll)
-                                    } label: {
-                                        Image(systemName: "trash")
-                                    }
-                                    .buttonStyle(.borderless)
-                                }
-                            }
-
-                            HStack(spacing: 6) {
-                                TextField("dll name (e.g. winmm)", text: $newDllName)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 170)
-                                Picker("", selection: $newDllMode) {
-                                    Text("n,b (原生优先)").tag("n,b")
-                                    Text("b,n (内置优先)").tag("b,n")
-                                    Text("n (仅原生)").tag("n")
-                                    Text("b (仅内置)").tag("b")
-                                }
-                                .labelsHidden()
-                                .frame(width: 145)
-                                Button(l10n.t("添加覆写", "Add Override")) {
-                                    let raw = newDllName.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    let clean = raw.lowercased().hasSuffix(".dll") ? String(raw.dropLast(4)) : raw
-                                    guard !clean.isEmpty else { return }
-                                    draft.dllOverrides[clean] = newDllMode
-                                    newDllName = ""
-                                }
-                                .controlSize(.small)
-                            }
-                        }
-                            .padding(6)
-                        }
-                    }
-
-                    if selectedTab == .runner {
-                        GroupBox(l10n.t("Wine 虚拟桌面（防全屏黑屏 / 窗口越界）", "Wine Virtual Desktop")) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Toggle(l10n.t("在独立虚拟桌面窗口内运行 (explorer /desktop)", "Run inside Wine Virtual Desktop"), isOn: $draft.virtualDesktopEnabled)
-                                .font(.caption)
-                            if draft.virtualDesktopEnabled {
-                                HStack(spacing: 8) {
-                                    Text(l10n.t("分辨率：", "Resolution:")).font(.caption)
+                    Section(l10n.t("虚拟桌面与同步", "Virtual Desktop & Sync")) {
+                        Toggle(
+                            l10n.t("在独立虚拟桌面窗口内运行 (explorer /desktop)", "Run inside Wine Virtual Desktop"),
+                            isOn: $draft.virtualDesktopEnabled
+                        )
+                        if draft.virtualDesktopEnabled {
+                            LabeledContent(l10n.t("分辨率", "Resolution")) {
+                                HStack(spacing: 6) {
                                     TextField("1280x720", text: $draft.virtualDesktopResolution)
-                                        .textFieldStyle(.roundedBorder)
                                         .font(.caption.monospaced())
-                                        .frame(width: 120)
+                                        .frame(width: 110)
                                     ForEach(["1280x720", "1600x900", "1920x1080"], id: \.self) { res in
                                         Button(res) { draft.virtualDesktopResolution = res }
                                             .controlSize(.mini)
@@ -1372,108 +1303,48 @@ struct EditLibraryItemSheet: View {
                                 }
                             }
                         }
-                            .padding(6)
-                        }
+                        TextField(
+                            l10n.t("启动前命令", "Pre-launch Command"),
+                            text: $draft.preLaunchCommand,
+                            prompt: Text(l10n.t("可选 shell 预处理命令", "Optional shell hook"))
+                        )
+                        .font(.caption.monospaced())
+                        Toggle("WINEMSYNC=1", isOn: $draft.options.msync)
+                        Toggle("WINEESYNC=1", isOn: $draft.options.esync)
+                        Toggle(l10n.t("禁用着色器缓存", "Disable Shader Cache"), isOn: $draft.noCache)
                     }
+                }
 
-                    if selectedTab == .advanced {
-                        GroupBox(l10n.t("环境变量", "Environment Variables")) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(draft.customEnv.keys.sorted(), id: \.self) { key in
-                                HStack {
-                                    Text("\(key)=\(draft.customEnv[key] ?? "")")
-                                        .font(.caption.monospaced())
-                                    Spacer()
-                                    Button(role: .destructive) {
-                                        draft.customEnv.removeValue(forKey: key)
-                                    } label: {
-                                        Image(systemName: "trash")
-                                    }
-                                    .buttonStyle(.borderless)
-                                }
-                            }
-                            HStack(spacing: 6) {
-                                TextField("KEY", text: $newEnvKey).textFieldStyle(.roundedBorder).frame(width: 150)
-                                TextField("VALUE", text: $newEnvVal).textFieldStyle(.roundedBorder)
-                                Button(l10n.t("添加", "Add")) {
-                                    let k = newEnvKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    guard !k.isEmpty else { return }
-                                    draft.customEnv[k] = newEnvVal
-                                    newEnvKey = ""
-                                    newEnvVal = ""
-                                }
-                                .controlSize(.small)
+                if selectedTab == .advanced {
+                    if draft.graphicsBackend == .d3dmetal {
+                        Section(l10n.t("D3DMetal-x86 调优", "D3DMetal-x86 Options")) {
+                            Toggle("Metal HUD", isOn: $draft.options.hud)
+                            Toggle("MetalFX Compat", isOn: $draft.options.metalfx)
+                            Toggle("Spatial Upscale", isOn: $draft.options.metalfxSpatial)
+                            DisclosureGroup(
+                                l10n.t("开发者调试选项", "Developer Diagnostics"),
+                                isExpanded: $showDebugOptions
+                            ) {
+                                Toggle("Extended HUD", isOn: $draft.options.extendedHud)
+                                Toggle("DXR Raytracing", isOn: $draft.options.dxrEnabled)
+                                Toggle("AMD GPU Errors", isOn: $draft.options.gpuErrors)
+                                Toggle("MTL_DEBUG_LAYER", isOn: $draft.options.debugMetal)
+                                Toggle(l10n.t("性能剖析 Profile", "Mullion Profile"), isOn: $draft.profile)
                             }
                         }
-                            .padding(6)
-                        }
-                    }
-
-                    if selectedTab == .runner {
-                        GroupBox(l10n.t("启动前命令与并发选项 (Pre-launch / Wine Sync)", "Pre-launch Hook & Wine Sync")) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Text(l10n.t("启动前命令：", "Pre-launch:")).font(.caption).frame(width: 84, alignment: .leading)
-                                TextField(l10n.t("可选 shell 命令，如脚本预处理或环境变量检查", "Optional shell command run before Wine launch"), text: $draft.preLaunchCommand)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.caption.monospaced())
+                    } else if draft.graphicsBackend == .dxvk {
+                        Section(l10n.t("DXVK-macOS 调优", "DXVK-macOS Tuning")) {
+                            Picker("DXVK_HUD", selection: $draft.dxvkHud) {
+                                Text(l10n.t("默认（跟随 Metal HUD）", "Default (Follow HUD Toggle)")).tag("")
+                                Text("fps,devinfo").tag("fps,devinfo")
+                                Text("fps").tag("fps")
+                                Text("full").tag("full")
                             }
-                            HStack(spacing: 18) {
-                                Toggle("WINEMSYNC=1", isOn: $draft.options.msync)
-                                Toggle("WINEESYNC=1", isOn: $draft.options.esync)
-                                Toggle(l10n.t("禁用着色器缓存", "Disable Shader Cache"), isOn: $draft.noCache)
-                            }
-                            .font(.caption)
-                        }
-                            .padding(6)
-                        }
-                    }
-
-                    if selectedTab == .advanced, draft.graphicsBackend == .d3dmetal {
-                        GroupBox(l10n.t("D3DMetal-x86 专属调优选项", "D3DMetal-x86 Options")) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 8) {
-                                    Toggle("Metal HUD", isOn: $draft.options.hud)
-                                    Toggle("MetalFX Compat", isOn: $draft.options.metalfx)
-                                    Toggle("Spatial Upscale", isOn: $draft.options.metalfxSpatial)
-                                }
-                                DisclosureGroup(
-                                    l10n.t("开发者调试选项", "Developer Diagnostics"),
-                                    isExpanded: $showDebugOptions
-                                ) {
-                                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 8) {
-                                        Toggle("Extended HUD", isOn: $draft.options.extendedHud)
-                                        Toggle("DXR Raytracing", isOn: $draft.options.dxrEnabled)
-                                        Toggle("AMD GPU Errors", isOn: $draft.options.gpuErrors)
-                                        Toggle("MTL_DEBUG_LAYER", isOn: $draft.options.debugMetal)
-                                        Toggle(l10n.t("性能剖析 Profile", "Mullion Profile"), isOn: $draft.profile)
-                                    }
-                                    .padding(.top, 8)
-                                }
-                            }
-                            .font(.caption)
-                            .padding(6)
-                        }
-                    } else if selectedTab == .advanced, draft.graphicsBackend == .dxvk {
-                        GroupBox(l10n.t("DXVK-macOS 专属调优选项", "DXVK-macOS Tuning")) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 8) {
-                                    Text("DXVK_HUD:").font(.caption).frame(width: 84, alignment: .leading)
-                                    Picker("", selection: $draft.dxvkHud) {
-                                        Text(l10n.t("默认（跟随 Metal HUD 开关）", "Default (Follow HUD Toggle)")).tag("")
-                                        Text("fps,devinfo").tag("fps,devinfo")
-                                        Text("fps").tag("fps")
-                                        Text("full").tag("full")
-                                    }
-                                    .labelsHidden()
-                                    .frame(width: 240)
-                                }
-                                HStack(spacing: 8) {
-                                    Text(l10n.t("锁帧上限：", "Frame Cap:")).font(.caption).frame(width: 84, alignment: .leading)
+                            LabeledContent(l10n.t("锁帧上限", "Frame Cap")) {
+                                HStack(spacing: 6) {
                                     TextField("0", value: $draft.dxvkFrameRate, format: .number)
-                                        .textFieldStyle(.roundedBorder)
                                         .font(.caption.monospaced())
-                                        .frame(width: 72)
+                                        .frame(width: 64)
                                     ForEach([0, 30, 60, 120, 144], id: \.self) { fps in
                                         Button(fps == 0 ? l10n.t("不限", "Uncapped") : "\(fps)") {
                                             draft.dxvkFrameRate = fps
@@ -1481,43 +1352,100 @@ struct EditLibraryItemSheet: View {
                                         .controlSize(.mini)
                                     }
                                 }
-                                Toggle(
-                                    l10n.t("关闭 MoltenVK Argument Buffers (MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0，防止 Intel+AMD 掉帧)", "Disable MoltenVK Argument Buffers (MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0)"),
-                                    isOn: $draft.dxvkDisableMetalArgBuffers
-                                )
-                                .font(.caption)
                             }
-                            .padding(6)
+                            Toggle(
+                                l10n.t("关闭 MoltenVK Argument Buffers", "Disable MoltenVK Argument Buffers"),
+                                isOn: $draft.dxvkDisableMetalArgBuffers
+                            )
                         }
-                    } else if selectedTab == .advanced, draft.graphicsBackend == .dxmt {
-                        GroupBox(l10n.t("DXMT 专属调优选项", "DXMT Tuning")) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Toggle(
-                                    l10n.t("启用 DXMT HUD (DXMT_HUD=1 + Metal HUD)", "Enable DXMT HUD (DXMT_HUD=1 + Metal HUD)"),
-                                    isOn: $draft.dxmtHud
-                                )
+                    } else if draft.graphicsBackend == .dxmt {
+                        Section(l10n.t("DXMT 调优", "DXMT Tuning")) {
+                            Toggle("DXMT_HUD=1", isOn: $draft.dxmtHud)
+                        }
+                    } else {
+                        Section(l10n.t("WineD3D 选项", "WineD3D Options")) {
+                            Toggle("Metal HUD", isOn: $draft.options.hud)
+                        }
+                    }
+
+                    Section(l10n.t("DLL 覆写 (WINEDLLOVERRIDES)", "DLL Overrides (WINEDLLOVERRIDES)")) {
+                        HStack(spacing: 6) {
+                            Text(l10n.t("预设", "Presets"))
                                 .font(.caption)
-                                Text(l10n.t(
-                                    "提示：DXMT 通过独立隔离覆盖层挂载其 winemetal.so，不影响 D3DMetal-x86 与系统容器。",
-                                    "Note: DXMT mounts its own winemetal.so inside a separate overlay without modifying D3DMetal-x86 or prefixes."
-                                ))
-                                .font(.caption2)
                                 .foregroundStyle(.secondary)
+                            ForEach([("winmm", "n,b"), ("version", "n,b"), ("dinput8", "n,b"), ("dsound", "n,b")], id: \.0) { dll, mode in
+                                Button("+ \(dll)=\(mode)") { draft.dllOverrides[dll] = mode }
+                                    .controlSize(.mini)
                             }
-                            .padding(6)
+                            Spacer()
                         }
-                    } else if selectedTab == .advanced {
-                        GroupBox(l10n.t("Wine 原生渲染选项 (WineD3D)", "WineD3D Options")) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Toggle("Metal HUD", isOn: $draft.options.hud)
-                                    .font(.caption)
+
+                        ForEach(draft.dllOverrides.keys.sorted(), id: \.self) { dll in
+                            HStack {
+                                Text("\(dll) = \(draft.dllOverrides[dll] ?? "")")
+                                    .font(.caption.monospaced())
+                                Spacer()
+                                Button(role: .destructive) {
+                                    draft.dllOverrides.removeValue(forKey: dll)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
                             }
-                            .padding(6)
+                        }
+
+                        HStack(spacing: 6) {
+                            TextField("winmm", text: $newDllName)
+                                .frame(width: 150)
+                            Picker("", selection: $newDllMode) {
+                                Text("n,b (原生优先)").tag("n,b")
+                                Text("b,n (内置优先)").tag("b,n")
+                                Text("n (仅原生)").tag("n")
+                                Text("b (仅内置)").tag("b")
+                            }
+                            .labelsHidden()
+                            .frame(width: 140)
+                            Button(l10n.t("添加", "Add")) {
+                                let raw = newDllName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let clean = raw.lowercased().hasSuffix(".dll") ? String(raw.dropLast(4)) : raw
+                                guard !clean.isEmpty else { return }
+                                draft.dllOverrides[clean] = newDllMode
+                                newDllName = ""
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    Section(l10n.t("环境变量", "Environment Variables")) {
+                        ForEach(draft.customEnv.keys.sorted(), id: \.self) { key in
+                            HStack {
+                                Text("\(key)=\(draft.customEnv[key] ?? "")")
+                                    .font(.caption.monospaced())
+                                Spacer()
+                                Button(role: .destructive) {
+                                    draft.customEnv.removeValue(forKey: key)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            TextField("KEY", text: $newEnvKey).frame(width: 150)
+                            TextField("VALUE", text: $newEnvVal)
+                            Button(l10n.t("添加", "Add")) {
+                                let k = newEnvKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !k.isEmpty else { return }
+                                draft.customEnv[k] = newEnvVal
+                                newEnvKey = ""
+                                newEnvVal = ""
+                            }
+                            .controlSize(.small)
                         }
                     }
                 }
-                .padding(16)
             }
+            .formStyle(.grouped)
 
             Divider()
             if let err = hardValidationError {
@@ -1550,6 +1478,8 @@ struct EditLibraryItemSheet: View {
                     Label(l10n.t("导出 .app 快捷方式…", "Export .app Shortcut…"), systemImage: "square.and.arrow.up.on.square")
                 }
                 Spacer()
+                Button(l10n.t("取消", "Cancel")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button(l10n.t("保存", "Save")) {
                     draft.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
                     draft.exePath = draft.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1558,12 +1488,13 @@ struct EditLibraryItemSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(hardValidationError != nil)
             }
-            .padding(14)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
         }
-        .frame(width: 680, height: 670)
+        .frame(width: 660, height: 620)
     }
 
     private var hardValidationError: String? {

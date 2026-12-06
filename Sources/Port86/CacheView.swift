@@ -13,9 +13,7 @@ struct CacheView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-            Divider()
+        Group {
             switch service.cacheState {
             case .loading where service.cacheResponse == nil:
                 ProgressView(l10n.t("正在读取着色器缓存…", "Loading shader cache…"))
@@ -41,6 +39,41 @@ struct CacheView: View {
                 .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    importArchivePrompt()
+                } label: {
+                    Label(l10n.t("导入…", "Import…"), systemImage: "square.and.arrow.down")
+                }
+                .disabled(service.isBusy)
+                .help(l10n.t("导入着色器缓存归档", "Import Shader Cache Archive"))
+
+                Button {
+                    Task { await service.cleanCache(exe: nil, staleOnly: true, all: false) }
+                } label: {
+                    Label(l10n.t("清理旧版本", "Clean Stale"), systemImage: "sparkles")
+                }
+                .disabled(service.isBusy)
+                .help(l10n.t("清理旧版本 AIRCONV 缓存", "Clean Stale AIRCONV Caches"))
+
+                Button(role: .destructive) {
+                    confirmCleanAll = true
+                } label: {
+                    Label(l10n.t("全部清理", "Clean All"), systemImage: "trash")
+                }
+                .disabled(service.isBusy || (service.cacheResponse?.entries.isEmpty ?? true))
+                .help(l10n.t("清理全部着色器缓存", "Clean All Shader Caches"))
+
+                Button {
+                    Task { await service.refreshCache() }
+                } label: {
+                    Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
+                }
+                .disabled(service.isBusy)
+                .help(l10n.t("刷新缓存列表", "Refresh Cache Status"))
+            }
+        }
         .confirmationDialog(
             l10n.t("清理全部着色器与管线缓存？", "Clean All Shader & Pipeline Caches?"),
             isPresented: $confirmCleanAll,
@@ -58,181 +91,125 @@ struct CacheView: View {
         }
     }
 
-    private var headerBar: some View {
-        HStack(spacing: 10) {
-            if let cache = service.cacheResponse {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(l10n.t(
-                        "缓存总计：\(formatByteCount(cache.totalBytes)) · 共 \(cache.entries.count) 个目标 (AIRCONV v\(cache.airconvVersion) · shaders_310.v\(cache.airconvVersion).db)",
-                        "Total Cache: \(formatByteCount(cache.totalBytes)) across \(cache.entries.count) targets (AIRCONV v\(cache.airconvVersion) · shaders_310.v\(cache.airconvVersion).db)"
-                    ))
-                    .font(.subheadline.bold())
-                    .lineLimit(1)
-                    Text(cache.cacheRoot)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-            } else {
-                Text(l10n.t("着色器与 MTLBinaryArchive 缓存", "Shader & MTLBinaryArchive Cache"))
-                    .font(.subheadline.bold())
-                Spacer()
-            }
-
-            HStack(spacing: 6) {
-                Button(l10n.t("导入…", "Import…")) {
-                    importArchivePrompt()
-                }
-                .disabled(service.isBusy)
-
-                Button(l10n.t("清理旧版本", "Clean Stale")) {
-                    Task { await service.cleanCache(exe: nil, staleOnly: true, all: false) }
-                }
-                .disabled(service.isBusy)
-
-                Button(l10n.t("全部清理", "Clean All"), role: .destructive) {
-                    confirmCleanAll = true
-                }
-                .disabled(service.isBusy || (service.cacheResponse?.entries.isEmpty ?? true))
-
-                Button {
-                    Task { await service.refreshCache() }
-                } label: {
-                    Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
-                }
-                .disabled(service.isBusy)
-            }
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(Color(nsColor: .controlBackgroundColor))
-    }
-
     private var entryList: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(l10n.t("已缓存的可执行程序", "Cached Executables"))
-                .font(.caption.bold())
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-            Divider()
-
-            ScrollView {
-                LazyVStack(spacing: 4) {
-                    if let entries = service.cacheResponse?.entries, !entries.isEmpty {
-                        ForEach(entries) { ent in
-                            let isSelected = ent.path == selectedEntryPath
-                            Button {
-                                selectedEntryPath = ent.path
-                            } label: {
-                                HStack(spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(ent.name)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                        Text(l10n.t(
-                                            "DB: \(ent.dbFiles.count) · 归档: \(ent.metallibs.count) · Metal: \(formatByteCount(ent.comAppleMetalBytes))",
-                                            "DB: \(ent.dbFiles.count) · Archives: \(ent.metallibs.count) · Metal: \(formatByteCount(ent.comAppleMetalBytes))"
-                                        ))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 4)
-                                    Text(formatByteCount(ent.totalBytes))
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
-                                )
-                                .contentShape(Rectangle())
+        List(selection: $selectedEntryPath) {
+            Section {
+                if let entries = service.cacheResponse?.entries, !entries.isEmpty {
+                    ForEach(entries) { ent in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ent.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Text(l10n.t(
+                                    "DB \(ent.dbFiles.count) · 归档 \(ent.metallibs.count)",
+                                    "DB \(ent.dbFiles.count) · Archives \(ent.metallibs.count)"
+                                ))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                             }
-                            .buttonStyle(.plain)
+                            Spacer(minLength: 4)
+                            Text(formatByteCount(ent.totalBytes))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
-                    } else {
-                        Text(l10n.t("暂无缓存目标。", "No cached shader targets yet."))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(12)
+                        .padding(.vertical, 2)
+                        .tag(ent.path)
                     }
+                } else {
+                    Text(l10n.t("暂无缓存目标。", "No cached shader targets yet."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(8)
+            } header: {
+                if let cache = service.cacheResponse {
+                    Text(l10n.t(
+                        "总计 \(formatByteCount(cache.totalBytes)) · AIRCONV v\(cache.airconvVersion)",
+                        "Total \(formatByteCount(cache.totalBytes)) · AIRCONV v\(cache.airconvVersion)"
+                    ))
+                } else {
+                    Text(l10n.t("已缓存程序", "Cached Executables"))
+                }
             }
         }
+        .listStyle(.sidebar)
         .frame(width: 268)
-        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .onAppear {
+            if selectedEntryPath == nil {
+                selectedEntryPath = service.cacheResponse?.entries.first?.path
+            }
+        }
     }
 
     private var detailPane: some View {
-        ScrollView {
+        Group {
             if let ent = selectedEntry {
-                VStack(alignment: .leading, spacing: 12) {
-                    GroupBox {
-                        VStack(alignment: .leading, spacing: 7) {
-                            HStack {
-                                Text(ent.name)
-                                    .font(.title3.bold())
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(formatByteCount(ent.totalBytes))
-                                    .font(.headline.monospacedDigit())
+                Form {
+                    Section {
+                        HStack {
+                            Text(ent.name)
+                                .font(.title3.weight(.semibold))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(formatByteCount(ent.totalBytes))
+                                .font(.headline.monospacedDigit())
                             }
-                            CompactInfoRow(label: l10n.t("缓存路径", "Path"), value: ent.path, monospaced: true)
-                            CompactInfoRow(label: l10n.t("SQLite 着色器库", "SQLite Shader DB Files"), value: "\(ent.dbFiles.count)")
-                            CompactInfoRow(label: l10n.t("MTLBinaryArchive 分片", "MTLBinaryArchive Shards"), value: "\(ent.metallibs.count)")
-                            CompactInfoRow(label: "com.apple.metal", value: formatByteCount(ent.comAppleMetalBytes))
-                            CompactInfoRow(label: l10n.t("过期文件数", "Stale Items"), value: "\(ent.staleFiles.count + ent.gpuarchiverDirs.count)")
+                        LabeledContent(l10n.t("缓存路径", "Path")) {
+                            Text(ent.path)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
                         }
-                        .padding(6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
+                        LabeledContent(l10n.t("SQLite 着色器库", "SQLite Shader DB Files")) {
+                            Text("\(ent.dbFiles.count)")
+                        }
+                        LabeledContent(l10n.t("MTLBinaryArchive 分片", "MTLBinaryArchive Shards")) {
+                            Text("\(ent.metallibs.count)")
+                        }
+                        LabeledContent("com.apple.metal") {
+                            Text(formatByteCount(ent.comAppleMetalBytes))
+                        }
+                        LabeledContent(l10n.t("过期文件数", "Stale Items")) {
+                            Text("\(ent.staleFiles.count + ent.gpuarchiverDirs.count)")
+                        }
 
-                    HStack(spacing: 8) {
-                        Button(l10n.t("在访达中显示", "Reveal in Finder")) {
-                            service.revealInFinder(path: ent.path)
+                        HStack(spacing: 8) {
+                            Button(l10n.t("在访达中显示", "Reveal in Finder")) {
+                                service.revealInFinder(path: ent.path)
+                            }
+                            Button(l10n.t("导出缓存归档 (.tar.gz)…", "Export Cache Archive…")) {
+                                exportArchivePrompt(exe: ent.name)
+                            }
+                            .disabled(service.isBusy)
+                            Button(l10n.t("清理此程序缓存", "Clean Target"), role: .destructive) {
+                                Task { await service.cleanCache(exe: ent.name, staleOnly: false, all: false) }
+                            }
+                            .disabled(service.isBusy)
+                            Spacer()
                         }
-                        Button(l10n.t("导出缓存归档 (.tar.gz)…", "Export Cache Archive…")) {
-                            exportArchivePrompt(exe: ent.name)
-                        }
-                        .disabled(service.isBusy)
-                        Button(l10n.t("清理此程序缓存", "Clean Target"), role: .destructive) {
-                            Task { await service.cleanCache(exe: ent.name, staleOnly: false, all: false) }
-                        }
-                        .disabled(service.isBusy)
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
 
                     if !ent.metallibs.isEmpty {
-                        GroupBox(l10n.t("MTLBinaryArchive 管线分片 (.metallib)", "MTLBinaryArchive Shards (.metallib)")) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(ent.metallibs, id: \.name) { item in
-                                    HStack {
-                                        Text(item.name)
-                                            .font(.caption.monospaced())
-                                        Spacer()
-                                        Text(formatByteCount(item.size))
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
+                        Section(l10n.t("MTLBinaryArchive 管线分片 (.metallib)", "MTLBinaryArchive Shards (.metallib)")) {
+                            ForEach(ent.metallibs, id: \.name) { item in
+                                HStack {
+                                    Text(item.name)
+                                        .font(.caption.monospaced())
+                                    Spacer()
+                                    Text(formatByteCount(item.size))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
                                 }
                             }
-                            .padding(6)
-                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .formStyle(.grouped)
             } else {
                 ContentUnavailableView(
                     l10n.t("选择一个已缓存的可执行程序", "Select a Cached Executable"),
@@ -242,7 +219,6 @@ struct CacheView: View {
                         "Inspect DXIL/DXBC SQLite caches, MTLBinaryArchive shards, or export/import caches between machines."
                     ))
                 )
-                .frame(maxWidth: .infinity, minHeight: 360)
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)

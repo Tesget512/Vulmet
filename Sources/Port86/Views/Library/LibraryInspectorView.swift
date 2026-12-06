@@ -1,0 +1,319 @@
+import AppKit
+import Port86Kit
+import SwiftUI
+
+struct LibraryInspectorView: View {
+    @ObservedObject var service: BackendService
+    @ObservedObject var store: LibraryStore
+    let item: LibraryItem?
+    let onEdit: (LibraryItem) -> Void
+    let onShowLog: (LibraryItem) -> Void
+    let onLaunch: (LibraryItem) -> Void
+
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        if let item {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    headerSection(item)
+                    Divider()
+                    metadataSection(item)
+                    Divider()
+                    quickActionsSection(item)
+                }
+                .padding(16)
+            }
+        } else {
+            ContentUnavailableView(
+                l10n.t("未选择项目", "No Selection"),
+                systemImage: "sidebar.trailing",
+                description: Text(l10n.t(
+                    "在左侧选择一个游戏或应用，查看详情并快速配置。",
+                    "Select an app or game to view details and quick actions."
+                ))
+            )
+        }
+    }
+
+    private func headerSection(_ item: LibraryItem) -> some View {
+        let isRunning = service.isItemRunning(item.id)
+        let issue = service.itemHealthIssue(item)
+        let resolution = service.backendResolution(for: item)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 12) {
+                LibraryItemIcon(item: item, size: 56)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.title)
+                        .font(.title3.weight(.semibold))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        Text(item.isSteamProduct ? "Steam" : item.category.title(l10n))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if isRunning {
+                            StatusPill(label: l10n.t("运行中", "Running"), ok: true)
+                        } else if let issue {
+                            BadgeChip(text: issue.badgeText(l10n), tint: .red)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 8) {
+                if isRunning {
+                    Button(role: .destructive) {
+                        Task { await service.forceStopLibraryItem(item) }
+                    } label: {
+                        Label(l10n.t("停止", "Stop"), systemImage: "stop.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if issue != nil {
+                    Button {
+                        onEdit(item)
+                    } label: {
+                        Label(l10n.t("重新定位…", "Relocate…"), systemImage: "folder.badge.questionmark")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if resolution.warning != nil {
+                    Button {
+                        onEdit(item)
+                    } label: {
+                        Label(l10n.t("调整后端", "Fix Backend"), systemImage: "exclamationmark.triangle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else {
+                    Button {
+                        onLaunch(item)
+                    } label: {
+                        Label(l10n.t("启动", "Launch"), systemImage: "play.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+
+                if !item.isSteamProduct {
+                    Button {
+                        onEdit(item)
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .buttonStyle(.bordered)
+                    .help(l10n.t("编辑配置…", "Edit Settings…"))
+                }
+            }
+            .controlSize(.regular)
+        }
+    }
+
+    private func metadataSection(_ item: LibraryItem) -> some View {
+        let resolution = service.backendResolution(for: item)
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(l10n.t("概览", "Details"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            inspectorRow(
+                label: l10n.t("最近运行", "Last Run"),
+                value: formattedLastRun(item.lastLaunchedAt)
+            )
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(l10n.t("所属容器", "Container"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 72, alignment: .leading)
+                Button {
+                    service.requestedContainerID = item.resolvedContainerID
+                    service.requestedTab = .containers
+                } label: {
+                    Label(containerName(for: item), systemImage: "shippingbox")
+                        .font(.caption)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .buttonStyle(.link)
+                Spacer(minLength: 0)
+            }
+
+            inspectorRow(
+                label: l10n.t("图形后端", "Graphics"),
+                value: item.graphicsBackend.title(l10n)
+            )
+
+            if let warning = resolution.warning {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                    Text(warning)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+
+            inspectorRow(
+                label: l10n.t("运行引擎", "Engine"),
+                value: engineLabel(for: item)
+            )
+
+            inspectorRow(
+                label: l10n.t("区域设置", "Locale"),
+                value: item.locale.isEmpty ? "zh_CN.UTF-8" : item.locale,
+                monospaced: true
+            )
+
+            inspectorRow(
+                label: l10n.t("程序路径", "Executable"),
+                value: item.exePath,
+                monospaced: true
+            )
+            .help(item.exePath)
+        }
+    }
+
+    private func quickActionsSection(_ item: LibraryItem) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(l10n.t("快捷操作", "Quick Actions"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 2)
+
+            if !item.isSteamProduct {
+                inspectorActionRow(
+                    title: l10n.t("编辑程序配置…", "Edit Configuration…"),
+                    systemImage: "slider.horizontal.3"
+                ) {
+                    onEdit(item)
+                }
+            }
+
+            inspectorActionRow(
+                title: l10n.t("在访达中显示", "Reveal in Finder"),
+                systemImage: "folder"
+            ) {
+                service.revealItemDirectory(item)
+            }
+
+            inspectorActionRow(
+                title: l10n.t("打开所属容器", "Open Container"),
+                systemImage: "shippingbox"
+            ) {
+                service.requestedContainerID = item.resolvedContainerID
+                service.requestedTab = .containers
+            }
+
+            inspectorActionRow(
+                title: l10n.t("查看运行日志", "View Logs"),
+                systemImage: "terminal"
+            ) {
+                onShowLog(item)
+            }
+
+            inspectorActionRow(
+                title: l10n.t("导出 .app 快捷方式…", "Export .app Shortcut…"),
+                systemImage: "square.and.arrow.up"
+            ) {
+                promptAndExportAppShortcut(for: item, service: service, l10n: l10n)
+            }
+
+            if item.isSteamProduct {
+                inspectorActionRow(
+                    title: l10n.t("同步 Steam 游戏", "Sync Steam Games"),
+                    systemImage: "arrow.triangle.2.circlepath"
+                ) {
+                    Task { _ = await service.syncSteamLibrary(into: store) }
+                }
+            }
+        }
+    }
+
+    private func inspectorRow(label: String, value: String, monospaced: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 72, alignment: .leading)
+            Text(value)
+                .font(monospaced ? .caption2.monospaced() : .caption)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func inspectorActionRow(
+        title: String,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, alignment: .center)
+                Text(title)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(0.04))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func formattedLastRun(_ date: Date?) -> String {
+        guard let date else {
+            return l10n.t("从未运行", "Never")
+        }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: l10n.language == .zhHans ? "zh_CN" : "en_US")
+        formatter.unitsStyle = .short
+        return formatter.localizedString(for: date, relativeTo: Date())
+    }
+
+    private func containerName(for item: LibraryItem) -> String {
+        switch item.runnerMode {
+        case .crossoverBottle:
+            return item.selectedBottle.isEmpty ? "CrossOver" : "CrossOver · \(item.selectedBottle)"
+        case .customWine:
+            let name = URL(fileURLWithPath: item.winePrefix).lastPathComponent
+            return name.isEmpty ? l10n.t("未选择容器", "No Container") : name
+        }
+    }
+
+    private func engineLabel(for item: LibraryItem) -> String {
+        if item.runnerMode == .crossoverBottle {
+            return "CrossOver"
+        }
+        if let match = service.detectedWineEngines.first(where: { $0.wineRoot == item.wineRoot }) {
+            return "\(match.name) v\(match.version)"
+        }
+        let rootURL = URL(fileURLWithPath: item.wineRoot)
+        let parentName = rootURL.lastPathComponent == "engine"
+            ? rootURL.deletingLastPathComponent().lastPathComponent
+            : rootURL.lastPathComponent
+        return parentName.isEmpty ? l10n.t("默认引擎", "Default Engine") : parentName
+    }
+}

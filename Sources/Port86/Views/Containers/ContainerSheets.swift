@@ -13,68 +13,74 @@ struct CreatePrefixSheet: View {
     @State private var preset = "app"
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(l10n.t("新建 Wine 容器", "New Wine Container"))
-                .font(.headline)
-
-            TextField(l10n.t("容器名称", "Container Name"), text: $name)
-                .textFieldStyle(.roundedBorder)
-
-            Picker(l10n.t("Wine 引擎", "Wine Engine"), selection: $wineRoot) {
-                ForEach(service.detectedWineEngines) { engine in
-                    Text(engine.pickerLabel(l10n)).tag(engine.wineRoot)
-                }
-            }
-
-            Toggle(
-                l10n.t("开源中/日文 TrueType 字库（霞鹜新晰黑）", "Open-Source Chinese/Japanese TrueType Font"),
-                isOn: $cjkFonts
-            )
-            .toggleStyle(.checkbox)
-
+        VStack(spacing: 0) {
             HStack {
-                Picker(l10n.t("字体平滑", "Font Smoothing"), selection: $fontSmooth) {
-                    ForEach(FontSmoothMode.allCases) { mode in
-                        Text(l10n.t(mode.labelZh, mode.labelEn)).tag(mode)
+                Text(l10n.t("新建 Wine 容器", "New Wine Container"))
+                    .font(.headline)
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            Form {
+                Section(l10n.t("基本设置", "General")) {
+                    TextField(l10n.t("容器名称", "Container Name"), text: $name)
+                    Picker(l10n.t("Wine 引擎", "Wine Engine"), selection: $wineRoot) {
+                        ForEach(service.detectedWineEngines) { engine in
+                            Text(engine.pickerLabel(l10n)).tag(engine.wineRoot)
+                        }
+                    }
+                    Picker(l10n.t("运行库预设", "Runtime Preset"), selection: $preset) {
+                        Text(l10n.t("日常软件", "Daily Apps")).tag("app")
+                        Text(l10n.t("3D 游戏", "3D Games")).tag("game")
+                        Text(l10n.t("不安装附加运行库", "No Additional Runtimes")).tag("none")
                     }
                 }
-                Picker("DPI", selection: $dpi) {
-                    Text("96").tag(96)
-                    Text("120").tag(120)
-                    Text("144").tag(144)
-                    Text("192").tag(192)
-                }
-            }
 
-            Picker(l10n.t("运行库预设", "Runtime Preset"), selection: $preset) {
-                Text(l10n.t("日常软件", "Daily Apps")).tag("app")
-                Text(l10n.t("3D 游戏", "3D Games")).tag("game")
-                Text(l10n.t("不安装附加运行库", "No Additional Runtimes")).tag("none")
-            }
-
-            if let operation = service.activeOperation {
-                VStack(alignment: .leading, spacing: 5) {
-                    ProgressView(
-                        value: operation.progress,
-                        total: 1
+                Section(l10n.t("字体与显示", "Fonts & Display")) {
+                    Toggle(
+                        l10n.t("开源中/日文 TrueType 字库（霞鹜新晰黑）", "Open-Source Chinese/Japanese TrueType Font"),
+                        isOn: $cjkFonts
                     )
-                    Text(operation.phase)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Picker(l10n.t("字体平滑", "Font Smoothing"), selection: $fontSmooth) {
+                        ForEach(FontSmoothMode.allCases) { mode in
+                            Text(l10n.t(mode.labelZh, mode.labelEn)).tag(mode)
+                        }
+                    }
+                    Picker("DPI", selection: $dpi) {
+                        Text("96").tag(96)
+                        Text("120").tag(120)
+                        Text("144").tag(144)
+                        Text("192").tag(192)
+                    }
                 }
-            }
 
-            if let operation = service.activeOperation, !operation.log.isEmpty {
-                ScrollView {
-                    Text(operation.log)
-                        .font(.system(.caption2, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8)
+                if let operation = service.activeOperation {
+                    Section(l10n.t("初始化进度", "Initialization Progress")) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: operation.progress, total: 1)
+                            Text(operation.phase)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if !operation.log.isEmpty {
+                            ScrollView {
+                                Text(operation.log)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(6)
+                            }
+                            .frame(height: 110)
+                        }
+                    }
                 }
-                .frame(height: 130)
-                .background(Color(nsColor: .textBackgroundColor))
             }
+            .formStyle(.grouped)
+
+            Divider()
 
             HStack {
                 Spacer()
@@ -84,6 +90,7 @@ struct CreatePrefixSheet: View {
                     }
                     dismiss()
                 }
+                .keyboardShortcut(.cancelAction)
                 Button(l10n.t("创建", "Create")) {
                     Task {
                         let created = await service.createPrefix(
@@ -100,14 +107,16 @@ struct CreatePrefixSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(
                     name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         || service.isBusy
                 )
             }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
         }
-        .padding(18)
-        .frame(width: 520)
+        .frame(width: 540, height: 500)
         .onAppear {
             if wineRoot.isEmpty {
                 wineRoot = service.preferredWineRoot

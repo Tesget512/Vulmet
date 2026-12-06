@@ -220,6 +220,11 @@ extension BackendService {
         if !basePath.contains("/usr/bin") {
             env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:" + basePath
         }
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if env["DEVELOPER_DIR"] == nil,
+           FileManager.default.fileExists(atPath: "/Library/Developer/CommandLineTools/usr/bin/python3") {
+            env["DEVELOPER_DIR"] = "/Library/Developer/CommandLineTools"
+        }
         if !resolvedRuntimePath.isEmpty {
             env["GPTK_X86_RUNTIME_DIR"] = resolvedRuntimePath
         }
@@ -230,6 +235,19 @@ extension BackendService {
             env["HTTPS_PROXY"] = proxy.url
         }
         return env
+    }
+
+    nonisolated static func resolvedPython3URL() -> URL {
+        let fm = FileManager.default
+        let candidates = [
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+            "/usr/bin/python3",
+        ]
+        for path in candidates where fm.isExecutableFile(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        return URL(fileURLWithPath: "/usr/bin/python3")
     }
 
     func runCLI(arguments: [String], extraEnv: [String: String] = [:]) async -> CLIResult {
@@ -244,7 +262,7 @@ extension BackendService {
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                proc.executableURL = BackendService.resolvedPython3URL()
                 proc.arguments = [script] + arguments
                 proc.environment = env
                 proc.standardInput = FileHandle.nullDevice
@@ -320,7 +338,7 @@ extension BackendService {
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                proc.executableURL = BackendService.resolvedPython3URL()
                 proc.arguments = [script] + arguments
                 proc.environment = env
                 proc.standardInput = FileHandle.nullDevice
