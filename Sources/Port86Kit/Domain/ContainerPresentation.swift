@@ -38,8 +38,12 @@ public struct ContainerFontInventory: Equatable, Sendable {
         mode == "noto" && !builtinFiles.isEmpty
     }
 
+    public var usesGalgameCNOverride: Bool {
+        mode == "galgame-cn" && !builtinFiles.isEmpty
+    }
+
     public var usesWindowsNativeFonts: Bool {
-        mode == "reset"
+        mode == "reset" || mode == "windows-native"
     }
 
     public var builtinCount: Int {

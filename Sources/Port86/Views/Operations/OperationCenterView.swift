@@ -21,7 +21,7 @@ struct OperationCenterView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(.regularMaterial)
+                .background(.bar)
                 Divider()
             }
         }
@@ -70,9 +70,10 @@ struct OperationCenterView: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .scrollContentBackground(.hidden)
                     .frame(maxHeight: 120)
                     .padding(6)
-                    .background(Color(nsColor: .textBackgroundColor))
+                    .background(.ultraThinMaterial)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
             }

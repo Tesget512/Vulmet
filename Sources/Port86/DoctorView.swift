@@ -52,6 +52,7 @@ struct DoctorView: View {
                         }
                     }
                     .formStyle(.grouped)
+                    .scrollContentBackground(.hidden)
                 }
             }
         }

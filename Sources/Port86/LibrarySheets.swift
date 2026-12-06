@@ -148,6 +148,8 @@ struct InstallExecutableSheet: View {
     @State private var preset: String = "app"
     @State private var category: AppCategory = .app
     @State private var backend: GraphicsBackend = .wineNative
+    @State private var chromiumCompatMode: ChromiumCompatMode = .off
+    @State private var detectedElectronMarkers: [String] = []
     @State private var localeCode: String = "zh_CN.UTF-8"
     @State private var customTitle: String = ""
     @State private var installResponse: InstallAppResponse?
@@ -179,6 +181,7 @@ struct InstallExecutableSheet: View {
                 }
                 .padding(16)
             }
+            .scrollContentBackground(.hidden)
             Divider()
             footer
         }
@@ -221,7 +224,7 @@ struct InstallExecutableSheet: View {
             .keyboardShortcut(.cancelAction)
         }
         .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(.bar)
     }
 
     private var noWineWarningBox: some View {
@@ -386,6 +389,26 @@ struct InstallExecutableSheet: View {
                         Text(l10n.t(opt.labelZh, opt.labelEn)).tag(opt.code)
                     }
                 }
+                if directMode || !detectedElectronMarkers.isEmpty {
+                    Picker(l10n.t("Electron / Chromium 兼容：", "Electron / Chromium Compat:"), selection: $chromiumCompatMode) {
+                        ForEach(ChromiumCompatMode.allCases) { mode in
+                            Text(mode.title(l10n)).tag(mode)
+                        }
+                    }
+                    if !detectedElectronMarkers.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .foregroundStyle(Color.accentColor)
+                            Text(l10n.t(
+                                "检测到 Electron / Chromium 特征（\(detectedElectronMarkers.joined(separator: ", "))），已自动建议开启兼容模式以消除切页黑块与残影。",
+                                "Detected Electron / Chromium markers (\(detectedElectronMarkers.joined(separator: ", "))); compatibility mode is recommended to prevent page-transition artifacts."
+                            ))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
             }
             .padding(6)
         }
@@ -401,6 +424,11 @@ struct InstallExecutableSheet: View {
             category = .game
             backend = .d3dmetal
             preset = "game"
+        }
+        let detection = ChromiumCompatibility.detectElectronOrChromium(forExecutable: url)
+        detectedElectronMarkers = detection.markers
+        if detection.detected {
+            chromiumCompatMode = detection.recommendedMode
         }
     }
 
@@ -497,6 +525,7 @@ struct InstallExecutableSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
+            .scrollContentBackground(.hidden)
             .frame(height: 110)
         }
     }
@@ -585,7 +614,7 @@ struct InstallExecutableSheet: View {
             }
         }
         .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(.bar)
     }
 
     private func completeAndScanNow() async {
@@ -618,6 +647,7 @@ struct InstallExecutableSheet: View {
         let title = exeURL.deletingPathExtension().lastPathComponent
         let iconOut = store.iconDestinationPath(for: itemID)
         let gotIcon = await service.extractIcon(exeHostPath: exeURL.path, outPngPath: iconOut)
+        let detectedCompat = ChromiumCompatibility.detectElectronOrChromium(forExecutable: exeURL).recommendedMode
         let item = LibraryItem(
             id: itemID,
             title: title,
@@ -630,6 +660,7 @@ struct InstallExecutableSheet: View {
             wineRoot: wineRoot,
             winePrefix: mode == .customWine ? effectivePrefixPath : "",
             graphicsBackend: backend,
+            chromiumCompatMode: detectedCompat,
             locale: localeCode
         )
         store.add(item)
@@ -713,6 +744,7 @@ struct InstallExecutableSheet: View {
             wineRoot: wineRoot,
             winePrefix: targetPrefix,
             graphicsBackend: backend,
+            chromiumCompatMode: chromiumCompatMode,
             locale: localeCode
         )
         store.add(item)
@@ -723,11 +755,15 @@ struct InstallExecutableSheet: View {
         for sc in resp.discoveredApps where selectedShortcutIDs.contains(sc.id) {
             let itemID = UUID()
             var iconPath = ""
+            var detectedCompat: ChromiumCompatMode = .off
             if let hostExe = sc.targetHostPath, !hostExe.isEmpty {
                 let iconOut = store.iconDestinationPath(for: itemID)
                 if await service.extractIcon(exeHostPath: hostExe, outPngPath: iconOut) {
                     iconPath = iconOut
                 }
+                detectedCompat = ChromiumCompatibility.detectElectronOrChromium(
+                    forExecutable: URL(fileURLWithPath: hostExe)
+                ).recommendedMode
             }
             let item = LibraryItem(
                 id: itemID,
@@ -742,6 +778,7 @@ struct InstallExecutableSheet: View {
                 wineRoot: wineRoot,
                 winePrefix: mode == .customWine ? resp.root : "",
                 graphicsBackend: backend,
+                chromiumCompatMode: detectedCompat,
                 locale: localeCode
             )
             store.add(item)
@@ -769,6 +806,8 @@ struct ImportFolderSheet: View {
     @State private var preset: String = "game"
     @State private var category: AppCategory = .game
     @State private var backend: GraphicsBackend = .d3dmetal
+    @State private var chromiumCompatMode: ChromiumCompatMode = .off
+    @State private var detectedElectronMarkers: [String] = []
     @State private var localeCode: String = "zh_CN.UTF-8"
     @State private var isScanning: Bool = false
     @State private var isCommitting: Bool = false
@@ -791,7 +830,7 @@ struct ImportFolderSheet: View {
                     .keyboardShortcut(.cancelAction)
             }
             .padding(14)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .background(.bar)
             Divider()
 
             ScrollView {
@@ -844,6 +883,7 @@ struct ImportFolderSheet: View {
                                     if panel.runModal() == .OK, let u = panel.url {
                                         folderPath = u.path
                                         appTitle = u.lastPathComponent
+                                        refreshElectronDetection(folderURL: u, exePath: nil)
                                     }
                                 }
                                 .controlSize(.small)
@@ -936,6 +976,26 @@ struct ImportFolderSheet: View {
                                     Text(l10n.t(opt.labelZh, opt.labelEn)).tag(opt.code)
                                 }
                             }
+                            Picker(l10n.t("Electron / Chromium 兼容：", "Electron / Chromium Compat:"), selection: $chromiumCompatMode) {
+                                ForEach(ChromiumCompatMode.allCases) { mode in
+                                    Text(mode.title(l10n)).tag(mode)
+                                }
+                            }
+                            if !detectedElectronMarkers.isEmpty {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: "sparkles")
+                                        .foregroundStyle(Color.accentColor)
+                                    Text(l10n.t(
+                                        "检测到 Electron / Chromium 应用（\(detectedElectronMarkers.joined(separator: ", "))），已自动建议开启「禁用 DirectComposition」以消除切页黑块与残影。",
+                                        "Detected Electron / Chromium app (\(detectedElectronMarkers.joined(separator: ", "))); Disable DirectComposition is suggested to eliminate page-transition artifacts."
+                                    ))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(7)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.08)))
+                            }
                         }
                         .padding(6)
                     }
@@ -1006,6 +1066,7 @@ struct ImportFolderSheet: View {
                 }
                 .padding(16)
             }
+            .scrollContentBackground(.hidden)
 
             Divider()
             HStack {
@@ -1020,13 +1081,14 @@ struct ImportFolderSheet: View {
                 .disabled(selectedCandidate == nil || isCommitting)
             }
             .padding(14)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .background(.bar)
         }
         .frame(width: 670, height: 630)
         .onAppear {
             if let initialFolder {
                 folderPath = initialFolder.path
                 appTitle = initialFolder.lastPathComponent
+                refreshElectronDetection(folderURL: initialFolder, exePath: nil)
             }
             if selectedBottle.isEmpty { selectedBottle = service.bottlesResponse?.bottles.first?.bottle ?? "" }
             if wineRoot.isEmpty { wineRoot = service.preferredWineRoot }
@@ -1096,8 +1158,23 @@ struct ImportFolderSheet: View {
         scanResult = res
         if let rec = res.recommended {
             selectedCandidateID = rec.id
+            refreshElectronDetection(folderURL: URL(fileURLWithPath: folderPath), exePath: rec.path)
         } else if let first = res.candidates.first {
             selectedCandidateID = first.id
+            refreshElectronDetection(folderURL: URL(fileURLWithPath: folderPath), exePath: first.path)
+        }
+    }
+
+    private func refreshElectronDetection(folderURL: URL, exePath: String?) {
+        var detection = ChromiumCompatibility.detectElectronOrChromium(atDirectory: folderURL)
+        if !detection.detected, let exePath, !exePath.isEmpty {
+            detection = ChromiumCompatibility.detectElectronOrChromium(
+                forExecutable: URL(fileURLWithPath: exePath)
+            )
+        }
+        detectedElectronMarkers = detection.markers
+        if detection.detected && chromiumCompatMode == .off {
+            chromiumCompatMode = detection.recommendedMode
         }
     }
 
@@ -1124,6 +1201,7 @@ struct ImportFolderSheet: View {
             wineRoot: wineRoot,
             winePrefix: mode == .customWine ? targetPrefix : "",
             graphicsBackend: backend,
+            chromiumCompatMode: chromiumCompatMode,
             locale: localeCode,
             linkedSourceFolder: folderPath
         )
@@ -1282,6 +1360,42 @@ struct EditLibraryItemSheet: View {
                             ForEach(AppLocaleOption.all) { opt in
                                 Text(l10n.t(opt.labelZh, opt.labelEn)).tag(opt.code)
                             }
+                        }
+
+                        Picker(
+                            l10n.t("Electron / Chromium 兼容模式", "Electron / Chromium Compatibility"),
+                            selection: $draft.chromiumCompatMode
+                        ) {
+                            ForEach(ChromiumCompatMode.allCases) { mode in
+                                Text(mode.title(l10n)).tag(mode)
+                            }
+                        }
+
+                        Text(draft.chromiumCompatMode.description(l10n))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if draft.chromiumCompatMode == .off && !detectedDraftElectronMarkers.isEmpty {
+                            HStack(spacing: 8) {
+                                Image(systemName: "sparkles")
+                                    .foregroundStyle(Color.accentColor)
+                                Text(l10n.t(
+                                    "检测到 Electron / Chromium 特征（\(detectedDraftElectronMarkers.joined(separator: ", "))），建议开启「禁用 DirectComposition」。",
+                                    "Detected Electron / Chromium markers (\(detectedDraftElectronMarkers.joined(separator: ", "))); Disable DirectComposition is recommended."
+                                ))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                Button(l10n.t("一键开启", "Enable")) {
+                                    draft.chromiumCompatMode = .disableDirectComposition
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                            }
+                            .padding(8)
+                            .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         }
                     }
 
@@ -1446,6 +1560,7 @@ struct EditLibraryItemSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
 
             Divider()
             if let err = hardValidationError {
@@ -1511,6 +1626,22 @@ struct EditLibraryItemSheet: View {
             return l10n.t("请选择目标 Wine 容器目录。", "Please select a target Wine prefix.")
         }
         return nil
+    }
+
+    private var detectedDraftElectronMarkers: [String] {
+        if let hostExe = service.resolveHostPathStrict(forPath: draft.exePath, item: draft) {
+            let res = ChromiumCompatibility.detectElectronOrChromium(
+                forExecutable: URL(fileURLWithPath: hostExe)
+            )
+            if res.detected { return res.markers }
+        }
+        if let linked = draft.linkedSourceFolder, !linked.isEmpty {
+            let res = ChromiumCompatibility.detectElectronOrChromium(
+                atDirectory: URL(fileURLWithPath: linked)
+            )
+            if res.detected { return res.markers }
+        }
+        return []
     }
 
     private var softPathWarning: String? {
@@ -1643,7 +1774,7 @@ struct BatchScanSheet: View {
                 Button(l10n.t("关闭", "Close")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
             .padding(14)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .background(.bar)
             Divider()
 
             VStack(alignment: .leading, spacing: 12) {
@@ -1718,6 +1849,7 @@ struct BatchScanSheet: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .scrollContentBackground(.hidden)
             }
             .padding(16)
 
@@ -1731,7 +1863,7 @@ struct BatchScanSheet: View {
                 .disabled(selectedIDs.isEmpty || selectedPrefixPath.isEmpty)
             }
             .padding(14)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .background(.bar)
         }
         .frame(width: 640, height: 520)
         .onAppear {
@@ -1774,6 +1906,7 @@ struct BatchScanSheet: View {
                 let id = UUID()
                 let iconOut = store.iconDestinationPath(for: id)
                 let okIcon = await service.extractIcon(exeHostPath: rec.path, outPngPath: iconOut)
+                let detectedCompat = ChromiumCompatibility.detectElectronOrChromium(atDirectory: hit.folderURL).recommendedMode
                 store.add(LibraryItem(
                     id: id,
                     title: hit.folderURL.lastPathComponent,
@@ -1785,6 +1918,7 @@ struct BatchScanSheet: View {
                     wineRoot: wineRoot,
                     winePrefix: selectedPrefixPath,
                     graphicsBackend: .d3dmetal,
+                    chromiumCompatMode: detectedCompat,
                     linkedSourceFolder: hit.folderURL.path
                 ))
             }
@@ -1792,9 +1926,13 @@ struct BatchScanSheet: View {
             for sc in shortcuts where selectedIDs.contains(sc.id) {
                 let id = UUID()
                 var iconPath = ""
+                var detectedCompat: ChromiumCompatMode = .off
                 if let hostExe = sc.targetHostPath, !hostExe.isEmpty {
                     let dst = store.iconDestinationPath(for: id)
                     if await service.extractIcon(exeHostPath: hostExe, outPngPath: dst) { iconPath = dst }
+                    detectedCompat = ChromiumCompatibility.detectElectronOrChromium(
+                        forExecutable: URL(fileURLWithPath: hostExe)
+                    ).recommendedMode
                 }
                 store.add(LibraryItem(
                     id: id,
@@ -1807,7 +1945,8 @@ struct BatchScanSheet: View {
                     runnerMode: .customWine,
                     wineRoot: wineRoot,
                     winePrefix: selectedPrefixPath,
-                    graphicsBackend: .wineNative
+                    graphicsBackend: .wineNative,
+                    chromiumCompatMode: detectedCompat
                 ))
             }
         }

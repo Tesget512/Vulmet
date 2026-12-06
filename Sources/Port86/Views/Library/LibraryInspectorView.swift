@@ -24,6 +24,7 @@ struct LibraryInspectorView: View {
                 }
                 .padding(16)
             }
+            .scrollContentBackground(.hidden)
         } else {
             ContentUnavailableView(
                 l10n.t("未选择项目", "No Selection"),
@@ -146,6 +147,13 @@ struct LibraryInspectorView: View {
                 label: l10n.t("图形后端", "Graphics"),
                 value: item.graphicsBackend.title(l10n)
             )
+
+            if item.chromiumCompatMode != .off {
+                inspectorRow(
+                    label: l10n.t("Chromium 兼容", "Chromium Compat"),
+                    value: item.chromiumCompatMode.shortTitle(l10n)
+                )
+            }
 
             if let warning = resolution.warning {
                 HStack(alignment: .top, spacing: 6) {

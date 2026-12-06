@@ -448,6 +448,7 @@ struct LibraryView: View {
                     .padding(14)
                 }
             }
+            .scrollContentBackground(.hidden)
         }
     }
 
@@ -629,6 +630,7 @@ struct LibraryView: View {
                             .id("liveLogBottom")
                     }
                 }
+                .scrollContentBackground(.hidden)
                 .onChange(of: displayedLog) { _, _ in
                     if autoScrollLog {
                         proxy.scrollTo("liveLogBottom", anchor: .bottom)
@@ -636,7 +638,7 @@ struct LibraryView: View {
                 }
             }
         }
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(.bar)
     }
 
 }

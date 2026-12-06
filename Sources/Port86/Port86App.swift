@@ -59,6 +59,7 @@ struct Port86App: App {
                 selectedRoute: $selectedRoute
             )
             .environmentObject(l10n)
+            .modifier(UnifiedWindowMaterialModifier())
         }
         .windowToolbarStyle(.unified)
         .defaultSize(width: 1180, height: 760)
@@ -198,6 +199,16 @@ private struct MainWindowView: View {
             l10n.t("容器", "Containers")
         case .settings:
             l10n.t("设置", "Settings")
+        }
+    }
+}
+
+private struct UnifiedWindowMaterialModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.containerBackground(.thickMaterial, for: .window)
+        } else {
+            content.background(.thickMaterial)
         }
     }
 }

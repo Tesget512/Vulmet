@@ -300,7 +300,11 @@ extension BackendService {
         if item.profile { args.append("--profile") }
         args.append("--")
         args.append(exe)
-        args.append(contentsOf: splitShellArgs(item.arguments))
+        let effectiveArgs = ChromiumCompatibility.mergeLaunchArguments(
+            mode: item.chromiumCompatMode,
+            existingArgs: splitShellArgs(item.arguments)
+        )
+        args.append(contentsOf: effectiveArgs)
         return args
     }
 

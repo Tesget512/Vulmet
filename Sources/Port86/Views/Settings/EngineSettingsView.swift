@@ -136,6 +136,7 @@ struct EngineSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {

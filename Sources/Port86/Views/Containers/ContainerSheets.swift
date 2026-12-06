@@ -73,12 +73,14 @@ struct CreatePrefixSheet: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(6)
                             }
+                            .scrollContentBackground(.hidden)
                             .frame(height: 110)
                         }
                     }
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
 
             Divider()
 

@@ -62,6 +62,7 @@ struct LayerSettingsView: View {
                     )
                 }
                 .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
             }
         }
         .toolbar {

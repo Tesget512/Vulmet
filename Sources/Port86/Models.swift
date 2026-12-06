@@ -679,6 +679,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var wineRoot: String = ""
     var winePrefix: String = ""
     var graphicsBackend: GraphicsBackend = .d3dmetal
+    var chromiumCompatMode: ChromiumCompatMode = .off
     var locale: String = "zh_CN.UTF-8"
     var dllOverrides: [String: String] = [:]
     var virtualDesktopEnabled: Bool = false
@@ -700,6 +701,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         case id, title, category, exePath, workingDir, arguments, iconPath
         case provider, productID, productKind, containerID
         case runnerMode, selectedBottle, wineRoot, winePrefix, graphicsBackend
+        case chromiumCompatMode
         case locale, useChineseLocale, dllOverrides, virtualDesktopEnabled, virtualDesktopResolution
         case customEnv, options, noCache, profile
         case dxvkHud, dxvkFrameRate, dxvkDisableMetalArgBuffers, dxmtHud, preLaunchCommand
@@ -723,6 +725,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         wineRoot: String = "",
         winePrefix: String = "",
         graphicsBackend: GraphicsBackend = .d3dmetal,
+        chromiumCompatMode: ChromiumCompatMode = .off,
         locale: String = "zh_CN.UTF-8",
         dllOverrides: [String: String] = [:],
         virtualDesktopEnabled: Bool = false,
@@ -756,6 +759,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         self.wineRoot = wineRoot
         self.winePrefix = winePrefix
         self.graphicsBackend = graphicsBackend
+        self.chromiumCompatMode = chromiumCompatMode
         self.locale = locale
         self.dllOverrides = dllOverrides
         self.virtualDesktopEnabled = virtualDesktopEnabled
@@ -792,6 +796,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         wineRoot = try c.decodeIfPresent(String.self, forKey: .wineRoot) ?? ""
         winePrefix = try c.decodeIfPresent(String.self, forKey: .winePrefix) ?? ""
         graphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .d3dmetal
+        chromiumCompatMode = try c.decodeIfPresent(ChromiumCompatMode.self, forKey: .chromiumCompatMode) ?? .off
         if let loc = try c.decodeIfPresent(String.self, forKey: .locale) {
             locale = loc
         } else {
@@ -833,6 +838,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         try c.encode(wineRoot, forKey: .wineRoot)
         try c.encode(winePrefix, forKey: .winePrefix)
         try c.encode(graphicsBackend, forKey: .graphicsBackend)
+        try c.encode(chromiumCompatMode, forKey: .chromiumCompatMode)
         try c.encode(locale, forKey: .locale)
         try c.encode(dllOverrides, forKey: .dllOverrides)
         try c.encode(virtualDesktopEnabled, forKey: .virtualDesktopEnabled)
@@ -896,6 +902,7 @@ enum FontSmoothMode: String, Codable, CaseIterable, Identifiable {
 
 enum FontPolicyMode: String, Codable, CaseIterable, Identifiable {
     case noto = "noto"
+    case galgameCN = "galgame-cn"
     case windowsNative = "windows-native"
     case reset = "reset"
 
@@ -903,6 +910,7 @@ enum FontPolicyMode: String, Codable, CaseIterable, Identifiable {
 
     static func fromCLI(_ raw: String) -> FontPolicyMode {
         switch raw {
+        case "galgame-cn": return .galgameCN
         case "windows-native": return .windowsNative
         case "reset": return .reset
         case "noto", "clean", "sc-compat", "jp-native": return .noto
@@ -913,6 +921,7 @@ enum FontPolicyMode: String, Codable, CaseIterable, Identifiable {
     var labelZh: String {
         switch self {
         case .noto: return "开源中/日文 TrueType 字库（霞鹜新晰黑）+ 平滑（推荐）"
+        case .galgameCN: return "汉化视觉小说强覆写（Galgame-CN）"
         case .windowsNative: return "Windows 原版字体模式（零映射，视觉小说最佳）"
         case .reset: return "已清空强制替换（原生 Wine）"
         }
@@ -921,6 +930,7 @@ enum FontPolicyMode: String, Codable, CaseIterable, Identifiable {
     var labelEn: String {
         switch self {
         case .noto: return "Open-Source Chinese/Japanese TrueType Fonts (LXGW Neo XiHei Plus) + Smoothing (Recommended)"
+        case .galgameCN: return "Galgame-CN Forced Override (JP → Pan-CJK)"
         case .windowsNative: return "Windows Native Fonts (Zero Override, VN Best)"
         case .reset: return "Reset (Clear Forced Substitutions)"
         }
@@ -929,6 +939,7 @@ enum FontPolicyMode: String, Codable, CaseIterable, Identifiable {
     var shortZh: String {
         switch self {
         case .noto: return "霞鹜新晰黑"
+        case .galgameCN: return "Galgame-CN 强覆写"
         case .windowsNative: return "Windows 原版"
         case .reset: return "已清空"
         }
@@ -937,8 +948,53 @@ enum FontPolicyMode: String, Codable, CaseIterable, Identifiable {
     var shortEn: String {
         switch self {
         case .noto: return "LXGW Neo XiHei Plus"
+        case .galgameCN: return "Galgame-CN Override"
         case .windowsNative: return "Win Native"
         case .reset: return "Reset"
+        }
+    }
+}
+
+extension ChromiumCompatMode {
+    @MainActor
+    func title(_ l10n: L10n) -> String {
+        switch self {
+        case .off:
+            return l10n.t("关闭", "Off")
+        case .disableDirectComposition:
+            return l10n.t("禁用 DirectComposition（推荐）", "Disable DirectComposition (Recommended)")
+        case .softwareFallback:
+            return l10n.t("软件渲染兜底", "Software Rendering Fallback")
+        }
+    }
+
+    @MainActor
+    func shortTitle(_ l10n: L10n) -> String {
+        switch self {
+        case .off:
+            return l10n.t("关闭", "Off")
+        case .disableDirectComposition:
+            return l10n.t("禁用 DirectComposition", "Disable DirectComposition")
+        case .softwareFallback:
+            return l10n.t("软件渲染兜底", "Software Fallback")
+        }
+    }
+
+    @MainActor
+    func description(_ l10n: L10n) -> String {
+        switch self {
+        case .off:
+            return l10n.t("不注入额外的 Chromium 命令行参数。", "No extra Chromium flags injected.")
+        case .disableDirectComposition:
+            return l10n.t(
+                "注入 --disable-direct-composition --disable-gpu-vsync，消除 Electron/Chromium 切页脏矩形黑块与残影。",
+                "Injects --disable-direct-composition --disable-gpu-vsync to fix Electron/Chromium partial-present black blocks and ghosting."
+            )
+        case .softwareFallback:
+            return l10n.t(
+                "注入 --in-process-gpu --disable-gpu --disable-gpu-compositing，用于 GPU 合成异常时的纯软件兜底。",
+                "Injects --in-process-gpu --disable-gpu --disable-gpu-compositing as a software rendering fallback."
+            )
         }
     }
 }

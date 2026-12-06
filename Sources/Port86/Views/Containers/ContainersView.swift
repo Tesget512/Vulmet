@@ -15,6 +15,7 @@ struct ContainersView: View {
     @State private var advancedExpanded = false
     @State private var selectedWinver: PrefixWinverOption = .win10
     @State private var selectedDPI = 96
+    @State private var selectedFontMode: FontPolicyMode = .noto
     @State private var selectedFontSmooth: FontSmoothMode = .rgb
     @State private var selectedWinetricksCategory: WinetricksCategory = .cpp
     @State private var selectedFontScriptID: String = "sc"
@@ -162,6 +163,7 @@ struct ContainersView: View {
             }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
         .onChange(of: selection) { _, next in
             switch next {
             case let .wine(path):
@@ -312,6 +314,7 @@ struct ContainersView: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
     }
 
     @ViewBuilder
@@ -681,6 +684,7 @@ struct ContainersView: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
     }
 
     @ViewBuilder
@@ -729,32 +733,76 @@ struct ContainersView: View {
             customFiles: prefix.customFonts
         )
         let statusText: String
-        if inventory.usesOpenSourceCJK {
+        let modeBadgeText: String
+        let modeBadgeTint: Color
+        let statusDotColor: Color
+        let modeHint: String
+        if inventory.usesGalgameCNOverride {
+            statusText = l10n.t(
+                "已启用汉化视觉小说强覆写（Galgame-CN）",
+                "Galgame-CN Forced Font Override Enabled"
+            )
+            modeBadgeText = "Galgame-CN"
+            modeBadgeTint = .accentColor
+            statusDotColor = .green
+            modeHint = l10n.t(
+                "通过 HKCU\\Software\\Wine\\Fonts\\Replacements 强制将 MS Gothic / MS PGothic / MS Mincho / Meiryo / Yu Gothic / ＭＳ ゴシック 指向泛 CJK 静态字库，并启用 ,128 → ,134 映射与首顺位 FontLink。",
+                "Forces MS Gothic / MS PGothic / MS Mincho / Meiryo / Yu Gothic to the pan-CJK static TrueType font via Wine Replacements, with ,128 -> ,134 charset substitutes and first-priority SystemLink."
+            )
+        } else if inventory.usesOpenSourceCJK {
             statusText = l10n.t(
                 "已启用开源中/日文 TrueType 字库（霞鹜新晰黑）",
                 "Open-Source Chinese/Japanese TrueType fonts enabled"
             )
+            modeBadgeText = l10n.t("标准泛 CJK", "Standard Pan-CJK")
+            modeBadgeTint = .green
+            statusDotColor = .green
+            modeHint = l10n.t(
+                "已配置 ,128 → ,134 字符集映射并将泛 CJK 静态 TTF 置于 FontLink 首位；若容器已安装 cjkfonts 日文字体导致汉化视觉小说缺字，请切换至 Galgame-CN 强覆写。",
+                "Configured ,128 -> ,134 charset substitutes with pan-CJK static TTF first in SystemLink; switch to Galgame-CN Forced Override if installed cjkfonts bypass FontSubstitutes."
+            )
         } else if inventory.usesWindowsNativeFonts {
             statusText = l10n.t("Windows 原生字体模式", "Windows Native Font Mode")
+            modeBadgeText = l10n.t("原生字体", "Native")
+            modeBadgeTint = .secondary
+            statusDotColor = .secondary
+            modeHint = l10n.t(
+                "已清空强制字体替换与映射；如需兼容原生日语汉化视觉小说，可一键应用 Galgame-CN 强覆写模式。",
+                "Forced substitutions and replacements are cleared; apply Galgame-CN Forced Override for Chinese-translated Japanese visual novels."
+            )
         } else {
             statusText = l10n.t("字体状态待确认", "Font status needs review")
+            modeBadgeText = prefix.fontMode
+            modeBadgeTint = .orange
+            statusDotColor = .orange
+            modeHint = l10n.t(
+                "建议应用开源字库或汉化视觉小说强覆写（Galgame-CN）以补全字库注册与映射。",
+                "Apply Open-Source CJK or Galgame-CN Forced Override to complete font registration and mappings."
+            )
         }
 
         let activeScript = FontCatalog.scriptPacks.first(where: { $0.id == selectedFontScriptID }) ?? FontCatalog.scriptPacks[0]
         return Section(l10n.t("多语种字库（简中 / 繁中 / 日文 / 韩文）", "Multi-Language Fonts (SC / TC / JP / KR)")) {
             HStack(spacing: 10) {
                 Circle()
-                    .fill(inventory.usesOpenSourceCJK ? Color.green : Color.secondary)
+                    .fill(statusDotColor)
                     .frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(statusText)
-                        .font(.subheadline.weight(.medium))
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(statusText)
+                            .font(.subheadline.weight(.medium))
+                        BadgeChip(text: modeBadgeText, tint: modeBadgeTint)
+                    }
                     Text(l10n.t(
                         "平滑：\(inventory.smooth.uppercased()) · 内置 \(inventory.builtinCount) · 自定义 \(inventory.customCount) · 33 项核心系统字体自动注册",
                         "Smoothing: \(inventory.smooth.uppercased()) · Built-in \(inventory.builtinCount) · Custom \(inventory.customCount) · 33 core system fonts registered"
                     ))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    Text(modeHint)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
             }
@@ -784,14 +832,26 @@ struct ContainersView: View {
                 }
             }
 
+            Picker(l10n.t("兼容模式", "Compatibility Mode"), selection: $selectedFontMode) {
+                Text(l10n.t("标准开源泛 CJK（霞鹜新晰黑）", "Standard Pan-CJK (LXGW Neo XiHei)")).tag(FontPolicyMode.noto)
+                Text(l10n.t("汉化视觉小说强覆写（Galgame-CN）", "Galgame-CN Forced Override (JP → Pan-CJK)")).tag(FontPolicyMode.galgameCN)
+                Text(l10n.t("Windows 原生字体（清空覆写）", "Windows Native (Clear Overrides)")).tag(FontPolicyMode.reset)
+            }
+
             HStack(spacing: 8) {
-                Button(l10n.t("应用开源字库", "Apply Open-Source Fonts")) {
+                Button(
+                    selectedFontMode == .galgameCN
+                        ? l10n.t("应用 Galgame-CN 强覆写", "Apply Galgame-CN Override")
+                        : (selectedFontMode == .reset
+                            ? l10n.t("恢复原生字体", "Reset to Native")
+                            : l10n.t("应用开源字库", "Apply Open-Source Fonts"))
+                ) {
                     Task {
                         _ = await service.applyCJKFonts(
                             prefixPath: prefix.path,
                             wineRoot: prefix.wineRoot,
                             crossoverBottle: nil,
-                            mode: "noto",
+                            mode: selectedFontMode.rawValue,
                             smooth: selectedFontSmooth.rawValue,
                             dpi: selectedDPI
                         )
@@ -928,6 +988,7 @@ struct ContainersView: View {
         guard let prefix = selectedPrefix else { return }
         selectedDPI = prefix.dpi
         selectedWinver = prefix.resolvedWinver
+        selectedFontMode = prefix.resolvedFontMode == .windowsNative ? .reset : prefix.resolvedFontMode
         selectedFontSmooth = prefix.resolvedFontSmooth
         newDriveLetter = availableDriveLetters(for: prefix).first ?? "D"
     }

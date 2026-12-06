@@ -40,6 +40,26 @@ final class ContainerPresentationTests: XCTestCase {
         XCTAssertTrue(inventory.usesWindowsNativeFonts)
     }
 
+    func testGalgameCNFontInventoryReportsForcedOverrideMode() {
+        let active = ContainerFontInventory(
+            mode: "galgame-cn",
+            smooth: "rgb",
+            builtinFiles: ["LXGWNeoXiHeiPlus.ttf"],
+            customFiles: ["msgothic.ttc"]
+        )
+        XCTAssertTrue(active.usesGalgameCNOverride)
+        XCTAssertFalse(active.usesOpenSourceCJK)
+        XCTAssertFalse(active.usesWindowsNativeFonts)
+
+        let native = ContainerFontInventory(
+            mode: "windows-native",
+            smooth: "rgb",
+            builtinFiles: [],
+            customFiles: ["msyh.ttc"]
+        )
+        XCTAssertTrue(native.usesWindowsNativeFonts)
+    }
+
     func testHostExecutionModeDoesNotCallNativeExecutionRosetta() {
         XCTAssertEqual(HostExecutionMode(procTranslated: 0), .native)
         XCTAssertEqual(HostExecutionMode(procTranslated: 1), .translated)

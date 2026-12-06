@@ -135,6 +135,7 @@ struct CacheView: View {
             }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
         .frame(width: 268)
         .onAppear {
             if selectedEntryPath == nil {
@@ -210,6 +211,7 @@ struct CacheView: View {
                     }
                 }
                 .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
             } else {
                 ContentUnavailableView(
                     l10n.t("选择一个已缓存的可执行程序", "Select a Cached Executable"),

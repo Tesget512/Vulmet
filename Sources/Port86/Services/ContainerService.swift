@@ -168,7 +168,9 @@ extension BackendService {
             arguments: args,
             operation: OperationRequest(
                 kind: .fontSetup,
-                title: mode == "noto" ? "应用开源中/日文字库" : "更新字体映射",
+                title: mode == "galgame-cn"
+                    ? "应用汉化视觉小说强覆写 (Galgame-CN)"
+                    : (mode == "noto" ? "应用开源中/日文字库" : "更新字体映射"),
                 cancellable: true
             )
         )
