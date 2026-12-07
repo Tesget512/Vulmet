@@ -59,6 +59,11 @@ public struct SteamGame: Codable, Equatable, Sendable {
 public struct SteamLibraryRecord: Codable, Equatable, Sendable {
     public let path: String
     public let apps: [String]
+
+    public init(path: String, apps: [String]) {
+        self.path = path
+        self.apps = apps
+    }
 }
 
 public struct SteamSkippedGame: Codable, Equatable, Sendable {
@@ -78,6 +83,13 @@ public struct SteamScanResponse: Codable, Equatable, Sendable {
     public let apps: [SteamGame]
     public let libraries: [SteamLibraryRecord]
     public let skipped: [SteamSkippedGame]
+
+    public init(ok: Bool, apps: [SteamGame], libraries: [SteamLibraryRecord], skipped: [SteamSkippedGame] = []) {
+        self.ok = ok
+        self.apps = apps
+        self.libraries = libraries
+        self.skipped = skipped
+    }
 }
 
 public struct SteamStatus: Codable, Equatable, Sendable {
@@ -87,6 +99,22 @@ public struct SteamStatus: Codable, Equatable, Sendable {
     public let patchedHelpers: Int
     public let proxyInstalled: Bool?
     public let games: Int
+
+    public init(
+        installed: Bool,
+        steamRoot: String?,
+        updatesPaused: Bool,
+        patchedHelpers: Int,
+        proxyInstalled: Bool?,
+        games: Int
+    ) {
+        self.installed = installed
+        self.steamRoot = steamRoot
+        self.updatesPaused = updatesPaused
+        self.patchedHelpers = patchedHelpers
+        self.proxyInstalled = proxyInstalled
+        self.games = games
+    }
 
     enum CodingKeys: String, CodingKey {
         case installed

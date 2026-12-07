@@ -7,35 +7,49 @@ import Port86Kit
 @MainActor
 extension BackendService {
     func refreshBottles() async {
-        let res = await runCLI(arguments: ["bottles", "--json"])
-        if res.exitCode != 0 {
-            lastError = res.stderr.isEmpty ? "Failed to query CrossOver bottles." : res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            bottlesState = .failed(lastError ?? "Failed to query CrossOver bottles.")
-            appendConsole("[bottles] ERROR: \(lastError ?? "")")
-            return
-        }
-        guard let data = res.stdout.data(using: .utf8) else {
-            bottlesState = .failed("Empty bottles response.")
-            return
-        }
-        do {
-            let decoded = try JSONDecoder().decode(BottlesResponse.self, from: data)
-            bottlesResponse = decoded
-            bottlesState = .ready(decoded)
-            if let dir = decoded.runtime.runtimeDir, !dir.isEmpty {
-                resolvedRuntimePath = dir
-            }
-            if selectedBottleName.isEmpty || !decoded.bottles.contains(where: { $0.bottle == selectedBottleName }) {
-                if let first = decoded.bottles.first {
-                    selectBottle(first)
+        let supportDir = port86SupportDir
+        let runtimePath = resolvedRuntimePath
+
+        if !cliScriptPath.isEmpty {
+            let res = await runCLI(arguments: ["bottles", "--json"])
+            if res.exitCode == 0,
+               let data = res.stdout.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(BottlesResponse.self, from: data) {
+                bottlesResponse = decoded
+                bottlesState = .ready(decoded)
+                if let dir = decoded.runtime.runtimeDir, !dir.isEmpty {
+                    resolvedRuntimePath = dir
                 }
-            } else if let current = decoded.bottles.first(where: { $0.bottle == selectedBottleName }) {
-                editedOptions = current.options
+                if selectedBottleName.isEmpty || !decoded.bottles.contains(where: { $0.bottle == selectedBottleName }) {
+                    if let first = decoded.bottles.first { selectBottle(first) }
+                } else if let current = decoded.bottles.first(where: { $0.bottle == selectedBottleName }) {
+                    editedOptions = current.options
+                }
+                return
             }
-        } catch {
-            lastError = "Failed to decode bottles JSON: \(error.localizedDescription)"
-            bottlesState = .failed(lastError ?? "Failed to decode bottles JSON.")
-            appendConsole("[bottles] decode error: \(error)")
+        }
+
+        let native = await Task.detached(priority: .utility) { () -> BottlesResponse in
+            let engines = Self.scanWineEnginesNative(supportDir: supportDir)
+            let (cxInfo, bottlesDir, bottles) = Self.scanCrossOverInfoNative()
+            let rtOK = !runtimePath.isEmpty
+            let rt = RuntimeSummary(ok: rtOK, runtimeDir: rtOK ? runtimePath : nil, error: nil, missing: nil, badArch: nil)
+            return BottlesResponse(
+                toolVersion: "Port86 Native",
+                airconvVersion: 137,
+                bottlesDir: bottlesDir,
+                crossover: cxInfo,
+                wineEngines: engines,
+                runtime: rt,
+                bottles: bottles
+            )
+        }.value
+        bottlesResponse = native
+        bottlesState = .ready(native)
+        if selectedBottleName.isEmpty || !native.bottles.contains(where: { $0.bottle == selectedBottleName }) {
+            if let first = native.bottles.first { selectBottle(first) }
+        } else if let current = native.bottles.first(where: { $0.bottle == selectedBottleName }) {
+            editedOptions = current.options
         }
     }
 
@@ -45,33 +59,16 @@ extension BackendService {
     }
 
     func refreshPrefixes(extraPrefixes: [String] = []) async {
-        var args = ["prefix", "list", "--json"]
         let nonEmptyExtra = extraPrefixes.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if !nonEmptyExtra.isEmpty {
-            args.append("--extra-prefix")
-            args.append(contentsOf: nonEmptyExtra)
-        }
-        let res = await runCLI(arguments: args)
-        if res.exitCode != 0 {
-            prefixesState = .failed(res.stderr.isEmpty ? "Prefix list failed." : res.stderr)
-            appendConsole("[prefix list] ERROR: \(res.stderr)")
-            return
-        }
-        guard let data = res.stdout.data(using: .utf8) else {
-            prefixesState = .failed("Empty prefix list response.")
-            return
-        }
-        do {
-            let decoded = try JSONDecoder().decode(PrefixListResponse.self, from: data)
-            prefixesDir = decoded.prefixesDir
-            prefixes = decoded.prefixes
-            prefixesState = .ready(decoded.prefixes)
-            if selectedPrefixPath.isEmpty || !decoded.prefixes.contains(where: { $0.path == selectedPrefixPath }) {
-                selectedPrefixPath = decoded.prefixes.first?.path ?? ""
-            }
-        } catch {
-            prefixesState = .failed(error.localizedDescription)
-            appendConsole("[prefix list] decode error: \(error)")
+        let supportDir = port86SupportDir
+        let native = await Task.detached(priority: .utility) {
+            Self.scanPrefixesNative(supportDir: supportDir, extraPrefixes: nonEmptyExtra)
+        }.value
+        prefixesDir = native.prefixesDir
+        prefixes = native.prefixes
+        prefixesState = .ready(native.prefixes)
+        if selectedPrefixPath.isEmpty || !native.prefixes.contains(where: { $0.path == selectedPrefixPath }) {
+            selectedPrefixPath = native.prefixes.first?.path ?? ""
         }
     }
 
@@ -84,8 +81,21 @@ extension BackendService {
         fontSmooth: String = "rgb",
         dpi: Int,
         preset: String,
-        noWinetricks: Bool = false
+        noWinetricks: Bool = false,
+        retinaMode: Bool? = nil
     ) async -> PrefixSummary? {
+        let defaultRetina = retinaMode ?? ((NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0)
+        let effectiveDPI = (defaultRetina && dpi <= 96) ? 144 : dpi
+
+        if cliScriptPath.isEmpty {
+            return await createPrefixNative(
+                name: name,
+                wineRoot: wineRoot,
+                dpi: effectiveDPI,
+                retinaMode: defaultRetina
+            )
+        }
+
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else {
             lastError = "Prefix name is required."
@@ -107,7 +117,7 @@ extension BackendService {
             "--name", cleanName,
             "--font-mode", fontMode,
             "--smooth", fontSmooth,
-            "--dpi", "\(dpi)",
+            "--dpi", "\(effectiveDPI)",
             "--preset", preset,
             "--json",
         ]
@@ -130,6 +140,14 @@ extension BackendService {
         if res.exitCode != 0 {
             lastError = res.stderr.isEmpty ? res.stdout : res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             return nil
+        }
+        if defaultRetina {
+            _ = await applyRetinaAndDPINative(
+                prefixPath: targetPath,
+                wineRoot: wineRoot.isEmpty ? preferredWineRoot : wineRoot,
+                retinaEnabled: true,
+                dpi: effectiveDPI
+            )
         }
         await refreshPrefixes()
         selectedPrefixPath = targetPath
@@ -356,14 +374,22 @@ extension BackendService {
     }
 
     func refreshContainerTemplates() async {
-        let res = await runCLI(arguments: ["prefix", "template", "--json"])
-        guard res.exitCode == 0,
-              let data = res.stdout.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let templates = json["templates"] as? [[String: Any]] else {
-            return
+        if !cliScriptPath.isEmpty {
+            let res = await runCLI(arguments: ["prefix", "template", "--json"])
+            if res.exitCode == 0,
+               let data = res.stdout.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let templates = json["templates"] as? [[String: Any]] {
+                containerTemplateCount = templates.filter { ($0["ready"] as? Bool) == true }.count
+                return
+            }
         }
-        containerTemplateCount = templates.filter { ($0["ready"] as? Bool) == true }.count
+        let templatesRoot = port86SupportDir.appendingPathComponent("Templates", isDirectory: true)
+        let count = await Task.detached(priority: .utility) {
+            let entries = (try? FileManager.default.contentsOfDirectory(atPath: templatesRoot.path)) ?? []
+            return entries.filter { !$0.hasPrefix(".") }.count
+        }.value
+        containerTemplateCount = count
     }
 
     func cleanContainerTemplates() async -> Int {
@@ -438,14 +464,24 @@ extension BackendService {
 
     func applyRetinaMode(prefixPath: String?, wineRoot: String?, crossoverBottle: String?, enabled: Bool) async -> Bool {
         lastError = nil
+        if let prefixPath, !prefixPath.isEmpty, (crossoverBottle == nil || crossoverBottle!.isEmpty) {
+            let currentDPI = prefixes.first(where: { $0.path == prefixPath })?.dpi ?? 96
+            let targetDPI: Int
+            if enabled {
+                targetDPI = currentDPI <= 96 ? 144 : currentDPI
+            } else {
+                targetDPI = currentDPI == 144 ? 96 : currentDPI
+            }
+            return await applyRetinaAndDPINative(
+                prefixPath: prefixPath,
+                wineRoot: wineRoot,
+                retinaEnabled: enabled,
+                dpi: targetDPI
+            )
+        }
         var args = ["prefix", "retina", "--mode", enabled ? "on" : "off", "--json"]
         if let crossoverBottle, !crossoverBottle.isEmpty {
             args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-            if let wineRoot, !wineRoot.isEmpty {
-                args += ["--wine", wineRoot]
-            }
         } else {
             return false
         }
@@ -810,6 +846,25 @@ extension BackendService {
     }
 
     func launchPrefixTool(prefixPath: String?, wineRoot: String?, crossoverBottle: String?, tool: String) async {
+        if tool == "kill", let prefixPath, !prefixPath.isEmpty, (crossoverBottle == nil || crossoverBottle!.isEmpty) {
+            _ = await stopPrefixNative(prefixPath: prefixPath, wineRoot: wineRoot)
+            return
+        }
+        if cliScriptPath.isEmpty, let prefixPath, !prefixPath.isEmpty, (crossoverBottle == nil || crossoverBottle!.isEmpty) {
+            if let engine = resolveWineEngine(forRoot: wineRoot ?? "") {
+                let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
+                    backend: .wine,
+                    wineRoot: engine.wineRoot,
+                    frameworksDir: engine.frameworksDir,
+                    prefixPath: prefixPath,
+                    baseEnv: ProcessInfo.processInfo.environment
+                ))
+                _ = await Task.detached(priority: .userInitiated) {
+                    Self.runProcessSync(executable: engine.runner, arguments: [tool], environment: env, currentDirectory: prefixPath)
+                }.value
+            }
+            return
+        }
         if tool == "terminal" {
             guard !cliScriptPath.isEmpty else {
                 lastError = "gptk-x86 CLI script not found."
@@ -1170,13 +1225,15 @@ extension BackendService {
 
 
     func prepareDefaultContainer() async -> PrefixSummary? {
-        await createPrefix(
+        let isRetina = (NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0
+        return await createPrefix(
             name: "DefaultApps",
             wineRoot: preferredWineRoot,
             cjkFonts: true,
-            dpi: 96,
+            dpi: isRetina ? 144 : 96,
             preset: "app",
-            noWinetricks: false
+            noWinetricks: false,
+            retinaMode: isRetina
         )
     }
 

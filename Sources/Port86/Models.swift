@@ -86,6 +86,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
 }
 
 enum GraphicsBackend: String, Codable, CaseIterable, Identifiable {
+    case accelvk
     case d3dmetal
     case dxvk
     case dxmt
@@ -94,12 +95,13 @@ enum GraphicsBackend: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     var requiresExternalLayer: Bool {
-        self == .dxvk || self == .dxmt
+        self == .accelvk || self == .dxvk || self == .dxmt
     }
 
     @MainActor
     func title(_ l10n: L10n) -> String {
         switch self {
+        case .accelvk: return "AccelVK (RADV)"
         case .d3dmetal: return "D3DMetal-x86"
         case .dxvk: return "DXVK-macOS"
         case .dxmt: return "DXMT"
@@ -110,6 +112,8 @@ enum GraphicsBackend: String, Codable, CaseIterable, Identifiable {
     @MainActor
     func shortDescription(_ l10n: L10n) -> String {
         switch self {
+        case .accelvk:
+            return l10n.t("AMD RDNA 推荐 · DX10/11/12 → Vulkan 1.4 (RADV + vkd3d-proton / DXVK)", "AMD RDNA Recommended · DX10/11/12 → Vulkan 1.4 (RADV + vkd3d-proton / DXVK)")
         case .d3dmetal:
             return l10n.t("主力 · DX10/11/12 → Metal 3", "Primary · DX10/11/12 → Metal 3")
         case .dxvk:
@@ -117,7 +121,7 @@ enum GraphicsBackend: String, Codable, CaseIterable, Identifiable {
         case .dxmt:
             return l10n.t("实验性 Intel Mac · DX10/11 → 原生 Metal", "Experimental Intel · DX10/11 → Native Metal")
         case .wineNative:
-            return l10n.t("WineD3D · 2D 软件 / 视觉小说兜底", "WineD3D · 2D Apps / Visual Novel Fallback")
+            return l10n.t("WineD3D · 2D 软件 / 视觉小说 / Electron 兜底", "WineD3D · 2D Apps / Visual Novel / Electron Fallback")
         }
     }
 }
@@ -304,6 +308,40 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         case engineId = "engine_id"
     }
 
+    init(
+        name: String,
+        appPath: String?,
+        wineRoot: String,
+        runner: String,
+        version: String,
+        hasWineserver: Bool,
+        hasUnixLibs: Bool,
+        source: String,
+        flavor: String,
+        recommended: Bool,
+        isDefault: Bool,
+        frameworksDir: String?,
+        license: String? = nil,
+        sha256: String? = nil,
+        engineId: String? = nil
+    ) {
+        self.name = name
+        self.appPath = appPath
+        self.wineRoot = wineRoot
+        self.runner = runner
+        self.version = version
+        self.hasWineserver = hasWineserver
+        self.hasUnixLibs = hasUnixLibs
+        self.source = source
+        self.flavor = flavor
+        self.recommended = recommended
+        self.isDefault = isDefault
+        self.frameworksDir = frameworksDir
+        self.license = license
+        self.sha256 = sha256
+        self.engineId = engineId
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = try c.decode(String.self, forKey: .name)
@@ -339,6 +377,24 @@ struct BottlesResponse: Codable {
     let wineEngines: [WineEngineInfo]
     let runtime: RuntimeSummary
     let bottles: [BottleInfo]
+
+    init(
+        toolVersion: String,
+        airconvVersion: Int,
+        bottlesDir: String,
+        crossover: CrossOverInfo,
+        wineEngines: [WineEngineInfo],
+        runtime: RuntimeSummary,
+        bottles: [BottleInfo]
+    ) {
+        self.toolVersion = toolVersion
+        self.airconvVersion = airconvVersion
+        self.bottlesDir = bottlesDir
+        self.crossover = crossover
+        self.wineEngines = wineEngines
+        self.runtime = runtime
+        self.bottles = bottles
+    }
 
     enum CodingKeys: String, CodingKey {
         case toolVersion = "tool_version"
@@ -574,6 +630,28 @@ struct DoctorResponse: Codable {
         case shaderCache = "shader_cache"
     }
 
+    init(
+        toolVersion: String,
+        airconvVersion: Int,
+        hardware: HardwareInfo,
+        runtime: RuntimeSummary,
+        crossover: CrossOverInfo,
+        wineEngines: [WineEngineInfo],
+        hostTools: DoctorHostTools?,
+        graphicsLayers: [GraphicsLayerStatus],
+        shaderCache: DoctorShaderCacheSummary
+    ) {
+        self.toolVersion = toolVersion
+        self.airconvVersion = airconvVersion
+        self.hardware = hardware
+        self.runtime = runtime
+        self.crossover = crossover
+        self.wineEngines = wineEngines
+        self.hostTools = hostTools
+        self.graphicsLayers = graphicsLayers
+        self.shaderCache = shaderCache
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         toolVersion = try c.decode(String.self, forKey: .toolVersion)
@@ -680,6 +758,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var winePrefix: String = ""
     var graphicsBackend: GraphicsBackend = .d3dmetal
     var chromiumCompatMode: ChromiumCompatMode = .off
+    var hudOverride: HUDOverride = .inherit
+    var steamAntiFlicker: Bool = true
     var locale: String = "zh_CN.UTF-8"
     var dllOverrides: [String: String] = [:]
     var virtualDesktopEnabled: Bool = false
@@ -701,7 +781,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         case id, title, category, exePath, workingDir, arguments, iconPath
         case provider, productID, productKind, containerID
         case runnerMode, selectedBottle, wineRoot, winePrefix, graphicsBackend
-        case chromiumCompatMode
+        case chromiumCompatMode, hudOverride, steamAntiFlicker
         case locale, useChineseLocale, dllOverrides, virtualDesktopEnabled, virtualDesktopResolution
         case customEnv, options, noCache, profile
         case dxvkHud, dxvkFrameRate, dxvkDisableMetalArgBuffers, dxmtHud, preLaunchCommand
@@ -726,6 +806,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         winePrefix: String = "",
         graphicsBackend: GraphicsBackend = .d3dmetal,
         chromiumCompatMode: ChromiumCompatMode = .off,
+        hudOverride: HUDOverride = .inherit,
+        steamAntiFlicker: Bool = true,
         locale: String = "zh_CN.UTF-8",
         dllOverrides: [String: String] = [:],
         virtualDesktopEnabled: Bool = false,
@@ -760,6 +842,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         self.winePrefix = winePrefix
         self.graphicsBackend = graphicsBackend
         self.chromiumCompatMode = chromiumCompatMode
+        self.hudOverride = hudOverride
+        self.steamAntiFlicker = steamAntiFlicker
         self.locale = locale
         self.dllOverrides = dllOverrides
         self.virtualDesktopEnabled = virtualDesktopEnabled
@@ -797,6 +881,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         winePrefix = try c.decodeIfPresent(String.self, forKey: .winePrefix) ?? ""
         graphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .d3dmetal
         chromiumCompatMode = try c.decodeIfPresent(ChromiumCompatMode.self, forKey: .chromiumCompatMode) ?? .off
+        hudOverride = try c.decodeIfPresent(HUDOverride.self, forKey: .hudOverride) ?? .inherit
+        steamAntiFlicker = try c.decodeIfPresent(Bool.self, forKey: .steamAntiFlicker) ?? true
         if let loc = try c.decodeIfPresent(String.self, forKey: .locale) {
             locale = loc
         } else {
@@ -839,6 +925,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         try c.encode(winePrefix, forKey: .winePrefix)
         try c.encode(graphicsBackend, forKey: .graphicsBackend)
         try c.encode(chromiumCompatMode, forKey: .chromiumCompatMode)
+        try c.encode(hudOverride, forKey: .hudOverride)
+        try c.encode(steamAntiFlicker, forKey: .steamAntiFlicker)
         try c.encode(locale, forKey: .locale)
         try c.encode(dllOverrides, forKey: .dllOverrides)
         try c.encode(virtualDesktopEnabled, forKey: .virtualDesktopEnabled)
@@ -1099,6 +1187,8 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
     let wineRoot: String?
     let winetricksApplied: [String]
     let presetsApplied: [String]
+    let accelvkDeployed: Bool
+    let accelvkVersion: String?
 
     var id: String { path }
     var resolvedFontMode: FontPolicyMode { FontPolicyMode.fromCLI(fontMode) }
@@ -1123,6 +1213,50 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         case wineRoot = "wine_root"
         case winetricksApplied = "winetricks_applied"
         case presetsApplied = "presets_applied"
+        case accelvkDeployed = "accelvk_deployed"
+        case accelvkVersion = "accelvk_version"
+    }
+
+    init(
+        name: String,
+        path: String,
+        exists: Bool,
+        initialized: Bool,
+        cjkFontsPresent: Bool,
+        cjkFontsFiles: [String],
+        fontMode: String,
+        fontSmooth: String,
+        retinaMode: Bool,
+        winver: String,
+        zDriveEnabled: Bool,
+        drives: [PrefixDriveItem],
+        customFonts: [String],
+        dpi: Int,
+        wineRoot: String?,
+        winetricksApplied: [String],
+        presetsApplied: [String],
+        accelvkDeployed: Bool = false,
+        accelvkVersion: String? = nil
+    ) {
+        self.name = name
+        self.path = path
+        self.exists = exists
+        self.initialized = initialized
+        self.cjkFontsPresent = cjkFontsPresent
+        self.cjkFontsFiles = cjkFontsFiles
+        self.fontMode = fontMode
+        self.fontSmooth = fontSmooth
+        self.retinaMode = retinaMode
+        self.winver = winver
+        self.zDriveEnabled = zDriveEnabled
+        self.drives = drives
+        self.customFonts = customFonts
+        self.dpi = dpi
+        self.wineRoot = wineRoot
+        self.winetricksApplied = winetricksApplied
+        self.presetsApplied = presetsApplied
+        self.accelvkDeployed = accelvkDeployed
+        self.accelvkVersion = accelvkVersion
     }
 
     init(from decoder: Decoder) throws {
@@ -1144,6 +1278,8 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         wineRoot = try c.decodeIfPresent(String.self, forKey: .wineRoot)
         winetricksApplied = try c.decodeIfPresent([String].self, forKey: .winetricksApplied) ?? []
         presetsApplied = try c.decodeIfPresent([String].self, forKey: .presetsApplied) ?? []
+        accelvkDeployed = try c.decodeIfPresent(Bool.self, forKey: .accelvkDeployed) ?? false
+        accelvkVersion = try c.decodeIfPresent(String.self, forKey: .accelvkVersion)
     }
 }
 
@@ -1391,6 +1527,32 @@ struct GraphicsLayerStatus: Codable, Identifiable, Equatable {
         case hasI386 = "has_i386"
     }
 
+    init(
+        kind: String,
+        label: String,
+        repo: String?,
+        path: String?,
+        installed: Bool,
+        builtin: Bool,
+        version: String?,
+        installedAt: Int? = nil,
+        sourceUrl: String? = nil,
+        hasI386: Bool = false,
+        errors: [String] = []
+    ) {
+        self.kind = kind
+        self.label = label
+        self.repo = repo
+        self.path = path
+        self.installed = installed
+        self.builtin = builtin
+        self.version = version
+        self.installedAt = installedAt
+        self.sourceUrl = sourceUrl
+        self.hasI386 = hasI386
+        self.errors = errors
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         kind = try c.decode(String.self, forKey: .kind)
@@ -1421,4 +1583,41 @@ func formatByteCount(_ bytes: UInt64) -> String {
     let fmt = ByteCountFormatter()
     fmt.countStyle = .binary
     return fmt.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))))
+}
+
+extension HUDDisplayMode {
+    @MainActor
+    func title(_ l10n: L10n) -> String {
+        switch self {
+        case .off: return l10n.t("关闭", "Off")
+        case .minimalFPS: return l10n.t("极简 FPS", "Minimal FPS")
+        case .topBar: return l10n.t("顶部单行条", "Top Strip")
+        case .fullCard: return l10n.t("完整卡片", "Full Card")
+        }
+    }
+}
+
+extension HUDCorner {
+    @MainActor
+    func title(_ l10n: L10n) -> String {
+        switch self {
+        case .topLeft: return l10n.t("左上角", "Top Left")
+        case .topRight: return l10n.t("右上角", "Top Right")
+        case .bottomRight: return l10n.t("右下角", "Bottom Right")
+        case .bottomLeft: return l10n.t("左下角", "Bottom Left")
+        }
+    }
+}
+
+extension HUDOverride {
+    @MainActor
+    func title(_ l10n: L10n) -> String {
+        switch self {
+        case .inherit: return l10n.t("跟随全局", "Follow Global")
+        case .off: return l10n.t("关闭", "Off")
+        case .minimalFPS: return l10n.t("极简 FPS", "Minimal FPS")
+        case .topBar: return l10n.t("顶部单行条", "Top Strip")
+        case .fullCard: return l10n.t("完整卡片", "Full Card")
+        }
+    }
 }

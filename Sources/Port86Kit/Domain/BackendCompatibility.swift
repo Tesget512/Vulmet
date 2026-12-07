@@ -23,6 +23,20 @@ public enum BackendCompatibility {
         requested rawRequested: String,
         installedLayers: Set<String>
     ) -> BackendResolution {
+        resolve(
+            containerKind: containerKind,
+            requested: rawRequested,
+            installedLayers: installedLayers,
+            d3dMetalAvailable: true
+        )
+    }
+
+    public static func resolve(
+        containerKind: ContainerRecord.Kind,
+        requested rawRequested: String,
+        installedLayers: Set<String>,
+        d3dMetalAvailable: Bool
+    ) -> BackendResolution {
         let requested = GraphicsBackendKind(rawValue: rawRequested) ?? .d3dmetal
 
         if containerKind == .crossover {
@@ -36,7 +50,14 @@ public enum BackendCompatibility {
             )
         }
 
-        var allowed: [GraphicsBackendKind] = [.d3dmetal, .wine]
+        var allowed: [GraphicsBackendKind] = []
+        if installedLayers.contains(GraphicsBackendKind.accelvk.rawValue) {
+            allowed.append(.accelvk)
+        }
+        if d3dMetalAvailable || installedLayers.contains(GraphicsBackendKind.d3dmetal.rawValue) {
+            allowed.append(.d3dmetal)
+        }
+        allowed.append(.wine)
         if installedLayers.contains(GraphicsBackendKind.dxvk.rawValue) {
             allowed.append(.dxvk)
         }
@@ -51,9 +72,17 @@ public enum BackendCompatibility {
                 warning: nil
             )
         }
+        let fallback: GraphicsBackendKind
+        if allowed.contains(.d3dmetal) {
+            fallback = .d3dmetal
+        } else if allowed.contains(.accelvk) {
+            fallback = .accelvk
+        } else {
+            fallback = .wine
+        }
         return BackendResolution(
             requested: requested,
-            effective: .d3dmetal,
+            effective: fallback,
             allowed: allowed,
             warning: "The selected translation layer is not installed for this Wine container."
         )

@@ -7,22 +7,24 @@ import Port86Kit
 @MainActor
 extension BackendService {
     func refreshSteamStatus() async {
-        let res = await runCLI(
-            arguments: SteamCommand.status(prefix: managedSteamPrefixURL.path).arguments
-        )
-        guard res.exitCode == 0, let data = res.stdout.data(using: .utf8) else {
-            steamStatus = nil
-            steamState = .failed(res.stderr.isEmpty ? "Steam status failed." : res.stderr)
-            return
+        let prefixURL = managedSteamPrefixURL
+        if !cliScriptPath.isEmpty {
+            let res = await runCLI(
+                arguments: SteamCommand.status(prefix: prefixURL.path).arguments
+            )
+            if res.exitCode == 0,
+               let data = res.stdout.data(using: .utf8),
+               let status = try? JSONDecoder().decode(SteamStatus.self, from: data) {
+                steamStatus = status
+                steamState = .ready(status)
+                return
+            }
         }
-        do {
-            let status = try JSONDecoder().decode(SteamStatus.self, from: data)
-            steamStatus = status
-            steamState = .ready(status)
-        } catch {
-            steamStatus = nil
-            steamState = .failed(error.localizedDescription)
-        }
+        let nativeStatus = await Task.detached(priority: .utility) {
+            Self.scanSteamStatusNative(steamPrefixURL: prefixURL)
+        }.value
+        steamStatus = nativeStatus
+        steamState = .ready(nativeStatus)
     }
 
     func installSteam() async -> Bool {
@@ -113,16 +115,26 @@ extension BackendService {
             phase: "扫描 appmanifest",
             cancellable: false
         )
-        let res = await runCLI(
-            arguments: SteamCommand.scanGames(prefix: managedSteamPrefixURL.path).arguments
-        )
-        guard res.exitCode == 0, let data = res.stdout.data(using: .utf8),
-              let scan = try? JSONDecoder().decode(SteamScanResponse.self, from: data) else {
-            lastError = res.stderr.isEmpty ? "Steam library scan failed." : res.stderr
-            operations.fail(
-                id: operationID,
-                error: lastError ?? "Steam library scan failed."
+        var scanned: SteamScanResponse? = nil
+        if !cliScriptPath.isEmpty {
+            let res = await runCLI(
+                arguments: SteamCommand.scanGames(prefix: managedSteamPrefixURL.path).arguments
             )
+            if res.exitCode == 0,
+               let data = res.stdout.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(SteamScanResponse.self, from: data) {
+                scanned = decoded
+            }
+        }
+        if scanned == nil {
+            let steamRootURL = URL(fileURLWithPath: steamStatus?.steamRoot
+                ?? managedSteamPrefixURL.appendingPathComponent("drive_c/Program Files (x86)/Steam").path)
+            scanned = await Task.detached(priority: .utility) {
+                Self.scanSteamGamesNative(steamRoot: steamRootURL)
+            }.value
+        }
+        guard let scan = scanned else {
+            operations.complete(id: operationID)
             return 0
         }
         steamScanResponse = scan
@@ -134,6 +146,7 @@ extension BackendService {
             .appendingPathComponent("steam.exe")
             .path
         let wineRoot = preferredWineRoot
+        let defaultBackend = recommendedDefaultBackend(isElectron: false)
         let existing = Set(
             store.items.flatMap {
                 [$0.resolvedProductID, $0.customEnv["PORT86_STEAM_APPID"].map(ProductID.steamGame) ?? ""]
@@ -155,7 +168,7 @@ extension BackendService {
                 runnerMode: .customWine,
                 wineRoot: wineRoot,
                 winePrefix: managedSteamPrefixURL.path,
-                graphicsBackend: .d3dmetal,
+                graphicsBackend: defaultBackend,
                 customEnv: [
                     "PORT86_STEAM_APPID": game.appid,
                     "PORT86_CEF_MODE": steamMode.rawValue,
@@ -169,7 +182,7 @@ extension BackendService {
             detail: "新增 \(added) 个游戏",
             progress: 1
         )
-        operations.complete(id: operationID)
+        completeOperationWithAutoDismiss(id: operationID)
         return added
     }
 

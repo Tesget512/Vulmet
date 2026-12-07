@@ -234,6 +234,7 @@ extension BackendService {
             env["HTTP_PROXY"] = proxy.url
             env["HTTPS_PROXY"] = proxy.url
         }
+        SteamCompat.ensureLoopbackNoProxy(in: &env)
         return env
     }
 
@@ -416,7 +417,7 @@ extension BackendService {
                         if self.cancelledOperationIDs.remove(operationID) != nil {
                             self.operations.cancel(id: operationID)
                         } else if proc.terminationStatus == 0 {
-                            self.operations.complete(id: operationID)
+                            self.completeOperationWithAutoDismiss(id: operationID)
                         } else {
                             let message = LogNoiseFilter.errorSummary(done.errStr)
                             self.operations.fail(

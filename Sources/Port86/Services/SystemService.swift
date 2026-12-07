@@ -10,6 +10,8 @@ extension BackendService {
         switch backend {
         case .wineNative:
             return true
+        case .accelvk:
+            return graphicsLayers.first(where: { $0.kind == ManagedLayerKind.accelvk.rawValue })?.installed == true
         case .d3dmetal:
             if let entry = graphicsLayers.first(where: { $0.kind == "d3dmetal" }) {
                 return entry.installed
@@ -78,6 +80,11 @@ extension BackendService {
                 runtimeCandidates.append(cursor.appendingPathComponent("build/runtime").path)
                 runtimeCandidates.append(cursor.appendingPathComponent("build/dist/D3DMetal-x86-latest/lib").path)
                 runtimeCandidates.append(cursor.appendingPathComponent("build/install-x86").path)
+                let sibling = cursor.appendingPathComponent("GPTK_For_x86", isDirectory: true)
+                cliCandidates.append(sibling.appendingPathComponent("tools/gptk-x86/gptk-x86").path)
+                runtimeCandidates.append(sibling.appendingPathComponent("build/runtime").path)
+                runtimeCandidates.append(sibling.appendingPathComponent("build/dist/D3DMetal-x86-latest/lib").path)
+                runtimeCandidates.append(sibling.appendingPathComponent("build/install-x86").path)
                 cursor.deleteLastPathComponent()
             }
         }
@@ -88,50 +95,43 @@ extension BackendService {
 
 
     func refreshDoctor() async {
-        let res = await runCLI(arguments: ["doctor", "--json"])
-        if res.exitCode != 0 && res.exitCode != 2 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            doctorState = .failed(lastError ?? "Doctor failed.")
-            appendConsole("[doctor] ERROR: \(lastError ?? "")")
-            return
-        }
-        rawDoctorJSON = res.stdout
-        guard let data = res.stdout.data(using: .utf8) else {
-            doctorState = .failed("Empty doctor response.")
-            return
-        }
-        do {
-            let decoded = try JSONDecoder().decode(DoctorResponse.self, from: data)
-            doctorResponse = decoded
-            doctorState = .ready(decoded)
-        } catch {
-            lastError = "Failed to decode doctor JSON: \(error.localizedDescription)"
-            doctorState = .failed(lastError ?? "Failed to decode doctor JSON.")
-            appendConsole("[doctor] decode error: \(error)")
-        }
+        let supportDir = port86SupportDir
+        let runtimePath = resolvedRuntimePath
+        let report = await Task.detached(priority: .utility) {
+            let engines = Self.scanWineEnginesNative(supportDir: supportDir)
+            let layers = Self.scanGraphicsLayersNative(supportDir: supportDir, resolvedRuntimePath: runtimePath)
+            let doc = Self.buildDoctorResponseNative(
+                supportDir: supportDir,
+                resolvedRuntimePath: runtimePath,
+                layers: layers,
+                engines: engines
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let raw = (try? encoder.encode(doc)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            return (doc, raw)
+        }.value
+        doctorResponse = report.0
+        rawDoctorJSON = report.1
+        doctorState = .ready(report.0)
     }
 
     func refreshCache() async {
-        let res = await runCLI(arguments: ["cache", "status", "--json"])
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            cacheState = .failed(lastError ?? "Cache status failed.")
-            appendConsole("[cache] ERROR: \(lastError ?? "")")
-            return
+        if !cliScriptPath.isEmpty {
+            let res = await runCLI(arguments: ["cache", "status", "--json"])
+            if res.exitCode == 0,
+               let data = res.stdout.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(CacheStatusResponse.self, from: data) {
+                cacheResponse = decoded
+                cacheState = .ready(decoded)
+                return
+            }
         }
-        guard let data = res.stdout.data(using: .utf8) else {
-            cacheState = .failed("Empty cache status response.")
-            return
-        }
-        do {
-            let decoded = try JSONDecoder().decode(CacheStatusResponse.self, from: data)
-            cacheResponse = decoded
-            cacheState = .ready(decoded)
-        } catch {
-            lastError = "Failed to decode cache JSON: \(error.localizedDescription)"
-            cacheState = .failed(lastError ?? "Failed to decode cache JSON.")
-            appendConsole("[cache] decode error: \(error)")
-        }
+        let native = await Task.detached(priority: .utility) {
+            Self.scanShaderCacheNative()
+        }.value
+        cacheResponse = native
+        cacheState = .ready(native)
     }
 
 
@@ -268,7 +268,9 @@ extension BackendService {
         operations.update(id: operationID, phase: "校验 SHA-256", detail: release.id, progress: hasFrameworks ? 0.70 : 0.88)
         let engineSha: String
         do {
-            engineSha = try sha256Hex(of: tmpEngine)
+            engineSha = try await Task.detached(priority: .userInitiated) {
+                try Self.computeFileSHA256(at: tmpEngine)
+            }.value
         } catch {
             return failInstall("无法计算 WineCX SHA-256：\(error.localizedDescription)")
         }
@@ -300,7 +302,9 @@ extension BackendService {
             downloadStatusText = "正在校验 Frameworks SHA-256…"
             operations.update(id: operationID, phase: "校验 SHA-256", detail: "Frameworks", progress: 0.90)
             do {
-                let gotFwSha = try sha256Hex(of: tmpFrameworks)
+                let gotFwSha = try await Task.detached(priority: .userInitiated) {
+                    try Self.computeFileSHA256(at: tmpFrameworks)
+                }.value
                 guard gotFwSha.lowercased() == expectedFwSha.lowercased() else {
                     return failInstall("Frameworks SHA-256 校验失败（期望 \(expectedFwSha.prefix(16))…，实际 \(gotFwSha.prefix(16))…）")
                 }
@@ -388,6 +392,7 @@ extension BackendService {
         downloadPhase = ""
         downloadStatusText = ""
         operations.complete(id: operationID)
+        completeOperationWithAutoDismiss(id: operationID)
         await refreshBottles()
         await refreshDoctor()
         return true
@@ -617,266 +622,105 @@ extension BackendService {
     // MARK: - Graphics Translation Layers (D3DMetal-x86 / DXVK-macOS / DXMT)
 
     func refreshLayers() async {
-        let res = await runCLI(arguments: ["layers", "list", "--json"])
-        if res.exitCode != 0 {
-            layersState = .failed(res.stderr.isEmpty ? "Layer list failed." : res.stderr)
-            appendConsole("[layers list] ERROR: \(res.stderr)")
-            return
-        }
-        guard let data = res.stdout.data(using: .utf8) else {
-            layersState = .failed("Empty layer list response.")
-            return
-        }
-        do {
-            let decoded = try JSONDecoder().decode(GraphicsLayersListResponse.self, from: data)
-            graphicsLayers = decoded.layers
-            layersState = .ready(decoded.layers)
-            if !decoded.layersDir.isEmpty {
-                layersDir = decoded.layersDir
-            }
-        } catch {
-            layersState = .failed(error.localizedDescription)
-            appendConsole("[layers list] decode error: \(error)")
-        }
+        let supportDir = port86SupportDir
+        let runtimePath = resolvedRuntimePath
+        let scanned = await Task.detached(priority: .utility) {
+            Self.scanGraphicsLayersNative(supportDir: supportDir, resolvedRuntimePath: runtimePath)
+        }.value
+        graphicsLayers = scanned
+        layersDir = defaultLayersRoot.path
+        layersState = .ready(scanned)
     }
 
     func fetchLayerReleases(kind: String) async {
-        let repo: String
-        switch kind {
-        case "dxvk":
-            repo = "Gcenx/DXVK-macOS"
-        case "dxmt":
-            repo = "3Shain/dxmt"
-        default:
-            return
-        }
-
-        isFetchingLayerReleases = true
-        lastError = nil
-        let url = "https://api.github.com/repos/\(repo)/releases?per_page=10"
-        let preferredProxy = resolvePreferredProxy()
-        var res: CLIResult
-        if let preferredProxy {
-            res = await runExecutableDirect(
-                path: "/usr/bin/curl",
-                arguments: ["-fsSL", "--max-time", "20", "-x", preferredProxy.url, "-H", "Accept: application/vnd.github+json", url]
-            )
-            if res.exitCode != 0 {
-                res = await runExecutableDirect(
-                    path: "/usr/bin/curl",
-                    arguments: ["-fsSL", "--max-time", "15", "-H", "Accept: application/vnd.github+json", url]
-                )
-            }
-        } else {
-            res = await runExecutableDirect(
-                path: "/usr/bin/curl",
-                arguments: ["-fsSL", "--max-time", "15", "-H", "Accept: application/vnd.github+json", url]
-            )
-        }
-        isFetchingLayerReleases = false
-
-        if res.exitCode != 0 {
-            lastError = "Failed to fetch \(repo) releases: \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
-            return
-        }
-        guard let data = res.stdout.data(using: .utf8) else { return }
-        do {
-            let decoded = try JSONDecoder().decode([GcenxRelease].self, from: data)
-            let filtered = decoded.map { rel in
-                let matched = rel.assets.filter { a in
-                    let low = a.name.lowercased()
-                    return low.hasSuffix("-builtin.tar.gz") || low.hasSuffix("-builtin.tar.xz")
-                }
-                return GcenxRelease(tagName: rel.tagName, name: rel.name, prerelease: rel.prerelease, publishedAt: rel.publishedAt, assets: matched)
-            }.filter { !$0.assets.isEmpty }
-            if kind == "dxvk" {
-                dxvkReleases = filtered
-            } else {
-                dxmtReleases = filtered
-            }
-        } catch {
-            lastError = "Failed to decode \(repo) releases: \(error.localizedDescription)"
-        }
+        guard let managed = ManagedLayerKind(rawValue: kind) else { return }
+        await fetchManagedLayerReleases(kind: managed)
     }
 
     func downloadAndInstallLayer(kind: String, asset: GcenxReleaseAsset, tagName: String) async -> Bool {
-        guard let url = URL(string: asset.browserDownloadUrl) else {
-            lastError = "Invalid layer download URL."
-            return false
-        }
-
-        isInstallingLayer = true
-        activeLayerKind = kind
-        lastError = nil
-        let operationID = operations.start(
-            kind: .graphicsLayer,
-            title: "安装 \(kind.uppercased())",
-            phase: "下载",
-            detail: asset.name,
-            cancellable: true
-        )
-        activeDownloadOperationID = operationID
-        layerDownloadPhase = "downloading"
-        layerDownloadProgress = 0.0
-        layerDownloadStatusText = "0% · 0 B / \(formatByteCount(asset.size))"
-        appendConsole("[layers] downloading \(asset.browserDownloadUrl)")
-
-        let fm = FileManager.default
-        let tmpArchive = fm.temporaryDirectory.appendingPathComponent("port86-layer-\(UUID().uuidString)-\(asset.name)")
-        defer { try? fm.removeItem(at: tmpArchive) }
-
-        let progressHandler: @Sendable (Int64, Int64) -> Void = { [weak self] written, total in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.layerDownloadProgress = total > 0 ? min(1.0, max(0.0, Double(written) / Double(total))) : 0.0
-                self.operations.update(
-                    id: operationID,
-                    detail: "\(formatByteCount(UInt64(max(0, written)))) / \(total > 0 ? formatByteCount(UInt64(total)) : "?")",
-                    progress: self.layerDownloadProgress
-                )
-                let pct = Int(self.layerDownloadProgress * 100.0)
-                let wStr = formatByteCount(UInt64(max(0, written)))
-                let tStr = total > 0 ? formatByteCount(UInt64(total)) : "?"
-                self.layerDownloadStatusText = "\(pct)% · \(wStr) / \(tStr)"
-            }
-        }
-
-        let preferredProxy = resolvePreferredProxy()
-        do {
-            try await downloadFileWithProgress(
-                url: url,
-                to: tmpArchive,
-                expectedHint: Int64(asset.size),
-                proxy: preferredProxy.map { ($0.host, $0.port) },
-                onProgress: progressHandler
-            )
-        } catch {
-            if preferredProxy != nil {
-                layerDownloadStatusText = "Proxy failed, retrying direct..."
-                layerDownloadProgress = 0.0
-                do {
-                    try await downloadFileWithProgress(url: url, to: tmpArchive, expectedHint: Int64(asset.size), proxy: nil, onProgress: progressHandler)
-                } catch {
-                    lastError = "Layer download failed: \(error.localizedDescription)"
-                    operations.fail(id: operationID, error: lastError ?? "Layer download failed.")
-                    activeDownloadOperationID = nil
-                    isInstallingLayer = false
-                    activeLayerKind = ""
-                    layerDownloadPhase = ""
-                    layerDownloadStatusText = ""
-                    return false
-                }
-            } else {
-                lastError = "Layer download failed: \(error.localizedDescription)"
-                operations.fail(id: operationID, error: lastError ?? "Layer download failed.")
-                activeDownloadOperationID = nil
-                isInstallingLayer = false
-                activeLayerKind = ""
-                layerDownloadPhase = ""
-                layerDownloadStatusText = ""
-                return false
-            }
-        }
-
-        layerDownloadPhase = "extracting"
-        layerDownloadProgress = 1.0
-        layerDownloadStatusText = "Extracting & verifying \(asset.name)..."
-        operations.update(
-            id: operationID,
-            phase: "解压与校验",
-            detail: asset.name,
-            progress: 0.9
-        )
-
-        let res = await runCLI(arguments: [
-            "layers", "install", kind,
-            "--source", tmpArchive.path,
-            "--version", tagName,
-            "--url", asset.browserDownloadUrl,
-            "--json",
-        ])
-        if res.exitCode == 0 {
-            await stripQuarantineAttribute(at: defaultLayersRoot.appendingPathComponent(kind, isDirectory: true))
-        }
-        isInstallingLayer = false
-        activeLayerKind = ""
-        activeDownloadOperationID = nil
-        layerDownloadPhase = ""
-        layerDownloadStatusText = ""
-
-        if res.exitCode != 0 {
-            let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            lastError = msg.isEmpty ? "Layer installation failed." : msg
-            operations.fail(id: operationID, error: lastError ?? "Layer installation failed.")
-            appendConsole("[layers install] ERROR: \(lastError ?? "")")
-            return false
-        }
-        operations.update(id: operationID, phase: "完成", progress: 1)
-        operations.complete(id: operationID)
-        await refreshLayers()
-        return true
+        guard let managed = ManagedLayerKind(rawValue: kind) else { return false }
+        let release = GcenxRelease(tagName: tagName, name: tagName, prerelease: false, publishedAt: nil, assets: [asset])
+        return await installManagedLayer(kind: managed, release: release)
     }
 
     func importLocalLayer(kind: String, url: URL) async -> Bool {
+        guard let managed = ManagedLayerKind(rawValue: kind) else { return false }
         isInstallingLayer = true
         activeLayerKind = kind
         lastError = nil
         let operationID = operations.start(
             kind: .graphicsLayer,
-            title: "导入 \(kind.uppercased())",
+            title: "导入 \(managed.displayLabel)",
             phase: "校验本地层",
             detail: url.lastPathComponent,
             cancellable: false
         )
         activeDownloadOperationID = operationID
         layerDownloadPhase = "extracting"
-        layerDownloadProgress = 1.0
+        layerDownloadProgress = 0.5
         layerDownloadStatusText = url.lastPathComponent
 
-        let res = await runCLI(arguments: [
-            "layers", "install", kind,
-            "--source", url.path,
-            "--json",
-        ])
-        if res.exitCode == 0 {
-            await stripQuarantineAttribute(at: defaultLayersRoot.appendingPathComponent(kind, isDirectory: true))
-        }
+        let supportDir = port86SupportDir
+        let result: Result<String, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                var isDir: ObjCBool = false
+                let fm = FileManager.default
+                if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                    let kindRoot = supportDir.appendingPathComponent("Layers/\(managed.storageFolderName)", isDirectory: true)
+                    try fm.createDirectory(at: kindRoot, withIntermediateDirectories: true)
+                    let dest = kindRoot.appendingPathComponent(url.lastPathComponent, isDirectory: true)
+                    try? fm.removeItem(at: dest)
+                    try fm.copyItem(at: url, to: dest)
+                    let meta = LayerCurrentMetadata(
+                        kind: managed.rawValue,
+                        version: url.lastPathComponent,
+                        path: dest.path,
+                        sha256: nil,
+                        sourceUrl: url.path,
+                        installedAt: Int(Date().timeIntervalSince1970)
+                    )
+                    let enc = JSONEncoder()
+                    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    try enc.encode(meta).write(to: kindRoot.appendingPathComponent("current.json"), options: .atomic)
+                    return .success(dest.path)
+                } else {
+                    let sha = (try? Self.computeFileSHA256(at: url)) ?? ""
+                    let installed = try Self.extractAndInstallLayerSync(
+                        kind: managed,
+                        archiveURL: url,
+                        version: url.deletingPathExtension().lastPathComponent,
+                        sha256: sha,
+                        sourceURL: url.path,
+                        supportDir: supportDir
+                    )
+                    return .success(installed)
+                }
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
         isInstallingLayer = false
         activeLayerKind = ""
         activeDownloadOperationID = nil
         layerDownloadPhase = ""
         layerDownloadStatusText = ""
 
-        if res.exitCode != 0 {
-            let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            lastError = msg.isEmpty ? "Failed to import local layer." : msg
-            operations.fail(id: operationID, error: lastError ?? "Failed to import local layer.")
-            appendConsole("[layers import] ERROR: \(lastError ?? "")")
+        switch result {
+        case .success:
+            if managed == .d3dmetal { discoverPaths() }
+            await refreshLayers()
+            completeOperationWithAutoDismiss(id: operationID)
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
             return false
         }
-        operations.complete(id: operationID)
-        await refreshLayers()
-        return true
     }
 
     func removeLayer(kind: String) async -> Bool {
-        lastError = nil
-        let operationID = operations.start(
-            kind: .graphicsLayer,
-            title: "移除 \(kind.uppercased())",
-            phase: "清理已安装文件",
-            cancellable: false
-        )
-        let res = await runCLI(arguments: ["layers", "remove", kind, "--json"])
-        if res.exitCode != 0 {
-            let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            lastError = msg.isEmpty ? "Failed to remove layer." : msg
-            operations.fail(id: operationID, error: lastError ?? "Failed to remove layer.")
-            return false
-        }
-        operations.complete(id: operationID)
-        await refreshLayers()
-        return true
+        await removeLayerNative(kind: kind)
     }
 
 

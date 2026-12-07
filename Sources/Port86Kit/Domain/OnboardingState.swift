@@ -25,4 +25,24 @@ public enum OnboardingState: Equatable, Sendable {
         }
         return .ready
     }
+
+    public static func deriveForColdStart(
+        loading: Bool,
+        engineCount: Int,
+        containerCount: Int,
+        hasCachedSnapshot: Bool,
+        libraryItemCount: Int,
+        hasLocalContainersOnDisk: Bool,
+        failure: String? = nil
+    ) -> OnboardingState {
+        if hasCachedSnapshot || libraryItemCount > 0 || containerCount > 0 || hasLocalContainersOnDisk {
+            return .ready
+        }
+        return derive(
+            loading: loading,
+            engineCount: engineCount,
+            containerCount: containerCount,
+            failure: failure
+        )
+    }
 }

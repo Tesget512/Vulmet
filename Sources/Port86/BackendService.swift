@@ -33,6 +33,10 @@ final class BackendService: ObservableObject {
     @Published var graphicsLayers: [GraphicsLayerStatus] = []
     @Published var layersState: ResourceState<[GraphicsLayerStatus]> = .loading
     @Published var layersDir: String = ""
+    @Published var accelvkReleases: [GcenxRelease] = []
+    @Published var vkd3dReleases: [GcenxRelease] = []
+    @Published var dxvkUpstreamReleases: [GcenxRelease] = []
+    @Published var d3dMetalReleases: [GcenxRelease] = []
     @Published var dxvkReleases: [GcenxRelease] = []
     @Published var dxmtReleases: [GcenxRelease] = []
     @Published var isFetchingLayerReleases: Bool = false
@@ -41,6 +45,12 @@ final class BackendService: ObservableObject {
     @Published var layerDownloadPhase: String = ""
     @Published var layerDownloadProgress: Double = 0.0
     @Published var layerDownloadStatusText: String = ""
+
+    @Published var isRefreshing: Bool = false
+    @Published var hasCachedStartupSnapshot: Bool = false
+    @Published var rdnaDetection: AMDRDNADetection = AMDRDNADetection(isAMDRDNA: false)
+    @Published var steamHostsStatus: SteamHostsStatus = SteamHostsStatus(detected: false, matchedCount: 0, sampleDomains: [], markerHint: nil)
+    @Published var globalSteamAntiFlicker: Bool = true
 
     @Published var liveLog: String = ""
     @Published var lastError: String?
@@ -75,6 +85,8 @@ final class BackendService: ObservableObject {
     @Published var containerTemplateCount: Int = 0
 
     let operations = OperationCenter()
+    let hudManager = PerformanceHUDManager()
+    private var autoDismissTasks: [UUID: Task<Void, Never>] = [:]
 
     var isBusy: Bool {
         !operations.active.isEmpty
@@ -161,16 +173,78 @@ final class BackendService: ObservableObject {
     }
 
     var onboardingState: OnboardingState {
-        return OnboardingState.derive(
+        let hasLocalContainers = hasManagedContainersOnDisk()
+        return OnboardingState.deriveForColdStart(
             loading: coreResourceLoading,
             engineCount: detectedWineEngines.count,
             containerCount: prefixes.count,
+            hasCachedSnapshot: hasCachedStartupSnapshot,
+            libraryItemCount: 0,
+            hasLocalContainersOnDisk: hasLocalContainers,
             failure: coreResourceFailure
         )
     }
 
+    func onboardingState(libraryItemCount: Int) -> OnboardingState {
+        let hasLocalContainers = hasManagedContainersOnDisk()
+        return OnboardingState.deriveForColdStart(
+            loading: coreResourceLoading,
+            engineCount: detectedWineEngines.count,
+            containerCount: prefixes.count,
+            hasCachedSnapshot: hasCachedStartupSnapshot,
+            libraryItemCount: libraryItemCount,
+            hasLocalContainersOnDisk: hasLocalContainers,
+            failure: coreResourceFailure
+        )
+    }
+
+    func hasManagedContainersOnDisk() -> Bool {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: defaultPrefixesRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        return entries.contains { url in
+            fm.fileExists(atPath: url.appendingPathComponent("drive_c").path)
+                || fm.fileExists(atPath: url.appendingPathComponent("system.reg").path)
+        }
+    }
+
     var installedLayerKinds: Set<String> {
-        Set(graphicsLayers.filter(\.installed).map(\.kind))
+        var set = Set(graphicsLayers.filter(\.installed).map(\.kind))
+        if !resolvedRuntimePath.isEmpty {
+            set.insert("d3dmetal")
+        }
+        return set
+    }
+
+    var isAccelVKInstalled: Bool {
+        graphicsLayers.first(where: { $0.kind == ManagedLayerKind.accelvk.rawValue })?.installed == true
+    }
+
+    var isAccelVKStackComplete: Bool {
+        let required: [ManagedLayerKind] = [.accelvk, .vkd3dProton, .dxvkUpstream]
+        return required.allSatisfy { kind in
+            graphicsLayers.first(where: { $0.kind == kind.rawValue })?.installed == true
+        }
+    }
+
+    var isD3DMetalAvailable: Bool {
+        if !resolvedRuntimePath.isEmpty { return true }
+        return graphicsLayers.first(where: { $0.kind == ManagedLayerKind.d3dmetal.rawValue })?.installed == true
+    }
+
+    func recommendedDefaultBackend(isElectron: Bool = false) -> GraphicsBackend {
+        let kind = LayerCatalog.defaultGraphicsBackend(
+            hasAMDRDNA: rdnaDetection.isAMDRDNA,
+            accelVKInstalled: isAccelVKInstalled,
+            d3dMetalAvailable: isD3DMetalAvailable,
+            isElectron: isElectron
+        )
+        return GraphicsBackend(rawValue: kind.rawValue) ?? .wineNative
     }
 
     var containerRecords: [ContainerRecord] {
@@ -181,7 +255,12 @@ final class BackendService: ObservableObject {
                 path: $0.path,
                 kind: .wine,
                 ready: $0.initialized,
-                backend: .d3dmetal
+                backend: LayerCatalog.defaultGraphicsBackend(
+                    hasAMDRDNA: rdnaDetection.isAMDRDNA,
+                    accelVKInstalled: isAccelVKInstalled,
+                    d3dMetalAvailable: isD3DMetalAvailable,
+                    isElectron: false
+                )
             )
         }
         let bottles = (bottlesResponse?.bottles ?? []).map {
@@ -215,7 +294,7 @@ final class BackendService: ObservableObject {
             runnerMode: .customWine,
             wineRoot: preferredWineRoot,
             winePrefix: managedSteamPrefixURL.path,
-            graphicsBackend: .d3dmetal,
+            graphicsBackend: recommendedDefaultBackend(isElectron: false),
             customEnv: [
                 "PORT86_CEF_MODE": steamMode.rawValue,
                 "PORT86_PROVIDER": ProductProvider.steam.rawValue,
@@ -227,8 +306,23 @@ final class BackendService: ObservableObject {
         BackendCompatibility.resolve(
             containerKind: item.runnerMode == .crossoverBottle ? .crossover : .wine,
             requested: item.graphicsBackend.rawValue,
-            installedLayers: installedLayerKinds
+            installedLayers: installedLayerKinds,
+            d3dMetalAvailable: isD3DMetalAvailable
         )
+    }
+
+    func completeOperationWithAutoDismiss(id: UUID, delaySeconds: Double = 3.0) {
+        operations.complete(id: id)
+        autoDismissTasks[id]?.cancel()
+        autoDismissTasks[id] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            if let op = self.operations.operations.first(where: { $0.id == id }),
+               op.status == .completed {
+                self.operations.dismiss(id: id)
+            }
+            self.autoDismissTasks.removeValue(forKey: id)
+        }
     }
 
     var port86SupportDir: URL {
@@ -255,6 +349,9 @@ final class BackendService: ObservableObject {
         discoverPaths()
         self.prefixesDir = defaultPrefixesRoot.path
         self.layersDir = defaultLayersRoot.path
+        self.rdnaDetection = HardwareProbe.detectAMDRDNAViaIOKit()
+        self.steamHostsStatus = SteamCompat.inspectHostsFile()
+        hydrateFromStartupSnapshot()
     }
 
     func navigateToEngines() {
@@ -308,6 +405,7 @@ final class BackendService: ObservableObject {
         guard let snap = StartupSnapshotStore.load(Port86StartupSnapshot.self, from: startupSnapshotURL) else {
             return
         }
+        hasCachedStartupSnapshot = true
         if let bottles = snap.bottlesResponse {
             bottlesResponse = bottles
             bottlesState = .ready(bottles)
@@ -365,14 +463,17 @@ final class BackendService: ObservableObject {
     }
 
     func refreshAll(extraPrefixes: [String] = []) async {
-        let operationID = operations.start(
-            kind: .refresh,
-            title: "刷新 Port86 状态",
-            phase: "并发读取容器、引擎与诊断信息",
-            cancellable: false
-        )
-        defer { operations.complete(id: operationID) }
+        isRefreshing = true
+        defer { isRefreshing = false }
         lastError = nil
+        discoverPaths()
+        rdnaDetection = await Task.detached(priority: .utility) {
+            HardwareProbe.detectAMDRDNAViaIOKit()
+        }.value
+        steamHostsStatus = await Task.detached(priority: .utility) {
+            SteamCompat.inspectHostsFile()
+        }.value
+
         if bottlesResponse == nil { bottlesState = .loading }
         if !prefixesState.isReady { prefixesState = .loading }
         if !layersState.isReady { layersState = .loading }
@@ -381,9 +482,9 @@ final class BackendService: ObservableObject {
         if steamStatus == nil { steamState = .loading }
 
         await withTaskGroup(of: Void.self) { group in
+            group.addTask { await self.refreshLayers() }
             group.addTask { await self.refreshBottles() }
             group.addTask { await self.refreshPrefixes(extraPrefixes: extraPrefixes) }
-            group.addTask { await self.refreshLayers() }
             group.addTask { await self.refreshDoctor() }
             group.addTask { await self.refreshCache() }
             group.addTask { await self.refreshSteamStatus() }

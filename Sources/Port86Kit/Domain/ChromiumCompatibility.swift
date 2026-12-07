@@ -35,6 +35,17 @@ public struct ElectronDetectionResult: Equatable, Sendable {
     public var recommendedBackend: GraphicsBackendKind {
         detected ? .wine : .d3dmetal
     }
+
+    public func recommendedBackend(
+        hasAMDRDNA: Bool,
+        accelVKInstalled: Bool,
+        d3dMetalAvailable: Bool
+    ) -> GraphicsBackendKind {
+        if detected { return .wine }
+        if hasAMDRDNA && accelVKInstalled { return .accelvk }
+        if d3dMetalAvailable { return .d3dmetal }
+        return .wine
+    }
 }
 
 public enum ChromiumCompatibility {

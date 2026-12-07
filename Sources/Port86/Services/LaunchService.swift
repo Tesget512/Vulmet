@@ -255,8 +255,24 @@ extension BackendService {
         if !loc.isEmpty {
             args += ["--locale", loc]
         }
-        for key in item.dllOverrides.keys.sorted() {
-            if let mode = item.dllOverrides[key], !key.isEmpty {
+        var effectiveOverrides = item.dllOverrides
+        if effectiveBackend == .wineNative {
+            for def in WineLaunchEnvironment.wineModeDefaultOverrides {
+                let exists = effectiveOverrides.keys.contains { $0.lowercased() == def.dll.lowercased() }
+                if !exists {
+                    effectiveOverrides[def.dll] = def.mode
+                }
+            }
+        } else if effectiveBackend == .accelvk {
+            for def in WineLaunchEnvironment.accelVKModeDefaultOverrides {
+                let exists = effectiveOverrides.keys.contains { $0.lowercased() == def.dll.lowercased() }
+                if !exists {
+                    effectiveOverrides[def.dll] = def.mode
+                }
+            }
+        }
+        for key in effectiveOverrides.keys.sorted() {
+            if let mode = effectiveOverrides[key], !key.isEmpty {
                 args += ["--dll-override", "\(key)=\(mode)"]
             }
         }
@@ -300,9 +316,17 @@ extension BackendService {
         if item.profile { args.append("--profile") }
         args.append("--")
         args.append(exe)
-        let effectiveArgs = ChromiumCompatibility.mergeLaunchArguments(
+        let prefixSummary = prefixes.first(where: { $0.path == item.winePrefix })
+        var effectiveArgs = ChromiumCompatibility.mergeLaunchArguments(
             mode: item.chromiumCompatMode,
             existingArgs: splitShellArgs(item.arguments)
+        )
+        effectiveArgs = SteamCompat.mergeSteamLaunchArguments(
+            exePath: exe,
+            existingArgs: effectiveArgs,
+            antiFlickerEnabled: globalSteamAntiFlicker && item.steamAntiFlicker,
+            retinaEnabled: prefixSummary?.retinaMode ?? false,
+            prefixDPI: prefixSummary?.dpi ?? 96
         )
         args.append(contentsOf: effectiveArgs)
         return args
@@ -310,8 +334,20 @@ extension BackendService {
 
     func launchLibraryItem(_ item: LibraryItem, store: LibraryStore) {
         guard !isItemRunning(item.id) else { return }
+        let resolution = backendResolution(for: item)
+        let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? item.graphicsBackend
+
+        // Use pure-Swift direct Wine launcher for standalone Wine containers whenever:
+        // - backend is `.accelvk` (isolated CoW runtime + RADV ICD)
+        // - backend is `.wineNative` (forced builtin overrides + WineD3D GL, zero MoltenVK/DXVK hijack)
+        // - or `gptk-x86` CLI is absent (standalone decoupled mode)
+        if item.runnerMode == .customWine && (effectiveBackend == .accelvk || effectiveBackend == .wineNative || cliScriptPath.isEmpty) {
+            launchDirectWineItem(item, store: store, effectiveBackend: effectiveBackend)
+            return
+        }
+
         guard !cliScriptPath.isEmpty else {
-            lastError = "gptk-x86 CLI script not found."
+            lastError = "CrossOver 容器启动需要 D3DMetal-x86 CLI，可在「设置 → 图形转译层」一键下载安装。"
             return
         }
         guard let args = buildRunArguments(item: item, dryRun: false) else { return }
@@ -338,6 +374,7 @@ extension BackendService {
         appendLiveLog("\n=== [\(item.title)] ===\n\(header)")
         lastLaunchedItem = item
         store.markLaunched(id: itemID)
+        hudManager.sessionStarted(id: itemID, override: item.hudOverride)
 
         if preCmd.isEmpty {
             spawnWineProcess(itemID: itemID, args: args)
@@ -455,6 +492,7 @@ extension BackendService {
                     self.appSessions[itemID] = session
                 }
                 self.sessionProcesses.removeValue(forKey: itemID)
+                self.hudManager.sessionEnded(id: itemID)
             }
         }
 
@@ -473,6 +511,7 @@ extension BackendService {
             sessionProcesses.removeValue(forKey: itemID)
             lastError = error.localizedDescription
             appendSessionLog(itemID: itemID, text: "Launch error: \(error.localizedDescription)\n")
+            hudManager.sessionEnded(id: itemID)
         }
     }
 
@@ -490,6 +529,7 @@ extension BackendService {
                 appSessions[targetID] = session
             }
             sessionProcesses.removeValue(forKey: targetID)
+            hudManager.sessionEnded(id: targetID)
         } else if item == nil {
             for (sid, proc) in sessionProcesses {
                 let pid = proc.processIdentifier
@@ -502,6 +542,7 @@ extension BackendService {
                     session.endedAt = Date()
                     appSessions[sid] = session
                 }
+                hudManager.sessionEnded(id: sid)
             }
             sessionProcesses.removeAll()
         }
