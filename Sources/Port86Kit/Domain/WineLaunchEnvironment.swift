@@ -19,6 +19,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
     public let dxvkHud: String
     public let dxvkFrameRate: Int
     public let dxmtHud: Bool
+    public let isElectronOrChromium: Bool
 
     public init(
         backend: GraphicsBackendKind,
@@ -38,7 +39,8 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         dxvkDisableMetalArgBuffers: Bool = true,
         dxvkHud: String = "",
         dxvkFrameRate: Int = 0,
-        dxmtHud: Bool = false
+        dxmtHud: Bool = false,
+        isElectronOrChromium: Bool = false
     ) {
         self.backend = backend
         self.wineRoot = wineRoot
@@ -58,6 +60,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         self.dxvkHud = dxvkHud
         self.dxvkFrameRate = dxvkFrameRate
         self.dxmtHud = dxmtHud
+        self.isElectronOrChromium = isElectronOrChromium
     }
 }
 
@@ -216,6 +219,9 @@ public enum WineLaunchEnvironment {
         }
         if input.esync {
             env["WINEESYNC"] = "1"
+        }
+        if input.isElectronOrChromium {
+            env["ELECTRON_NO_ATTACH_CONSOLE"] = "1"
         }
 
         // Clean backend-specific variables from inherited env first.

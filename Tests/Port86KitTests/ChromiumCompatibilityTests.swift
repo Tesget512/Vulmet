@@ -10,19 +10,24 @@ final class ChromiumCompatibilityTests: XCTestCase {
         )
         XCTAssertEqual(
             ChromiumCompatMode.softwareFallback.launchArguments,
-            ["--no-sandbox", "--disable-gpu", "--in-process-gpu", "--disable-gpu-compositing"]
+            ["--no-sandbox", "--disable-gpu", "--disable-gpu-compositing"]
+        )
+        XCTAssertFalse(
+            ChromiumCompatMode.softwareFallback.launchArguments.contains("--in-process-gpu"),
+            "--in-process-gpu triggers SwANGLE EGL_NOT_INITIALIZED under Wine .wine mode"
         )
     }
 
     func testMergeLaunchArgumentsDeduplicatesExistingFlags() {
         let merged = ChromiumCompatibility.mergeLaunchArguments(
             mode: .softwareFallback,
-            existingArgs: ["--in-process-gpu", "--lang=zh-CN"]
+            existingArgs: ["--disable-gpu", "--lang=zh-CN"]
         )
         XCTAssertEqual(
             merged,
-            ["--in-process-gpu", "--lang=zh-CN", "--no-sandbox", "--disable-gpu", "--disable-gpu-compositing"]
+            ["--disable-gpu", "--lang=zh-CN", "--no-sandbox", "--disable-gpu-compositing"]
         )
+        XCTAssertFalse(merged.contains("--in-process-gpu"))
 
         let unchanged = ChromiumCompatibility.mergeLaunchArguments(
             mode: .off,
@@ -64,5 +69,36 @@ final class ChromiumCompatibilityTests: XCTestCase {
         XCTAssertEqual(chromiumRes.markers, ["chrome_elf.dll"])
         XCTAssertEqual(chromiumRes.recommendedMode, .softwareFallback)
         XCTAssertEqual(chromiumRes.recommendedBackend, .wine)
+
+        XCTAssertFalse(
+            ChromiumCompatibility.isElectronOrChromiumApp(
+                exePath: plainDir.appendingPathComponent("game.exe").path,
+                mode: .off
+            )
+        )
+        XCTAssertTrue(
+            ChromiumCompatibility.isElectronOrChromiumApp(
+                exePath: plainDir.appendingPathComponent("game.exe").path,
+                mode: .softwareFallback
+            )
+        )
+        XCTAssertTrue(
+            ChromiumCompatibility.isElectronOrChromiumApp(
+                exePath: plainDir.appendingPathComponent("game.exe").path,
+                mode: .disableDirectComposition
+            )
+        )
+        XCTAssertTrue(
+            ChromiumCompatibility.isElectronOrChromiumApp(
+                exePath: electronDir.appendingPathComponent("sonoyome_more.exe").path,
+                mode: .off
+            )
+        )
+        XCTAssertTrue(
+            ChromiumCompatibility.isElectronOrChromiumApp(
+                exePath: chromiumDir.appendingPathComponent("app.exe").path,
+                mode: .off
+            )
+        )
     }
 }

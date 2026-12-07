@@ -289,6 +289,7 @@ final class Round2PureSwiftModulesTests: XCTestCase {
         try fm.createDirectory(at: cefDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: dxvkSrc, withIntermediateDirectories: true)
         try Data("MZ".utf8).write(to: prefix.appendingPathComponent("drive_c/Program Files (x86)/Steam/steam.exe"))
+        try Data("MZ".utf8).write(to: prefix.appendingPathComponent("drive_c/Program Files (x86)/Steam/steamui.dll"))
         try Data("MZ".utf8).write(to: cefDir.appendingPathComponent("steamwebhelper.exe"))
 
         for dll in ["d3d10core.dll", "d3d11.dll", "dxgi.dll"] {

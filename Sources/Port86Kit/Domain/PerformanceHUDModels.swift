@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 public enum HUDDisplayMode: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -178,5 +179,332 @@ public enum AccelVKWSIStatsParser {
             }
         }
         return UInt64(num)
+    }
+}
+
+public struct HUDWindowAnchorMetrics: Equatable, Sendable {
+    public let titleBarHeight: CGFloat
+    public let innerInset: CGFloat
+    public let fullscreenTolerance: CGFloat
+
+    public init(
+        titleBarHeight: CGFloat = 28,
+        innerInset: CGFloat = 12,
+        fullscreenTolerance: CGFloat = 4
+    ) {
+        self.titleBarHeight = titleBarHeight
+        self.innerInset = innerInset
+        self.fullscreenTolerance = fullscreenTolerance
+    }
+}
+
+public struct HUDWindowCandidate: Equatable, Sendable {
+    public let windowNumber: Int
+    public let ownerPID: Int32
+    public let ownerName: String
+    public let title: String
+    public let boundsCG: CGRect
+    public let layer: Int
+    public let alpha: Double
+    public let isOnScreen: Bool
+    public let zOrderIndex: Int
+
+    public init(
+        windowNumber: Int,
+        ownerPID: Int32,
+        ownerName: String,
+        title: String,
+        boundsCG: CGRect,
+        layer: Int,
+        alpha: Double,
+        isOnScreen: Bool,
+        zOrderIndex: Int
+    ) {
+        self.windowNumber = windowNumber
+        self.ownerPID = ownerPID
+        self.ownerName = ownerName
+        self.title = title
+        self.boundsCG = boundsCG
+        self.layer = layer
+        self.alpha = alpha
+        self.isOnScreen = isOnScreen
+        self.zOrderIndex = zOrderIndex
+    }
+}
+
+public enum HUDWindowAnchorCalculator {
+    /// Converts CoreGraphics top-left display coordinates (`kCGWindowBounds`)
+    /// into AppKit bottom-left screen coordinates (`NSPanel.setFrame`).
+    public static func convertCGWindowBoundsToAppKit(
+        _ cgBounds: CGRect,
+        primaryScreenMaxY: CGFloat
+    ) -> CGRect {
+        CGRect(
+            x: cgBounds.origin.x,
+            y: primaryScreenMaxY - cgBounds.origin.y - cgBounds.size.height,
+            width: cgBounds.size.width,
+            height: cgBounds.size.height
+        )
+    }
+
+    /// Returns `true` when `windowFrameAppKit` matches `screenFrameAppKit` within `tolerance`.
+    public static func isWindowFullscreen(
+        _ windowFrameAppKit: CGRect,
+        screenFrameAppKit: CGRect,
+        tolerance: CGFloat = 4
+    ) -> Bool {
+        guard screenFrameAppKit.width > 0, screenFrameAppKit.height > 0 else {
+            return false
+        }
+        let tol = max(0, tolerance)
+        return abs(windowFrameAppKit.origin.x - screenFrameAppKit.origin.x) <= tol
+            && abs(windowFrameAppKit.origin.y - screenFrameAppKit.origin.y) <= tol
+            && abs(windowFrameAppKit.width - screenFrameAppKit.width) <= tol
+            && abs(windowFrameAppKit.height - screenFrameAppKit.height) <= tol
+    }
+
+    /// Computes the inner content rect of a window in AppKit coordinates,
+    /// deducting `titleBarHeight` from the top when not fullscreen.
+    public static func contentRect(
+        forWindowFrame windowFrameAppKit: CGRect,
+        isFullscreen: Bool,
+        titleBarHeight: CGFloat = 28
+    ) -> CGRect {
+        let safeWidth = max(0, windowFrameAppKit.width)
+        let safeHeight = max(0, windowFrameAppKit.height)
+        if isFullscreen {
+            return CGRect(
+                x: windowFrameAppKit.origin.x,
+                y: windowFrameAppKit.origin.y,
+                width: safeWidth,
+                height: safeHeight
+            )
+        }
+        let deduction = max(0, titleBarHeight)
+        return CGRect(
+            x: windowFrameAppKit.origin.x,
+            y: windowFrameAppKit.origin.y,
+            width: safeWidth,
+            height: max(0, safeHeight - deduction)
+        )
+    }
+
+    /// Computes the Metal-HUD-style anchored panel frame inside a window's content area.
+    public static func panelFrame(
+        forWindowFrame windowFrameAppKit: CGRect,
+        isFullscreen: Bool,
+        panelSize: CGSize,
+        corner: HUDCorner,
+        metrics: HUDWindowAnchorMetrics = .init(),
+        clampBounds: CGRect? = nil
+    ) -> CGRect {
+        let content = contentRect(
+            forWindowFrame: windowFrameAppKit,
+            isFullscreen: isFullscreen,
+            titleBarHeight: metrics.titleBarHeight
+        )
+        let inset = max(0, metrics.innerInset)
+        let width = max(0, panelSize.width)
+        let height = max(0, panelSize.height)
+
+        var x: CGFloat
+        var y: CGFloat
+        switch corner {
+        case .topLeft:
+            x = content.minX + inset
+            y = content.maxY - height - inset
+        case .topRight:
+            x = content.maxX - width - inset
+            y = content.maxY - height - inset
+        case .bottomLeft:
+            x = content.minX + inset
+            y = content.minY + inset
+        case .bottomRight:
+            x = content.maxX - width - inset
+            y = content.minY + inset
+        }
+
+        // Keep the panel cleanly positioned inside contentRect when space is tight.
+        if content.width >= width + inset * 2 {
+            x = min(max(x, content.minX + inset), content.maxX - width - inset)
+        } else {
+            x = content.minX + (content.width - width) / 2
+        }
+
+        if content.height >= height + inset * 2 {
+            y = min(max(y, content.minY + inset), content.maxY - height - inset)
+        } else {
+            y = content.minY + (content.height - height) / 2
+        }
+
+        // Prevent off-screen overflow when clampBounds (e.g. display frame) is provided.
+        if let bounds = clampBounds, bounds.width > 0, bounds.height > 0 {
+            if bounds.width >= width {
+                x = min(max(x, bounds.minX), bounds.maxX - width)
+            } else {
+                x = bounds.minX
+            }
+            if bounds.height >= height {
+                y = min(max(y, bounds.minY), bounds.maxY - height)
+            } else {
+                y = bounds.minY
+            }
+        }
+
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+
+    /// Fallback panel frame for desktop live preview when no game session is active.
+    public static func screenPreviewPanelFrame(
+        visibleScreenFrame: CGRect,
+        panelSize: CGSize,
+        corner: HUDCorner,
+        inset: CGFloat = 14
+    ) -> CGRect {
+        panelFrame(
+            forWindowFrame: visibleScreenFrame,
+            isFullscreen: true,
+            panelSize: panelSize,
+            corner: corner,
+            metrics: HUDWindowAnchorMetrics(titleBarHeight: 0, innerInset: inset),
+            clampBounds: visibleScreenFrame
+        )
+    }
+
+    /// Selects the primary game window from on-screen window candidates.
+    public static func selectBestGameWindow(
+        from candidates: [HUDWindowCandidate],
+        matchingPIDs: Set<Int32>,
+        executableHint: String?,
+        ownPID: Int32
+    ) -> HUDWindowCandidate? {
+        let eligible = candidates.filter { candidate in
+            candidate.layer == 0
+                && candidate.alpha > 0.01
+                && candidate.isOnScreen
+                && candidate.ownerPID != ownPID
+                && candidate.boundsCG.width >= 120
+                && candidate.boundsCG.height >= 80
+        }
+        guard !eligible.isEmpty else { return nil }
+
+        let normalizedHint = normalizeExecutableHint(executableHint)
+        let pidMatches = eligible.filter { matchingPIDs.contains($0.ownerPID) }
+
+        let pool: [HUDWindowCandidate]
+        if !pidMatches.isEmpty {
+            pool = pidMatches
+        } else if let hint = normalizedHint {
+            pool = eligible.filter { candidateMatchesHint($0, normalizedHint: hint) }
+        } else {
+            pool = []
+        }
+        guard !pool.isEmpty else { return nil }
+
+        return pool.min { lhs, rhs in
+            let lhsArea = lhs.boundsCG.width * lhs.boundsCG.height
+            let rhsArea = rhs.boundsCG.width * rhs.boundsCG.height
+            let larger = max(lhsArea, rhsArea)
+            let smaller = min(lhsArea, rhsArea)
+
+            // Prefer clearly larger game viewport over smaller helper/launcher windows.
+            if larger > smaller * 1.05 {
+                return lhsArea > rhsArea
+            }
+
+            // For similar-sized windows, prefer an executable hint match, then frontmost z-order.
+            if let hint = normalizedHint {
+                let lhsHint = candidateMatchesHint(lhs, normalizedHint: hint)
+                let rhsHint = candidateMatchesHint(rhs, normalizedHint: hint)
+                if lhsHint != rhsHint {
+                    return lhsHint
+                }
+            }
+
+            if lhs.zOrderIndex != rhs.zOrderIndex {
+                return lhs.zOrderIndex < rhs.zOrderIndex
+            }
+            if lhsArea != rhsArea {
+                return lhsArea > rhsArea
+            }
+            return lhs.windowNumber < rhs.windowNumber
+        }
+    }
+
+    /// Returns `true` when `target` belongs to the foreground app (or its Wine process group)
+    /// and is not fully occluded by an unrelated normal-layer window in front of it.
+    public static func isTargetWindowForeground(
+        target: HUDWindowCandidate,
+        allCandidates: [HUDWindowCandidate],
+        frontmostAppPID: Int32?,
+        matchingPIDs: Set<Int32> = [],
+        ownPID: Int32
+    ) -> Bool {
+        guard target.isOnScreen, target.alpha > 0.01, target.layer == 0 else {
+            return false
+        }
+        guard let frontPID = frontmostAppPID else {
+            return false
+        }
+        let allowedPIDs = matchingPIDs.union([target.ownerPID])
+        guard allowedPIDs.contains(frontPID) else {
+            return false
+        }
+
+        let targetArea = target.boundsCG.width * target.boundsCG.height
+        guard targetArea > 0 else { return false }
+
+        for other in allCandidates {
+            guard other.zOrderIndex < target.zOrderIndex else { continue }
+            guard other.windowNumber != target.windowNumber else { continue }
+            guard other.ownerPID != ownPID else { continue }
+            guard !allowedPIDs.contains(other.ownerPID) else { continue }
+            guard other.layer == 0, other.isOnScreen, other.alpha > 0.01 else { continue }
+            guard other.boundsCG.width >= 120, other.boundsCG.height >= 80 else { continue }
+
+            let intersection = target.boundsCG.intersection(other.boundsCG)
+            if !intersection.isNull {
+                let overlapArea = intersection.width * intersection.height
+                if overlapArea >= targetArea * 0.90 {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private static func normalizeExecutableHint(_ hint: String?) -> String? {
+        guard let raw = hint?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lastSlash = raw.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? raw
+        var lower = lastSlash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasSuffix(".exe") {
+            lower.removeLast(4)
+        }
+        return lower.count >= 2 ? lower : nil
+    }
+
+    private static func isWineOwnerName(_ ownerName: String) -> Bool {
+        let lower = ownerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.contains("wine") || lower.contains("crossover") || lower.hasSuffix(".exe")
+    }
+
+    private static func candidateMatchesHint(
+        _ candidate: HUDWindowCandidate,
+        normalizedHint: String
+    ) -> Bool {
+        var owner = candidate.ownerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if owner.hasSuffix(".exe") {
+            owner.removeLast(4)
+        }
+        if owner == normalizedHint || (normalizedHint.count >= 3 && owner.contains(normalizedHint)) {
+            return true
+        }
+        if isWineOwnerName(candidate.ownerName),
+           candidate.title.lowercased().contains(normalizedHint) {
+            return true
+        }
+        return false
     }
 }

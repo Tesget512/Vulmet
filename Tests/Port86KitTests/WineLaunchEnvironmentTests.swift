@@ -153,4 +153,30 @@ final class WineLaunchEnvironmentTests: XCTestCase {
         // Original frameworks remain untouched!
         XCTAssertTrue(fm.fileExists(atPath: fw.appendingPathComponent("libMoltenVK.dylib").path))
     }
+
+    func testElectronNoAttachConsoleInjectionAndUserOverride() {
+        let defaultEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/test-prefix"
+        ))
+        XCTAssertNil(defaultEnv["ELECTRON_NO_ATTACH_CONSOLE"])
+
+        let electronEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/test-prefix",
+            isElectronOrChromium: true
+        ))
+        XCTAssertEqual(electronEnv["ELECTRON_NO_ATTACH_CONSOLE"], "1")
+
+        let overriddenEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/test-prefix",
+            userEnv: ["ELECTRON_NO_ATTACH_CONSOLE": "0"],
+            isElectronOrChromium: true
+        ))
+        XCTAssertEqual(overriddenEnv["ELECTRON_NO_ATTACH_CONSOLE"], "0")
+    }
 }

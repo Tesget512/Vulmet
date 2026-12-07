@@ -111,6 +111,84 @@ public enum SteamIsolationManager {
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
+    /// Checks whether `steamui.dll` exists case-insensitively inside `steamRoot`.
+    public static func hasSteamUI(steamRoot: URL) -> Bool {
+        let fm = FileManager.default
+        for candidate in ["steamui.dll", "SteamUI.dll", "STEAMUI.DLL"] {
+            var isDir: ObjCBool = false
+            let path = steamRoot.appendingPathComponent(candidate).path
+            if fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue {
+                return true
+            }
+        }
+        guard let entries = try? fm.contentsOfDirectory(
+            at: steamRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        return entries.contains { entry in
+            let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            return !isDir && entry.lastPathComponent.lowercased() == "steamui.dll"
+        }
+    }
+
+    /// Returns `true` only once initial Steam self-update bootstrap has downloaded both `steamui.dll`
+    /// and at least one 64-bit CEF directory (`bin/cef/cef.win*64*/steamwebhelper.exe`).
+    public static func isBootstrapComplete(steamRoot: URL) -> Bool {
+        hasSteamUI(steamRoot: steamRoot) && !findCEF64Directories(steamRoot: steamRoot).isEmpty
+    }
+
+    private static func findSteamCfgFiles(in steamRoot: URL) -> [URL] {
+        let fm = FileManager.default
+        if let entries = try? fm.contentsOfDirectory(
+            at: steamRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let matched = entries.filter { entry in
+                let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                return !isDir && entry.lastPathComponent.lowercased() == "steam.cfg"
+            }
+            if !matched.isEmpty {
+                return matched.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            }
+        }
+        var fallback: [URL] = []
+        var seen = Set<String>()
+        for name in ["Steam.cfg", "steam.cfg"] {
+            let url = steamRoot.appendingPathComponent(name)
+            if fm.fileExists(atPath: url.path) {
+                let key = url.standardizedFileURL.path.lowercased()
+                if seen.insert(key).inserted {
+                    fallback.append(url)
+                }
+            }
+        }
+        return fallback
+    }
+
+    private static func normalizedCfgLine(_ raw: String) -> String {
+        raw.replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "\t", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .lowercased()
+    }
+
+    /// Returns `true` if `Steam.cfg` / `steam.cfg` contains `BootStrapperInhibitAll=enable` (case-insensitive).
+    public static func steamCfgHasUpdateInhibit(steamRoot: URL) -> Bool {
+        for cfg in findSteamCfgFiles(in: steamRoot) {
+            guard let text = try? String(contentsOf: cfg, encoding: .utf8) else { continue }
+            for raw in text.components(separatedBy: .newlines) {
+                if normalizedCfgLine(raw) == "bootstrapperinhibitall=enable" {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     public static func locateDXVKSources(
         dxvkLayerDir: String? = nil,
         wineRoot: String? = nil,
@@ -195,46 +273,82 @@ public enum SteamIsolationManager {
     }
 
     public static func readSteamCfgPaused(steamRoot: URL) -> Bool {
+        steamCfgHasUpdateInhibit(steamRoot: steamRoot)
+    }
+
+    private static func stripUpdateInhibitLines(in steamRoot: URL) throws -> Bool {
         let fm = FileManager.default
-        for name in ["Steam.cfg", "steam.cfg"] {
-            let cfg = steamRoot.appendingPathComponent(name)
-            if fm.fileExists(atPath: cfg.path),
-               let text = try? String(contentsOf: cfg, encoding: .utf8) {
-                for raw in text.components(separatedBy: .newlines) {
-                    let compact = raw.replacingOccurrences(of: " ", with: "")
-                        .replacingOccurrences(of: "\t", with: "")
-                        .lowercased()
-                    if compact == "bootstrapperinhibitall=enable" {
-                        return true
-                    }
+        var clearedAny = false
+        for cfgURL in findSteamCfgFiles(in: steamRoot) {
+            guard let existing = try? String(contentsOf: cfgURL, encoding: .utf8) else { continue }
+            var removedFromFile = false
+            var kept: [String] = []
+            for raw in existing.components(separatedBy: .newlines) {
+                let compact = normalizedCfgLine(raw)
+                if compact == "bootstrapperinhibitall=enable"
+                    || compact == "bootstrapperforceselfupdate=disable" {
+                    removedFromFile = true
+                    continue
+                }
+                if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    kept.append(raw)
+                }
+            }
+            if removedFromFile {
+                clearedAny = true
+                if kept.isEmpty {
+                    try fm.removeItem(at: cfgURL)
+                } else {
+                    let output = kept.joined(separator: "\n") + "\n"
+                    try output.write(to: cfgURL, atomically: true, encoding: .utf8)
                 }
             }
         }
-        return false
+        return clearedAny
+    }
+
+    /// If `steamui.dll` is missing and `Steam.cfg` inhibits bootstrap updates, removes the inhibit
+    /// directives (deleting `Steam.cfg` if nothing substantive remains) and returns `true`.
+    @discardableResult
+    public static func clearUpdateInhibitIfSteamUIMissing(steamRoot: URL) throws -> Bool {
+        guard !hasSteamUI(steamRoot: steamRoot) else {
+            return false
+        }
+        return try stripUpdateInhibitLines(in: steamRoot)
     }
 
     public static func applySteamCfgUpdatePolicy(steamRoot: URL, paused: Bool) throws {
+        // Never inhibit Steam self-updates before steamui.dll has been downloaded.
+        if !hasSteamUI(steamRoot: steamRoot) {
+            _ = try stripUpdateInhibitLines(in: steamRoot)
+            return
+        }
         let fm = FileManager.default
-        let cfgURL = steamRoot.appendingPathComponent("Steam.cfg")
+        let cfgURL = findSteamCfgFiles(in: steamRoot).first ?? steamRoot.appendingPathComponent("Steam.cfg")
         let existing = (try? String(contentsOf: cfgURL, encoding: .utf8)) ?? ""
         var kept: [String] = []
         for raw in existing.components(separatedBy: .newlines) {
-            let compact = raw.replacingOccurrences(of: " ", with: "")
-                .replacingOccurrences(of: "\t", with: "")
-                .lowercased()
-            if compact == "bootstrapperinhibitall=enable" {
+            let compact = normalizedCfgLine(raw)
+            if compact == "bootstrapperinhibitall=enable"
+                || (!paused && compact == "bootstrapperforceselfupdate=disable") {
                 continue
             }
-            if !raw.isEmpty {
+            if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 kept.append(raw)
             }
         }
         if paused {
             kept.append("BootStrapperInhibitAll=Enable")
         }
-        let output = kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
-        try fm.createDirectory(at: steamRoot, withIntermediateDirectories: true)
-        try output.write(to: cfgURL, atomically: true, encoding: .utf8)
+        if kept.isEmpty {
+            if fm.fileExists(atPath: cfgURL.path) {
+                try fm.removeItem(at: cfgURL)
+            }
+        } else {
+            let output = kept.joined(separator: "\n") + "\n"
+            try fm.createDirectory(at: steamRoot, withIntermediateDirectories: true)
+            try output.write(to: cfgURL, atomically: true, encoding: .utf8)
+        }
     }
 
     /// Applies `AppDefaults\steamwebhelper.exe\DllOverrides` to `user.reg`, and when DXVK sources
@@ -252,13 +366,21 @@ public enum SteamIsolationManager {
             throw SteamIsolationError.steamNotInstalled(root.path)
         }
 
-        try applySteamCfgUpdatePolicy(steamRoot: steamRoot, paused: !resumeUpdates)
-
+        let hasUI = hasSteamUI(steamRoot: steamRoot)
         let cefDirs = findCEF64Directories(steamRoot: steamRoot)
+        let bootstrapReady = hasUI && !cefDirs.isEmpty
+        let shouldPauseUpdates = !resumeUpdates && bootstrapReady
+
+        if !hasUI {
+            _ = try clearUpdateInhibitIfSteamUIMissing(steamRoot: steamRoot)
+        } else {
+            try applySteamCfgUpdatePolicy(steamRoot: steamRoot, paused: shouldPauseUpdates)
+        }
+
         var dxvkDeployed = false
         var deployedDirPaths: [String] = []
 
-        if let sources = dxvkSources, !cefDirs.isEmpty {
+        if bootstrapReady, let sources = dxvkSources {
             let dllPairs: [(name: String, src: URL)] = [
                 ("d3d10core.dll", sources.d3d10core),
                 ("d3d11.dll", sources.d3d11),
@@ -324,7 +446,7 @@ public enum SteamIsolationManager {
         return SteamIsolationResult(
             dxvkIsolated: dxvkDeployed,
             cefDirs: deployedDirPaths,
-            updatesPaused: !resumeUpdates,
+            updatesPaused: shouldPauseUpdates,
             registryUpdated: true
         )
     }

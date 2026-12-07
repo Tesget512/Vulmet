@@ -90,36 +90,23 @@ extension BackendService {
         if text.contains("LepCreateProcess") || text.localizedCaseInsensitiveContains("0xC0000142") {
             detectedLocaleEmulatorHint = true
         }
-        for line in text.components(separatedBy: .newlines) {
-            let low = line.lowercased()
-            guard low.contains("not found") || low.contains("import_dll") || low.contains("failed to load module") else {
-                continue
-            }
-            let candidates: [(pattern: String, verb: String, label: String)] = [
-                ("mfc140", "vcrun2022", "MFC / VC++ 2022"),
-                ("vcruntime140", "vcrun2022", "VC++ 2022 Runtime"),
-                ("msvcp140", "vcrun2022", "VC++ 2022 Runtime"),
-                ("concrt140", "vcrun2022", "VC++ 2022 Runtime"),
-                ("vcomp140", "vcrun2022", "VC++ 2022 OpenMP"),
-                ("mfc120", "vcrun2013", "VC++ 2013 Runtime"),
-                ("msvcr120", "vcrun2013", "VC++ 2013 Runtime"),
-                ("msvcp120", "vcrun2013", "VC++ 2013 Runtime"),
-                ("mfc100", "vcrun2010", "VC++ 2010 Runtime"),
-                ("msvcr100", "vcrun2010", "VC++ 2010 Runtime"),
-                ("d3dcompiler_47", "d3dcompiler_47", "D3DCompiler 47"),
-                ("d3dcompiler_43", "d3dcompiler_43", "D3DCompiler 43"),
-                ("d3dx9_", "d3dcompiler_43", "DirectX 9 Runtime"),
-                ("d3dx10_", "d3dcompiler_43", "DirectX 10 Runtime"),
-                ("d3dx11_", "d3dcompiler_43", "DirectX 11 Runtime"),
-                ("riched20", "riched20", "RichEdit 2.0"),
-                ("riched32", "riched20", "RichEdit 2.0"),
-                ("gdiplus", "gdiplus", "GDI+ Graphics"),
-                ("mscoree", "dotnet48", ".NET Framework 4.8"),
-            ]
-            for c in candidates where low.contains(c.pattern) {
-                if !detectedMissingVerbs.contains(where: { $0.verb == c.verb }) {
-                    detectedMissingVerbs.append(MissingDllSuggestion(dllName: c.pattern, verb: c.verb, reason: c.label))
-                }
+        let detected = MissingRuntimeDetector.detect(in: text)
+        if !detected.isEmpty {
+            mergeDetectedMissingRuntimes(detected)
+        }
+    }
+
+    func mergeDetectedMissingRuntimes(_ detected: [DetectedMissingRuntime]) {
+        for runtime in detected {
+            let suggestion = MissingDllSuggestion(
+                dllName: runtime.dllName,
+                verb: runtime.verb,
+                reason: runtime.reason
+            )
+            if !detectedMissingVerbs.contains(where: {
+                $0.id.caseInsensitiveCompare(suggestion.id) == .orderedSame
+            }) {
+                detectedMissingVerbs.append(suggestion)
             }
         }
     }
@@ -288,7 +275,13 @@ extension BackendService {
             self.appendLiveLog("\n=== [\(item.title)] ===\n\(header)")
 
             if preCmd.isEmpty {
-                self.spawnWineProcess(itemID: itemID, command: command, workingDirectory: workDir)
+                self.spawnWineProcess(
+                    itemID: itemID,
+                    command: command,
+                    workingDirectory: workDir,
+                    prefixPath: bottlePath,
+                    executableName: URL(fileURLWithPath: exe).lastPathComponent
+                )
             } else {
                 self.appendSessionLog(itemID: itemID, text: "[pre-launch] \(preCmd)\n")
                 let preRes = await runPreLaunchCommand(preCmd, env: command.environment, itemID: itemID)
@@ -304,7 +297,13 @@ extension BackendService {
                     return
                 }
                 guard self.appSessions[itemID]?.isRunning == true else { return }
-                self.spawnWineProcess(itemID: itemID, command: command, workingDirectory: workDir)
+                self.spawnWineProcess(
+                    itemID: itemID,
+                    command: command,
+                    workingDirectory: workDir,
+                    prefixPath: bottlePath,
+                    executableName: URL(fileURLWithPath: exe).lastPathComponent
+                )
             }
         }
     }
@@ -360,7 +359,13 @@ extension BackendService {
         }
     }
 
-    func spawnWineProcess(itemID: UUID, command: CrossOverLaunchCommand, workingDirectory: String?) {
+    func spawnWineProcess(
+        itemID: UUID,
+        command: CrossOverLaunchCommand,
+        workingDirectory: String?,
+        prefixPath: String? = nil,
+        executableName: String = ""
+    ) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: command.executable)
         proc.arguments = command.arguments
@@ -409,6 +414,13 @@ extension BackendService {
                 }
                 self.flushSessionLogDecoder(itemID: itemID)
                 self.appendSessionLog(itemID: itemID, text: "\n[process exited with code \(terminated.terminationStatus)]\n")
+                if terminated.terminationStatus != 0, let sessionLog = self.appSessions[itemID]?.log {
+                    let detected = MissingRuntimeDetector.detectOnAbnormalExit(
+                        log: sessionLog,
+                        exitCode: terminated.terminationStatus
+                    )
+                    self.mergeDetectedMissingRuntimes(detected)
+                }
                 if var session = self.appSessions[itemID] {
                     session.isRunning = false
                     session.endedAt = Date()
@@ -423,6 +435,13 @@ extension BackendService {
         do {
             try proc.run()
             sessionProcesses[itemID] = proc
+            let resolvedPrefix = (prefixPath?.isEmpty == false) ? prefixPath : nil
+            hudManager.updateSessionTarget(
+                id: itemID,
+                pid: proc.processIdentifier,
+                prefixPath: resolvedPrefix,
+                executableName: executableName
+            )
         } catch {
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
@@ -590,7 +609,11 @@ extension BackendService {
                         dxvkDisableMetalArgBuffers: item.dxvkDisableMetalArgBuffers,
                         dxvkHud: item.dxvkHud,
                         dxvkFrameRate: item.dxvkFrameRate,
-                        dxmtHud: item.dxmtHud
+                        dxmtHud: item.dxmtHud,
+                        isElectronOrChromium: ChromiumCompatibility.isElectronOrChromiumApp(
+                            exePath: exe,
+                            mode: item.chromiumCompatMode
+                        )
                     ))
                     let exportedEnv = DesktopAppShortcutBuilder.selectExportedEnvironment(
                         from: fullEnv,

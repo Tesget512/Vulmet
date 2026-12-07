@@ -35,9 +35,10 @@ extension BackendService {
         let targetRetinaMode: Bool
         let targetDPI: Int
         let isCreatingNewContainer: Bool
+        let applyPanCJKFonts: Bool
 
         switch effectiveRequest.target {
-        case .newContainer(let rawName, let wineRoot, let retinaMode, let dpi):
+        case .newContainer(let rawName, let wineRoot, let retinaMode, let dpi, let cjkFonts):
             let cleanName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
             let safeFolder = (cleanName.isEmpty ? "Steam" : cleanName).replacingOccurrences(of: "/", with: "_")
             steamPrefixURL = defaultPrefixesRoot.appendingPathComponent(safeFolder, isDirectory: true)
@@ -45,12 +46,14 @@ extension BackendService {
             targetRetinaMode = retinaMode
             targetDPI = (retinaMode && dpi <= 96) ? 144 : dpi
             isCreatingNewContainer = true
+            applyPanCJKFonts = cjkFonts
         case .existingContainer(let prefixPath, let wineRoot):
             steamPrefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL
             requestedWineRoot = wineRoot ?? ""
             targetRetinaMode = defaultRetina
             targetDPI = defaultRetina ? 144 : 96
             isCreatingNewContainer = false
+            applyPanCJKFonts = false
         }
 
         guard let engine = resolveWineEngine(forRoot: requestedWineRoot) else {
@@ -181,6 +184,43 @@ extension BackendService {
                 lastError = "写入 Steam 容器显示设置失败：\(error.localizedDescription)"
                 operations.fail(id: operationID, error: lastError ?? error.localizedDescription)
                 return false
+            }
+
+            if isCreatingNewContainer && applyPanCJKFonts {
+                operations.update(
+                    id: operationID,
+                    phase: "配置泛 CJK 字体 (LXGWNeoXiHeiPlus + FontLink)…",
+                    detail: steamPrefixURL.path,
+                    progress: 0.14
+                )
+                let fontsOK = await applyCJKFonts(
+                    prefixPath: steamPrefixURL.path,
+                    wineRoot: engine.wineRoot,
+                    crossoverBottle: nil,
+                    mode: "noto",
+                    smooth: nil,
+                    dpi: targetDPI,
+                    parentOperationID: operationID,
+                    progressRange: 0.14...0.22
+                )
+                if cancelledOperationIDs.remove(operationID) != nil {
+                    _ = await stopPrefixNative(prefixPath: steamPrefixURL.path, wineRoot: engine.wineRoot)
+                    if !existedBefore {
+                        await Task.detached(priority: .utility) {
+                            try? FileManager.default.removeItem(at: steamPrefixURL)
+                        }.value
+                    }
+                    operations.setCancelDetail(id: operationID, phase: "已取消", detail: "已取消 Steam 字体配置")
+                    await refreshPrefixes()
+                    return false
+                }
+                if !fontsOK {
+                    operations.appendLog(
+                        id: operationID,
+                        text: "[Port86] Warning: Pan-CJK font setup did not complete (\(lastError ?? "unknown")); continuing Steam installation."
+                    )
+                    lastError = nil
+                }
             }
         }
 
@@ -326,19 +366,31 @@ extension BackendService {
         let layersRoot = defaultLayersRoot
         let mode = steamMode
         let wineRoot = engine.wineRoot
-        _ = await Task.detached(priority: .utility) {
+        let steamRootForPatch = installedRoot!
+        let patchOutcome = await Task.detached(priority: .utility) { () -> (bootstrapReady: Bool, result: SteamIsolationResult?) in
+            let bootstrapReady = SteamIsolationManager.isBootstrapComplete(steamRoot: steamRootForPatch)
+            if !bootstrapReady {
+                _ = try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: steamRootForPatch)
+            }
             let sources = SteamIsolationManager.locateDXVKSources(
                 dxvkLayerDir: dxvkLayer,
                 wineRoot: wineRoot,
                 layersDir: layersRoot
             )
-            return try? SteamIsolationManager.patchSteamWebHelper(
+            let res = try? SteamIsolationManager.patchSteamWebHelper(
                 prefixPath: steamPrefixURL.path,
                 mode: mode,
-                resumeUpdates: false,
+                resumeUpdates: !bootstrapReady,
                 dxvkSources: sources
             )
+            return (bootstrapReady, res)
         }.value
+        if !patchOutcome.bootstrapReady {
+            operations.appendLog(
+                id: operationID,
+                text: "[Port86 Steam] steamui.dll / bin/cef not yet present; leaving Steam self-update enabled so first launch can complete bootstrap."
+            )
+        }
 
         operations.update(id: operationID, phase: "Steam 安装完成", progress: 1.0)
         completeOperationWithAutoDismiss(id: operationID)
@@ -411,14 +463,23 @@ extension BackendService {
         lastError = nil
 
         let prefixURL = managedSteamPrefixURL
-        let launchCheck = await Task.detached(priority: .userInitiated) { () -> (URL?, Bool) in
+        let launchCheck = await Task.detached(priority: .userInitiated) { () -> (URL?, Bool, Bool) in
             let root = SteamIsolationManager.findSteamRoot(in: prefixURL.path)
+            var clearedInhibit = false
+            if let root {
+                clearedInhibit = (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: root)) ?? false
+            }
             let isolated = SteamIsolationManager.isDXVKIsolated(prefixPath: prefixURL.path)
-            return (root, isolated)
+            return (root, isolated, clearedInhibit)
         }.value
         guard let steamRoot = launchCheck.0 else {
             lastError = "Steam 尚未安装在容器 \(prefixURL.path) 中，请先点击「安装 Steam」。"
             return false
+        }
+        if launchCheck.2 {
+            let note = "[Port86 Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
+            appendConsole(note)
+            appendLiveLog(note + "\n")
         }
         guard !preferredWineRoot.isEmpty else {
             lastError = "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"

@@ -156,6 +156,18 @@ extension BackendService {
                 try? FileManager.default.createDirectory(at: vkd3dCache, withIntermediateDirectories: true)
             }
 
+            var steamInhibitClearedNote: String? = nil
+            if SteamCompat.isSteamExecutable(exe),
+               let steamRoot = SteamIsolationManager.findSteamRoot(in: item.winePrefix),
+               (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: steamRoot)) == true {
+                steamInhibitClearedNote = "[Port86 Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
+            }
+
+            let isElectronApp = ChromiumCompatibility.isElectronOrChromiumApp(
+                exePath: exe,
+                mode: item.chromiumCompatMode
+            )
+
             let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
                 backend: backendKind,
                 wineRoot: launchWineRoot,
@@ -174,7 +186,8 @@ extension BackendService {
                 dxvkDisableMetalArgBuffers: item.dxvkDisableMetalArgBuffers,
                 dxvkHud: item.dxvkHud,
                 dxvkFrameRate: item.dxvkFrameRate,
-                dxmtHud: item.dxmtHud
+                dxmtHud: item.dxmtHud,
+                isElectronOrChromium: isElectronApp
             ))
 
             var appArgs = ChromiumCompatibility.mergeLaunchArguments(
@@ -216,6 +229,8 @@ extension BackendService {
                 env["VK_ICD_FILENAMES"].map { "[Port86 Direct] VK_ICD_FILENAMES=\($0)" } ?? "",
                 "[Port86 Direct] DYLD_FALLBACK_LIBRARY_PATH=\(env["DYLD_FALLBACK_LIBRARY_PATH"] ?? "")",
                 "[Port86 Direct] ARGS=\(wineArgs.joined(separator: " "))",
+                steamInhibitClearedNote ?? "",
+                isElectronApp ? "[Port86 Direct] Electron/Chromium mode: stdout -> /dev/null, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
             ].filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
 
             await MainActor.run {
@@ -243,9 +258,11 @@ extension BackendService {
             }
             proc.standardInput = FileHandle.nullDevice
 
-            let outPipe = Pipe()
+            // Never attach an anonymous Pipe to stdout for Electron/Chromium so Node.js
+            // process.stdout does not crash with `Error: open EBADF`.
+            let outPipe: Pipe? = isElectronApp ? nil : Pipe()
             let errPipe = Pipe()
-            proc.standardOutput = outPipe
+            proc.standardOutput = outPipe ?? FileHandle.nullDevice
             proc.standardError = errPipe
             let lineState = StreamingLineState()
 
@@ -267,10 +284,12 @@ extension BackendService {
                 }
             }
 
-            outPipe.fileHandleForReading.readabilityHandler = { h in
-                let d = h.availableData
-                if d.isEmpty { h.readabilityHandler = nil; return }
-                forwardChunk(d)
+            if let outPipe {
+                outPipe.fileHandleForReading.readabilityHandler = { h in
+                    let d = h.availableData
+                    if d.isEmpty { h.readabilityHandler = nil; return }
+                    forwardChunk(d)
+                }
             }
             errPipe.fileHandleForReading.readabilityHandler = { h in
                 let d = h.availableData
@@ -279,9 +298,9 @@ extension BackendService {
             }
 
             proc.terminationHandler = { [weak self] p in
-                outPipe.fileHandleForReading.readabilityHandler = nil
+                outPipe?.fileHandleForReading.readabilityHandler = nil
                 errPipe.fileHandleForReading.readabilityHandler = nil
-                let remOut = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let remOut = outPipe?.fileHandleForReading.readDataToEndOfFile() ?? Data()
                 let remErr = errPipe.fileHandleForReading.readDataToEndOfFile()
                 var trailingLines: [String] = []
                 if let s = String(data: remOut, encoding: .utf8), !s.isEmpty {
@@ -300,6 +319,14 @@ extension BackendService {
                     }
                     self.flushSessionLogDecoder(itemID: itemID)
                     self.appendSessionLog(itemID: itemID, text: "\n[Process exited with code \(code)]\n")
+                    if code != 0 {
+                        let combinedLog = [
+                            self.appSessions[itemID]?.log ?? "",
+                            trailingLines.joined(separator: "\n"),
+                        ].joined(separator: "\n")
+                        let detected = MissingRuntimeDetector.detectOnAbnormalExit(log: combinedLog, exitCode: code)
+                        self.mergeDetectedMissingRuntimes(detected)
+                    }
                     self.sessionProcesses.removeValue(forKey: itemID)
                     if var s = self.appSessions[itemID] {
                         s.isRunning = false
@@ -313,8 +340,17 @@ extension BackendService {
 
             do {
                 try proc.run()
+                let pid = proc.processIdentifier
+                let executableName = URL(fileURLWithPath: exe).lastPathComponent
+                let targetPrefix = item.winePrefix.isEmpty ? nil : item.winePrefix
                 await MainActor.run {
                     self.sessionProcesses[itemID] = proc
+                    self.hudManager.updateSessionTarget(
+                        id: itemID,
+                        pid: pid,
+                        prefixPath: targetPrefix,
+                        executableName: executableName
+                    )
                 }
             } catch {
                 await MainActor.run {

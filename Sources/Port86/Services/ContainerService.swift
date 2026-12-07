@@ -1455,6 +1455,49 @@ extension BackendService {
         }
     }
 
+    func installDetectedVerb(_ verb: String, for item: LibraryItem?) async {
+        let trimmedVerb = verb.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedVerb.isEmpty else { return }
+
+        let itemPrefix = (item?.runnerMode == .customWine && item?.winePrefix.isEmpty == false)
+            ? item?.winePrefix
+            : nil
+        let lastPrefix = (lastLaunchedItem?.runnerMode == .customWine && lastLaunchedItem?.winePrefix.isEmpty == false)
+            ? lastLaunchedItem?.winePrefix
+            : nil
+        let targetPrefix = itemPrefix
+            ?? lastPrefix
+            ?? (selectedPrefixPath.isEmpty ? prefixes.first?.path : selectedPrefixPath)
+
+        guard let targetPrefix, !targetPrefix.isEmpty else {
+            lastError = "No standalone Wine prefix selected for runtime installation."
+            return
+        }
+
+        let wine: String?
+        if itemPrefix == targetPrefix, let root = item?.wineRoot, !root.isEmpty {
+            wine = root
+        } else if lastPrefix == targetPrefix, let root = lastLaunchedItem?.wineRoot, !root.isEmpty {
+            wine = root
+        } else {
+            let prefixRoot = prefixes.first(where: { $0.path == targetPrefix })?.wineRoot
+            wine = (prefixRoot?.isEmpty == false) ? prefixRoot : nil
+        }
+
+        appendLiveLog("\n[Port86] Installing detected missing runtime: \(trimmedVerb)\n")
+        let ok = await runWinetricks(prefixPath: targetPrefix, wineRoot: wine, preset: nil, verbs: [trimmedVerb], force: false)
+        if ok {
+            let key = trimmedVerb.lowercased()
+            detectedMissingVerbs.removeAll { $0.verb.lowercased() == key }
+            appendLiveLog("[Port86] Runtime \(trimmedVerb) installed successfully.\n")
+        }
+    }
+
+    func dismissDetectedVerb(_ verb: String) {
+        let key = verb.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        detectedMissingVerbs.removeAll { $0.verb.lowercased() == key }
+    }
+
     func linkGreenFolder(prefixPath: String?, crossoverBottle: String?, sourceURL: URL, customName: String? = nil) async -> LinkFolderResponse? {
         lastError = nil
         guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
@@ -1719,6 +1762,139 @@ extension BackendService {
         switch trashResult {
         case .success:
             await refreshPrefixes()
+            return true
+        case .failure(let error):
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    func inspectUninstallPlan(for item: LibraryItem) -> SoftwareUninstallPlan {
+        if item.runnerMode == .crossoverBottle {
+            let bottleRoot = resolveContainerRoot(prefixPath: nil, crossoverBottle: item.selectedBottle) ?? ""
+            return SoftwareUninstallGuard.inspect(
+                executablePath: item.exePath,
+                prefixPath: bottleRoot,
+                isCrossOverBottle: true,
+                crossoverBottleName: item.selectedBottle
+            )
+        }
+        return SoftwareUninstallGuard.inspect(
+            executablePath: item.exePath,
+            prefixPath: item.winePrefix,
+            isCrossOverBottle: false,
+            crossoverBottleName: ""
+        )
+    }
+
+    func launchContainerUninstaller(for item: LibraryItem) async {
+        if item.runnerMode == .crossoverBottle {
+            await launchPrefixTool(
+                prefixPath: nil,
+                wineRoot: nil,
+                crossoverBottle: item.selectedBottle,
+                tool: "uninstaller"
+            )
+        } else {
+            await launchPrefixTool(
+                prefixPath: item.winePrefix,
+                wineRoot: item.wineRoot.isEmpty ? nil : item.wineRoot,
+                crossoverBottle: nil,
+                tool: "uninstaller"
+            )
+        }
+    }
+
+    func uninstallGreenSymlinkItem(
+        _ item: LibraryItem,
+        trashSource: Bool,
+        store: LibraryStore
+    ) async -> Bool {
+        lastError = nil
+        let plan = inspectUninstallPlan(for: item)
+        guard case let .greenSymlink(symlinkURL, resolvedSourceURL, canTrashSource, sourceRefusalReason) = plan.kind else {
+            lastError = "Target item is not a green-folder symbolic link."
+            return false
+        }
+        if trashSource && (!canTrashSource || resolvedSourceURL == nil) {
+            lastError = sourceRefusalReason ?? "Source folder cannot be safely moved to Trash."
+            return false
+        }
+
+        if isItemRunning(item.id) {
+            await forceStopLibraryItem(item, killWineserver: false)
+        }
+
+        let sourceToTrash = trashSource ? resolvedSourceURL : nil
+        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            let bgFM = FileManager.default
+            do {
+                let attrs = try bgFM.attributesOfItem(atPath: symlinkURL.path)
+                guard (attrs[.type] as? FileAttributeType) == .typeSymbolicLink else {
+                    throw NSError(
+                        domain: "Port86.SoftwareUninstall",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "Refused to remove '\(symlinkURL.path)' because it is no longer a symbolic link."]
+                    )
+                }
+                try bgFM.removeItem(at: symlinkURL)
+                if let sourceToTrash {
+                    try bgFM.trashItem(at: sourceToTrash, resultingItemURL: nil)
+                }
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success:
+            store.delete(id: item.id)
+            appendConsole("[uninstall] Removed symlink \(symlinkURL.path)\(sourceToTrash.map { " and trashed \($0.path)" } ?? "")")
+            return true
+        case .failure(let error):
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    func uninstallContainerAppByTrashing(
+        _ item: LibraryItem,
+        store: LibraryStore
+    ) async -> Bool {
+        lastError = nil
+        let plan = inspectUninstallPlan(for: item)
+        guard case let .containerInstalled(appDirectoryURL, canTrashDirectory, refusalReason) = plan.kind else {
+            lastError = "Target item is not a container-installed application."
+            return false
+        }
+        guard canTrashDirectory, let dirURL = appDirectoryURL else {
+            lastError = refusalReason ?? "Target application directory cannot be safely moved to Trash."
+            return false
+        }
+        let recheck = SoftwareUninstallGuard.validateContainerTrashDirectory(dirURL, inPrefix: item.winePrefix)
+        guard recheck.allowed else {
+            lastError = recheck.reason ?? "Target application directory failed safety validation."
+            return false
+        }
+
+        if isItemRunning(item.id) {
+            await forceStopLibraryItem(item, killWineserver: false)
+        }
+
+        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                try FileManager.default.trashItem(at: dirURL, resultingItemURL: nil)
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success:
+            store.delete(id: item.id)
+            appendConsole("[uninstall] Moved container app folder to Trash: \(dirURL.path)")
             return true
         case .failure(let error):
             lastError = error.localizedDescription

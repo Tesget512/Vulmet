@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Darwin
 import Foundation
 import IOKit
@@ -164,6 +165,382 @@ private final class SystemMetricsPoller: @unchecked Sendable {
     }
 }
 
+private struct SessionTarget: Sendable {
+    let pid: pid_t
+    let prefixPath: String?
+    let normalizedPrefixes: Set<String>
+    let executableName: String?
+}
+
+private struct WindowTrackingSnapshot: Sendable {
+    let window: HUDWindowCandidate?
+    let isForeground: Bool
+}
+
+private final class HUDRuntimeResources: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pollTimer: DispatchSourceTimer?
+    private var trackingTimer: DispatchSourceTimer?
+    private var workspaceObservers: [NSObjectProtocol] = []
+
+    var hasPollTimer: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pollTimer != nil
+    }
+
+    func setPollTimer(_ timer: DispatchSourceTimer?) {
+        lock.lock()
+        let old = pollTimer
+        pollTimer = timer
+        lock.unlock()
+        old?.cancel()
+    }
+
+    var hasTrackingTimer: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return trackingTimer != nil
+    }
+
+    func setTrackingTimer(_ timer: DispatchSourceTimer?) {
+        lock.lock()
+        let old = trackingTimer
+        trackingTimer = timer
+        lock.unlock()
+        old?.cancel()
+    }
+
+    var hasWorkspaceObservers: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !workspaceObservers.isEmpty
+    }
+
+    func setWorkspaceObservers(_ observers: [NSObjectProtocol]) {
+        lock.lock()
+        let old = workspaceObservers
+        workspaceObservers = observers
+        lock.unlock()
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in old {
+            center.removeObserver(observer)
+        }
+    }
+
+    func removeWorkspaceObservers() {
+        setWorkspaceObservers([])
+    }
+
+    deinit {
+        pollTimer?.cancel()
+        trackingTimer?.cancel()
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+    }
+}
+
+private enum GameWindowTracker {
+    private struct ProcessSnapshot {
+        let childrenByParent: [Int32: [Int32]]
+        let commByPID: [Int32: String]
+    }
+
+    static func normalizePathString(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+
+    static func probe(
+        targets: [SessionTarget],
+        frontmostAppPID: pid_t?,
+        ownPID: pid_t
+    ) -> WindowTrackingSnapshot {
+        guard !targets.isEmpty else {
+            return WindowTrackingSnapshot(window: nil, isForeground: false)
+        }
+        let candidates = fetchOnScreenWindows()
+        guard !candidates.isEmpty else {
+            return WindowTrackingSnapshot(window: nil, isForeground: false)
+        }
+
+        let processSnapshot = fetchProcessSnapshot()
+        let eligibleWindowOwnerPIDs = Set(
+            candidates.compactMap { candidate -> Int32? in
+                guard candidate.layer == 0,
+                      candidate.alpha > 0.01,
+                      candidate.isOnScreen,
+                      candidate.ownerPID != ownPID,
+                      candidate.boundsCG.width >= 120,
+                      candidate.boundsCG.height >= 80 else {
+                    return nil
+                }
+                return candidate.ownerPID
+            }
+        )
+
+        var fallbackMatch: HUDWindowCandidate?
+        for target in targets {
+            let matchingPIDs = collectMatchingPIDs(
+                for: target,
+                processSnapshot: processSnapshot,
+                windowOwnerPIDs: eligibleWindowOwnerPIDs,
+                ownPID: ownPID
+            )
+            guard let window = HUDWindowAnchorCalculator.selectBestGameWindow(
+                from: candidates,
+                matchingPIDs: matchingPIDs,
+                executableHint: target.executableName,
+                ownPID: ownPID
+            ) else {
+                continue
+            }
+
+            let isForeground = HUDWindowAnchorCalculator.isTargetWindowForeground(
+                target: window,
+                allCandidates: candidates,
+                frontmostAppPID: frontmostAppPID,
+                matchingPIDs: matchingPIDs,
+                ownPID: ownPID
+            )
+            if isForeground {
+                return WindowTrackingSnapshot(window: window, isForeground: true)
+            }
+            if fallbackMatch == nil {
+                fallbackMatch = window
+            }
+        }
+
+        return WindowTrackingSnapshot(window: fallbackMatch, isForeground: false)
+    }
+
+    private static func fetchOnScreenWindows() -> [HUDWindowCandidate] {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return []
+        }
+
+        var candidates: [HUDWindowCandidate] = []
+        candidates.reserveCapacity(list.count)
+        for (index, info) in list.enumerated() {
+            guard let windowNumber = (info[kCGWindowNumber as String] as? NSNumber)?.intValue,
+                  let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict) else {
+                continue
+            }
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            let title = (info[kCGWindowName as String] as? String) ?? ""
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            let isOnScreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true
+            candidates.append(HUDWindowCandidate(
+                windowNumber: windowNumber,
+                ownerPID: ownerPID,
+                ownerName: ownerName,
+                title: title,
+                boundsCG: bounds,
+                layer: layer,
+                alpha: alpha,
+                isOnScreen: isOnScreen,
+                zOrderIndex: index
+            ))
+        }
+        return candidates
+    }
+
+    private static func fetchProcessSnapshot() -> ProcessSnapshot {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        var size: Int = 0
+        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else {
+            return ProcessSnapshot(childrenByParent: [:], commByPID: [:])
+        }
+
+        let stride = MemoryLayout<kinfo_proc>.stride
+        let capacity = max(1, (size / stride) + 32)
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
+        var actualSize = capacity * stride
+        guard sysctl(&mib, u_int(mib.count), &procs, &actualSize, nil, 0) == 0, actualSize > 0 else {
+            return ProcessSnapshot(childrenByParent: [:], commByPID: [:])
+        }
+
+        let count = min(capacity, actualSize / stride)
+        var childrenByParent: [Int32: [Int32]] = [:]
+        var commByPID: [Int32: String] = [:]
+        commByPID.reserveCapacity(count)
+
+        for i in 0..<count {
+            let proc = procs[i]
+            let pid = proc.kp_proc.p_pid
+            let ppid = proc.kp_eproc.e_ppid
+            guard pid > 0 else { continue }
+            childrenByParent[ppid, default: []].append(pid)
+            let comm = withUnsafeBytes(of: proc.kp_proc.p_comm) { raw -> String in
+                let bytes = raw.prefix { $0 != 0 }
+                return String(decoding: bytes, as: UTF8.self)
+            }
+            commByPID[pid] = comm
+        }
+        return ProcessSnapshot(childrenByParent: childrenByParent, commByPID: commByPID)
+    }
+
+    private static func collectMatchingPIDs(
+        for target: SessionTarget,
+        processSnapshot: ProcessSnapshot,
+        windowOwnerPIDs: Set<Int32>,
+        ownPID: pid_t
+    ) -> Set<Int32> {
+        var matching: Set<Int32> = []
+        if target.pid > 0 && target.pid != ownPID {
+            addProcessTree(
+                rootPID: target.pid,
+                childrenByParent: processSnapshot.childrenByParent,
+                ownPID: ownPID,
+                into: &matching
+            )
+        }
+
+        if !target.normalizedPrefixes.isEmpty {
+            var inspectPIDs: Set<Int32> = []
+            for pid in windowOwnerPIDs where pid > 0 && pid != ownPID && !matching.contains(pid) {
+                inspectPIDs.insert(pid)
+            }
+            for (pid, comm) in processSnapshot.commByPID {
+                guard pid > 0, pid != ownPID, !matching.contains(pid) else { continue }
+                if isWineFamilyProcessName(comm) || matchesExecutableComm(comm, executableName: target.executableName) {
+                    inspectPIDs.insert(pid)
+                }
+            }
+
+            for pid in inspectPIDs {
+                if processHasMatchingWinePrefix(pid: pid, targetPrefixes: target.normalizedPrefixes) {
+                    addProcessTree(
+                        rootPID: pid,
+                        childrenByParent: processSnapshot.childrenByParent,
+                        ownPID: ownPID,
+                        into: &matching
+                    )
+                }
+            }
+        }
+
+        return matching
+    }
+
+    private static func addProcessTree(
+        rootPID: Int32,
+        childrenByParent: [Int32: [Int32]],
+        ownPID: pid_t,
+        into matching: inout Set<Int32>
+    ) {
+        var queue: [Int32] = [rootPID]
+        var head = 0
+        while head < queue.count {
+            let current = queue[head]
+            head += 1
+            guard current > 0, current != ownPID else { continue }
+            if matching.insert(current).inserted, let children = childrenByParent[current] {
+                queue.append(contentsOf: children)
+            }
+        }
+    }
+
+    private static func isWineFamilyProcessName(_ comm: String) -> Bool {
+        let lower = comm.lowercased()
+        return lower.contains("wine") || lower.contains("crossover")
+    }
+
+    private static func matchesExecutableComm(_ comm: String, executableName: String?) -> Bool {
+        guard let raw = executableName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        let lastComponent = raw.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? raw
+        var base = lastComponent.lowercased()
+        if base.hasSuffix(".exe") {
+            base.removeLast(4)
+        }
+        guard base.count >= 2 else { return false }
+        let lowerComm = comm.lowercased()
+        // BSD p_comm truncates process names to 15 chars (MAXCOMLEN).
+        let prefix = String(base.prefix(15))
+        return lowerComm == prefix || lowerComm.hasPrefix(prefix) || prefix.hasPrefix(lowerComm) && lowerComm.count >= 4
+    }
+
+    private static func processHasMatchingWinePrefix(
+        pid: pid_t,
+        targetPrefixes: Set<String>
+    ) -> Bool {
+        guard pid > 0, !targetPrefixes.isEmpty else { return false }
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size: Int = 0
+        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size else {
+            return false
+        }
+
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, u_int(mib.count), &buffer, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size else {
+            return false
+        }
+
+        let argc: Int32 = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+        guard argc >= 0 else { return false }
+
+        var idx = MemoryLayout<Int32>.size
+        // Skip saved exec_path string.
+        while idx < size && buffer[idx] != 0 {
+            idx += 1
+        }
+        // Skip NUL alignment padding between exec_path and argv[0].
+        while idx < size && buffer[idx] == 0 {
+            idx += 1
+        }
+        // Skip argc argument strings (each terminated by a single NUL byte).
+        var remainingArgs = Int(argc)
+        while remainingArgs > 0 && idx < size {
+            while idx < size && buffer[idx] != 0 {
+                idx += 1
+            }
+            if idx < size {
+                idx += 1
+            }
+            remainingArgs -= 1
+        }
+
+        // Scan envp entries for WINEPREFIX=<path>.
+        let prefixKey = Array("WINEPREFIX=".utf8)
+        while idx < size {
+            while idx < size && buffer[idx] == 0 {
+                idx += 1
+            }
+            guard idx < size else { break }
+            let start = idx
+            while idx < size && buffer[idx] != 0 {
+                idx += 1
+            }
+            let end = idx
+            idx += 1
+            let length = end - start
+            if length > prefixKey.count,
+               buffer[start..<(start + prefixKey.count)].elementsEqual(prefixKey) {
+                let value = String(decoding: buffer[(start + prefixKey.count)..<end], as: UTF8.self)
+                if targetPrefixes.contains(normalizePathString(value)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
 @MainActor
 final class PerformanceHUDManager: ObservableObject {
     private enum Keys {
@@ -182,6 +559,9 @@ final class PerformanceHUDManager: ObservableObject {
         didSet {
             UserDefaults.standard.set(corner.rawValue, forKey: Keys.corner)
             repositionPanel()
+            if !activeSessionOrder.isEmpty && effectiveMode != .off {
+                requestWindowTrackingSync()
+            }
         }
     }
 
@@ -197,10 +577,17 @@ final class PerformanceHUDManager: ObservableObject {
 
     private var activeSessionOverrides: [UUID: HUDOverride] = [:]
     private var activeSessionOrder: [UUID] = []
+    private var sessionTargets: [UUID: SessionTarget] = [:]
     private var panel: NSPanel?
-    private var pollTimer: DispatchSourceTimer?
+    private let resources = HUDRuntimeResources()
     private let poller = SystemMetricsPoller()
     private let metricsQueue = DispatchQueue(label: "com.tesget512.port86.hud.metrics", qos: .utility)
+
+    private var anchoredWindowBoundsCG: CGRect?
+    private var isAnchoredTargetForeground = false
+    private var trackingInFlight = false
+    private var trackingNeedsResync = false
+    private var trackingGeneration: UInt64 = 0
 
     private var latestFPS: Double?
     private var latestFrameTimeMs: Double?
@@ -234,14 +621,42 @@ final class PerformanceHUDManager: ObservableObject {
         reconcileVisibility()
     }
 
+    func updateSessionTarget(
+        id: UUID,
+        pid: pid_t,
+        prefixPath: String?,
+        executableName: String?
+    ) {
+        var normalizedPrefixes: Set<String> = []
+        let trimmedPrefix = prefixPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw = trimmedPrefix, !raw.isEmpty {
+            normalizedPrefixes.insert(GameWindowTracker.normalizePathString(raw))
+            let url = URL(fileURLWithPath: raw)
+            normalizedPrefixes.insert(GameWindowTracker.normalizePathString(url.standardizedFileURL.path))
+            normalizedPrefixes.insert(GameWindowTracker.normalizePathString(url.resolvingSymlinksInPath().path))
+        }
+        sessionTargets[id] = SessionTarget(
+            pid: pid,
+            prefixPath: trimmedPrefix,
+            normalizedPrefixes: normalizedPrefixes,
+            executableName: executableName
+        )
+        if !activeSessionOrder.isEmpty && effectiveMode != .off {
+            requestWindowTrackingSync()
+        }
+    }
+
     func sessionEnded(id: UUID) {
         activeSessionOverrides.removeValue(forKey: id)
         activeSessionOrder.removeAll { $0 == id }
+        sessionTargets.removeValue(forKey: id)
         if activeSessionOverrides.isEmpty {
             latestFPS = nil
             latestFrameTimeMs = nil
             lastWSIUpdateAt = nil
             frameTimeHistory.removeAll()
+            anchoredWindowBoundsCG = nil
+            isAnchoredTargetForeground = false
         }
         reconcileVisibility()
     }
@@ -262,12 +677,10 @@ final class PerformanceHUDManager: ObservableObject {
     private func computeEffectiveMode() -> HUDDisplayMode {
         if let latestID = activeSessionOrder.last,
            let ov = activeSessionOverrides[latestID] {
-            let resolved = ov.resolved(global: globalMode)
-            if resolved != .off { return resolved }
-            return isPreviewEnabled ? (globalMode == .off ? .topBar : globalMode) : .off
+            return ov.resolved(global: globalMode)
         }
-        if isPreviewEnabled {
-            return globalMode == .off ? .topBar : globalMode
+        if isPreviewEnabled && globalMode != .off {
+            return globalMode
         }
         return .off
     }
@@ -276,12 +689,35 @@ final class PerformanceHUDManager: ObservableObject {
         let target = computeEffectiveMode()
         effectiveMode = target
         if target == .off {
+            trackingGeneration &+= 1
+            anchoredWindowBoundsCG = nil
+            isAnchoredTargetForeground = false
+            stopWindowTracking()
             stopPolling()
             panel?.orderOut(nil)
             return
         }
+
+        if !activeSessionOrder.isEmpty {
+            ensurePanel()
+            startPolling()
+            startWindowTracking()
+            if isAnchoredTargetForeground, let boundsCG = anchoredWindowBoundsCG {
+                applyAnchoredBoundsCG(boundsCG, ensureVisible: true)
+            } else {
+                panel?.orderOut(nil)
+            }
+            requestWindowTrackingSync()
+            return
+        }
+
+        // Desktop live preview fallback when no game session is active.
+        trackingGeneration &+= 1
+        anchoredWindowBoundsCG = nil
+        isAnchoredTargetForeground = false
+        stopWindowTracking()
         ensurePanel()
-        repositionPanel()
+        repositionPreviewPanel()
         panel?.orderFrontRegardless()
         startPolling()
     }
@@ -319,48 +755,209 @@ final class PerformanceHUDManager: ObservableObject {
     }
 
     private func repositionPanel() {
+        guard effectiveMode != .off else { return }
+        if !activeSessionOrder.isEmpty {
+            if isAnchoredTargetForeground, let boundsCG = anchoredWindowBoundsCG {
+                applyAnchoredBoundsCG(boundsCG, ensureVisible: true)
+            }
+            return
+        }
+        if isPreviewEnabled && globalMode != .off {
+            repositionPreviewPanel()
+        }
+    }
+
+    private func repositionPreviewPanel() {
         guard let panel, effectiveMode != .off else { return }
         let screen = NSScreen.main ?? NSScreen.screens.first
-        let frame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let size = panelSize(for: effectiveMode)
-        let margin: CGFloat = 14
+        let visibleFrame = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let targetFrame = HUDWindowAnchorCalculator.screenPreviewPanelFrame(
+            visibleScreenFrame: visibleFrame,
+            panelSize: panelSize(for: effectiveMode),
+            corner: corner,
+            inset: 14
+        )
+        applyPanelFrameIfNeeded(targetFrame, on: panel)
+    }
 
-        let origin: NSPoint
-        if effectiveMode == .topBar {
-            let x: CGFloat
-            let y: CGFloat
-            switch corner {
-            case .topLeft:
-                x = frame.minX + margin
-                y = frame.maxY - size.height - margin
-            case .topRight:
-                x = frame.maxX - size.width - margin
-                y = frame.maxY - size.height - margin
-            case .bottomLeft:
-                x = frame.minX + margin
-                y = frame.minY + margin
-            case .bottomRight:
-                x = frame.maxX - size.width - margin
-                y = frame.minY + margin
+    private func applyAnchoredBoundsCG(_ boundsCG: CGRect, ensureVisible: Bool) {
+        guard let panel, effectiveMode != .off else { return }
+        let screens = NSScreen.screens
+        let primaryScreen = screens.first(where: { $0.frame.origin == .zero }) ?? screens.first
+        let primaryMaxY = primaryScreen?.frame.maxY ?? 900
+        let windowFrameAppKit = HUDWindowAnchorCalculator.convertCGWindowBoundsToAppKit(
+            boundsCG,
+            primaryScreenMaxY: primaryMaxY
+        )
+
+        let windowCenter = CGPoint(x: windowFrameAppKit.midX, y: windowFrameAppKit.midY)
+        let containingScreen = screens.first(where: { $0.frame.contains(windowCenter) })
+            ?? screens.max(by: { lhs, rhs in
+                let lRect = lhs.frame.intersection(windowFrameAppKit)
+                let rRect = rhs.frame.intersection(windowFrameAppKit)
+                let lArea = lRect.isNull ? 0 : lRect.width * lRect.height
+                let rArea = rRect.isNull ? 0 : rRect.width * rRect.height
+                return lArea < rArea
+            })
+            ?? NSScreen.main
+            ?? primaryScreen
+
+        let screenFrame = containingScreen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let metrics = HUDWindowAnchorMetrics()
+        let isFullscreen = HUDWindowAnchorCalculator.isWindowFullscreen(
+            windowFrameAppKit,
+            screenFrameAppKit: screenFrame,
+            tolerance: metrics.fullscreenTolerance
+        )
+        let targetFrame = HUDWindowAnchorCalculator.panelFrame(
+            forWindowFrame: windowFrameAppKit,
+            isFullscreen: isFullscreen,
+            panelSize: panelSize(for: effectiveMode),
+            corner: corner,
+            metrics: metrics,
+            clampBounds: screenFrame
+        )
+
+        applyPanelFrameIfNeeded(targetFrame, on: panel)
+        if ensureVisible {
+            panel.orderFrontRegardless()
+        }
+    }
+
+    private func applyPanelFrameIfNeeded(_ targetFrame: CGRect, on panel: NSPanel) {
+        let current = panel.frame
+        let unchanged = abs(current.origin.x - targetFrame.origin.x) <= 0.5
+            && abs(current.origin.y - targetFrame.origin.y) <= 0.5
+            && abs(current.size.width - targetFrame.size.width) <= 0.5
+            && abs(current.size.height - targetFrame.size.height) <= 0.5
+        if !unchanged {
+            panel.setFrame(targetFrame, display: true)
+        }
+    }
+
+    private func activeTrackingTargets() -> [SessionTarget] {
+        var targets: [SessionTarget] = []
+        for sessionID in activeSessionOrder.reversed() {
+            guard let override = activeSessionOverrides[sessionID],
+                  override.resolved(global: globalMode) != .off,
+                  let target = sessionTargets[sessionID] else {
+                continue
             }
-            origin = NSPoint(x: x, y: y)
-        } else {
-            switch corner {
-            case .topLeft:
-                origin = NSPoint(x: frame.minX + margin, y: frame.maxY - size.height - margin)
-            case .topRight:
-                origin = NSPoint(x: frame.maxX - size.width - margin, y: frame.maxY - size.height - margin)
-            case .bottomLeft:
-                origin = NSPoint(x: frame.minX + margin, y: frame.minY + margin)
-            case .bottomRight:
-                origin = NSPoint(x: frame.maxX - size.width - margin, y: frame.minY + margin)
+            targets.append(target)
+        }
+        return targets
+    }
+
+    private func requestWindowTrackingSync() {
+        guard !activeSessionOrder.isEmpty, effectiveMode != .off else { return }
+        if trackingInFlight {
+            trackingNeedsResync = true
+            return
+        }
+
+        let targets = activeTrackingTargets()
+        guard !targets.isEmpty else {
+            anchoredWindowBoundsCG = nil
+            isAnchoredTargetForeground = false
+            panel?.orderOut(nil)
+            return
+        }
+
+        trackingInFlight = true
+        trackingNeedsResync = false
+        let generation = trackingGeneration
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+
+        metricsQueue.async { [weak self] in
+            let snapshot = GameWindowTracker.probe(
+                targets: targets,
+                frontmostAppPID: frontmostPID,
+                ownPID: ownPID
+            )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.trackingInFlight = false
+                if self.trackingGeneration == generation {
+                    self.applyTrackingSnapshot(snapshot)
+                }
+                if self.trackingNeedsResync {
+                    self.trackingNeedsResync = false
+                    self.requestWindowTrackingSync()
+                }
             }
         }
-        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+    }
+
+    private func applyTrackingSnapshot(_ snapshot: WindowTrackingSnapshot) {
+        guard !activeSessionOrder.isEmpty, effectiveMode != .off else {
+            anchoredWindowBoundsCG = nil
+            isAnchoredTargetForeground = false
+            panel?.orderOut(nil)
+            return
+        }
+
+        guard snapshot.isForeground, let targetWindow = snapshot.window else {
+            anchoredWindowBoundsCG = nil
+            isAnchoredTargetForeground = false
+            panel?.orderOut(nil)
+            return
+        }
+
+        anchoredWindowBoundsCG = targetWindow.boundsCG
+        isAnchoredTargetForeground = true
+        ensurePanel()
+        applyAnchoredBoundsCG(targetWindow.boundsCG, ensureVisible: true)
+    }
+
+    private func registerWorkspaceObserversIfNeeded() {
+        guard !resources.hasWorkspaceObservers else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        let names: [NSNotification.Name] = [
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification
+        ]
+        let observers = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    guard !self.activeSessionOrder.isEmpty, self.effectiveMode != .off else { return }
+                    self.requestWindowTrackingSync()
+                }
+            }
+        }
+        resources.setWorkspaceObservers(observers)
+    }
+
+    private func startWindowTracking() {
+        registerWorkspaceObserversIfNeeded()
+        guard !resources.hasTrackingTimer else { return }
+        let timer = DispatchSource.makeTimerSource(queue: metricsQueue)
+        timer.schedule(
+            deadline: .now() + .milliseconds(160),
+            repeating: .milliseconds(160),
+            leeway: .milliseconds(50)
+        )
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                self?.requestWindowTrackingSync()
+            }
+        }
+        resources.setTrackingTimer(timer)
+        timer.resume()
+    }
+
+    private func stopWindowTracking() {
+        resources.setTrackingTimer(nil)
+        resources.removeWorkspaceObservers()
+        trackingNeedsResync = false
     }
 
     private func startPolling() {
-        if pollTimer != nil { return }
+        if resources.hasPollTimer { return }
         let timer = DispatchSource.makeTimerSource(queue: metricsQueue)
         timer.schedule(deadline: .now(), repeating: .seconds(1), leeway: .milliseconds(100))
         timer.setEventHandler { [weak self] in
@@ -381,13 +978,12 @@ final class PerformanceHUDManager: ObservableObject {
                 self.repositionPanel()
             }
         }
-        pollTimer = timer
+        resources.setPollTimer(timer)
         timer.resume()
     }
 
     private func stopPolling() {
-        pollTimer?.cancel()
-        pollTimer = nil
+        resources.setPollTimer(nil)
     }
 }
 
