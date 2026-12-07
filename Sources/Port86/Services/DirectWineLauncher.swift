@@ -96,6 +96,64 @@ private final class NonBlockingPipeReader: @unchecked Sendable {
     }
 }
 
+/// Tails a regular temp log file for Electron/Chromium apps so neither `stdout` nor `stderr`
+/// ever attaches an anonymous Unix `Pipe()` (which stalls libuv/Chromium under Wine).
+private final class RegularFileLogTailer: @unchecked Sendable {
+    let fileURL: URL
+    private let queue: DispatchQueue
+    private var readOffset: UInt64 = 0
+    private var timer: DispatchSourceTimer?
+    private var isStopped = false
+
+    init(
+        fileURL: URL,
+        queue: DispatchQueue,
+        onChunk: @escaping @Sendable (Data) -> Void
+    ) {
+        self.fileURL = fileURL
+        self.queue = queue
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250), leeway: .milliseconds(50))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            let data = self.readNewBytesOnQueue()
+            if !data.isEmpty {
+                onChunk(data)
+            }
+        }
+        self.timer = t
+        t.resume()
+    }
+
+    private func readNewBytesOnQueue() -> Data {
+        guard !isStopped, let fh = try? FileHandle(forReadingFrom: fileURL) else { return Data() }
+        defer { try? fh.close() }
+        do {
+            try fh.seek(toOffset: readOffset)
+            let data = try fh.readToEnd() ?? Data()
+            readOffset &+= UInt64(data.count)
+            return data
+        } catch {
+            return Data()
+        }
+    }
+
+    func drainAndStopOnQueue() -> Data {
+        let trailing = readNewBytesOnQueue()
+        isStopped = true
+        timer?.cancel()
+        timer = nil
+        try? FileManager.default.removeItem(at: fileURL)
+        return trailing
+    }
+
+    func cancel() {
+        queue.async {
+            _ = self.drainAndStopOnQueue()
+        }
+    }
+}
+
 // MARK: - Pure Swift Direct Wine Launcher & Isolated AccelVK Runtime Builder
 
 @MainActor
@@ -375,7 +433,7 @@ extension BackendService {
                 "[Port86 Direct] ARGS=\(wineArgs.joined(separator: " "))",
                 autoProxyNote,
                 steamInhibitClearedNote ?? "",
-                isElectronApp ? "[Port86 Direct] Electron/Chromium mode: stdout -> /dev/null, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
+                isElectronApp ? "[Port86 Direct] Electron/Chromium mode: stdout -> /dev/null, stderr -> regular log file, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
             ].filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
 
             await MainActor.run {
@@ -403,12 +461,24 @@ extension BackendService {
             }
             proc.standardInput = FileHandle.nullDevice
 
-            // Never attach an anonymous Pipe to stdout for Electron/Chromium so Node.js
-            // process.stdout does not crash with `Error: open EBADF`.
+            // Never attach an anonymous Pipe to stdout OR stderr for Electron/Chromium:
+            // anonymous Unix pipes stall libuv / Chromium startup under Wine. Use /dev/null
+            // for stdout and a regular temp log file tailed into the session log for stderr.
             let outPipe: Pipe? = isElectronApp ? nil : Pipe()
-            let errPipe = Pipe()
+            let errPipe: Pipe? = isElectronApp ? nil : Pipe()
+            var electronErrWriteHandle: FileHandle? = nil
+            var electronErrLogURL: URL? = nil
+            if isElectronApp {
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("port86-electron-\(itemID.uuidString)-\(UUID().uuidString.prefix(8)).log")
+                if FileManager.default.createFile(atPath: tempURL.path, contents: nil),
+                   let handle = try? FileHandle(forWritingTo: tempURL) {
+                    electronErrWriteHandle = handle
+                    electronErrLogURL = tempURL
+                }
+            }
             proc.standardOutput = outPipe ?? FileHandle.nullDevice
-            proc.standardError = errPipe
+            proc.standardError = errPipe ?? electronErrWriteHandle ?? FileHandle.nullDevice
             let lineState = StreamingLineState()
             let drainQueue = DispatchQueue(
                 label: "com.port86.direct-wine.pipe.\(itemID.uuidString)",
@@ -438,13 +508,18 @@ extension BackendService {
             let outReader = outPipe.map {
                 NonBlockingPipeReader(pipe: $0, queue: drainQueue, onChunk: forwardChunk)
             }
-            let errReader = NonBlockingPipeReader(pipe: errPipe, queue: drainQueue, onChunk: forwardChunk)
+            let errReader = errPipe.map {
+                NonBlockingPipeReader(pipe: $0, queue: drainQueue, onChunk: forwardChunk)
+            }
+            let errFileTailer = electronErrLogURL.map {
+                RegularFileLogTailer(fileURL: $0, queue: drainQueue, onChunk: forwardChunk)
+            }
 
             proc.terminationHandler = { [weak self] p in
                 let code = p.terminationStatus
                 drainQueue.async {
                     let remOut = outReader?.drainAndCloseOnQueue() ?? Data()
-                    let remErr = errReader.drainAndCloseOnQueue()
+                    let remErr = errReader?.drainAndCloseOnQueue() ?? errFileTailer?.drainAndStopOnQueue() ?? Data()
                     var trailingLines: [String] = []
                     if !remOut.isEmpty {
                         let s = String(data: remOut, encoding: .utf8) ?? String(decoding: remOut, as: UTF8.self)
@@ -490,7 +565,8 @@ extension BackendService {
             do {
                 try proc.run()
                 try? outPipe?.fileHandleForWriting.close()
-                try? errPipe.fileHandleForWriting.close()
+                try? errPipe?.fileHandleForWriting.close()
+                try? electronErrWriteHandle?.close()
                 let pid = proc.processIdentifier
                 let executableName = URL(fileURLWithPath: exe).lastPathComponent
                 let targetPrefix = item.winePrefix.isEmpty ? nil : item.winePrefix
@@ -505,9 +581,11 @@ extension BackendService {
                 }
             } catch {
                 outReader?.cancel()
-                errReader.cancel()
+                errReader?.cancel()
+                errFileTailer?.cancel()
                 try? outPipe?.fileHandleForWriting.close()
-                try? errPipe.fileHandleForWriting.close()
+                try? errPipe?.fileHandleForWriting.close()
+                try? electronErrWriteHandle?.close()
                 await MainActor.run {
                     self.lastError = "启动失败：\(error.localizedDescription)"
                     self.appendSessionLog(itemID: itemID, text: "[launch error] \(error.localizedDescription)\n")
