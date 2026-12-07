@@ -38,7 +38,7 @@ final class LiveIsolatedLaunchE2ETests: XCTestCase {
             try? fm.removeItem(at: sandbox)
         }
 
-        // 1. Initialize isolated prefix via wineboot --init
+        // 1. Initialize isolated prefix via wineboot --init (headless setupapi wine.inf registration needs base frameworks)
         let initEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
             backend: .wine,
             wineRoot: engineRoot.path,
@@ -49,6 +49,41 @@ final class LiveIsolatedLaunchE2ETests: XCTestCase {
         let bootRes = runSync(executable: wineBin, arguments: ["wineboot", "--init"], env: initEnv, timeoutSec: 30)
         XCTAssertEqual(bootRes.code, 0, "wineboot --init failed: \(bootRes.output)")
         _ = runSync(executable: wineserverBin, arguments: ["-w"], env: initEnv, timeoutSec: 15)
+
+        let cleanWineFW = try IsolatedAccelVKRuntimeBuilder.prepareMoltenVKFreeFrameworks(
+            sourceFrameworksDir: engineFW.path,
+            cacheBaseDir: runtimeCacheDir
+        )
+
+        // 1b. Pure-Swift registry edits: DPI / RetinaMode / Winver / DLL Overrides (zero gptk-x86)
+        try WineRegistryEditor.applyDPI(prefixPath: prefixDir.path, dpi: 120)
+        try WineRegistryEditor.applyRetinaMode(prefixPath: prefixDir.path, enabled: true, dpi: 144)
+        _ = try WineRegistryEditor.applyWinver(prefixPath: prefixDir.path, version: "win11")
+        _ = try WineRegistryEditor.applyDLLOverrides(
+            prefixPath: prefixDir.path,
+            specifications: "d3dcompiler_47=n,b;vcruntime140=n"
+        )
+        let userRegAfter = try String(contentsOf: prefixDir.appendingPathComponent("user.reg"), encoding: .utf8)
+        let sysRegAfter = try String(contentsOf: prefixDir.appendingPathComponent("system.reg"), encoding: .utf8)
+        XCTAssertEqual(WineRegistryEditor.readRegValue(in: userRegAfter, section: "[Software\\\\Wine\\\\Mac Driver]", key: "\"RetinaMode\""), "\"Y\"")
+        XCTAssertEqual(WineRegistryEditor.readRegValue(in: userRegAfter, section: "[Control Panel\\\\Desktop]", key: "\"LogPixels\""), "dword:00000090")
+        XCTAssertEqual(WineRegistryEditor.parseWinver(userReg: userRegAfter, systemReg: sysRegAfter), "win11")
+        let overridesAfter = WineRegistryEditor.readSectionValues(in: userRegAfter, section: "[Software\\\\Wine\\\\DllOverrides]")
+        XCTAssertEqual(overridesAfter["d3dcompiler_47"], "n,b")
+        XCTAssertEqual(overridesAfter["vcruntime140"], "n")
+
+        // 1c. Pure-Swift green-folder import + heuristic .exe scan (zero gptk-x86)
+        let greenSrc = sandbox.appendingPathComponent("AlloyDemo", isDirectory: true)
+        try fm.createDirectory(at: greenSrc, withIntermediateDirectories: true)
+        try fm.copyItem(at: URL(fileURLWithPath: helloTriangle), to: greenSrc.appendingPathComponent("hello_triangle.exe"))
+        try Data([0x4D, 0x5A, 0x90, 0x00]).write(to: greenSrc.appendingPathComponent("unins000.exe"))
+        try Data([0x4D, 0x5A, 0x90, 0x00]).write(to: greenSrc.appendingPathComponent("CrashHandler.exe"))
+        let linked = try WindowsAppDiscovery.linkGreenFolder(prefixPath: prefixDir.path, sourceURL: greenSrc)
+        XCTAssertTrue(linked.ok)
+        XCTAssertEqual(linked.recommended?.name, "hello_triangle.exe")
+        XCTAssertEqual(linked.recommended?.windowsPath, "C:\\Port86Apps\\AlloyDemo\\hello_triangle.exe")
+        XCTAssertEqual(linked.candidates.count, 1)
+        let linkedExePath = try XCTUnwrap(linked.recommended?.path)
 
         // 2. Deploy vkd3d-proton + DXVK-Upstream DLLs into the isolated prefix system32/
         let sys32 = prefixDir.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
@@ -94,7 +129,7 @@ final class LiveIsolatedLaunchE2ETests: XCTestCase {
         ))
         let accelRes = runSync(
             executable: isolated.wineBinary,
-            arguments: [helloTriangle, "--frames", "60"],
+            arguments: [linkedExePath, "--frames", "60"],
             env: accelEnv,
             timeoutSec: 30
         )
@@ -136,10 +171,6 @@ final class LiveIsolatedLaunchE2ETests: XCTestCase {
         // ============================================================
         // TEST 2: .wine mode (IN THE SAME PREFIX with DXVK/vkd3d DLLs!)
         // ============================================================
-        let cleanWineFW = try IsolatedAccelVKRuntimeBuilder.prepareMoltenVKFreeFrameworks(
-            sourceFrameworksDir: engineFW.path,
-            cacheBaseDir: runtimeCacheDir
-        )
         let wineEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
             backend: .wine,
             wineRoot: engineRoot.path,

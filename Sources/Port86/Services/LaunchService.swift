@@ -563,8 +563,9 @@ extension BackendService {
     }
 
     func exportAppShortcut(for item: LibraryItem, destinationAppURL: URL) async -> Result<URL, Error> {
-        guard let args = buildRunArguments(item: item, dryRun: false) else {
-            return .failure(NSError(domain: "Port86Export", code: 1, userInfo: [NSLocalizedDescriptionKey: lastError ?? "Invalid app configuration."]))
+        let exe = item.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !exe.isEmpty else {
+            return .failure(NSError(domain: "Port86Export", code: 1, userInfo: [NSLocalizedDescriptionKey: "Executable path is empty."]))
         }
         let fm = FileManager.default
         let targetURL = destinationAppURL.pathExtension.lowercased() == "app"
@@ -575,6 +576,144 @@ extension BackendService {
         let resURL = contentsURL.appendingPathComponent("Resources", isDirectory: true)
 
         do {
+            let resolution = backendResolution(for: item)
+            let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? item.graphicsBackend
+            let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
+            let effectiveHUD = hudManager.effectiveMode(for: item.hudOverride) != .off
+            let splitArgs = splitShellArgs(item.arguments)
+            let prefixSummary = prefixes.first(where: { $0.path == item.winePrefix })
+            var mergedArgs = ChromiumCompatibility.mergeLaunchArguments(
+                mode: item.chromiumCompatMode,
+                existingArgs: splitArgs
+            )
+            mergedArgs = SteamCompat.mergeSteamLaunchArguments(
+                exePath: exe,
+                existingArgs: mergedArgs,
+                antiFlickerEnabled: globalSteamAntiFlicker && item.steamAntiFlicker,
+                retinaEnabled: prefixSummary?.retinaMode ?? false,
+                prefixDPI: prefixSummary?.dpi ?? 96
+            )
+
+            let rawCwd = item.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            let workDir: String?
+            if !rawCwd.isEmpty {
+                workDir = rawCwd
+            } else if fm.fileExists(atPath: exe) {
+                workDir = URL(fileURLWithPath: exe).deletingLastPathComponent().path
+            } else {
+                workDir = nil
+            }
+
+            let shortcutInput: DesktopAppShortcutInput
+            switch item.runnerMode {
+            case .customWine:
+                guard !item.winePrefix.isEmpty else {
+                    throw NSError(domain: "Port86Export", code: 2, userInfo: [NSLocalizedDescriptionKey: "Wine container path is empty."])
+                }
+                guard let baseEngine = resolveWineEngine(forRoot: item.wineRoot) else {
+                    throw NSError(domain: "Port86Export", code: 3, userInfo: [NSLocalizedDescriptionKey: "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"])
+                }
+                let supportDir = port86SupportDir
+                let accelVKDir = installedLayerPath(for: .accelvk)
+                let d3dMetalRT = resolvedRuntimePath
+
+                var launchWineRoot = baseEngine.wineRoot
+                var launchFWDir = baseEngine.frameworksDir
+                var launchWineBin = baseEngine.runner
+
+                if backendKind == .wine {
+                    launchFWDir = Self.resolveMoltenVKFreeFrameworksDirSync(
+                        sourceFrameworksDir: baseEngine.frameworksDir,
+                        supportDir: supportDir
+                    )
+                } else if backendKind == .accelvk, let accelDir = accelVKDir {
+                    let isolated = try Self.prepareIsolatedAccelVKRuntimeSync(
+                        engine: baseEngine,
+                        accelVKDir: accelDir,
+                        supportDir: supportDir
+                    )
+                    launchWineRoot = isolated.wineRoot
+                    launchFWDir = isolated.frameworksDir
+                    launchWineBin = isolated.wineBinary
+                }
+
+                let vkd3dCache = fm.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Library/Caches/Port86/vkd3d-proton", isDirectory: true).path
+                let fullEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+                    backend: backendKind,
+                    wineRoot: launchWineRoot,
+                    frameworksDir: launchFWDir,
+                    prefixPath: item.winePrefix,
+                    accelVKDir: accelVKDir,
+                    vkd3dCacheDir: backendKind == .accelvk ? vkd3dCache : nil,
+                    d3dMetalRuntimeDir: d3dMetalRT.isEmpty ? nil : d3dMetalRT,
+                    locale: item.locale,
+                    userDLLOverrides: item.dllOverrides,
+                    userEnv: item.customEnv,
+                    baseEnv: [:],
+                    hudEnabled: effectiveHUD,
+                    msync: item.options.msync,
+                    esync: item.options.esync,
+                    dxvkDisableMetalArgBuffers: item.dxvkDisableMetalArgBuffers,
+                    dxvkHud: item.dxvkHud,
+                    dxvkFrameRate: item.dxvkFrameRate,
+                    dxmtHud: item.dxmtHud
+                ))
+                let exportedEnv = DesktopAppShortcutBuilder.selectExportedEnvironment(
+                    from: fullEnv,
+                    userEnvKeys: Set(item.customEnv.keys)
+                )
+                shortcutInput = DesktopAppShortcutInput(
+                    title: item.title,
+                    wineBinary: launchWineBin,
+                    exePath: exe,
+                    workingDir: workDir,
+                    arguments: mergedArgs,
+                    preLaunchCommand: item.preLaunchCommand,
+                    virtualDesktopResolution: item.virtualDesktopEnabled ? item.virtualDesktopResolution : nil,
+                    crossoverBottle: nil,
+                    environment: exportedEnv
+                )
+
+            case .crossoverBottle:
+                let bottleName = item.selectedBottle.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !bottleName.isEmpty else {
+                    throw NSError(domain: "Port86Export", code: 4, userInfo: [NSLocalizedDescriptionKey: "CrossOver bottle name is empty."])
+                }
+                let bottleInfo = bottlesResponse?.bottles.first(where: { $0.bottle == bottleName })
+                let bottlePath = bottleInfo?.bottlePath
+                    ?? resolveContainerRoot(prefixPath: nil, crossoverBottle: bottleName)
+                    ?? fm.homeDirectoryForCurrentUser
+                        .appendingPathComponent("Library/Application Support/CrossOver/Bottles/\(bottleName)", isDirectory: true).path
+                let cxRoot = bottleInfo?.cxRoot ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
+                let cxWine = URL(fileURLWithPath: cxRoot).appendingPathComponent("bin/wine").path
+                var env: [String: String] = [
+                    "CX_BOTTLE": bottleName,
+                    "WINEPREFIX": bottlePath,
+                ]
+                if !item.locale.isEmpty {
+                    env["LC_ALL"] = item.locale
+                    env["LANG"] = item.locale
+                }
+                if effectiveHUD {
+                    env["MTL_HUD_ENABLED"] = "1"
+                }
+                for (k, v) in item.customEnv where !k.isEmpty {
+                    env[k] = v
+                }
+                shortcutInput = DesktopAppShortcutInput(
+                    title: item.title,
+                    wineBinary: cxWine,
+                    exePath: exe,
+                    workingDir: workDir,
+                    arguments: mergedArgs,
+                    preLaunchCommand: item.preLaunchCommand,
+                    virtualDesktopResolution: item.virtualDesktopEnabled ? item.virtualDesktopResolution : nil,
+                    crossoverBottle: bottleName,
+                    environment: env
+                )
+            }
+
             if fm.fileExists(atPath: targetURL.path) {
                 try fm.removeItem(at: targetURL)
             }
@@ -604,37 +743,7 @@ extension BackendService {
             let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             try plistData.write(to: contentsURL.appendingPathComponent("Info.plist"))
 
-            let bundledCLI = "/Applications/Port86.app/Contents/Resources/bin/gptk-x86"
-            let bundledRuntime = "/Applications/Port86.app/Contents/Resources/runtime"
-            let cliFallback = cliScriptPath
-            let runtimeFallback = resolvedRuntimePath
-            let preCmd = item.preLaunchCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-            let preLine = preCmd.isEmpty ? "" : "/bin/zsh -lc \(shellQuote(preCmd)) || exit $?\n"
-            let argString = args.map(shellQuote).joined(separator: " ")
-
-            let script = """
-            #!/bin/zsh
-            set -e
-            export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
-            CLI=""
-            for cand in \(shellQuote(bundledCLI)) \(shellQuote(cliFallback)) "/usr/local/bin/gptk-x86" "/opt/homebrew/bin/gptk-x86"; do
-              if [ -n "$cand" ] && [ -x "$cand" ]; then
-                CLI="$cand"
-                break
-              fi
-            done
-            if [ -z "$CLI" ]; then
-              /usr/bin/osascript -e 'display alert "Port86 快捷方式错误" message "未找到 gptk-x86 CLI。请确认 Port86.app 位于 /Applications/Port86.app。" as critical'
-              exit 1
-            fi
-            for rt in \(shellQuote(bundledRuntime)) \(shellQuote(runtimeFallback)); do
-              if [ -n "$rt" ] && [ -d "$rt/x86_64-windows" ]; then
-                export GPTK_X86_RUNTIME_DIR="$rt"
-                break
-              fi
-            done
-            \(preLine)exec /usr/bin/python3 "$CLI" \(argString)
-            """
+            let script = DesktopAppShortcutBuilder.buildLauncherScript(shortcutInput)
             let launcherURL = macOSURL.appendingPathComponent("launcher")
             try script.write(to: launcherURL, atomically: true, encoding: .utf8)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcherURL.path)

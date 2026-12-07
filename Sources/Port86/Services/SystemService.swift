@@ -91,6 +91,7 @@ extension BackendService {
 
         cliScriptPath = cliCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) ?? ""
         resolvedRuntimePath = runtimeCandidates.first(where: { isValidRuntimeDir($0) }) ?? ""
+        defaultWineEngineRoot = DefaultEngineConfigStore.readDefaultWineRoot(supportDir: port86SupportDir)
     }
 
 
@@ -117,16 +118,6 @@ extension BackendService {
     }
 
     func refreshCache() async {
-        if !cliScriptPath.isEmpty {
-            let res = await runCLI(arguments: ["cache", "status", "--json"])
-            if res.exitCode == 0,
-               let data = res.stdout.data(using: .utf8),
-               let decoded = try? JSONDecoder().decode(CacheStatusResponse.self, from: data) {
-                cacheResponse = decoded
-                cacheState = .ready(decoded)
-                return
-            }
-        }
         let native = await Task.detached(priority: .utility) {
             Self.scanShaderCacheNative()
         }.value
@@ -186,16 +177,27 @@ extension BackendService {
     @discardableResult
     func setDefaultWineEngine(_ engine: WineEngineInfo) async -> Bool {
         lastError = nil
-        let res = await runCLI(arguments: ["engines", "set-default", engine.wineRoot, "--json"])
-        if res.exitCode != 0 {
-            lastError = "Failed to set default engine: \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
+        let supportDir = port86SupportDir
+        let targetRoot = engine.wineRoot
+        let writeResult: Result<String?, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let saved = try DefaultEngineConfigStore.writeDefaultWineRoot(targetRoot, supportDir: supportDir)
+                return .success(saved)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch writeResult {
+        case .success(let saved):
+            defaultWineEngineRoot = saved ?? targetRoot
+            appendConsole("[engine] default Wine engine set to \(engine.name) (\(defaultWineEngineRoot ?? targetRoot))")
+            await refreshBottles()
+            await refreshDoctor()
+            return true
+        case .failure(let err):
+            lastError = "Failed to set default engine: \(err.localizedDescription)"
             return false
         }
-        defaultWineEngineRoot = engine.wineRoot
-        appendConsole("[engine] default Wine engine set to \(engine.name) (\(engine.wineRoot))")
-        await refreshBottles()
-        await refreshDoctor()
-        return true
     }
 
 
@@ -383,8 +385,11 @@ extension BackendService {
 
         let installedWineRoot = destDir.appendingPathComponent("engine", isDirectory: true).path
         if setAsDefault || defaultWineEngineRoot == nil {
-            _ = await runCLI(arguments: ["engines", "set-default", installedWineRoot, "--json"])
-            defaultWineEngineRoot = installedWineRoot
+            let supportDir = port86SupportDir
+            let saved = await Task.detached(priority: .userInitiated) {
+                try? DefaultEngineConfigStore.writeDefaultWineRoot(installedWineRoot, supportDir: supportDir)
+            }.value
+            defaultWineEngineRoot = saved ?? installedWineRoot
         }
 
         isDownloadingEngine = false
@@ -726,60 +731,92 @@ extension BackendService {
 
     func cleanCache(exe: String?, staleOnly: Bool, all: Bool) async {
         lastError = nil
-        var args = ["cache", "clean"]
-        if staleOnly {
-            args.append("--stale-only")
-        } else if all {
-            args.append("--all")
-        } else if let exe {
-            args += ["--exe", exe]
-        }
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .cacheMaintenance,
-                title: "清理着色器缓存",
-                cancellable: false
-            )
+        let operationID = operations.start(
+            kind: .cacheMaintenance,
+            title: "清理着色器缓存",
+            phase: staleOnly ? "清理旧版本缓存…" : (all ? "清理全部着色器缓存…" : "清理 \(exe ?? "") 缓存…"),
+            detail: exe ?? (staleOnly ? "stale-only" : "all"),
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result: Result<ShaderCacheCleanResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let res = try ShaderCacheManager.clean(exe: exe, staleOnly: staleOnly, all: all)
+                return .success(res)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let res):
+            let msg = "[cache] Cleaned \(res.removedCount) item(s), freed \(formatByteCount(res.freedBytes))"
+            appendConsole(msg)
+            operations.appendLog(id: operationID, text: msg)
+            operations.update(id: operationID, phase: "清理完成", detail: "释放 \(formatByteCount(res.freedBytes))", progress: 1.0)
+            completeOperationWithAutoDismiss(id: operationID)
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
         }
         await refreshCache()
     }
 
     func exportCache(exe: String, destinationURL: URL) async {
         lastError = nil
-        let args = ["cache", "export", "--exe", exe, "--out", destinationURL.path]
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .cacheMaintenance,
-                title: "导出着色器缓存",
-                cancellable: false
-            )
+        let operationID = operations.start(
+            kind: .cacheMaintenance,
+            title: "导出着色器缓存",
+            phase: "正在归档 \(exe) 着色器缓存…",
+            detail: destinationURL.lastPathComponent,
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result: Result<ShaderCacheExportResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let res = try ShaderCacheManager.exportCache(exe: exe, destinationURL: destinationURL)
+                return .success(res)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let res):
+            let msg = "[cache] Exported \(res.exportedFiles.count) file(s) -> \(res.destinationPath) (\(formatByteCount(res.archiveBytes)))"
+            appendConsole(msg)
+            operations.appendLog(id: operationID, text: msg)
+            operations.update(id: operationID, phase: "导出完成", detail: "\(res.exportedFiles.count) 个文件", progress: 1.0)
+            completeOperationWithAutoDismiss(id: operationID)
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
         }
     }
 
     func importCache(archiveURL: URL, exe: String) async {
         lastError = nil
-        let args = ["cache", "import", archiveURL.path, "--exe", exe]
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .cacheMaintenance,
-                title: "导入着色器缓存",
-                cancellable: false
-            )
+        let operationID = operations.start(
+            kind: .cacheMaintenance,
+            title: "导入着色器缓存",
+            phase: "正在校验并解包 \(archiveURL.lastPathComponent)…",
+            detail: exe,
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result: Result<ShaderCacheImportResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let res = try ShaderCacheManager.importCache(archiveURL: archiveURL, exe: exe)
+                return .success(res)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let res):
+            let msg = "[cache] Imported \(res.importedFiles.count) file(s) into \(res.targetDirectory)"
+            appendConsole(msg)
+            operations.appendLog(id: operationID, text: msg)
+            operations.update(id: operationID, phase: "导入完成", detail: "\(res.importedFiles.count) 个文件", progress: 1.0)
+            completeOperationWithAutoDismiss(id: operationID)
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
         }
         await refreshCache()
     }

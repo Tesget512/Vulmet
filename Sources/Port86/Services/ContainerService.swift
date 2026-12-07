@@ -393,14 +393,12 @@ extension BackendService {
     }
 
     func cleanContainerTemplates() async -> Int {
-        let res = await runCLI(arguments: ["prefix", "template", "--clean", "--json"])
-        guard res.exitCode == 0,
-              let data = res.stdout.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return 0
-        }
+        let supportDir = port86SupportDir
+        let removed = await Task.detached(priority: .utility) {
+            (try? WineRegistryEditor.cleanTemplates(supportDir: supportDir)) ?? 0
+        }.value
         containerTemplateCount = 0
-        return (json["removed"] as? Int) ?? 0
+        return removed
     }
 
     func removeCustomFont(prefixPath: String?, crossoverBottle: String? = nil, filename: String) async -> Bool {
@@ -435,70 +433,64 @@ extension BackendService {
 
     func applyDPI(prefixPath: String?, wineRoot: String?, crossoverBottle: String?, dpi: Int) async -> Bool {
         lastError = nil
-        var args = ["prefix", "dpi", "--dpi", "\(dpi)", "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-            if let wineRoot, !wineRoot.isEmpty {
-                args += ["--wine", wineRoot]
-            }
-        } else {
+        _ = wineRoot
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
+            lastError = "A Wine container or CrossOver bottle is required."
             return false
         }
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .containerConfig,
-                title: "设置容器 DPI",
-                cancellable: true
-            )
+        let operationID = operations.start(
+            kind: .containerConfig,
+            title: "设置容器 DPI",
+            phase: "写入注册表 LogPixels…",
+            detail: "DPI \(dpi)",
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                try WineRegistryEditor.applyDPI(prefixPath: targetRoot, dpi: dpi)
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success:
+            appendConsole("[prefix] DPI set to \(dpi) for \(targetRoot)")
+            completeOperationWithAutoDismiss(id: operationID)
+            await refreshPrefixes()
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
         }
-        await refreshPrefixes()
-        return res.exitCode == 0
     }
 
     func applyRetinaMode(prefixPath: String?, wineRoot: String?, crossoverBottle: String?, enabled: Bool) async -> Bool {
         lastError = nil
-        if let prefixPath, !prefixPath.isEmpty, (crossoverBottle == nil || crossoverBottle!.isEmpty) {
-            let currentDPI = prefixes.first(where: { $0.path == prefixPath })?.dpi ?? 96
-            let targetDPI: Int
-            if enabled {
-                targetDPI = currentDPI <= 96 ? 144 : currentDPI
-            } else {
-                targetDPI = currentDPI == 144 ? 96 : currentDPI
-            }
-            return await applyRetinaAndDPINative(
-                prefixPath: prefixPath,
-                wineRoot: wineRoot,
-                retinaEnabled: enabled,
-                dpi: targetDPI
-            )
-        }
-        var args = ["prefix", "retina", "--mode", enabled ? "on" : "off", "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
+            lastError = "A Wine container or CrossOver bottle is required."
             return false
         }
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .containerConfig,
-                title: "设置 RetinaMode",
-                cancellable: true
-            )
-        )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentDPI: Int
+        if let summary = prefixes.first(where: { $0.path == targetRoot }) {
+            currentDPI = summary.dpi
+        } else {
+            let ureg = (try? String(contentsOf: URL(fileURLWithPath: targetRoot).appendingPathComponent("user.reg"), encoding: .utf8)) ?? ""
+            currentDPI = Self.parseRegLogPixels(ureg) ?? 96
         }
-        await refreshPrefixes()
-        return res.exitCode == 0
+        let targetDPI: Int
+        if enabled {
+            targetDPI = currentDPI <= 96 ? 144 : currentDPI
+        } else {
+            targetDPI = currentDPI == 144 ? 96 : currentDPI
+        }
+        return await applyRetinaAndDPINative(
+            prefixPath: targetRoot,
+            wineRoot: wineRoot,
+            retinaEnabled: enabled,
+            dpi: targetDPI
+        )
     }
 
     func applyWinver(
@@ -508,31 +500,61 @@ extension BackendService {
         version: String
     ) async -> Bool {
         lastError = nil
-        var args = ["prefix", "winver", "--version", version, "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-            if let wineRoot, !wineRoot.isEmpty {
-                args += ["--wine", wineRoot]
-            }
-        } else {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
+            lastError = "A Wine container or CrossOver bottle is required."
             return false
         }
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .containerConfig,
-                title: "设置 Windows 版本",
-                cancellable: true
-            )
+        let isCrossOver = !(crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
+        let supportDir = port86SupportDir
+        let operationID = operations.start(
+            kind: .containerConfig,
+            title: "设置 Windows 版本",
+            phase: "写入注册表 (\(version))…",
+            detail: targetRoot,
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result: Result<WinverSpec, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let spec = try WineRegistryEditor.applyWinver(prefixPath: targetRoot, version: version)
+                let sysReg = URL(fileURLWithPath: targetRoot).appendingPathComponent("system.reg").path
+                if !isCrossOver, let engine, FileManager.default.fileExists(atPath: sysReg) {
+                    let env = Self.prepareMoltenVKFreeWineEnvironmentSync(
+                        engine: engine,
+                        prefixPath: targetRoot,
+                        supportDir: supportDir,
+                        userDLLOverrides: ["mscoree": "", "mshtml": ""],
+                        baseEnv: ProcessInfo.processInfo.environment
+                    )
+                    _ = Self.runProcessSync(
+                        executable: engine.runner,
+                        arguments: ["wineboot", "-u"],
+                        environment: env,
+                        currentDirectory: targetRoot
+                    )
+                    let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
+                    if FileManager.default.isExecutableFile(atPath: wineserver) {
+                        _ = Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: env, currentDirectory: nil)
+                    }
+                    // Re-apply registry keys after wineboot -u in case wineboot reset NT version fields.
+                    _ = try WineRegistryEditor.applyWinver(prefixPath: targetRoot, version: version)
+                }
+                return .success(spec)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let spec):
+            appendConsole("[prefix] Windows version set to \(spec.id) (\(spec.productName)) for \(targetRoot)")
+            completeOperationWithAutoDismiss(id: operationID)
+            await refreshPrefixes()
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
         }
-        await refreshPrefixes()
-        return res.exitCode == 0
     }
 
     func clonePrefix(sourcePath: String, newName: String) async -> Bool {
@@ -745,29 +767,30 @@ extension BackendService {
         wineRoot: String?,
         specifications: String
     ) async -> Bool {
-        let specs = specifications
-            .split(separator: ";")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !specs.isEmpty else { return true }
-        var args = [
-            "prefix", "dll-overrides",
-            "--prefix", prefixPath,
-            "--json",
-        ]
-        if let wineRoot, !wineRoot.isEmpty {
-            args.insert(contentsOf: ["--wine", wineRoot], at: 3)
-        }
-        for spec in specs {
-            args.insert(contentsOf: ["--set", spec], at: args.count - 1)
-        }
-        let res = await runCLIStreaming(arguments: args)
-        if res.exitCode != 0 {
-            lastError = res.stderr.isEmpty ? res.stdout : res.stderr
+        _ = wineRoot
+        lastError = nil
+        let trimmed = specifications.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let result: Result<[String: String], Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let applied = try WineRegistryEditor.applyDLLOverrides(
+                    prefixPath: prefixPath,
+                    specifications: trimmed
+                )
+                return .success(applied)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let applied):
+            appendConsole("[prefix] Applied \(applied.count) DLL override(s) in \(prefixPath)")
+            await refreshPrefixes()
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
             return false
         }
-        await refreshPrefixes()
-        return true
     }
 
     func autoFixDetectedVerbs(for item: LibraryItem?) async {
@@ -788,110 +811,130 @@ extension BackendService {
     }
 
     func linkGreenFolder(prefixPath: String?, crossoverBottle: String?, sourceURL: URL, customName: String? = nil) async -> LinkFolderResponse? {
-        var args = ["prefix", "link-folder", "--source", sourceURL.path, "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-        } else {
+        lastError = nil
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
             lastError = "No target prefix or CrossOver bottle selected."
             return nil
         }
-        if let customName, !customName.isEmpty {
-            args += ["--name", customName]
-        }
-        let res = await runCLI(arguments: args)
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result: Result<NativeLinkFolderResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try WindowsAppDiscovery.linkGreenFolder(
+                    prefixPath: targetRoot,
+                    sourceURL: sourceURL,
+                    customName: customName
+                ))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let native):
+            return LinkFolderResponse(
+                ok: native.ok,
+                sourcePath: native.sourcePath,
+                linkPath: native.linkPath,
+                windowsDir: native.windowsDir,
+                candidates: native.candidates.map(Self.mapScannedExecutable),
+                recommended: native.recommended.map(Self.mapScannedExecutable),
+                autoSelect: native.autoSelect
+            )
+        case .failure(let err):
+            lastError = err.localizedDescription
             return nil
         }
-        guard let data = res.stdout.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(LinkFolderResponse.self, from: data)
     }
 
     func scanFolderExecutables(folderURL: URL, prefixPath: String? = nil) async -> ScanExeResponse? {
-        var args = ["prefix", "scan-exe", "--folder", folderURL.path, "--json"]
-        if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-        }
-        let res = await runCLI(arguments: args)
-        if res.exitCode != 0 {
-            return nil
-        }
-        guard let data = res.stdout.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(ScanExeResponse.self, from: data)
+        let native = await Task.detached(priority: .userInitiated) {
+            try? WindowsAppDiscovery.scanFolderExecutables(folderURL: folderURL, prefixPath: prefixPath)
+        }.value
+        guard let native else { return nil }
+        return ScanExeResponse(
+            ok: native.ok,
+            folder: native.folder,
+            candidates: native.candidates.map(Self.mapScannedExecutable),
+            recommended: native.recommended.map(Self.mapScannedExecutable),
+            autoSelect: native.autoSelect
+        )
     }
 
     func scanShortcuts(prefixPath: String?, crossoverBottle: String?) async -> [DiscoveredShortcut] {
-        var args = ["prefix", "scan-shortcuts", "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-        } else {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
             return []
         }
-        let res = await runCLI(arguments: args)
-        guard res.exitCode == 0,
-              let data = res.stdout.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(ScanShortcutsResponse.self, from: data) else {
-            return []
-        }
-        return decoded.shortcuts
+        let native = await Task.detached(priority: .userInitiated) {
+            WindowsAppDiscovery.scanShortcuts(prefixPath: targetRoot)
+        }.value
+        return native.map(Self.mapDiscoveredShortcut)
     }
 
     func extractIcon(exeHostPath: String, outPngPath: String) async -> Bool {
-        let res = await runCLI(arguments: ["prefix", "extract-icon", "--exe", exeHostPath, "--out", outPngPath, "--json"])
-        return res.exitCode == 0 && FileManager.default.fileExists(atPath: outPngPath)
+        let exeURL = URL(fileURLWithPath: exeHostPath)
+        let outURL = URL(fileURLWithPath: outPngPath)
+        return await Task.detached(priority: .utility) {
+            PEIconExtractor.extractIconPNG(from: exeURL, to: outURL)
+        }.value
     }
 
     func launchPrefixTool(prefixPath: String?, wineRoot: String?, crossoverBottle: String?, tool: String) async {
-        if tool == "kill", let prefixPath, !prefixPath.isEmpty, (crossoverBottle == nil || crossoverBottle!.isEmpty) {
-            _ = await stopPrefixNative(prefixPath: prefixPath, wineRoot: wineRoot)
-            return
-        }
-        if cliScriptPath.isEmpty, let prefixPath, !prefixPath.isEmpty, (crossoverBottle == nil || crossoverBottle!.isEmpty) {
-            if let engine = resolveWineEngine(forRoot: wineRoot ?? "") {
-                let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
-                    backend: .wine,
-                    wineRoot: engine.wineRoot,
-                    frameworksDir: engine.frameworksDir,
-                    prefixPath: prefixPath,
-                    baseEnv: ProcessInfo.processInfo.environment
-                ))
+        let trimmedBottle = crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isCrossOver = !trimmedBottle.isEmpty
+
+        if tool == "kill" {
+            if isCrossOver {
+                let bottleInfo = bottlesResponse?.bottles.first(where: { $0.bottle == trimmedBottle })
+                guard let bottleRoot = bottleInfo?.bottlePath ?? resolveContainerRoot(prefixPath: nil, crossoverBottle: trimmedBottle) else {
+                    return
+                }
+                let cxRoot = bottleInfo?.cxRoot ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
+                let wsBin = URL(fileURLWithPath: cxRoot).appendingPathComponent("bin/wineserver").path
+                guard FileManager.default.isExecutableFile(atPath: wsBin) else { return }
+                var env = ProcessInfo.processInfo.environment
+                env["WINEPREFIX"] = bottleRoot
+                env["CX_BOTTLE"] = trimmedBottle
                 _ = await Task.detached(priority: .userInitiated) {
-                    Self.runProcessSync(executable: engine.runner, arguments: [tool], environment: env, currentDirectory: prefixPath)
+                    Self.runProcessSync(executable: wsBin, arguments: ["-k"], environment: env, currentDirectory: nil)
                 }.value
-            }
-            return
-        }
-        if tool == "terminal" {
-            guard !cliScriptPath.isEmpty else {
-                lastError = "gptk-x86 CLI script not found."
                 return
             }
+            if let prefixPath, !prefixPath.isEmpty {
+                _ = await stopPrefixNative(prefixPath: prefixPath, wineRoot: wineRoot)
+            }
+            return
+        }
+
+        if tool == "terminal" {
             let resolvedPrefix: String
             let resolvedWineRoot: String
             let resolvedBottle: String?
+            let resolvedCleanFW: String?
 
-            if let crossoverBottle, !crossoverBottle.isEmpty {
+            if isCrossOver {
                 guard let bottle = bottlesResponse?.bottles.first(
-                    where: { $0.bottle == crossoverBottle }
+                    where: { $0.bottle == trimmedBottle }
                 ) else {
-                    lastError = "CrossOver container not found: \(crossoverBottle)"
+                    lastError = "CrossOver container not found: \(trimmedBottle)"
                     return
                 }
                 resolvedPrefix = bottle.bottlePath
                 resolvedWineRoot = bottle.cxRoot
                     ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
-                resolvedBottle = crossoverBottle
+                resolvedBottle = trimmedBottle
+                resolvedCleanFW = nil
             } else if let prefixPath, !prefixPath.isEmpty {
                 resolvedPrefix = prefixPath
-                resolvedWineRoot = wineRoot
+                let requestedRoot = wineRoot
                     ?? prefixes.first(where: { $0.path == prefixPath })?.wineRoot
                     ?? preferredWineEngine?.wineRoot
                     ?? ""
+                let engine = resolveWineEngine(forRoot: requestedRoot)
+                resolvedWineRoot = engine?.wineRoot ?? requestedRoot
                 resolvedBottle = nil
+                let supportDir = port86SupportDir
+                resolvedCleanFW = Self.resolveMoltenVKFreeFrameworksDirSync(
+                    sourceFrameworksDir: engine?.frameworksDir,
+                    supportDir: supportDir
+                )
             } else {
                 lastError = "A Wine container or CrossOver bottle is required."
                 return
@@ -906,8 +949,9 @@ extension BackendService {
                 prefixPath: resolvedPrefix,
                 wineRoot: resolvedWineRoot,
                 runtimePath: resolvedBottle == nil ? resolvedRuntimePath : nil,
-                cliPath: cliScriptPath,
-                crossoverBottle: resolvedBottle
+                cliPath: "",
+                crossoverBottle: resolvedBottle,
+                frameworksDir: resolvedCleanFW
             )
             do {
                 try await ContainerTerminalLauncher.open(launchScript)
@@ -917,20 +961,59 @@ extension BackendService {
             return
         }
 
-        var args = ["prefix", "tool"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-            if let wineRoot, !wineRoot.isEmpty {
-                args += ["--wine", wineRoot]
+        if isCrossOver {
+            let bottleInfo = bottlesResponse?.bottles.first(where: { $0.bottle == trimmedBottle })
+            guard let bottleRoot = bottleInfo?.bottlePath ?? resolveContainerRoot(prefixPath: nil, crossoverBottle: trimmedBottle) else {
+                lastError = "CrossOver container not found: \(trimmedBottle)"
+                return
             }
-        } else {
+            let cxRoot = bottleInfo?.cxRoot ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
+            let cxWine = URL(fileURLWithPath: cxRoot).appendingPathComponent("bin/wine").path
+            guard FileManager.default.isExecutableFile(atPath: cxWine) else {
+                lastError = "CrossOver Wine executable not found: \(cxWine)"
+                return
+            }
+            var env = ProcessInfo.processInfo.environment
+            env["WINEPREFIX"] = bottleRoot
+            env["CX_BOTTLE"] = trimmedBottle
+            appendConsole("[prefix tool] \(cxWine) --bottle \(trimmedBottle) \(tool)")
+            let res = await Task.detached(priority: .userInitiated) {
+                Self.runProcessSync(
+                    executable: cxWine,
+                    arguments: ["--bottle", trimmedBottle, tool],
+                    environment: env,
+                    currentDirectory: bottleRoot
+                )
+            }.value
+            if !res.stdout.isEmpty { appendConsole(res.stdout) }
+            if !res.stderr.isEmpty { appendConsole(res.stderr) }
             return
         }
-        args.append(tool)
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLI(arguments: args)
+
+        guard let prefixPath, !prefixPath.isEmpty else {
+            lastError = "A Wine container is required."
+            return
+        }
+        guard let engine = resolveWineEngine(forRoot: wineRoot ?? "") else {
+            lastError = "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
+            return
+        }
+        let supportDir = port86SupportDir
+        appendConsole("[prefix tool] \(engine.runner) \(tool) (WINEPREFIX=\(prefixPath))")
+        let res = await Task.detached(priority: .userInitiated) {
+            let env = Self.prepareMoltenVKFreeWineEnvironmentSync(
+                engine: engine,
+                prefixPath: prefixPath,
+                supportDir: supportDir,
+                baseEnv: ProcessInfo.processInfo.environment
+            )
+            return Self.runProcessSync(
+                executable: engine.runner,
+                arguments: [tool],
+                environment: env,
+                currentDirectory: prefixPath
+            )
+        }.value
         if !res.stdout.isEmpty { appendConsole(res.stdout) }
         if !res.stderr.isEmpty { appendConsole(res.stderr) }
     }
@@ -991,11 +1074,9 @@ extension BackendService {
         preset: String,
         locale: String
     ) async -> InstallAppResponse? {
-        guard !cliScriptPath.isEmpty else {
-            lastError = "gptk-x86 CLI script not found."
-            return nil
-        }
-
+        _ = backend
+        _ = cjkFonts
+        _ = preset
         isInstallingApp = true
         installerCancelledByUser = false
         lastError = nil
@@ -1010,29 +1091,171 @@ extension BackendService {
         )
         installerOperationID = operationID
 
-        var args = ["prefix", "install-app", "--installer", installerURL.path, "--backend", backend.rawValue]
+        let targetRoot: String
+        let executablePath: String
+        var launchArgs: [String] = []
+        let launchEnv: [String: String]
+        let wineserverPath: String?
+
         switch mode {
         case .crossoverBottle:
-            args += ["--crossover", selectedBottle]
+            let bottleInfo = bottlesResponse?.bottles.first(where: { $0.bottle == selectedBottle })
+            guard let bottleRoot = bottleInfo?.bottlePath ?? resolveContainerRoot(prefixPath: nil, crossoverBottle: selectedBottle) else {
+                lastError = "CrossOver container not found: \(selectedBottle)"
+                operations.fail(id: operationID, error: lastError ?? "Container not found.")
+                installerOperationID = nil
+                isInstallingApp = false
+                return nil
+            }
+            let cxRoot = bottleInfo?.cxRoot ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
+            let cxWine = URL(fileURLWithPath: cxRoot).appendingPathComponent("bin/wine").path
+            guard FileManager.default.isExecutableFile(atPath: cxWine) else {
+                lastError = "CrossOver Wine executable not found: \(cxWine)"
+                operations.fail(id: operationID, error: lastError ?? "Wine not found.")
+                installerOperationID = nil
+                isInstallingApp = false
+                return nil
+            }
+            targetRoot = bottleRoot
+            executablePath = cxWine
+            launchArgs += ["--bottle", selectedBottle]
+            var env = ProcessInfo.processInfo.environment
+            env["WINEPREFIX"] = bottleRoot
+            env["CX_BOTTLE"] = selectedBottle
+            if !locale.isEmpty {
+                env["LC_ALL"] = locale
+                env["LANG"] = locale
+            }
+            launchEnv = env
+            let ws = URL(fileURLWithPath: cxRoot).appendingPathComponent("bin/wineserver").path
+            wineserverPath = FileManager.default.isExecutableFile(atPath: ws) ? ws : nil
+
         case .customWine:
-            args += ["--prefix", prefixPath, "--wine", wineRoot.isEmpty ? "auto" : wineRoot]
-            if autoInit { args.append("--auto-init") }
-            if cjkFonts { args.append("--cjk-fonts") }
-            args += ["--dpi", "\(dpi)", "--preset", preset]
-        }
-        if !locale.isEmpty {
-            args += ["--locale", locale]
+            let trimmedPrefix = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPrefix.isEmpty else {
+                lastError = "目标 Wine 容器路径为空。"
+                operations.fail(id: operationID, error: lastError ?? "Invalid prefix.")
+                installerOperationID = nil
+                isInstallingApp = false
+                return nil
+            }
+            guard let engine = resolveWineEngine(forRoot: wineRoot) else {
+                lastError = "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
+                operations.fail(id: operationID, error: lastError ?? "No Wine engine.")
+                installerOperationID = nil
+                isInstallingApp = false
+                return nil
+            }
+            let stdPrefix = URL(fileURLWithPath: trimmedPrefix, isDirectory: true).standardizedFileURL
+            let sysReg = stdPrefix.appendingPathComponent("system.reg").path
+            let supportDir = port86SupportDir
+            let baseEnvWithProxy: [String: String] = {
+                var e = ProcessInfo.processInfo.environment
+                if e["https_proxy"] == nil && e["HTTPS_PROXY"] == nil, let proxy = resolvePreferredProxy() {
+                    e["http_proxy"] = proxy.url
+                    e["https_proxy"] = proxy.url
+                    e["HTTP_PROXY"] = proxy.url
+                    e["HTTPS_PROXY"] = proxy.url
+                }
+                return e
+            }()
+            let resolvedEnv = await Task.detached(priority: .userInitiated) {
+                Self.prepareMoltenVKFreeWineEnvironmentSync(
+                    engine: engine,
+                    prefixPath: stdPrefix.path,
+                    supportDir: supportDir,
+                    locale: locale.isEmpty ? "zh_CN.UTF-8" : locale,
+                    baseEnv: baseEnvWithProxy
+                )
+            }.value
+
+            if autoInit && !FileManager.default.fileExists(atPath: sysReg) {
+                operations.update(id: operationID, phase: "初始化 Wine 容器…", detail: stdPrefix.lastPathComponent, progress: 0.15)
+                let initDPI = dpi
+                let initRetina = (NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0
+                let bootEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+                    backend: .wine,
+                    wineRoot: engine.wineRoot,
+                    frameworksDir: engine.frameworksDir,
+                    prefixPath: stdPrefix.path,
+                    locale: locale.isEmpty ? "zh_CN.UTF-8" : locale,
+                    baseEnv: baseEnvWithProxy
+                ))
+                let initRes: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                    do {
+                        try FileManager.default.createDirectory(at: stdPrefix, withIntermediateDirectories: true)
+                        let boot = Self.runProcessSync(
+                            executable: engine.runner,
+                            arguments: ["wineboot", "--init"],
+                            environment: bootEnv,
+                            currentDirectory: stdPrefix.path
+                        )
+                        if boot.exitCode != 0 && !FileManager.default.fileExists(atPath: sysReg) {
+                            throw NSError(domain: "Port86Installer", code: Int(boot.exitCode), userInfo: [
+                                NSLocalizedDescriptionKey: boot.stderr.isEmpty ? "wineboot --init failed (exit \(boot.exitCode))" : boot.stderr
+                            ])
+                        }
+                        let ws = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
+                        if FileManager.default.isExecutableFile(atPath: ws) {
+                            _ = Self.runProcessSync(executable: ws, arguments: ["-w"], environment: bootEnv, currentDirectory: nil)
+                        }
+                        try WineRegistryEditor.applyRetinaMode(
+                            prefixPath: stdPrefix.path,
+                            enabled: initRetina,
+                            dpi: initRetina && initDPI <= 96 ? 144 : initDPI
+                        )
+                        return .success(())
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+                if case .failure(let err) = initRes {
+                    lastError = err.localizedDescription
+                    operations.fail(id: operationID, error: err.localizedDescription)
+                    installerOperationID = nil
+                    isInstallingApp = false
+                    return nil
+                }
+            }
+
+            targetRoot = stdPrefix.path
+            executablePath = engine.runner
+            launchEnv = resolvedEnv
+            let ws = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
+            wineserverPath = FileManager.default.isExecutableFile(atPath: ws) ? ws : nil
         }
 
-        liveLog = "$ gptk-x86 " + args.joined(separator: " ") + "\n"
-        let script = cliScriptPath
-        let env = buildCLIEnvironment()
+        let driveC = URL(fileURLWithPath: targetRoot, isDirectory: true).appendingPathComponent("drive_c", isDirectory: true)
+        let installerArg = WindowsAppDiscovery.hostToWindowsPath(installerURL, driveC: driveC) ?? installerURL.path
+        if installerURL.pathExtension.lowercased() == "msi" {
+            launchArgs += ["msiexec", "/i", installerArg]
+        } else {
+            launchArgs.append(installerArg)
+        }
+
+        let startedAt = Date()
+        let snapshot = await Task.detached(priority: .userInitiated) {
+            let beforeLnks = Set(WindowsAppDiscovery.findLnkFiles(driveC: driveC).map(\.path))
+            let beforePF = WindowsAppDiscovery.snapshotProgramFilesDirs(prefixPath: targetRoot)
+            return (beforeLnks, beforePF)
+        }.value
+        lastInstallSnapshotRoot = targetRoot
+        lastInstallBeforeLnks = snapshot.0
+        lastInstallBeforePF = snapshot.1
+        lastInstallStartedAt = startedAt
+
+        operations.update(id: operationID, phase: "正在运行安装程序…", detail: installerURL.lastPathComponent, progress: 0.35)
+        liveLog = "[Port86 Installer] \(executablePath) \(launchArgs.joined(separator: " "))\n[Port86 Installer] WINEPREFIX=\(targetRoot)\n"
+        let workDir = installerURL.deletingLastPathComponent()
 
         let result: CLIResult = await withCheckedContinuation { continuation in
             let proc = Process()
-            proc.executableURL = BackendService.resolvedPython3URL()
-            proc.arguments = [script] + args
-            proc.environment = env
+            proc.executableURL = URL(fileURLWithPath: executablePath)
+            proc.arguments = launchArgs
+            proc.environment = launchEnv
+            if FileManager.default.fileExists(atPath: workDir.path) {
+                proc.currentDirectoryURL = workDir
+            }
             proc.standardInput = FileHandle.nullDevice
 
             let outPipe = Pipe()
@@ -1090,54 +1313,62 @@ extension BackendService {
             }
         }
 
-        await refreshPrefixes()
         let wasCancelled = installerCancelledByUser
+        if !wasCancelled, let wineserverPath {
+            operations.update(id: operationID, phase: "等待安装程序写入快捷方式…", detail: "", progress: 0.85)
+            await Task.detached(priority: .utility) {
+                _ = Self.runProcessWithTimeoutSync(
+                    executable: wineserverPath,
+                    arguments: ["-w"],
+                    environment: launchEnv,
+                    timeoutSeconds: 10.0
+                )
+            }.value
+        }
+
+        await refreshPrefixes()
         installerCancelledByUser = false
         installerProcess = nil
         isInstallingApp = false
 
-        let marker = "PORT86_INSTALL_RESULT_JSON:"
-        for line in result.stdout.components(separatedBy: .newlines).reversed() {
-            if let range = line.range(of: marker) {
-                let jsonStr = String(line[range.upperBound...])
-                if let data = jsonStr.data(using: .utf8),
-                   let parsed = try? JSONDecoder().decode(InstallAppResponse.self, from: data) {
-                    if parsed.ok {
-                        operations.complete(id: operationID)
-                    } else {
-                        operations.fail(
-                            id: operationID,
-                            error: "安装程序返回失败状态。"
-                        )
-                    }
-                    installerOperationID = nil
-                    return parsed
-                }
-            }
+        if wasCancelled {
+            operations.cancel(id: operationID)
+            installerOperationID = nil
+            return nil
         }
-        if result.exitCode != 0 && !wasCancelled {
-            lastError = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let discovered = await Task.detached(priority: .userInitiated) {
+            WindowsAppDiscovery.discoverInstallApps(
+                prefixPath: targetRoot,
+                beforeLnkPaths: snapshot.0,
+                beforeProgramFilesDirs: snapshot.1,
+                startedAt: startedAt,
+                fallbackAll: result.exitCode == 0
+            )
+        }.value
+
+        let response = InstallAppResponse(
+            ok: result.exitCode == 0 || !discovered.discoveredApps.isEmpty,
+            installerExitCode: Int(result.exitCode),
+            root: targetRoot,
+            newLnkCount: discovered.newLnkCount,
+            isFallback: discovered.isFallback,
+            discoveredApps: discovered.discoveredApps.map(Self.mapDiscoveredShortcut)
+        )
+
+        if response.ok {
+            operations.update(id: operationID, phase: "安装扫描完成", detail: "发现 \(response.discoveredApps.count) 个应用", progress: 1.0)
+            completeOperationWithAutoDismiss(id: operationID)
+        } else {
+            let errMsg = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            lastError = errMsg.isEmpty ? "安装程序退出失败 (exit \(result.exitCode))。" : errMsg
             operations.fail(
                 id: operationID,
                 error: lastError ?? "安装程序退出失败。"
             )
-            installerOperationID = nil
-            return InstallAppResponse(
-                ok: false,
-                installerExitCode: Int(result.exitCode),
-                root: mode == .customWine ? prefixPath : "",
-                newLnkCount: 0,
-                isFallback: false,
-                discoveredApps: []
-            )
-        }
-        if wasCancelled {
-            operations.cancel(id: operationID)
-        } else {
-            operations.complete(id: operationID)
         }
         installerOperationID = nil
-        return nil
+        return response
     }
 
     func cancelActiveInstaller(killPrefix: Bool, prefixPath: String? = nil, wineRoot: String? = nil, crossoverBottle: String? = nil) async {
@@ -1183,44 +1414,203 @@ extension BackendService {
     }
 
     func killStuckRedistributables(prefixPath: String?, wineRoot: String?, crossoverBottle: String?) async -> Bool {
-        var args = ["prefix", "kill-redist", "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-            if let wineRoot, !wineRoot.isEmpty {
-                args += ["--wine", wineRoot]
-            }
-        } else {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
             return false
         }
-        appendLiveLog("\n$ gptk-x86 " + args.joined(separator: " ") + "\n")
-        let res = await runCLI(arguments: args)
-        if !res.stdout.isEmpty { appendLiveLog(res.stdout + "\n") }
-        if !res.stderr.isEmpty { appendLiveLog(res.stderr + "\n") }
-        return res.exitCode == 0
+        let trimmedBottle = crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isCrossOver = !trimmedBottle.isEmpty
+        let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
+        let supportDir = port86SupportDir
+
+        appendLiveLog("\n[Port86] Checking for stuck redistributable processes in \(targetRoot)...\n")
+        let summary = await Task.detached(priority: .userInitiated) { () -> String in
+            let marker = isCrossOver ? "CX_BOTTLE=\(trimmedBottle)" : "WINEPREFIX=\(targetRoot)"
+            let redistTokens = ["vc_redist", "vcredist", "dxsetup", "dxwebsetup", "msiexec", "ndp4", "dotnetfx"]
+            let selfPID = getpid()
+            let parentPID = getppid()
+            var killedPIDs: [pid_t] = []
+
+            let ps = Self.runProcessWithTimeoutSync(
+                executable: "/bin/ps",
+                arguments: ["eww", "-axo", "pid=,command="],
+                environment: ProcessInfo.processInfo.environment,
+                timeoutSeconds: 5.0
+            )
+            for rawLine in ps.stdout.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                guard !line.isEmpty else { continue }
+                guard Self.containsExactEnvMarker(line: line, marker: marker) else { continue }
+                let low = line.lowercased()
+                guard redistTokens.contains(where: { low.contains($0) }) else { continue }
+                let firstToken = line.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+                guard let pidVal = Int32(firstToken), pidVal != selfPID, pidVal != parentPID else { continue }
+                if Darwin.kill(pidVal, SIGTERM) == 0 {
+                    killedPIDs.append(pidVal)
+                }
+            }
+
+            if !killedPIDs.isEmpty {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                for pid in killedPIDs {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
+
+            var taskkillNote = ""
+            if !isCrossOver, let engine {
+                let env = Self.prepareMoltenVKFreeWineEnvironmentSync(
+                    engine: engine,
+                    prefixPath: targetRoot,
+                    supportDir: supportDir,
+                    baseEnv: ProcessInfo.processInfo.environment
+                )
+                let tk = Self.runProcessWithTimeoutSync(
+                    executable: engine.runner,
+                    arguments: [
+                        "taskkill", "/F",
+                        "/IM", "vc_redist.x64.exe",
+                        "/IM", "vc_redist.x86.exe",
+                        "/IM", "vcredist_x64.exe",
+                        "/IM", "vcredist_x86.exe",
+                        "/IM", "DXSETUP.exe",
+                        "/IM", "msiexec.exe",
+                    ],
+                    environment: env,
+                    timeoutSeconds: 8.0
+                )
+                taskkillNote = ", taskkill exit=\(tk.exitCode)"
+            }
+            return "[Port86] Terminated \(killedPIDs.count) stuck redistributable host process(es)\(taskkillNote).\n"
+        }.value
+        appendLiveLog(summary)
+        return true
     }
 
     func scanInstallNow(prefixPath: String?, crossoverBottle: String?) async -> InstallAppResponse? {
-        var args = ["prefix", "scan-install", "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-        } else {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
             return nil
         }
-        appendLiveLog("\n$ gptk-x86 " + args.joined(separator: " ") + "\n")
-        let res = await runCLI(arguments: args)
-        guard res.exitCode == 0,
-              let data = res.stdout.data(using: .utf8),
-              let parsed = try? JSONDecoder().decode(InstallAppResponse.self, from: data) else {
-            if !res.stderr.isEmpty {
-                lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasMatchingSnap = lastInstallSnapshotRoot == targetRoot
+        let beforeLnks = hasMatchingSnap ? lastInstallBeforeLnks : []
+        let beforePF = hasMatchingSnap ? lastInstallBeforePF : []
+        let startedAt = hasMatchingSnap ? lastInstallStartedAt : nil
+
+        appendLiveLog("\n[Port86] Scanning installed shortcuts & applications in \(targetRoot)...\n")
+        let discovered = await Task.detached(priority: .userInitiated) {
+            WindowsAppDiscovery.discoverInstallApps(
+                prefixPath: targetRoot,
+                beforeLnkPaths: beforeLnks,
+                beforeProgramFilesDirs: beforePF,
+                startedAt: startedAt,
+                fallbackAll: true
+            )
+        }.value
+
+        return InstallAppResponse(
+            ok: true,
+            installerExitCode: 0,
+            root: targetRoot,
+            newLnkCount: discovered.newLnkCount,
+            isFallback: discovered.isFallback,
+            discoveredApps: discovered.discoveredApps.map(Self.mapDiscoveredShortcut)
+        )
+    }
+
+    // MARK: - Pure-Swift Model Mappers & Process Helpers
+
+    private nonisolated static func mapScannedExecutable(_ native: NativeScannedExecutable) -> ScannedExecutable {
+        ScannedExecutable(
+            name: native.name,
+            path: native.path,
+            relativePath: native.relativePath,
+            depth: native.depth,
+            size: native.size,
+            score: native.score,
+            reasons: native.reasons,
+            windowsPath: native.windowsPath,
+            windowsWorkdir: native.windowsWorkdir
+        )
+    }
+
+    private nonisolated static func mapDiscoveredShortcut(_ native: NativeDiscoveredShortcut) -> DiscoveredShortcut {
+        DiscoveredShortcut(
+            lnkPath: native.lnkPath,
+            title: native.title,
+            name: native.name,
+            targetWinPath: native.targetWinPath,
+            targetHostPath: native.targetHostPath,
+            workingDir: native.workingDir,
+            arguments: native.arguments,
+            iconLocation: native.iconLocation
+        )
+    }
+
+    private nonisolated static func containsExactEnvMarker(line: String, marker: String) -> Bool {
+        var searchStart = line.startIndex
+        while let range = line.range(of: marker, range: searchStart..<line.endIndex) {
+            let beforeOK = range.lowerBound == line.startIndex
+                || line[line.index(before: range.lowerBound)].isWhitespace
+            let afterOK = range.upperBound == line.endIndex
+                || line[range.upperBound].isWhitespace
+            if beforeOK && afterOK {
+                return true
             }
-            return nil
+            searchStart = range.upperBound
         }
-        return parsed
+        return false
+    }
+
+    private nonisolated static func runProcessWithTimeoutSync(
+        executable: String,
+        arguments: [String],
+        environment: [String: String],
+        timeoutSeconds: TimeInterval
+    ) -> CLIResult {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+        proc.environment = environment
+        proc.standardInput = FileHandle.nullDevice
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+        } catch {
+            return CLIResult(exitCode: 1, stdout: "", stderr: error.localizedDescription)
+        }
+        var outData = Data()
+        var errData = Data()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global().async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            Thread.sleep(forTimeInterval: 0.2)
+            if proc.isRunning {
+                _ = Darwin.kill(proc.processIdentifier, SIGKILL)
+            }
+        }
+        proc.waitUntilExit()
+        group.wait()
+        return CLIResult(
+            exitCode: proc.terminationStatus,
+            stdout: String(data: outData, encoding: .utf8) ?? "",
+            stderr: String(data: errData, encoding: .utf8) ?? ""
+        )
     }
 
 

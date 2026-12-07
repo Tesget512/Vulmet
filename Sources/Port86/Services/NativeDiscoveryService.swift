@@ -47,14 +47,7 @@ struct PrefixAccelVKMarker: Codable {
 @MainActor
 extension BackendService {
     nonisolated static func readSavedDefaultWineRoot(supportDir: URL) -> String? {
-        let file = supportDir.appendingPathComponent("default-engine.json")
-        guard let data = try? Data(contentsOf: file),
-              let parsed = try? JSONDecoder().decode(NativeDefaultEngineFile.self, from: data),
-              let root = parsed.wineRoot?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !root.isEmpty else {
-            return nil
-        }
-        return root
+        DefaultEngineConfigStore.readDefaultWineRoot(supportDir: supportDir)
     }
 
     nonisolated static func scanWineEnginesNative(supportDir: URL) -> [WineEngineInfo] {
@@ -334,7 +327,7 @@ extension BackendService {
         let dpi = parseRegLogPixels(userReg) ?? 96
         let retinaMode = parseRegRetinaMode(userReg)
         let fontSmooth = parseRegFontSmooth(userReg)
-        let winver = parseRegWinver(systemReg)
+        let winver = WineRegistryEditor.parseWinver(userReg: userReg, systemReg: systemReg)
 
         // Inspect Fonts directory
         let fontsDir = driveC.appendingPathComponent("windows/Fonts", isDirectory: true)
@@ -457,13 +450,7 @@ extension BackendService {
     }
 
     nonisolated static func parseRegWinver(_ reg: String) -> String {
-        if reg.contains("\"CurrentBuildNumber\"=\"22000\"") || reg.contains("Windows 11") {
-            return "win11"
-        }
-        if reg.contains("\"CurrentVersion\"=\"6.3\"") { return "win81" }
-        if reg.contains("\"CurrentVersion\"=\"6.1\"") { return "win7" }
-        if reg.contains("\"CurrentVersion\"=\"5.1\"") { return "winxp" }
-        return "win10"
+        WineRegistryEditor.parseWinver(userReg: "", systemReg: reg)
     }
 
     nonisolated static func buildDoctorResponseNative(
@@ -590,58 +577,25 @@ extension BackendService {
     }
 
     nonisolated static func scanShaderCacheNative() -> CacheStatusResponse {
-        let fm = FileManager.default
-        let cacheRoot = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/Port86/shaders", isDirectory: true)
-        let exists = fm.fileExists(atPath: cacheRoot.path)
-        var entries: [CacheEntry] = []
-        var totalBytes: UInt64 = 0
-
-        if exists, let children = try? fm.contentsOfDirectory(
-            at: cacheRoot,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: child.path, isDirectory: &isDir), isDir.boolValue else { continue }
-                var dbs: [CacheFileItem] = []
-                var libs: [CacheFileItem] = []
-                var entryBytes: UInt64 = 0
-                if let enumerator = fm.enumerator(at: child, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) {
-                    for case let file as URL in enumerator {
-                        let vals = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-                        guard vals?.isRegularFile == true else { continue }
-                        let sz = UInt64(max(0, vals?.fileSize ?? 0))
-                        entryBytes += sz
-                        let ext = file.pathExtension.lowercased()
-                        if ext == "metallib" {
-                            libs.append(CacheFileItem(name: file.lastPathComponent, size: sz))
-                        } else if ext == "db" || ext == "cache" || ext == "dxvk-cache" {
-                            dbs.append(CacheFileItem(name: file.lastPathComponent, size: sz))
-                        }
-                    }
-                }
-                totalBytes += entryBytes
-                entries.append(CacheEntry(
-                    name: child.lastPathComponent,
-                    path: child.path,
-                    dbFiles: dbs,
-                    metallibs: libs,
-                    staleFiles: [],
-                    gpuarchiverDirs: [],
-                    comAppleMetalBytes: 0,
-                    totalBytes: entryBytes
-                ))
-            }
+        let snap = ShaderCacheManager.scan()
+        let entries = snap.entries.map { ent in
+            CacheEntry(
+                name: ent.name,
+                path: ent.path,
+                dbFiles: ent.dbFiles.map { CacheFileItem(name: $0.name, size: $0.size) },
+                metallibs: ent.metallibs.map { CacheFileItem(name: $0.name, size: $0.size) },
+                staleFiles: ent.staleFiles.map { CacheFileItem(name: $0.name, size: $0.size) },
+                gpuarchiverDirs: ent.gpuarchiverDirs,
+                comAppleMetalBytes: ent.comAppleMetalBytes,
+                totalBytes: ent.totalBytes
+            )
         }
-
         return CacheStatusResponse(
-            cacheRoot: cacheRoot.path,
-            exists: exists,
-            airconvVersion: 137,
+            cacheRoot: snap.cacheRoot,
+            exists: snap.exists,
+            airconvVersion: snap.airconvVersion,
             entries: entries,
-            totalBytes: totalBytes
+            totalBytes: snap.totalBytes
         )
     }
 
@@ -744,10 +698,13 @@ extension BackendService {
             cancellable: true
         )
         lastError = nil
+        let supportDirForDetached = port86SupportDir
 
         let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            _ = supportDirForDetached
             do {
                 try FileManager.default.createDirectory(at: targetURL, withIntermediateDirectories: true)
+                // Headless wineboot --init registers wine.inf (including winevulkan.dll) and requires base frameworks.
                 let wineEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
                     backend: .wine,
                     wineRoot: engine.wineRoot,
@@ -802,15 +759,15 @@ extension BackendService {
         guard let engine else { return false }
         let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
         guard FileManager.default.isExecutableFile(atPath: wineserver) else { return false }
-        let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
-            backend: .wine,
-            wineRoot: engine.wineRoot,
-            frameworksDir: engine.frameworksDir,
-            prefixPath: prefixPath,
-            baseEnv: ProcessInfo.processInfo.environment
-        ))
+        let supportDir = port86SupportDir
         let res = await Task.detached(priority: .userInitiated) {
-            Self.runProcessSync(executable: wineserver, arguments: ["-k"], environment: env, currentDirectory: nil)
+            let env = Self.prepareMoltenVKFreeWineEnvironmentSync(
+                engine: engine,
+                prefixPath: prefixPath,
+                supportDir: supportDir,
+                baseEnv: ProcessInfo.processInfo.environment
+            )
+            return Self.runProcessSync(executable: wineserver, arguments: ["-k"], environment: env, currentDirectory: nil)
         }.value
         return res.exitCode == 0 || res.exitCode == 1
     }
@@ -861,82 +818,80 @@ extension BackendService {
         retinaEnabled: Bool,
         dpi: Int
     ) throws {
-        let clampedDPI = max(72, min(384, dpi))
-        let retinaValue = retinaEnabled ? "Y" : "N"
-
-        if let engine {
-            let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
-                backend: .wine,
-                wineRoot: engine.wineRoot,
-                frameworksDir: engine.frameworksDir,
-                prefixPath: prefixPath,
-                baseEnv: ProcessInfo.processInfo.environment
-            ))
-            _ = runProcessSync(
-                executable: engine.runner,
-                arguments: ["reg", "add", "HKCU\\Software\\Wine\\Mac Driver", "/v", "RetinaMode", "/t", "REG_SZ", "/d", retinaValue, "/f"],
-                environment: env,
-                currentDirectory: nil
-            )
-            _ = runProcessSync(
-                executable: engine.runner,
-                arguments: ["reg", "add", "HKCU\\Control Panel\\Desktop", "/v", "LogPixels", "/t", "REG_DWORD", "/d", "\(clampedDPI)", "/f"],
-                environment: env,
-                currentDirectory: nil
-            )
-            _ = runProcessSync(
-                executable: engine.runner,
-                arguments: ["reg", "add", "HKLM\\System\\CurrentControlSet\\Hardware Profiles\\Current\\Software\\Fonts", "/v", "LogPixels", "/t", "REG_DWORD", "/d", "\(clampedDPI)", "/f"],
-                environment: env,
-                currentDirectory: nil
-            )
-            let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
-            if FileManager.default.isExecutableFile(atPath: wineserver) {
-                _ = runProcessSync(executable: wineserver, arguments: ["-w"], environment: env, currentDirectory: nil)
-            }
-            return
-        }
-
-        // Fallback direct user.reg patch if no engine binary is available
-        let userRegURL = URL(fileURLWithPath: prefixPath).appendingPathComponent("user.reg")
-        var text = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        let hexDPI = String(format: "%08x", clampedDPI)
-        text = upsertRegValue(in: text, section: "[Software\\\\Wine\\\\Mac Driver]", key: "\"RetinaMode\"", value: "\"\(retinaValue)\"")
-        text = upsertRegValue(in: text, section: "[Control Panel\\\\Desktop]", key: "\"LogPixels\"", value: "dword:\(hexDPI)")
-        try text.write(to: userRegURL, atomically: true, encoding: .utf8)
+        _ = engine
+        try WineRegistryEditor.applyRetinaMode(
+            prefixPath: prefixPath,
+            enabled: retinaEnabled,
+            dpi: dpi
+        )
     }
 
     nonisolated static func upsertRegValue(in text: String, section: String, key: String, value: String) -> String {
-        var lines = text.components(separatedBy: "\n")
-        var sectionIdx: Int? = nil
-        var nextSectionIdx = lines.count
-        for (idx, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("[") {
-                if sectionIdx != nil {
-                    nextSectionIdx = idx
-                    break
-                }
-                if trimmed.lowercased().hasPrefix(section.lowercased().dropLast()) {
-                    sectionIdx = idx
-                }
+        WineRegistryEditor.upsertRegValue(in: text, section: section, key: key, value: value)
+    }
+
+    /// Builds a `.wine` launch environment that strictly enforces a MoltenVK-free shadow
+    /// `frameworks` directory and builtin D3D/Vulkan overrides so `win32u.so` never loads MoltenVK.
+    nonisolated static func prepareMoltenVKFreeWineEnvironmentSync(
+        engine: WineEngineInfo,
+        prefixPath: String,
+        supportDir: URL,
+        locale: String = "zh_CN.UTF-8",
+        userDLLOverrides: [String: String] = [:],
+        userEnv: [String: String] = [:],
+        baseEnv: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        let cleanFW = resolveMoltenVKFreeFrameworksDirSync(
+            sourceFrameworksDir: engine.frameworksDir,
+            supportDir: supportDir
+        )
+        return WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: engine.wineRoot,
+            frameworksDir: cleanFW,
+            prefixPath: prefixPath,
+            locale: locale,
+            userDLLOverrides: userDLLOverrides,
+            userEnv: userEnv,
+            baseEnv: baseEnv
+        ))
+    }
+
+    nonisolated static func resolveMoltenVKFreeFrameworksDirSync(
+        sourceFrameworksDir: String?,
+        supportDir: URL
+    ) -> String? {
+        guard let fwDir = sourceFrameworksDir, !fwDir.isEmpty else { return nil }
+        let cacheBase = supportDir.appendingPathComponent("RuntimeCache", isDirectory: true)
+        if let clean = try? IsolatedAccelVKRuntimeBuilder.prepareMoltenVKFreeFrameworks(
+            sourceFrameworksDir: fwDir,
+            cacheBaseDir: cacheBase
+        ) {
+            return clean
+        }
+        return fwDir
+    }
+
+    func resolveContainerRoot(prefixPath: String?, crossoverBottle: String?) -> String? {
+        if let crossoverBottle, !crossoverBottle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let bottleName = crossoverBottle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let match = bottlesResponse?.bottles.first(where: { $0.bottle == bottleName }) {
+                return match.bottlePath
+            }
+            let fallback = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/CrossOver/Bottles/\(bottleName)", isDirectory: true)
+            if FileManager.default.fileExists(atPath: fallback.path) {
+                return fallback.path
+            }
+            return nil
+        }
+        if let prefixPath {
+            let trimmed = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL.path
             }
         }
-        let entry = "\(key)=\(value)"
-        if let sIdx = sectionIdx {
-            for i in (sIdx + 1)..<nextSectionIdx {
-                if lines[i].trimmingCharacters(in: .whitespaces).lowercased().hasPrefix(key.lowercased() + "=") {
-                    lines[i] = entry
-                    return lines.joined(separator: "\n")
-                }
-            }
-            lines.insert(entry, at: sIdx + 1)
-            return lines.joined(separator: "\n")
-        }
-        lines.append("")
-        lines.append("\(section) \(Int(Date().timeIntervalSince1970))")
-        lines.append(entry)
-        return lines.joined(separator: "\n")
+        return nil
     }
 
     nonisolated static func runProcessSync(

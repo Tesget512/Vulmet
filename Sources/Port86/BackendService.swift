@@ -107,6 +107,10 @@ final class BackendService: ObservableObject {
     var installerProcess: Process?
     var installerOperationID: UUID?
     var installerCancelledByUser: Bool = false
+    var lastInstallSnapshotRoot: String?
+    var lastInstallBeforeLnks: Set<String> = []
+    var lastInstallBeforePF: Set<String> = []
+    var lastInstallStartedAt: Date?
     var operationProcesses: [UUID: Process] = [:]
     var cancelledOperationIDs: Set<UUID> = []
     var activeDownloadOperationID: UUID?
