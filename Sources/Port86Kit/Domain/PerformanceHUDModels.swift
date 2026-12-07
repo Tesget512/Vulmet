@@ -186,15 +186,30 @@ public struct HUDWindowAnchorMetrics: Equatable, Sendable {
     public let titleBarHeight: CGFloat
     public let innerInset: CGFloat
     public let fullscreenTolerance: CGFloat
+    public let minimumWindowWidth: CGFloat
+    public let minimumWindowHeight: CGFloat
+    public let minimumWidthMultiplier: CGFloat
+    public let minimumHeightMultiplier: CGFloat
+    public let maximumPanelAreaRatio: CGFloat
 
     public init(
         titleBarHeight: CGFloat = 28,
         innerInset: CGFloat = 12,
-        fullscreenTolerance: CGFloat = 4
+        fullscreenTolerance: CGFloat = 4,
+        minimumWindowWidth: CGFloat = 480,
+        minimumWindowHeight: CGFloat = 320,
+        minimumWidthMultiplier: CGFloat = 1.8,
+        minimumHeightMultiplier: CGFloat = 1.8,
+        maximumPanelAreaRatio: CGFloat = 0.20
     ) {
         self.titleBarHeight = titleBarHeight
         self.innerInset = innerInset
         self.fullscreenTolerance = fullscreenTolerance
+        self.minimumWindowWidth = minimumWindowWidth
+        self.minimumWindowHeight = minimumWindowHeight
+        self.minimumWidthMultiplier = minimumWidthMultiplier
+        self.minimumHeightMultiplier = minimumHeightMultiplier
+        self.maximumPanelAreaRatio = maximumPanelAreaRatio
     }
 }
 
@@ -369,6 +384,36 @@ public enum HUDWindowAnchorCalculator {
             metrics: HUDWindowAnchorMetrics(titleBarHeight: 0, innerInset: inset),
             clampBounds: visibleScreenFrame
         )
+    }
+
+    /// Returns `true` when `windowBounds` is large enough to host a HUD panel of `panelSize`
+    /// without occluding small utility dialogs, updaters, or splash bars.
+    public static func shouldDisplayHUD(
+        forWindowBounds windowBounds: CGRect,
+        panelSize: CGSize,
+        metrics: HUDWindowAnchorMetrics = HUDWindowAnchorMetrics()
+    ) -> Bool {
+        guard windowBounds.width.isFinite,
+              windowBounds.height.isFinite,
+              panelSize.width.isFinite,
+              panelSize.height.isFinite,
+              windowBounds.width > 0,
+              windowBounds.height > 0,
+              panelSize.width > 0,
+              panelSize.height > 0 else {
+            return false
+        }
+
+        let requiredWidth = max(metrics.minimumWindowWidth, panelSize.width * metrics.minimumWidthMultiplier)
+        let requiredHeight = max(metrics.minimumWindowHeight, panelSize.height * metrics.minimumHeightMultiplier)
+        guard windowBounds.width >= requiredWidth, windowBounds.height >= requiredHeight else {
+            return false
+        }
+
+        let windowArea = windowBounds.width * windowBounds.height
+        let panelArea = panelSize.width * panelSize.height
+        guard windowArea > 0 else { return false }
+        return (panelArea / windowArea) <= metrics.maximumPanelAreaRatio
     }
 
     /// Selects the primary game window from on-screen window candidates.

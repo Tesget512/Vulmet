@@ -337,7 +337,7 @@ extension BackendService {
             }
             return SteamIsolationManager.findSteamRoot(in: steamPrefixURL.path)
         }.value
-        guard installRes.exitCode == 0, installedRoot != nil else {
+        guard installRes.exitCode == 0, let steamRootForPatch = installedRoot else {
             let stderrSummary = LogNoiseFilter.errorSummary(installRes.stderr)
             let fallbackSummary = LogNoiseFilter.errorSummary(installRes.stdout)
             let coreReason: String
@@ -362,11 +362,10 @@ extension BackendService {
         selectedPrefixPath = steamPrefixURL.path
 
         operations.update(id: operationID, phase: "配置 Steam CEF 隔离补丁…", progress: 0.9)
-        let dxvkLayer = installedLayerPath(for: .dxvk)
+        let dxvkLayer = installedLayerPath(for: .dxvk) ?? installedLayerPath(for: .dxvkUpstream)
         let layersRoot = defaultLayersRoot
         let mode = steamMode
         let wineRoot = engine.wineRoot
-        let steamRootForPatch = installedRoot!
         let patchOutcome = await Task.detached(priority: .utility) { () -> (bootstrapReady: Bool, result: SteamIsolationResult?) in
             let bootstrapReady = SteamIsolationManager.isBootstrapComplete(steamRoot: steamRootForPatch)
             if !bootstrapReady {
@@ -406,7 +405,7 @@ extension BackendService {
         lastError = nil
 
         let prefixPath = managedSteamPrefixURL.path
-        let dxvkLayer = installedLayerPath(for: .dxvk)
+        let dxvkLayer = installedLayerPath(for: .dxvk) ?? installedLayerPath(for: .dxvkUpstream)
         let wineRoot = preferredWineRoot
         let layersRoot = defaultLayersRoot
         let operationID = operations.start(
@@ -491,31 +490,43 @@ extension BackendService {
         let retinaOn = prefixSummary?.retinaMode ?? false
         let dpi = prefixSummary?.dpi ?? 96
         let dxvkIsolated = launchCheck.1
+        let effectiveBackend = recommendedDefaultBackend(isElectron: false)
+        let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
+        let activeAppID = appID.flatMap { raw -> String? in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let effectiveAntiFlicker = SteamCompat.shouldApplyAntiFlicker(
+            forBackend: backendKind,
+            antiFlickerEnabled: globalSteamAntiFlicker,
+            dxvkIsolated: dxvkIsolated
+        )
         let launchArgs = SteamIsolationManager.buildSteamLaunchArguments(
             mode: steamMode,
             language: language,
-            appID: appID,
+            appID: activeAppID,
             antiFlickerEnabled: globalSteamAntiFlicker,
             retinaEnabled: retinaOn,
             prefixDPI: dpi,
-            dxvkIsolated: dxvkIsolated
+            dxvkIsolated: dxvkIsolated,
+            backend: backendKind
         )
-        let effectiveBackend = recommendedDefaultBackend(isElectron: false)
         var customEnv: [String: String] = [
             "PORT86_PROVIDER": ProductProvider.steam.rawValue,
         ]
-        if !dxvkIsolated {
+        if !dxvkIsolated && backendKind != .accelvk && backendKind != .dxvk {
             customEnv["PORT86_CEF_MODE"] = steamMode.rawValue
         }
-        if let appID, !appID.isEmpty {
-            customEnv["PORT86_STEAM_APPID"] = appID
+        if let activeAppID {
+            customEnv["PORT86_STEAM_APPID"] = activeAppID
         }
 
         let item = LibraryItem(
-            title: appID == nil ? "Steam" : "Steam (\(appID!))",
+            id: activeAppID == nil ? BackendService.steamClientItemID : UUID(),
+            title: activeAppID.map { "Steam (\($0))" } ?? "Steam",
             provider: .steam,
-            productID: appID.map(ProductID.steamGame) ?? ProductID.steamClient,
-            productKind: appID == nil ? .launcher : .game,
+            productID: activeAppID.map(ProductID.steamGame) ?? ProductID.steamClient,
+            productKind: activeAppID == nil ? .launcher : .game,
             containerID: ContainerID.wine(prefixURL.path).rawValue,
             category: .game,
             exePath: steamExe,
@@ -525,7 +536,7 @@ extension BackendService {
             wineRoot: preferredWineRoot,
             winePrefix: prefixURL.path,
             graphicsBackend: effectiveBackend,
-            steamAntiFlicker: globalSteamAntiFlicker,
+            steamAntiFlicker: effectiveAntiFlicker,
             customEnv: customEnv
         )
         launchDirectWineItem(item, store: nil, effectiveBackend: effectiveBackend)
@@ -561,6 +572,7 @@ extension BackendService {
             .path
         let wineRoot = preferredWineRoot
         let defaultBackend = recommendedDefaultBackend(isElectron: false)
+        let defaultBackendKind = GraphicsBackendKind(rawValue: defaultBackend.rawValue) ?? .wine
         let existing = Set(
             store.items.flatMap {
                 [$0.resolvedProductID, $0.customEnv["PORT86_STEAM_APPID"].map(ProductID.steamGame) ?? ""]
@@ -569,6 +581,12 @@ extension BackendService {
         )
         var added = 0
         for game in scan.apps where !existing.contains(ProductID.steamGame(game.appid)) {
+            var gameEnv: [String: String] = [
+                "PORT86_STEAM_APPID": game.appid,
+            ]
+            if defaultBackendKind != .accelvk && defaultBackendKind != .dxvk {
+                gameEnv["PORT86_CEF_MODE"] = steamMode.rawValue
+            }
             store.add(LibraryItem(
                 title: game.name,
                 provider: .steam,
@@ -583,10 +601,7 @@ extension BackendService {
                 wineRoot: wineRoot,
                 winePrefix: managedSteamPrefixURL.path,
                 graphicsBackend: defaultBackend,
-                customEnv: [
-                    "PORT86_STEAM_APPID": game.appid,
-                    "PORT86_CEF_MODE": steamMode.rawValue,
-                ]
+                customEnv: gameEnv
             ))
             added += 1
         }

@@ -849,6 +849,11 @@ private struct WineFontsCard: View {
     let onImportCustomFonts: () -> Void
     let onImportWindowsFonts: () -> Void
     @EnvironmentObject private var l10n: L10n
+    @State private var hasPanCJKFont: Bool? = nil
+
+    private var fontPresenceCheckKey: String {
+        "\(prefix.path)|\(prefix.cjkFontsFiles.joined(separator: ","))|\(prefix.customFonts.joined(separator: ","))|\(service.selectedPrefixFonts.count)"
+    }
 
     var body: some View {
         let custom = Set(prefix.customFonts)
@@ -861,13 +866,57 @@ private struct WineFontsCard: View {
         )
         let presentation = fontStatusPresentation(for: inventory)
         let activeScript = FontCatalog.scriptPacks.first(where: { $0.id == selectedFontScriptID })
-            ?? FontCatalog.scriptPacks[0]
+            ?? FontCatalog.scriptPacks.first
         let allInstalledFonts = Array(Set(prefix.cjkFontsFiles + prefix.customFonts)).sorted()
 
         ContainerSectionCard(
             title: l10n.t("多语种字库（简中 / 繁中 / 日文 / 韩文）", "Multi-Language Fonts (SC / TC / JP / KR)"),
             systemImage: "textformat"
         ) {
+            if hasPanCJKFont == false {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(l10n.t(
+                        "未检测到有效的中/日文泛 CJK 字体，Windows 界面或游戏可能出现 □□ 方块乱码。",
+                        "No valid Pan-CJK font detected in this container; Windows UI or games may show □□ tofu boxes."
+                    ))
+                    .font(.caption.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button(l10n.t("一键修复 CJK 字体（解决 □□ 方块）", "Repair CJK Fonts (Fix □□ Tofu)")) {
+                        Task {
+                            _ = await service.applyCJKFonts(
+                                prefixPath: prefix.path,
+                                wineRoot: prefix.wineRoot,
+                                crossoverBottle: nil,
+                                mode: "noto",
+                                smooth: nil,
+                                dpi: nil
+                            )
+                            let path = prefix.path
+                            hasPanCJKFont = await Task.detached(priority: .utility) {
+                                WineFontManager.hasPanCJKFontInstalled(prefixPath: path)
+                            }.value
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+                    .disabled(service.isBusy)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.orange.opacity(0.12))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+                )
+            }
+
             HStack(alignment: .top, spacing: 10) {
                 Circle()
                     .fill(presentation.dotColor)
@@ -901,17 +950,19 @@ private struct WineFontsCard: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(activeScript.sampleText)
-                    .font(.callout)
-                Text(
-                    l10n.t("映射 Windows 字体：", "Mapped Windows families: ")
-                        + activeScript.windowsFamilies.joined(separator: ", ")
-                )
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            if let activeScript {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(activeScript.sampleText)
+                        .font(.callout)
+                    Text(
+                        l10n.t("映射 Windows 字体：", "Mapped Windows families: ")
+                            + activeScript.windowsFamilies.joined(separator: ", ")
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
             }
-            .padding(.vertical, 2)
 
             Divider()
 
@@ -967,7 +1018,7 @@ private struct WineFontsCard: View {
                 }
                 .disabled(service.isBusy)
 
-                if activeScript.id == "kr" {
+                if activeScript?.id == "kr" {
                     Button(l10n.t("安装韩文字体包", "Install KR Pack")) {
                         Task {
                             _ = await service.runWinetricks(
@@ -1025,6 +1076,12 @@ private struct WineFontsCard: View {
                     }
                 }
             }
+        }
+        .task(id: fontPresenceCheckKey) {
+            let path = prefix.path
+            hasPanCJKFont = await Task.detached(priority: .utility) {
+                WineFontManager.hasPanCJKFontInstalled(prefixPath: path)
+            }.value
         }
     }
 

@@ -18,6 +18,11 @@ final class WineLaunchEnvironmentTests: XCTestCase {
         for dll in ["d3d12=b", "d3d12core=b", "dxgi=b", "d3d11=b", "d3d10=b", "d3d10_1=b", "d3d10core=b"] {
             XCTAssertTrue(overrides.contains(dll), "Missing required builtin override \(dll) in \(overrides)")
         }
+        XCTAssertTrue(overrides.contains("winevulkan="), "winevulkan must stay disabled in .wine mode: \(overrides)")
+        XCTAssertFalse(
+            overrides.contains("vulkan-1="),
+            ".wine mode must not disable vulkan-1 so Electron apps bundling vk_swiftshader.dll + vulkan-1.dll keep working"
+        )
         XCTAssertNil(env["VK_ICD_FILENAMES"])
         XCTAssertEqual(env["WINE_D3D_CONFIG"], "renderer=gl")
         XCTAssertEqual(env["WINEDEBUG"], "-vulkan")
@@ -178,5 +183,121 @@ final class WineLaunchEnvironmentTests: XCTestCase {
             isElectronOrChromium: true
         ))
         XCTAssertEqual(overriddenEnv["ELECTRON_NO_ATTACH_CONSOLE"], "0")
+    }
+
+    func testResolveWindowsPathHandlesDriveLettersDosdevicesAndPosix() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("port86-winpath-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let prefix = tmp.appendingPathComponent("Prefix", isDirectory: true)
+        let driveC = prefix.appendingPathComponent("drive_c", isDirectory: true)
+        let dosdevices = prefix.appendingPathComponent("dosdevices", isDirectory: true)
+        let extDrive = tmp.appendingPathComponent("ExternalDrive", isDirectory: true)
+        try fm.createDirectory(at: driveC, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dosdevices, withIntermediateDirectories: true)
+        try fm.createDirectory(at: extDrive, withIntermediateDirectories: true)
+
+        XCTAssertNil(WineLaunchEnvironment.resolveWindowsPath("", prefixPath: prefix.path))
+        XCTAssertNil(WineLaunchEnvironment.resolveWindowsPath("   ", prefixPath: prefix.path))
+        XCTAssertNil(WineLaunchEnvironment.resolveWindowsPath("relative\\game.exe", prefixPath: prefix.path))
+
+        XCTAssertEqual(
+            WineLaunchEnvironment.resolveWindowsPath("/opt/games/demo/game.exe", prefixPath: prefix.path),
+            "/opt/games/demo/game.exe"
+        )
+
+        // Fallback to drive_c when dosdevices/c: is absent
+        XCTAssertEqual(
+            WineLaunchEnvironment.resolveWindowsPath("C:\\Port86Apps\\MyApp\\app.exe", prefixPath: prefix.path),
+            driveC.appendingPathComponent("Port86Apps/MyApp/app.exe").standardizedFileURL.path
+        )
+        XCTAssertEqual(
+            WineLaunchEnvironment.resolveWindowsPath("c:/Games/Demo/demo.exe", prefixPath: prefix.path),
+            driveC.appendingPathComponent("Games/Demo/demo.exe").standardizedFileURL.path
+        )
+
+        // Symlinked dosdevices/c: and dosdevices/d:
+        try fm.createSymbolicLink(
+            atPath: dosdevices.appendingPathComponent("c:").path,
+            withDestinationPath: "../drive_c"
+        )
+        try fm.createSymbolicLink(
+            atPath: dosdevices.appendingPathComponent("d:").path,
+            withDestinationPath: extDrive.path
+        )
+        XCTAssertEqual(
+            WineLaunchEnvironment.resolveWindowsPath("C:\\Port86Apps\\MyApp\\app.exe", prefixPath: prefix.path),
+            driveC.appendingPathComponent("Port86Apps/MyApp/app.exe").standardizedFileURL.path
+        )
+        XCTAssertEqual(
+            WineLaunchEnvironment.resolveWindowsPath("D:\\Mods\\Tool.exe", prefixPath: prefix.path),
+            extDrive.appendingPathComponent("Mods/Tool.exe").standardizedFileURL.path
+        )
+        XCTAssertNil(
+            WineLaunchEnvironment.resolveWindowsPath("E:\\Missing\\tool.exe", prefixPath: prefix.path)
+        )
+    }
+
+    func testDetectAppLocalProxyOverridesFindsRealPEProxiesAndSkipsBuiltinsAndSystemApps() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("port86-proxy-dll-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let prefix = tmp.appendingPathComponent("Prefix", isDirectory: true)
+        let appDir = prefix.appendingPathComponent("drive_c/Port86Apps/SampleApp", isDirectory: true)
+        let sys32Dir = prefix.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+        try fm.createDirectory(at: appDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sys32Dir, withIntermediateDirectories: true)
+
+        var nativePE = Data(repeating: 0x00, count: 128)
+        nativePE[0] = 0x4D
+        nativePE[1] = 0x5A
+
+        var wineBuiltinPE = Data(repeating: 0x00, count: 128)
+        wineBuiltinPE[0] = 0x4D
+        wineBuiltinPE[1] = 0x5A
+        wineBuiltinPE.replaceSubrange(0x40..<(0x40 + 16), with: Data("Wine builtin DLL".utf8))
+
+        try nativePE.write(to: appDir.appendingPathComponent("winmm.dll"))
+        try nativePE.write(to: appDir.appendingPathComponent("WinHTTP.DLL"))
+        try wineBuiltinPE.write(to: appDir.appendingPathComponent("version.dll"))
+        try Data("not-a-pe".utf8).write(to: appDir.appendingPathComponent("dinput8.dll"))
+        try nativePE.write(to: appDir.appendingPathComponent("unrelated.dll"))
+        try nativePE.write(to: sys32Dir.appendingPathComponent("winmm.dll"))
+
+        let detected = WineLaunchEnvironment.detectAppLocalProxyOverrides(
+            exePath: "C:\\Port86Apps\\SampleApp\\game.exe",
+            prefixPath: prefix.path,
+            workingDir: nil
+        )
+        XCTAssertEqual(detected, ["winmm": "n,b", "winhttp": "n,b"])
+
+        // Fallback to workingDir when exePath is a bare filename
+        let detectedViaCwd = WineLaunchEnvironment.detectAppLocalProxyOverrides(
+            exePath: "game.exe",
+            prefixPath: prefix.path,
+            workingDir: "C:\\Port86Apps\\SampleApp"
+        )
+        XCTAssertEqual(detectedViaCwd, ["winmm": "n,b", "winhttp": "n,b"])
+
+        // Skip Steam and system executables
+        XCTAssertTrue(
+            WineLaunchEnvironment.detectAppLocalProxyOverrides(
+                exePath: "C:\\Port86Apps\\SampleApp\\steam.exe",
+                prefixPath: prefix.path,
+                workingDir: nil
+            ).isEmpty
+        )
+        // Skip anything inside drive_c/windows
+        XCTAssertTrue(
+            WineLaunchEnvironment.detectAppLocalProxyOverrides(
+                exePath: "C:\\windows\\system32\\notepad.exe",
+                prefixPath: prefix.path,
+                workingDir: nil
+            ).isEmpty
+        )
     }
 }

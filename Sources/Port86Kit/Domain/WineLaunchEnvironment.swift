@@ -65,6 +65,23 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
 }
 
 public enum WineLaunchEnvironment {
+    /// Standard Windows non-KnownDLL proxy DLL stems commonly shipped next to an app executable
+    /// (localization patches, plugin loaders, doorstop shims, input/audio wrappers).
+    public static let appLocalProxyDLLStems: [String] = [
+        "winmm", "version", "dinput8", "winhttp", "dsound", "msimg32", "dbghelp",
+    ]
+
+    private static let skippedProxyScanExecutables: Set<String> = [
+        "steam.exe",
+        "steamwebhelper.exe",
+        "explorer.exe",
+        "msiexec.exe",
+        "winecfg.exe",
+        "regedit.exe",
+    ]
+
+    private static let wineBuiltinDLLSignature = Data("Wine builtin DLL".utf8)
+
     /// Builtin overrides forced by default in `.wine` mode to guarantee deployed DXVK/vkd3d/D3DMetal
     /// DLLs in a shared prefix can never hijack WineD3D or Electron software rendering.
     public static let wineModeDefaultOverrides: [(dll: String, mode: String)] = [
@@ -77,7 +94,6 @@ public enum WineLaunchEnvironment {
         ("d3d10core", "b"),
         ("d3d9", "b"),
         ("winevulkan", ""),
-        ("vulkan-1", ""),
     ]
 
     /// Native overrides forced by default in `.accelvk` mode so Wine loads vkd3d-proton & DXVK.
@@ -99,6 +115,149 @@ public enum WineLaunchEnvironment {
         ("d3d10_1", "n"),
         ("d3d10core", "n"),
     ]
+
+    /// Resolves a Windows drive path (e.g. `C:\Port86Apps\App\app.exe`) or POSIX path to a host path
+    /// using `<prefixPath>/dosdevices/<drive>:` (with `drive_c` fallback for `C:`).
+    public static func resolveWindowsPath(_ rawPath: String, prefixPath: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed.hasPrefix("/") {
+            return URL(fileURLWithPath: trimmed).standardizedFileURL.path
+        }
+
+        let normalized = trimmed.replacingOccurrences(of: "\\", with: "/")
+        let chars = Array(normalized)
+        guard chars.count >= 2,
+              chars[0].isASCII, chars[0].isLetter,
+              chars[1] == ":",
+              chars.count == 2 || chars[2] == "/" else {
+            return nil
+        }
+
+        let trimmedPrefix = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrefix.isEmpty else { return nil }
+
+        let driveLetter = String(chars[0]).lowercased()
+        let relPath = String(normalized.dropFirst(2).drop(while: { $0 == "/" }))
+        let fm = FileManager.default
+        let prefixURL = URL(fileURLWithPath: trimmedPrefix, isDirectory: true).standardizedFileURL
+        let dosDeviceURL = prefixURL.appendingPathComponent("dosdevices/\(driveLetter):", isDirectory: true)
+
+        let baseURL: URL
+        if let linkDest = try? fm.destinationOfSymbolicLink(atPath: dosDeviceURL.path) {
+            if linkDest.hasPrefix("/") {
+                baseURL = URL(fileURLWithPath: linkDest, isDirectory: true).standardizedFileURL
+            } else {
+                baseURL = URL(
+                    fileURLWithPath: linkDest,
+                    relativeTo: dosDeviceURL.deletingLastPathComponent()
+                ).standardizedFileURL
+            }
+        } else {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: dosDeviceURL.path, isDirectory: &isDir), isDir.boolValue {
+                baseURL = dosDeviceURL.standardizedFileURL
+            } else if driveLetter == "c" {
+                baseURL = prefixURL.appendingPathComponent("drive_c", isDirectory: true).standardizedFileURL
+            } else {
+                return nil
+            }
+        }
+
+        var resolved = baseURL
+        for component in relPath.split(separator: "/").map(String.init) where !component.isEmpty && component != "." {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL.path
+    }
+
+    /// Detects real native PE proxy DLLs sitting beside the target Windows executable so Wine loads
+    /// them with `n,b` (matching Windows non-KnownDLL search order) unless explicitly overridden.
+    public static func detectAppLocalProxyOverrides(
+        exePath: String,
+        prefixPath: String,
+        workingDir: String?
+    ) -> [String: String] {
+        let normalizedExe = exePath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        let exeBaseName = URL(fileURLWithPath: normalizedExe).lastPathComponent.lowercased()
+        if skippedProxyScanExecutables.contains(exeBaseName) {
+            return [:]
+        }
+
+        let fm = FileManager.default
+        let resolveDir: (String?) -> URL? = { path in
+            guard let path, !path.isEmpty else { return nil }
+            let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                return url
+            }
+            return nil
+        }
+
+        let exeDirCandidate = resolveWindowsPath(exePath, prefixPath: prefixPath)
+            .map { URL(fileURLWithPath: $0).deletingLastPathComponent().path }
+        let workDirCandidate = workingDir.flatMap { resolveWindowsPath($0, prefixPath: prefixPath) }
+
+        guard let targetDirURL = resolveDir(exeDirCandidate) ?? resolveDir(workDirCandidate) else {
+            return [:]
+        }
+
+        let trimmedPrefix = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPrefix.isEmpty {
+            let winDirURL = URL(fileURLWithPath: trimmedPrefix, isDirectory: true)
+                .appendingPathComponent("drive_c/windows", isDirectory: true)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+            let targetLower = targetDirURL.path.lowercased()
+            let winLower = winDirURL.path.lowercased()
+            if targetLower == winLower || targetLower.hasPrefix(winLower + "/") {
+                return [:]
+            }
+        }
+
+        guard let entries = try? fm.contentsOfDirectory(
+            at: targetDirURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        ) else {
+            return [:]
+        }
+
+        var filesByLowerName: [String: URL] = [:]
+        for entry in entries {
+            let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if !isDir {
+                filesByLowerName[entry.lastPathComponent.lowercased()] = entry
+            }
+        }
+
+        var detected: [String: String] = [:]
+        let sigLen = wineBuiltinDLLSignature.count
+        let headerBytesNeeded = 0x40 + sigLen
+        for stem in appLocalProxyDLLStems {
+            guard let dllURL = filesByLowerName["\(stem).dll"],
+                  let handle = try? FileHandle(forReadingFrom: dllURL) else {
+                continue
+            }
+            defer { try? handle.close() }
+            guard let header = try? handle.read(upToCount: headerBytesNeeded),
+                  header.count >= 2,
+                  header[0] == 0x4D,
+                  header[1] == 0x5A else {
+                continue
+            }
+            if header.count >= headerBytesNeeded,
+               header[0x40..<(0x40 + sigLen)] == wineBuiltinDLLSignature {
+                continue
+            }
+            detected[stem] = "n,b"
+        }
+        return detected
+    }
 
     public static func mergeDLLOverrides(
         defaults: [(dll: String, mode: String)],

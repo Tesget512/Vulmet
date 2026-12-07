@@ -1,7 +1,100 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 import Port86Kit
+
+private final class NonBlockingPipeReader: @unchecked Sendable {
+    private let pipe: Pipe
+    private let queue: DispatchQueue
+    private var source: DispatchSourceRead?
+    private var isClosed = false
+    private var isCancelled = false
+
+    init(
+        pipe: Pipe,
+        queue: DispatchQueue,
+        onChunk: @escaping @Sendable (Data) -> Void
+    ) {
+        self.pipe = pipe
+        self.queue = queue
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        guard fd >= 0 else {
+            self.isClosed = true
+            self.isCancelled = true
+            return
+        }
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+        let readSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        self.source = readSource
+        readSource.setEventHandler { [weak self] in
+            guard let self else { return }
+            let data = self.drainAvailableOnQueue()
+            if !data.isEmpty {
+                onChunk(data)
+            }
+            if self.isClosed && !self.isCancelled {
+                self.isCancelled = true
+                self.source?.cancel()
+                self.source = nil
+            }
+        }
+        readSource.setCancelHandler { [pipe] in
+            try? pipe.fileHandleForReading.close()
+        }
+        readSource.resume()
+    }
+
+    private func drainAvailableOnQueue() -> Data {
+        guard !isClosed else { return Data() }
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        guard fd >= 0 else {
+            isClosed = true
+            return Data()
+        }
+        var collected = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return -1 }
+                return Darwin.read(fd, base, ptr.count)
+            }
+            if count > 0 {
+                collected.append(contentsOf: buffer[0..<count])
+            } else if count == 0 {
+                isClosed = true
+                break
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { break }
+                isClosed = true
+                break
+            }
+        }
+        return collected
+    }
+
+    func drainAndCloseOnQueue() -> Data {
+        let trailing = drainAvailableOnQueue()
+        isClosed = true
+        if !isCancelled {
+            isCancelled = true
+            source?.cancel()
+            source = nil
+        }
+        return trailing
+    }
+
+    func cancel() {
+        queue.async {
+            _ = self.drainAndCloseOnQueue()
+        }
+    }
+}
 
 // MARK: - Pure Swift Direct Wine Launcher & Isolated AccelVK Runtime Builder
 
@@ -41,7 +134,7 @@ extension BackendService {
         }
 
         let accelVKDir = installedLayerPath(for: .accelvk)
-        if effectiveBackend == .accelvk && (accelVKDir == nil || accelVKDir!.isEmpty) {
+        if effectiveBackend == .accelvk && (accelVKDir?.isEmpty ?? true) {
             lastError = "尚未安装 AccelVK，请先在「设置 → 图形转译层」一键安装 AccelVK 三件套。"
             return
         }
@@ -163,10 +256,55 @@ extension BackendService {
                 steamInhibitClearedNote = "[Port86 Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
             }
 
+            let resolveExistingDir: (String?) -> String? = { rawPath in
+                guard let rawPath, !rawPath.isEmpty else { return nil }
+                let fm = FileManager.default
+                let resolvedURL = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath()
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: resolvedURL.path, isDirectory: &isDir), isDir.boolValue {
+                    return resolvedURL.path
+                }
+                isDir = false
+                if fm.fileExists(atPath: rawPath, isDirectory: &isDir), isDir.boolValue {
+                    return rawPath
+                }
+                return nil
+            }
+            let rawCwd = item.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedCwdPath = rawCwd.isEmpty
+                ? nil
+                : WineLaunchEnvironment.resolveWindowsPath(rawCwd, prefixPath: item.winePrefix)
+            let resolvedExePath = WineLaunchEnvironment.resolveWindowsPath(exe, prefixPath: item.winePrefix)
+            let fallbackExeDir = resolvedExePath.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path }
+            let workDir = resolveExistingDir(resolvedCwdPath) ?? resolveExistingDir(fallbackExeDir)
+
             let isElectronApp = ChromiumCompatibility.isElectronOrChromiumApp(
                 exePath: exe,
-                mode: item.chromiumCompatMode
+                mode: item.chromiumCompatMode,
+                prefixPath: item.winePrefix
             )
+
+            let autoProxyOverrides = WineLaunchEnvironment.detectAppLocalProxyOverrides(
+                exePath: exe,
+                prefixPath: item.winePrefix,
+                workingDir: workDir
+            )
+            var explicitOverrideKeys = Set(item.dllOverrides.keys.map { $0.lowercased() })
+            if let envOverrides = item.customEnv["WINEDLLOVERRIDES"] {
+                for raw in envOverrides.split(separator: ";") {
+                    let lhs = raw.split(separator: "=", maxSplits: 1).first ?? ""
+                    for name in lhs.split(separator: ",") {
+                        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if !key.isEmpty {
+                            explicitOverrideKeys.insert(key)
+                        }
+                    }
+                }
+            }
+            var mergedUserDLLOverrides = item.dllOverrides
+            for (dll, mode) in autoProxyOverrides where !explicitOverrideKeys.contains(dll.lowercased()) {
+                mergedUserDLLOverrides[dll] = mode
+            }
 
             let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
                 backend: backendKind,
@@ -177,7 +315,7 @@ extension BackendService {
                 vkd3dCacheDir: vkd3dCache.path,
                 d3dMetalRuntimeDir: d3dMetalRT.isEmpty ? nil : d3dMetalRT,
                 locale: item.locale,
-                userDLLOverrides: item.dllOverrides,
+                userDLLOverrides: mergedUserDLLOverrides,
                 userEnv: item.customEnv,
                 baseEnv: baseEnv,
                 hudEnabled: hudActive,
@@ -194,10 +332,18 @@ extension BackendService {
                 mode: item.chromiumCompatMode,
                 existingArgs: splitArgs
             )
+            let steamDXVKIsolated = SteamCompat.isSteamExecutable(exe)
+                ? SteamIsolationManager.isDXVKIsolated(prefixPath: item.winePrefix)
+                : false
+            let effectiveSteamAntiFlicker = SteamCompat.shouldApplyAntiFlicker(
+                forBackend: backendKind,
+                antiFlickerEnabled: steamAntiFlickerOn,
+                dxvkIsolated: steamDXVKIsolated
+            )
             appArgs = SteamCompat.mergeSteamLaunchArguments(
                 exePath: exe,
                 existingArgs: appArgs,
-                antiFlickerEnabled: steamAntiFlickerOn,
+                antiFlickerEnabled: effectiveSteamAntiFlicker,
                 retinaEnabled: prefixRetina,
                 prefixDPI: prefixDPI
             )
@@ -212,14 +358,12 @@ extension BackendService {
             wineArgs.append(exe)
             wineArgs.append(contentsOf: appArgs)
 
-            let workDir: String?
-            let rawCwd = item.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !rawCwd.isEmpty, FileManager.default.fileExists(atPath: rawCwd) {
-                workDir = rawCwd
-            } else if FileManager.default.fileExists(atPath: exe) {
-                workDir = URL(fileURLWithPath: exe).deletingLastPathComponent().path
+            let autoProxyNote: String
+            if autoProxyOverrides.isEmpty {
+                autoProxyNote = ""
             } else {
-                workDir = nil
+                let pairs = autoProxyOverrides.keys.sorted().map { "\($0)=\(autoProxyOverrides[$0] ?? "n,b")" }
+                autoProxyNote = "[Port86 Direct] App-local proxy DLL overrides: \(pairs.joined(separator: ";"))"
             }
 
             let summaryLines = [
@@ -229,6 +373,7 @@ extension BackendService {
                 env["VK_ICD_FILENAMES"].map { "[Port86 Direct] VK_ICD_FILENAMES=\($0)" } ?? "",
                 "[Port86 Direct] DYLD_FALLBACK_LIBRARY_PATH=\(env["DYLD_FALLBACK_LIBRARY_PATH"] ?? "")",
                 "[Port86 Direct] ARGS=\(wineArgs.joined(separator: " "))",
+                autoProxyNote,
                 steamInhibitClearedNote ?? "",
                 isElectronApp ? "[Port86 Direct] Electron/Chromium mode: stdout -> /dev/null, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
             ].filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
@@ -265,9 +410,15 @@ extension BackendService {
             proc.standardOutput = outPipe ?? FileHandle.nullDevice
             proc.standardError = errPipe
             let lineState = StreamingLineState()
+            let drainQueue = DispatchQueue(
+                label: "com.port86.direct-wine.pipe.\(itemID.uuidString)",
+                qos: .utility
+            )
 
             let forwardChunk: @Sendable (Data) -> Void = { [weak self] data in
-                guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+                guard !data.isEmpty else { return }
+                let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+                guard !text.isEmpty else { return }
                 let lines = lineState.append(text)
                 guard !lines.isEmpty else { return }
                 let visible = lines.filter { !LogNoiseFilter.shouldSuppress(line: $0) }
@@ -284,62 +435,62 @@ extension BackendService {
                 }
             }
 
-            if let outPipe {
-                outPipe.fileHandleForReading.readabilityHandler = { h in
-                    let d = h.availableData
-                    if d.isEmpty { h.readabilityHandler = nil; return }
-                    forwardChunk(d)
-                }
+            let outReader = outPipe.map {
+                NonBlockingPipeReader(pipe: $0, queue: drainQueue, onChunk: forwardChunk)
             }
-            errPipe.fileHandleForReading.readabilityHandler = { h in
-                let d = h.availableData
-                if d.isEmpty { h.readabilityHandler = nil; return }
-                forwardChunk(d)
-            }
+            let errReader = NonBlockingPipeReader(pipe: errPipe, queue: drainQueue, onChunk: forwardChunk)
 
             proc.terminationHandler = { [weak self] p in
-                outPipe?.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                let remOut = outPipe?.fileHandleForReading.readDataToEndOfFile() ?? Data()
-                let remErr = errPipe.fileHandleForReading.readDataToEndOfFile()
-                var trailingLines: [String] = []
-                if let s = String(data: remOut, encoding: .utf8), !s.isEmpty {
-                    trailingLines.append(contentsOf: lineState.append(s))
-                }
-                if let s = String(data: remErr, encoding: .utf8), !s.isEmpty {
-                    trailingLines.append(contentsOf: lineState.append(s))
-                }
-                trailingLines.append(contentsOf: lineState.finish())
-                let visibleTrailing = trailingLines.filter { !LogNoiseFilter.shouldSuppress(line: $0) }
                 let code = p.terminationStatus
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    if !visibleTrailing.isEmpty {
-                        self.appendVisibleSessionLines(itemID: itemID, lines: visibleTrailing)
+                drainQueue.async {
+                    let remOut = outReader?.drainAndCloseOnQueue() ?? Data()
+                    let remErr = errReader.drainAndCloseOnQueue()
+                    var trailingLines: [String] = []
+                    if !remOut.isEmpty {
+                        let s = String(data: remOut, encoding: .utf8) ?? String(decoding: remOut, as: UTF8.self)
+                        if !s.isEmpty {
+                            trailingLines.append(contentsOf: lineState.append(s))
+                        }
                     }
-                    self.flushSessionLogDecoder(itemID: itemID)
-                    self.appendSessionLog(itemID: itemID, text: "\n[Process exited with code \(code)]\n")
-                    if code != 0 {
-                        let combinedLog = [
-                            self.appSessions[itemID]?.log ?? "",
-                            trailingLines.joined(separator: "\n"),
-                        ].joined(separator: "\n")
-                        let detected = MissingRuntimeDetector.detectOnAbnormalExit(log: combinedLog, exitCode: code)
-                        self.mergeDetectedMissingRuntimes(detected)
+                    if !remErr.isEmpty {
+                        let s = String(data: remErr, encoding: .utf8) ?? String(decoding: remErr, as: UTF8.self)
+                        if !s.isEmpty {
+                            trailingLines.append(contentsOf: lineState.append(s))
+                        }
                     }
-                    self.sessionProcesses.removeValue(forKey: itemID)
-                    if var s = self.appSessions[itemID] {
-                        s.isRunning = false
-                        s.exitCode = code
-                        s.endedAt = Date()
-                        self.appSessions[itemID] = s
+                    trailingLines.append(contentsOf: lineState.finish())
+                    let visibleTrailing = trailingLines.filter { !LogNoiseFilter.shouldSuppress(line: $0) }
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        if !visibleTrailing.isEmpty {
+                            self.appendVisibleSessionLines(itemID: itemID, lines: visibleTrailing)
+                        }
+                        self.flushSessionLogDecoder(itemID: itemID)
+                        self.appendSessionLog(itemID: itemID, text: "\n[Process exited with code \(code)]\n")
+                        if code != 0 {
+                            let combinedLog = [
+                                self.appSessions[itemID]?.log ?? "",
+                                trailingLines.joined(separator: "\n"),
+                            ].joined(separator: "\n")
+                            let detected = MissingRuntimeDetector.detectOnAbnormalExit(log: combinedLog, exitCode: code)
+                            self.mergeDetectedMissingRuntimes(detected)
+                        }
+                        self.sessionProcesses.removeValue(forKey: itemID)
+                        if var s = self.appSessions[itemID] {
+                            s.isRunning = false
+                            s.exitCode = code
+                            s.endedAt = Date()
+                            self.appSessions[itemID] = s
+                        }
+                        self.hudManager.sessionEnded(id: itemID)
                     }
-                    self.hudManager.sessionEnded(id: itemID)
                 }
             }
 
             do {
                 try proc.run()
+                try? outPipe?.fileHandleForWriting.close()
+                try? errPipe.fileHandleForWriting.close()
                 let pid = proc.processIdentifier
                 let executableName = URL(fileURLWithPath: exe).lastPathComponent
                 let targetPrefix = item.winePrefix.isEmpty ? nil : item.winePrefix
@@ -353,6 +504,10 @@ extension BackendService {
                     )
                 }
             } catch {
+                outReader?.cancel()
+                errReader.cancel()
+                try? outPipe?.fileHandleForWriting.close()
+                try? errPipe.fileHandleForWriting.close()
                 await MainActor.run {
                     self.lastError = "启动失败：\(error.localizedDescription)"
                     self.appendSessionLog(itemID: itemID, text: "[launch error] \(error.localizedDescription)\n")
@@ -391,6 +546,7 @@ extension BackendService {
         if steamExists {
             let item = store.items.first(where: { SteamCompat.isSteamExecutable($0.exePath) && $0.winePrefix == targetPrefix })
                 ?? LibraryItem(
+                    id: BackendService.steamClientItemID,
                     title: "Steam",
                     provider: .steam,
                     productID: ProductID.steamClient,

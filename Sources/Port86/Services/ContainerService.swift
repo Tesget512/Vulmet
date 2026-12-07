@@ -303,7 +303,7 @@ extension BackendService {
             if !rtOK && prefixInitialized {
                 await refreshPrefixes()
                 selectedPrefixPath = targetPath
-                let reason = lastError?.isEmpty == false ? lastError! : "运行库安装未完成"
+                let reason = (lastError?.isEmpty == false ? lastError : nil) ?? "运行库安装未完成"
                 operations.fail(id: operationID, error: "基础容器已创建，但运行库安装失败：\(reason)")
                 return prefixes.first(where: { $0.path == targetPath })
             }
@@ -364,6 +364,7 @@ extension BackendService {
         let prefixFontURL = URL(fileURLWithPath: targetRoot, isDirectory: true)
             .appendingPathComponent("drive_c/windows/Fonts/\(WineFontManager.defaultPanCJKFilename)")
         var panCJKSource: URL? = nil
+        var panCJKDownloadError: String? = nil
 
         if needsPanCJK {
             let existingFont = await Task.detached(priority: .userInitiated) { () -> URL? in
@@ -400,24 +401,72 @@ extension BackendService {
                     }.value
                     if downloadedValid {
                         panCJKSource = cachedFontURL
+                    } else {
+                        panCJKDownloadError = "已下载的字体文件校验失败"
                     }
                 } catch {
                     if cancelledOperationIDs.contains(operationID) {
+                        if ownsOperation {
+                            cancelledOperationIDs.remove(operationID)
+                        }
                         return false
                     }
+                    panCJKDownloadError = error.localizedDescription
                     appendConsole("[fonts] Warning: could not download \(WineFontManager.defaultPanCJKFilename): \(error.localizedDescription)")
                 }
             }
         }
 
         if cancelledOperationIDs.contains(operationID) {
+            if ownsOperation {
+                cancelledOperationIDs.remove(operationID)
+            }
+            return false
+        }
+
+        if needsPanCJK && panCJKSource == nil {
+            let detailSuffix = panCJKDownloadError.map { "（\($0)）" } ?? ""
+            let errMsg = "未能获取开源泛 CJK 字体 \(WineFontManager.defaultPanCJKFilename)\(detailSuffix)。请检查网络或代理设置后重试，或在容器字体设置中手动导入 CJK 字体文件。"
+            lastError = errMsg
+            appendConsole("[fonts] Error: \(errMsg)")
+            operations.appendLog(id: operationID, text: "[fonts] Error: \(errMsg)")
+            if ownsOperation {
+                operations.fail(id: operationID, error: errMsg)
+            }
             return false
         }
 
         operations.update(id: operationID, phase: "写入字体注册表与 OS/2 补丁…", progress: mapProgress(0.85))
         let effectiveWineRoot = wineRoot ?? preferredWineRoot
+        let resolvedBottleName = crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wineserverPath: String?
+        if let bottle = resolvedBottleName, !bottle.isEmpty {
+            let cxRoot = bottlesResponse?.bottles.first(where: { $0.bottle == bottle })?.cxRoot
+                ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
+            wineserverPath = URL(fileURLWithPath: cxRoot, isDirectory: true)
+                .appendingPathComponent("bin/wineserver").path
+        } else if !effectiveWineRoot.isEmpty {
+            wineserverPath = URL(fileURLWithPath: effectiveWineRoot, isDirectory: true)
+                .appendingPathComponent("bin/wineserver").path
+        } else {
+            wineserverPath = nil
+        }
         let result: Result<FontApplyResult, Error> = await Task.detached(priority: .userInitiated) {
             do {
+                // Flush any idle live wineserver before mutating system.reg/user.reg so it does not overwrite our edits on exit.
+                if let ws = wineserverPath, FileManager.default.isExecutableFile(atPath: ws) {
+                    var wsEnv = ProcessInfo.processInfo.environment
+                    wsEnv["WINEPREFIX"] = targetRoot
+                    if let bottle = resolvedBottleName, !bottle.isEmpty {
+                        wsEnv["CX_BOTTLE"] = bottle
+                    }
+                    _ = Self.runProcessWithTimeoutSync(
+                        executable: ws,
+                        arguments: ["-w"],
+                        environment: wsEnv,
+                        timeoutSeconds: 4.0
+                    )
+                }
                 let res = try WineFontManager.applyCJKFontConfiguration(
                     prefixPath: targetRoot,
                     mode: mode,
@@ -434,6 +483,16 @@ extension BackendService {
 
         switch result {
         case .success(let applied):
+            if needsPanCJK && !applied.panCJKFontInstalled {
+                let errMsg = "泛 CJK 字体 \(WineFontManager.defaultPanCJKFilename) 未能写入容器 Fonts 目录，请检查容器目录权限后重试。"
+                lastError = errMsg
+                appendConsole("[fonts] Error: \(errMsg)")
+                operations.appendLog(id: operationID, text: "[fonts] Error: \(errMsg)")
+                if ownsOperation {
+                    operations.fail(id: operationID, error: errMsg)
+                }
+                return false
+            }
             let msg = "[fonts] Applied mode=\(applied.normalizedMode) panCJK=\(applied.panCJKFontInstalled) ttfPatched=\(applied.ttfPatched) count=\(applied.fonts.count)"
             appendConsole(msg)
             operations.appendLog(id: operationID, text: msg)
@@ -952,7 +1011,7 @@ extension BackendService {
                 } else {
                     operations.fail(
                         id: operationID,
-                        error: lastError?.isEmpty == false ? lastError! : "运行库安装失败。"
+                        error: (lastError?.isEmpty == false ? lastError : nil) ?? "运行库安装失败。"
                     )
                 }
             }

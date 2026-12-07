@@ -139,6 +139,50 @@ final class SteamUpdateAndMissingRuntimeTests: XCTestCase {
         XCTAssertTrue(SteamIsolationManager.steamCfgHasUpdateInhibit(steamRoot: steamRoot))
     }
 
+    func testLocateDXVKSourcesDiscoversVersionedDXVKUpstreamViaCurrentJSONAndSubdirScan() throws {
+        let fm = FileManager.default
+        let pe = makeFakePE()
+
+        // Case 1: current.json points to DXVK-Upstream/v3.2/x64
+        let layersDir = tempRoot.appendingPathComponent("Layers", isDirectory: true)
+        let upstreamDir = layersDir.appendingPathComponent("DXVK-Upstream", isDirectory: true)
+        let v32Dir = upstreamDir.appendingPathComponent("v3.2", isDirectory: true)
+        let v32x64 = v32Dir.appendingPathComponent("x64", isDirectory: true)
+        try fm.createDirectory(at: v32x64, withIntermediateDirectories: true)
+        for dll in ["d3d10core.dll", "d3d11.dll", "dxgi.dll"] {
+            try pe.write(to: v32x64.appendingPathComponent(dll))
+        }
+        let currentJSON: [String: Any] = [
+            "kind": "dxvk_upstream",
+            "version": "v3.2",
+            "path": v32Dir.path,
+            "installed_at": 1_760_000_000,
+        ]
+        let currentData = try JSONSerialization.data(withJSONObject: currentJSON, options: [.sortedKeys])
+        try currentData.write(to: upstreamDir.appendingPathComponent("current.json"))
+
+        let viaCurrent = SteamIsolationManager.locateDXVKSources(layersDir: layersDir)
+        XCTAssertEqual(viaCurrent?.d3d11.path, v32x64.appendingPathComponent("d3d11.dll").standardizedFileURL.path)
+        XCTAssertEqual(viaCurrent?.d3d10core.path, v32x64.appendingPathComponent("d3d10core.dll").standardizedFileURL.path)
+        XCTAssertEqual(viaCurrent?.dxgi.path, v32x64.appendingPathComponent("dxgi.dll").standardizedFileURL.path)
+
+        // Case 2: No current.json; fallback scans v* subdirectories and prefers highest version
+        let layersNoCurrent = tempRoot.appendingPathComponent("LayersFallback", isDirectory: true)
+        let v26x64 = layersNoCurrent.appendingPathComponent("DXVK-Upstream/v2.6/x64", isDirectory: true)
+        let v34x64 = layersNoCurrent.appendingPathComponent("DXVK-Upstream/v3.4/x64", isDirectory: true)
+        try fm.createDirectory(at: v26x64, withIntermediateDirectories: true)
+        try fm.createDirectory(at: v34x64, withIntermediateDirectories: true)
+        for dll in ["d3d10core.dll", "d3d11.dll", "dxgi.dll"] {
+            try pe.write(to: v26x64.appendingPathComponent(dll))
+            try pe.write(to: v34x64.appendingPathComponent(dll))
+        }
+
+        let viaScan = SteamIsolationManager.locateDXVKSources(layersDir: layersNoCurrent)
+        XCTAssertEqual(viaScan?.d3d11.path, v34x64.appendingPathComponent("d3d11.dll").standardizedFileURL.path)
+        XCTAssertEqual(viaScan?.d3d10core.path, v34x64.appendingPathComponent("d3d10core.dll").standardizedFileURL.path)
+        XCTAssertEqual(viaScan?.dxgi.path, v34x64.appendingPathComponent("dxgi.dll").standardizedFileURL.path)
+    }
+
     // MARK: - MissingRuntimeDetector Tests
 
     func testDetectsAllRequiredMissingDLLPatterns() {

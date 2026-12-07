@@ -358,20 +358,37 @@ private enum GameWindowTracker {
 
     private static func fetchProcessSnapshot() -> ProcessSnapshot {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
-        var size: Int = 0
-        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else {
-            return ProcessSnapshot(childrenByParent: [:], commByPID: [:])
-        }
-
         let stride = MemoryLayout<kinfo_proc>.stride
-        let capacity = max(1, (size / stride) + 32)
-        var procs = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
-        var actualSize = capacity * stride
-        guard sysctl(&mib, u_int(mib.count), &procs, &actualSize, nil, 0) == 0, actualSize > 0 else {
+        var procs: [kinfo_proc] = []
+        var actualSize: Int = 0
+        var succeeded = false
+
+        for attempt in 0..<3 {
+            var size: Int = 0
+            guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else {
+                return ProcessSnapshot(childrenByParent: [:], commByPID: [:])
+            }
+
+            let extraSlots = 32 * (1 << attempt)
+            let capacity = max(1, (size / stride) + extraSlots)
+            var buffer = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
+            var bufferBytes = capacity * stride
+            if sysctl(&mib, u_int(mib.count), &buffer, &bufferBytes, nil, 0) == 0 {
+                procs = buffer
+                actualSize = min(bufferBytes, capacity * stride)
+                succeeded = actualSize > 0
+                break
+            }
+            if errno != ENOMEM {
+                return ProcessSnapshot(childrenByParent: [:], commByPID: [:])
+            }
+        }
+
+        guard succeeded else {
             return ProcessSnapshot(childrenByParent: [:], commByPID: [:])
         }
 
-        let count = min(capacity, actualSize / stride)
+        let count = min(procs.count, actualSize / stride)
         var childrenByParent: [Int32: [Int32]] = [:]
         var commByPID: [Int32: String] = [:]
         commByPID.reserveCapacity(count)
@@ -486,8 +503,11 @@ private enum GameWindowTracker {
         }
 
         var buffer = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, u_int(mib.count), &buffer, &size, nil, 0) == 0,
-              size > MemoryLayout<Int32>.size else {
+        guard sysctl(&mib, u_int(mib.count), &buffer, &size, nil, 0) == 0 else {
+            return false
+        }
+        let validSize = min(size, buffer.count)
+        guard validSize > MemoryLayout<Int32>.size else {
             return false
         }
 
@@ -496,20 +516,20 @@ private enum GameWindowTracker {
 
         var idx = MemoryLayout<Int32>.size
         // Skip saved exec_path string.
-        while idx < size && buffer[idx] != 0 {
+        while idx < validSize && buffer[idx] != 0 {
             idx += 1
         }
         // Skip NUL alignment padding between exec_path and argv[0].
-        while idx < size && buffer[idx] == 0 {
+        while idx < validSize && buffer[idx] == 0 {
             idx += 1
         }
         // Skip argc argument strings (each terminated by a single NUL byte).
         var remainingArgs = Int(argc)
-        while remainingArgs > 0 && idx < size {
-            while idx < size && buffer[idx] != 0 {
+        while remainingArgs > 0 && idx < validSize {
+            while idx < validSize && buffer[idx] != 0 {
                 idx += 1
             }
-            if idx < size {
+            if idx < validSize {
                 idx += 1
             }
             remainingArgs -= 1
@@ -517,13 +537,13 @@ private enum GameWindowTracker {
 
         // Scan envp entries for WINEPREFIX=<path>.
         let prefixKey = Array("WINEPREFIX=".utf8)
-        while idx < size {
-            while idx < size && buffer[idx] == 0 {
+        while idx < validSize {
+            while idx < validSize && buffer[idx] == 0 {
                 idx += 1
             }
-            guard idx < size else { break }
+            guard idx < validSize else { break }
             let start = idx
-            while idx < size && buffer[idx] != 0 {
+            while idx < validSize && buffer[idx] != 0 {
                 idx += 1
             }
             let end = idx
@@ -699,7 +719,6 @@ final class PerformanceHUDManager: ObservableObject {
         }
 
         if !activeSessionOrder.isEmpty {
-            ensurePanel()
             startPolling()
             startWindowTracking()
             if isAnchoredTargetForeground, let boundsCG = anchoredWindowBoundsCG {
@@ -724,8 +743,9 @@ final class PerformanceHUDManager: ObservableObject {
 
     private func ensurePanel() {
         if panel != nil { return }
+        let initialSize = panelSize(for: effectiveMode)
         let p = NSPanel(
-            contentRect: NSRect(x: 24, y: 24, width: 320, height: 140),
+            contentRect: NSRect(origin: CGPoint(x: 24, y: 24), size: initialSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -740,12 +760,15 @@ final class PerformanceHUDManager: ObservableObject {
         p.isReleasedWhenClosed = false
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         let hosting = NSHostingView(rootView: PerformanceHUDOverlayView(manager: self))
+        hosting.sizingOptions = []
+        hosting.frame = NSRect(origin: .zero, size: initialSize)
         hosting.translatesAutoresizingMaskIntoConstraints = true
+        hosting.autoresizingMask = [.width, .height]
         p.contentView = hosting
         panel = p
     }
 
-    private func panelSize(for mode: HUDDisplayMode) -> NSSize {
+    fileprivate func panelSize(for mode: HUDDisplayMode) -> NSSize {
         switch mode {
         case .off: return NSSize(width: 1, height: 1)
         case .minimalFPS: return NSSize(width: 128, height: 34)
@@ -781,7 +804,22 @@ final class PerformanceHUDManager: ObservableObject {
     }
 
     private func applyAnchoredBoundsCG(_ boundsCG: CGRect, ensureVisible: Bool) {
-        guard let panel, effectiveMode != .off else { return }
+        guard effectiveMode != .off else { return }
+        let metrics = HUDWindowAnchorMetrics()
+        let size = panelSize(for: effectiveMode)
+        guard HUDWindowAnchorCalculator.shouldDisplayHUD(
+            forWindowBounds: boundsCG,
+            panelSize: size,
+            metrics: metrics
+        ) else {
+            isAnchoredTargetForeground = false
+            panel?.orderOut(nil)
+            return
+        }
+
+        ensurePanel()
+        guard let panel else { return }
+
         let screens = NSScreen.screens
         let primaryScreen = screens.first(where: { $0.frame.origin == .zero }) ?? screens.first
         let primaryMaxY = primaryScreen?.frame.maxY ?? 900
@@ -803,7 +841,6 @@ final class PerformanceHUDManager: ObservableObject {
             ?? primaryScreen
 
         let screenFrame = containingScreen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let metrics = HUDWindowAnchorMetrics()
         let isFullscreen = HUDWindowAnchorCalculator.isWindowFullscreen(
             windowFrameAppKit,
             screenFrameAppKit: screenFrame,
@@ -812,7 +849,7 @@ final class PerformanceHUDManager: ObservableObject {
         let targetFrame = HUDWindowAnchorCalculator.panelFrame(
             forWindowFrame: windowFrameAppKit,
             isFullscreen: isFullscreen,
-            panelSize: panelSize(for: effectiveMode),
+            panelSize: size,
             corner: corner,
             metrics: metrics,
             clampBounds: screenFrame
@@ -825,6 +862,14 @@ final class PerformanceHUDManager: ObservableObject {
     }
 
     private func applyPanelFrameIfNeeded(_ targetFrame: CGRect, on panel: NSPanel) {
+        guard targetFrame.origin.x.isFinite,
+              targetFrame.origin.y.isFinite,
+              targetFrame.width.isFinite,
+              targetFrame.height.isFinite,
+              targetFrame.width > 0,
+              targetFrame.height > 0 else {
+            return
+        }
         let current = panel.frame
         let unchanged = abs(current.origin.x - targetFrame.origin.x) <= 0.5
             && abs(current.origin.y - targetFrame.origin.y) <= 0.5
@@ -904,9 +949,21 @@ final class PerformanceHUDManager: ObservableObject {
             return
         }
 
+        let metrics = HUDWindowAnchorMetrics()
+        let size = panelSize(for: effectiveMode)
+        guard HUDWindowAnchorCalculator.shouldDisplayHUD(
+            forWindowBounds: targetWindow.boundsCG,
+            panelSize: size,
+            metrics: metrics
+        ) else {
+            anchoredWindowBoundsCG = nil
+            isAnchoredTargetForeground = false
+            panel?.orderOut(nil)
+            return
+        }
+
         anchoredWindowBoundsCG = targetWindow.boundsCG
         isAnchoredTargetForeground = true
-        ensurePanel()
         applyAnchoredBoundsCG(targetWindow.boundsCG, ensureVisible: true)
     }
 
@@ -962,7 +1019,9 @@ final class PerformanceHUDManager: ObservableObject {
         timer.schedule(deadline: .now(), repeating: .seconds(1), leeway: .milliseconds(100))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.panel?.isVisible == true else { return }
                 // Expire stale WSI FPS after 4 seconds of silence.
                 if let last = self.lastWSIUpdateAt, Date().timeIntervalSince(last) > 4.0 {
                     self.latestFPS = nil
@@ -974,8 +1033,8 @@ final class PerformanceHUDManager: ObservableObject {
                 let sample = await Task.detached(priority: .utility) {
                     poller.sample(latestFPS: fps, latestFrameTimeMs: dt)
                 }.value
+                guard self.panel?.isVisible == true else { return }
                 self.currentSample = sample
-                self.repositionPanel()
             }
         }
         resources.setPollTimer(timer)
@@ -991,6 +1050,7 @@ private struct PerformanceHUDOverlayView: View {
     @ObservedObject var manager: PerformanceHUDManager
 
     var body: some View {
+        let size = manager.panelSize(for: manager.effectiveMode)
         Group {
             switch manager.effectiveMode {
             case .off:
@@ -1003,6 +1063,7 @@ private struct PerformanceHUDOverlayView: View {
                 fullCardView
             }
         }
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
         .allowsHitTesting(false)
     }
 
@@ -1135,28 +1196,28 @@ private struct FrameTimeSparkline: View {
     let samples: [Double]
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(Color.white.opacity(0.06))
-                if samples.count >= 2 {
-                    let maxVal = max(33.3, samples.max() ?? 33.3)
-                    Path { path in
-                        let stepX = geo.size.width / CGFloat(max(1, samples.count - 1))
-                        for (idx, val) in samples.enumerated() {
-                            let x = CGFloat(idx) * stepX
-                            let clamped = min(maxVal, max(0, val))
-                            let y = geo.size.height - (CGFloat(clamped / maxVal) * (geo.size.height - 4)) - 2
-                            if idx == 0 {
-                                path.move(to: CGPoint(x: x, y: y))
-                            } else {
-                                path.addLine(to: CGPoint(x: x, y: y))
-                            }
-                        }
-                    }
-                    .stroke(Color.mint, lineWidth: 1.5)
+        Canvas { context, size in
+            guard size.width > 0, size.height > 0 else { return }
+            let bgRect = CGRect(origin: .zero, size: size)
+            let bgPath = Path(roundedRect: bgRect, cornerRadius: 4, style: .continuous)
+            context.fill(bgPath, with: .color(Color.white.opacity(0.06)))
+
+            guard samples.count >= 2 else { return }
+            let maxVal = max(33.3, samples.max() ?? 33.3)
+            let usableHeight = max(0, size.height - 4)
+            var linePath = Path()
+            let stepX = size.width / CGFloat(max(1, samples.count - 1))
+            for (idx, val) in samples.enumerated() {
+                let x = CGFloat(idx) * stepX
+                let clamped = min(maxVal, max(0, val))
+                let y = size.height - (CGFloat(clamped / maxVal) * usableHeight) - 2
+                if idx == 0 {
+                    linePath.move(to: CGPoint(x: x, y: y))
+                } else {
+                    linePath.addLine(to: CGPoint(x: x, y: y))
                 }
             }
+            context.stroke(linePath, with: .color(.mint), lineWidth: 1.5)
         }
     }
 }

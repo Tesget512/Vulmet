@@ -151,10 +151,10 @@ final class Round2PureSwiftModulesTests: XCTestCase {
 
         let sysReg = try String(contentsOf: prefix.appendingPathComponent("system.reg"), encoding: .utf8)
         let userReg = try String(contentsOf: prefix.appendingPathComponent("user.reg"), encoding: .utf8)
-        XCTAssertTrue(sysReg.contains("\"Tahoma\"=str(7):\"LXGWNeoXiHeiPlus.ttf,LXGW Neo XiHei Plus\\0\""))
+        XCTAssertTrue(sysReg.contains("\"Tahoma\"=str(7):\"LXGWNeoXiHeiPlus.ttf\\0\""))
         XCTAssertEqual(
             WineRegistryEditor.readRegValue(in: sysReg, section: "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes]", key: "\"MS Shell Dlg\""),
-            "\"LXGW Neo XiHei Plus\""
+            "\"Tahoma\""
         )
         XCTAssertEqual(
             WineRegistryEditor.readRegValue(in: userReg, section: "[Software\\\\Wine\\\\Fonts\\\\Replacements]", key: "\"MS Gothic\""),
@@ -173,6 +173,131 @@ final class Round2PureSwiftModulesTests: XCTestCase {
         _ = try WineFontManager.applyCJKFontConfiguration(prefixPath: prefix.path, mode: "reset", panCJKFontSource: nil)
         let userRegReset = try String(contentsOf: prefix.appendingPathComponent("user.reg"), encoding: .utf8)
         XCTAssertFalse(userRegReset.contains("[Software\\\\Wine\\\\Fonts\\\\Replacements]"))
+    }
+
+    func testWineRegistryEditorEscapesUnescapesAndDeduplicatesCJKKeys() {
+        let yahei = "\u{5FAE}\u{8F6F}\u{96C5}\u{9ED1}"
+        let escaped = WineRegistryEditor.escapeRegString(yahei)
+        XCTAssertEqual(escaped, "\\x5fae\\x8f6f\\x96c5\\x9ed1")
+        XCTAssertEqual(WineRegistryEditor.unescapeRegString(escaped), yahei)
+
+        let special = "C:\\Fonts\\\"Test\"\n\r\t\u{5B8B}\u{4F53}"
+        let escapedSpecial = WineRegistryEditor.escapeRegString(special)
+        XCTAssertEqual(escapedSpecial, "C:\\\\Fonts\\\\\\\"Test\\\"\\n\\r\\t\\x5b8b\\x4f53")
+        XCTAssertEqual(WineRegistryEditor.unescapeRegString(escapedSpecial), special)
+
+        // Legacy raw-UTF8 entry and escaped \xXXXX entry in the same section must collapse into one escaped entry.
+        let legacyReg = """
+        WINE REGISTRY Version 2
+
+        [Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes] 1700000000
+        "\(yahei)"="LegacyFont"
+        "\\x5fae\\x8f6f\\x96c5\\x9ed1"="OlderFont"
+        "OtherFont"="KeepMe"
+        """
+
+        let mutated = WineRegistryEditor.applySectionMutations(
+            in: legacyReg,
+            section: "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes]",
+            updates: [
+                (
+                    key: "\"\(WineRegistryEditor.escapeRegString(yahei))\"",
+                    value: "\"LXGW Neo XiHei Plus\""
+                )
+            ]
+        )
+
+        let lines = mutated.components(separatedBy: "\n")
+        let yaheiMatches = lines.filter {
+            $0.contains(yahei) || $0.contains("\\x5fae\\x8f6f\\x96c5\\x9ed1")
+        }
+        XCTAssertEqual(yaheiMatches.count, 1, "CJK key must not be duplicated between raw UTF-8 and \\xXXXX forms")
+        XCTAssertEqual(yaheiMatches.first, "\"\\x5fae\\x8f6f\\x96c5\\x9ed1\"=\"LXGW Neo XiHei Plus\"")
+        XCTAssertEqual(
+            WineRegistryEditor.readRegValue(
+                in: mutated,
+                section: "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes]",
+                key: "\"\(yahei)\""
+            ),
+            "\"LXGW Neo XiHei Plus\""
+        )
+        let sectionMap = WineRegistryEditor.readSectionValues(
+            in: mutated,
+            section: "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes]"
+        )
+        XCTAssertEqual(sectionMap[yahei], "LXGW Neo XiHei Plus")
+        XCTAssertEqual(sectionMap["OtherFont"], "KeepMe")
+    }
+
+    func testNotoModeWritesTahomaSystemLinkSubstitutesAndEscapedCJKKeys() throws {
+        let prefix = tempRoot.appendingPathComponent("noto-cjk-prefix", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: prefix.appendingPathComponent("drive_c/windows/Fonts"), withIntermediateDirectories: true)
+
+        let panCJK = tempRoot.appendingPathComponent("LXGWNeoXiHeiPlus.ttf")
+        try makeSyntheticTTF(unitsPerEm: 1000, xAvgCharWidth: 900, ulCodePageRange1: 0).write(to: panCJK)
+
+        let applied = try WineFontManager.applyCJKFontConfiguration(
+            prefixPath: prefix.path,
+            mode: "noto",
+            panCJKFontSource: panCJK,
+            smooth: "rgb",
+            dpi: 96
+        )
+        XCTAssertEqual(applied.normalizedMode, "noto")
+        XCTAssertTrue(applied.panCJKFontInstalled)
+
+        let sysReg = try String(contentsOf: prefix.appendingPathComponent("system.reg"), encoding: .utf8)
+        let sysLinkSection = "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontLink\\\\SystemLink]"
+        let subSection = "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes]"
+        let expectedMultiSz = "str(7):\"LXGWNeoXiHeiPlus.ttf\\0\""
+
+        for family in [
+            "Tahoma", "MS Shell Dlg", "MS Shell Dlg 2", "Microsoft Sans Serif", "Segoe UI", "Arial",
+            "SimSun", "NSimSun", "SimHei", "Microsoft YaHei", "Microsoft YaHei UI",
+            "Microsoft JhengHei", "MingLiU", "PMingLiU",
+            "MS Gothic", "MS PGothic", "MS UI Gothic", "Meiryo", "Yu Gothic", "Malgun Gothic",
+        ] {
+            XCTAssertEqual(
+                WineRegistryEditor.readRegValue(in: sysReg, section: sysLinkSection, key: "\"\(family)\""),
+                expectedMultiSz,
+                "SystemLink must include \(family)"
+            )
+        }
+
+        // Real installed UI/Latin fonts must NOT be in FontSubstitutes (Wine ignores SystemLink for substituted fonts).
+        for uiFont in ["Tahoma", "Microsoft Sans Serif", "Segoe UI", "Arial", "System", "Fixedsys"] {
+            XCTAssertNil(
+                WineRegistryEditor.readRegValue(in: sysReg, section: subSection, key: "\"\(uiFont)\""),
+                "\(uiFont) must stay out of FontSubstitutes so Wine honors SystemLink"
+            )
+        }
+        XCTAssertEqual(
+            WineRegistryEditor.readRegValue(in: sysReg, section: subSection, key: "\"MS Shell Dlg\""),
+            "\"Tahoma\""
+        )
+        XCTAssertEqual(
+            WineRegistryEditor.readRegValue(in: sysReg, section: subSection, key: "\"MS Shell Dlg 2\""),
+            "\"Tahoma\""
+        )
+        for cjkFamily in [
+            "SimSun", "NSimSun", "SimHei", "Microsoft YaHei", "Microsoft YaHei UI",
+            "Microsoft JhengHei", "MingLiU", "PMingLiU",
+            "MS Gothic", "MS PGothic", "MS UI Gothic", "Meiryo", "Yu Gothic", "Malgun Gothic",
+        ] {
+            XCTAssertEqual(
+                WineRegistryEditor.readRegValue(in: sysReg, section: subSection, key: "\"\(cjkFamily)\""),
+                "\"LXGW Neo XiHei Plus\"",
+                "FontSubstitutes must include \(cjkFamily)"
+            )
+        }
+
+        // Non-ASCII CJK font keys must be emitted as \xXXXX escapes in system.reg (never raw UTF-8).
+        XCTAssertTrue(sysReg.contains("\"\\x5fae\\x8f6f\\x96c5\\x9ed1\"=\"LXGW Neo XiHei Plus\""))
+        XCTAssertTrue(sysReg.contains("\"\\x5b8b\\x4f53\"=\"LXGW Neo XiHei Plus\""))
+        XCTAssertTrue(sysReg.contains("\"\\x9ed1\\x4f53\"=\"LXGW Neo XiHei Plus\""))
+        XCTAssertFalse(sysReg.contains("\"\u{5FAE}\u{8F6F}\u{96C5}\u{9ED1}\""))
+        XCTAssertFalse(sysReg.contains("\"\u{5B8B}\u{4F53}\""))
     }
 
     // MARK: - 2. Prefix Clone & Drives Tests
@@ -328,14 +453,27 @@ final class Round2PureSwiftModulesTests: XCTestCase {
             prefixDPI: 144,
             dxvkIsolated: true
         )
-        XCTAssertTrue(steamArgs.contains("-cef-disable-gpu"))
-        XCTAssertTrue(steamArgs.contains("-cef-disable-gpu-compositing"))
+        XCTAssertFalse(steamArgs.contains("-cef-disable-gpu"))
+        XCTAssertFalse(steamArgs.contains("-cef-disable-gpu-compositing"))
         XCTAssertTrue(steamArgs.contains("-forcedesktopscaling"))
         XCTAssertTrue(steamArgs.contains("1.5"))
         XCTAssertTrue(steamArgs.contains("-language"))
         XCTAssertTrue(steamArgs.contains("schinese"))
         XCTAssertTrue(steamArgs.contains("-applaunch"))
         XCTAssertTrue(steamArgs.contains("570"))
+
+        let d3dMetalFallbackArgs = SteamIsolationManager.buildSteamLaunchArguments(
+            mode: .inProcessDisableGPU,
+            language: .simplifiedChinese,
+            appID: nil,
+            antiFlickerEnabled: true,
+            retinaEnabled: false,
+            prefixDPI: 96,
+            dxvkIsolated: false,
+            backend: .d3dmetal
+        )
+        XCTAssertTrue(d3dMetalFallbackArgs.contains("-cef-disable-gpu"))
+        XCTAssertTrue(d3dMetalFallbackArgs.contains("-cef-disable-gpu-compositing"))
     }
 
     // MARK: - 5. CrossOverBottleManager Tests

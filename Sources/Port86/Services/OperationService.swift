@@ -12,6 +12,11 @@ extension BackendService {
                 id: operation.id,
                 text: "[Port86] 已由用户取消后台任务。"
             )
+            if installerOperationID == operation.id {
+                Task { @MainActor [weak self] in
+                    await self?.cancelActiveInstaller(killPrefix: false)
+                }
+            }
             operations.cancel(id: operation.id)
             cancelProcess(for: operation.id)
         }
@@ -54,11 +59,34 @@ extension BackendService {
 
     func cancelOperation(_ id: UUID) {
         cancelledOperationIDs.insert(id)
+        if installerOperationID == id {
+            Task { @MainActor [weak self] in
+                await self?.cancelActiveInstaller(killPrefix: false)
+            }
+        }
         operations.cancel(id: id)
         cancelProcess(for: id)
         if activeDownloadOperationID == id {
             activeDownloadTask?.cancel()
         }
+    }
+
+    func pruneCancelledOperationIDs(for records: [OperationRecord]) {
+        guard !cancelledOperationIDs.isEmpty else { return }
+        let retainableIDs = Set(records.compactMap { record -> UUID? in
+            switch record.status {
+            case .running, .cancelled:
+                return record.id
+            case .completed, .failed:
+                return nil
+            }
+        })
+        cancelledOperationIDs.formIntersection(retainableIDs)
+    }
+
+    func dismissOperation(_ id: UUID) {
+        cancelledOperationIDs.remove(id)
+        operations.dismiss(id: id)
     }
 
     func cancelProcess(for operationID: UUID) {
@@ -73,6 +101,8 @@ extension BackendService {
                     killer.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
                     killer.arguments = ["-TERM", "-P", "\(pid)"]
                     killer.standardInput = FileHandle.nullDevice
+                    killer.standardOutput = FileHandle.nullDevice
+                    killer.standardError = FileHandle.nullDevice
                     try? killer.run()
                     killer.waitUntilExit()
                 }

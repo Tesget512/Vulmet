@@ -56,6 +56,14 @@ struct ReadOnlyLogTextView: NSViewRepresentable {
         Coordinator()
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        let fallback = CGSize(width: 400, height: 200)
+        let resolved = proposal.replacingUnspecifiedDimensions(by: fallback)
+        let width = resolved.width.isFinite && resolved.width >= 0 ? resolved.width : fallback.width
+        let height = resolved.height.isFinite && resolved.height >= 0 ? resolved.height : fallback.height
+        return CGSize(width: width, height: height)
+    }
+
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
@@ -159,7 +167,17 @@ struct ReadOnlyLogTextView: NSViewRepresentable {
         coordinator.lastFontSize = fontSize
 
         if autoScrollToBottom && !isPlaceholder {
-            textView.scrollToEndOfDocument(nil)
+            scheduleScrollToEnd(coordinator: coordinator)
+        }
+    }
+
+    private func scheduleScrollToEnd(coordinator: Coordinator) {
+        guard !coordinator.pendingScroll else { return }
+        coordinator.pendingScroll = true
+        DispatchQueue.main.async { [weak coordinator] in
+            guard let coordinator else { return }
+            coordinator.pendingScroll = false
+            coordinator.textView?.scrollToEndOfDocument(nil)
         }
     }
 
@@ -169,5 +187,6 @@ struct ReadOnlyLogTextView: NSViewRepresentable {
         var lastRenderedUTF16Length: Int = 0
         var lastWasPlaceholder: Bool = false
         var lastFontSize: CGFloat = 0
+        var pendingScroll: Bool = false
     }
 }

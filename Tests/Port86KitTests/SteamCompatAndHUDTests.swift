@@ -36,6 +36,73 @@ final class SteamCompatAndHUDTests: XCTestCase {
         XCTAssertEqual(gameArgs, ["-dx12"])
     }
 
+    func testShouldApplyAntiFlickerAndSteamArgsOmitDisableGPUUnderAccelVKAndDXVK() {
+        XCTAssertFalse(
+            SteamCompat.shouldApplyAntiFlicker(forBackend: .accelvk, antiFlickerEnabled: true, dxvkIsolated: false)
+        )
+        XCTAssertFalse(
+            SteamCompat.shouldApplyAntiFlicker(forBackend: .dxvk, antiFlickerEnabled: true, dxvkIsolated: false)
+        )
+        XCTAssertFalse(
+            SteamCompat.shouldApplyAntiFlicker(forBackend: .d3dmetal, antiFlickerEnabled: true, dxvkIsolated: true)
+        )
+        XCTAssertTrue(
+            SteamCompat.shouldApplyAntiFlicker(forBackend: .d3dmetal, antiFlickerEnabled: true, dxvkIsolated: false)
+        )
+        XCTAssertTrue(
+            SteamCompat.shouldApplyAntiFlicker(forBackend: .wine, antiFlickerEnabled: true, dxvkIsolated: false)
+        )
+        XCTAssertFalse(
+            SteamCompat.shouldApplyAntiFlicker(forBackend: .wine, antiFlickerEnabled: false, dxvkIsolated: false)
+        )
+
+        let accelArgs = SteamIsolationManager.buildSteamLaunchArguments(
+            mode: .inProcessDisableGPU,
+            language: .simplifiedChinese,
+            appID: "570",
+            antiFlickerEnabled: true,
+            retinaEnabled: true,
+            prefixDPI: 144,
+            dxvkIsolated: false,
+            backend: .accelvk
+        )
+        XCTAssertFalse(accelArgs.contains("-cef-disable-gpu"))
+        XCTAssertFalse(accelArgs.contains("-cef-disable-gpu-compositing"))
+        XCTAssertTrue(accelArgs.contains("-forcedesktopscaling"))
+        XCTAssertTrue(accelArgs.contains("1.5"))
+        XCTAssertTrue(accelArgs.contains("-language"))
+        XCTAssertTrue(accelArgs.contains("schinese"))
+        XCTAssertTrue(accelArgs.contains("-applaunch"))
+        XCTAssertTrue(accelArgs.contains("570"))
+
+        let dxvkArgs = SteamIsolationManager.buildSteamLaunchArguments(
+            mode: .inProcessDisableGPU,
+            language: .english,
+            appID: nil,
+            antiFlickerEnabled: true,
+            retinaEnabled: false,
+            prefixDPI: 96,
+            dxvkIsolated: false,
+            backend: .dxvk
+        )
+        XCTAssertFalse(dxvkArgs.contains("-cef-disable-gpu"))
+        XCTAssertFalse(dxvkArgs.contains("-cef-disable-gpu-compositing"))
+        XCTAssertEqual(dxvkArgs, ["-language", "english"])
+
+        let d3dMetalArgs = SteamIsolationManager.buildSteamLaunchArguments(
+            mode: .inProcessDisableGPU,
+            language: nil,
+            appID: nil,
+            antiFlickerEnabled: true,
+            retinaEnabled: false,
+            prefixDPI: 96,
+            dxvkIsolated: false,
+            backend: .d3dmetal
+        )
+        XCTAssertTrue(d3dMetalArgs.contains("-cef-disable-gpu"))
+        XCTAssertTrue(d3dMetalArgs.contains("-cef-disable-gpu-compositing"))
+    }
+
     func testHostsInspectorDetectsSteam302LoopbackEntries() {
         let sample = """
         127.0.0.1 localhost

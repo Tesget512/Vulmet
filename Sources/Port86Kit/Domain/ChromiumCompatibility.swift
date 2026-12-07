@@ -14,7 +14,7 @@ public enum ChromiumCompatMode: String, Codable, CaseIterable, Identifiable, Sen
         case .disableDirectComposition:
             return ["--disable-direct-composition", "--disable-gpu-vsync"]
         case .softwareFallback:
-            return ["--no-sandbox", "--disable-gpu", "--disable-gpu-compositing"]
+            return ["--no-sandbox", "--in-process-gpu", "--disable-gpu", "--disable-gpu-compositing"]
         }
     }
 }
@@ -91,13 +91,20 @@ public enum ChromiumCompatibility {
         return direct
     }
 
-    public static func isElectronOrChromiumApp(exePath: String, mode: ChromiumCompatMode) -> Bool {
+    public static func isElectronOrChromiumApp(
+        exePath: String,
+        mode: ChromiumCompatMode,
+        prefixPath: String? = nil
+    ) -> Bool {
         if mode != .off {
             return true
         }
         let trimmed = exePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        return detectElectronOrChromium(forExecutable: URL(fileURLWithPath: trimmed)).detected
+        let resolved = prefixPath.flatMap {
+            WineLaunchEnvironment.resolveWindowsPath(trimmed, prefixPath: $0)
+        } ?? trimmed
+        return detectElectronOrChromium(forExecutable: URL(fileURLWithPath: resolved).resolvingSymlinksInPath()).detected
     }
 
     private static func findCaseInsensitiveChild(

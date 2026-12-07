@@ -116,7 +116,7 @@ public enum WineRegistryEditor {
     public static func upsertRegValue(in text: String, section: String, key: String, value: String) -> String {
         var lines = text.components(separatedBy: "\n")
         let targetLower = section.lowercased()
-        let keyPrefixLower = key.lowercased() + "="
+        let targetKeyNorm = normalizedKeyForComparison(key)
         var sectionIdx: Int? = nil
         var nextSectionIdx = lines.count
 
@@ -140,13 +140,25 @@ public enum WineRegistryEditor {
             if insertIdx < nextSectionIdx && lines[insertIdx].trimmingCharacters(in: .whitespaces).hasPrefix("#time=") {
                 insertIdx += 1
             }
+            var replaced = false
+            var newBody: [String] = []
             for i in (sIdx + 1)..<nextSectionIdx {
-                if lines[i].trimmingCharacters(in: .whitespaces).lowercased().hasPrefix(keyPrefixLower) {
-                    lines[i] = entry
-                    return lines.joined(separator: "\n")
+                let line = lines[i]
+                if let parsed = splitRegLine(line),
+                   normalizedKeyForComparison(parsed.key) == targetKeyNorm {
+                    if !replaced {
+                        newBody.append(entry)
+                        replaced = true
+                    }
+                    continue
                 }
+                newBody.append(line)
             }
-            lines.insert(entry, at: insertIdx)
+            if !replaced {
+                let relativeInsert = max(0, min(insertIdx - (sIdx + 1), newBody.count))
+                newBody.insert(entry, at: relativeInsert)
+            }
+            lines.replaceSubrange((sIdx + 1)..<nextSectionIdx, with: newBody)
             return lines.joined(separator: "\n")
         }
 
@@ -159,10 +171,162 @@ public enum WineRegistryEditor {
         return lines.joined(separator: "\n")
     }
 
+    /// Escapes a string for Wine's `WINE REGISTRY Version 2` format (`server/registry.c`).
+    /// Non-ASCII scalars (> 0x7F) are encoded as lowercase 4-hex-digit UTF-16 code units (`\xXXXX`).
     public static func escapeRegString(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+        var out = ""
+        out.reserveCapacity(value.count)
+        for scalar in value.unicodeScalars {
+            switch scalar.value {
+            case 0x5C: // '\\'
+                out.append("\\\\")
+            case 0x22: // '"'
+                out.append("\\\"")
+            case 0x0A: // '\n'
+                out.append("\\n")
+            case 0x0D: // '\r'
+                out.append("\\r")
+            case 0x09: // '\t'
+                out.append("\\t")
+            case 0x00...0x7F:
+                out.unicodeScalars.append(scalar)
+            default:
+                for unit in scalar.utf16 {
+                    out.append(String(format: "\\x%04x", unit))
+                }
+            }
+        }
+        return out
+    }
+
+    /// Decodes a Wine `.reg` escaped string (`\\`, `\"`, `\n`, `\r`, `\t`, `\0`, and `\xXXXX` UTF-16 hex units).
+    public static func unescapeRegString(_ raw: String) -> String {
+        var utf16Units: [UInt16] = []
+        utf16Units.reserveCapacity(raw.utf16.count)
+
+        let scalars = Array(raw.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let scalar = scalars[i]
+            if scalar == "\\", i + 1 < scalars.count {
+                let next = scalars[i + 1]
+                switch next {
+                case "\\":
+                    utf16Units.append(0x5C)
+                    i += 2
+                    continue
+                case "\"":
+                    utf16Units.append(0x22)
+                    i += 2
+                    continue
+                case "n":
+                    utf16Units.append(0x0A)
+                    i += 2
+                    continue
+                case "r":
+                    utf16Units.append(0x0D)
+                    i += 2
+                    continue
+                case "t":
+                    utf16Units.append(0x09)
+                    i += 2
+                    continue
+                case "0":
+                    utf16Units.append(0x00)
+                    i += 2
+                    continue
+                case "x", "X":
+                    var hexValue: UInt16 = 0
+                    var digits = 0
+                    var j = i + 2
+                    while j < scalars.count && digits < 4 {
+                        if let nibble = hexDigitValue(scalars[j]) {
+                            hexValue = (hexValue << 4) | nibble
+                            digits += 1
+                            j += 1
+                        } else {
+                            break
+                        }
+                    }
+                    if digits > 0 {
+                        utf16Units.append(hexValue)
+                        i = j
+                        continue
+                    }
+                default:
+                    break
+                }
+            }
+            for unit in scalar.utf16 {
+                utf16Units.append(unit)
+            }
+            i += 1
+        }
+        return String(decoding: utf16Units, as: UTF16.self)
+    }
+
+    private static func hexDigitValue(_ scalar: UnicodeScalar) -> UInt16? {
+        switch scalar.value {
+        case 0x30...0x39: return UInt16(scalar.value - 0x30)       // '0'...'9'
+        case 0x41...0x46: return UInt16(scalar.value - 0x41 + 10)  // 'A'...'F'
+        case 0x61...0x66: return UInt16(scalar.value - 0x61 + 10)  // 'a'...'f'
+        default: return nil
+        }
+    }
+
+    private static func splitRegLine(_ rawLine: String) -> (key: String, value: String)? {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("["), !trimmed.hasPrefix("#"), !trimmed.hasPrefix(";") else {
+            return nil
+        }
+        if trimmed.hasPrefix("\"") {
+            var idx = trimmed.index(after: trimmed.startIndex)
+            var escaped = false
+            while idx < trimmed.endIndex {
+                let ch = trimmed[idx]
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    let afterQuote = trimmed.index(after: idx)
+                    var eqIdx = afterQuote
+                    while eqIdx < trimmed.endIndex && trimmed[eqIdx].isWhitespace {
+                        eqIdx = trimmed.index(after: eqIdx)
+                    }
+                    guard eqIdx < trimmed.endIndex && trimmed[eqIdx] == "=" else {
+                        return nil
+                    }
+                    let key = String(trimmed[...idx])
+                    let value = String(trimmed[trimmed.index(after: eqIdx)...])
+                    return (key, value)
+                }
+                idx = trimmed.index(after: idx)
+            }
+            return nil
+        }
+        guard let eqIdx = trimmed.firstIndex(of: "=") else { return nil }
+        let key = String(trimmed[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+        let value = String(trimmed[trimmed.index(after: eqIdx)...])
+        return (key, value)
+    }
+
+    private static func normalizedKeyForComparison(_ rawKey: String) -> String {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"") && trimmed.count >= 2 {
+            let inner = String(trimmed.dropFirst().dropLast())
+            return "\"\(unescapeRegString(inner).lowercased())\""
+        }
+        return trimmed.lowercased()
+    }
+
+    private static func unquoteAndUnescapeRegToken(_ token: String) -> String {
+        let trimmed = token.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"") && trimmed.count >= 2 {
+            let inner = String(trimmed.dropFirst().dropLast())
+            return unescapeRegString(inner)
+        }
+        return trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
     }
 
     /// Batch-applies key updates and removals inside a single Wine registry section in one pass.
@@ -192,15 +356,15 @@ public enum WineRegistryEditor {
             }
         }
 
-        let removalLowers = Set(removals.map { $0.lowercased() + "=" })
+        let removalNorms = Set(removals.map { normalizedKeyForComparison($0) })
         var updateMap: [String: (key: String, value: String)] = [:]
         var updateOrder: [String] = []
         for item in updates {
-            let lower = item.key.lowercased() + "="
-            if updateMap[lower] == nil {
-                updateOrder.append(lower)
+            let norm = normalizedKeyForComparison(item.key)
+            if updateMap[norm] == nil {
+                updateOrder.append(norm)
             }
-            updateMap[lower] = item
+            updateMap[norm] = item
         }
 
         if let sIdx = sectionIdx {
@@ -208,15 +372,16 @@ public enum WineRegistryEditor {
             var newBody: [String] = []
             for i in (sIdx + 1)..<nextSectionIdx {
                 let line = lines[i]
-                let trimmedLower = line.trimmingCharacters(in: .whitespaces).lowercased()
-                if let eqRange = trimmedLower.firstIndex(of: "=") {
-                    let prefix = String(trimmedLower[...eqRange])
-                    if let replacement = updateMap[prefix] {
-                        newBody.append("\(replacement.key)=\(replacement.value)")
-                        updatedKeys.insert(prefix)
+                if let parsed = splitRegLine(line) {
+                    let norm = normalizedKeyForComparison(parsed.key)
+                    if let replacement = updateMap[norm] {
+                        if !updatedKeys.contains(norm) {
+                            newBody.append("\(replacement.key)=\(replacement.value)")
+                            updatedKeys.insert(norm)
+                        }
                         continue
                     }
-                    if removalLowers.contains(prefix) {
+                    if removalNorms.contains(norm) {
                         continue
                     }
                 }
@@ -281,7 +446,7 @@ public enum WineRegistryEditor {
 
     public static func readRegValue(in text: String, section: String, key: String) -> String? {
         let targetLower = section.lowercased()
-        let keyPrefixLower = key.lowercased() + "="
+        let targetKeyNorm = normalizedKeyForComparison(key)
         var inSection = false
         for rawLine in text.components(separatedBy: .newlines) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
@@ -290,8 +455,10 @@ public enum WineRegistryEditor {
                 inSection = (low == targetLower || low.hasPrefix(targetLower + " "))
                 continue
             }
-            if inSection && trimmed.lowercased().hasPrefix(keyPrefixLower) {
-                return String(trimmed.dropFirst(key.count + 1))
+            if inSection,
+               let parsed = splitRegLine(trimmed),
+               normalizedKeyForComparison(parsed.key) == targetKeyNorm {
+                return parsed.value
             }
         }
         return nil
@@ -308,9 +475,9 @@ public enum WineRegistryEditor {
                 inSection = (low == targetLower || low.hasPrefix(targetLower + " "))
                 continue
             }
-            guard inSection, trimmed.hasPrefix("\""), let eq = trimmed.firstIndex(of: "=") else { continue }
-            let rawKey = String(trimmed[..<eq]).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-            let rawVal = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            guard inSection, trimmed.hasPrefix("\""), let parsed = splitRegLine(trimmed) else { continue }
+            let rawKey = unquoteAndUnescapeRegToken(parsed.key)
+            let rawVal = unquoteAndUnescapeRegToken(parsed.value)
             if !rawKey.isEmpty {
                 values[rawKey] = rawVal
             }

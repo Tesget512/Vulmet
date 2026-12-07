@@ -39,11 +39,11 @@ struct LibraryView: View {
         nonmutating set { viewModeRaw = newValue.rawValue }
     }
 
-    private var selectedItem: LibraryItem? {
-        if let id = selectedItemID, let match = filteredItems.first(where: { $0.id == id }) {
+    private func selectedItem(in items: [LibraryItem]) -> LibraryItem? {
+        if let id = selectedItemID, let match = items.first(where: { $0.id == id }) {
             return match
         }
-        return filteredItems.first
+        return items.first
     }
 
     private var brokenItems: [LibraryItem] {
@@ -76,7 +76,6 @@ struct LibraryView: View {
     }
 
     private var steamInstalled: Bool { service.steamStatus?.installed == true }
-    private var visibleItemCount: Int { filteredItems.count }
     private var itemHealthRefreshKey: String {
         let itemSig = store.items.map { "\($0.id.uuidString):\($0.exePath):\($0.winePrefix):\($0.selectedBottle)" }.joined(separator: ";")
         let prefixCount = service.prefixes.count
@@ -85,17 +84,20 @@ struct LibraryView: View {
     }
 
     var body: some View {
+        let currentItems = filteredItems
+        let currentItemIDs = currentItems.map(\.id)
+
         Group {
             switch service.onboardingState(libraryItemCount: store.items.count) {
             case .loading, .failed, .needsEngine, .needsContainer:
                 OnboardingView(service: service)
             case .ready:
-                libraryContent
+                libraryContent(items: currentItems)
             }
         }
         .onAppear {
             consumePendingURLs()
-            syncSelection()
+            syncSelection(with: currentItems)
         }
         .task(id: itemHealthRefreshKey) {
             await service.refreshItemHealth(items: store.items)
@@ -103,8 +105,8 @@ struct LibraryView: View {
         .onChange(of: service.pendingIncomingURLs) { _, _ in
             consumePendingURLs()
         }
-        .onChange(of: filteredItems.map(\.id)) { _, _ in
-            syncSelection()
+        .onChange(of: currentItemIDs) { _, newIDs in
+            syncSelection(with: newIDs)
         }
         .sheet(item: $installerPresentation) { wrap in
             InstallExecutableSheet(service: service, store: store, initialURL: wrap.url)
@@ -141,8 +143,11 @@ struct LibraryView: View {
         }
     }
 
-    private var libraryContent: some View {
-        VStack(spacing: 0) {
+    private func libraryContent(items: [LibraryItem]) -> some View {
+        let currentSelected = selectedItem(in: items)
+        let itemCount = items.count
+
+        return VStack(spacing: 0) {
             if let recovery = store.loadRecoveryWarning, !recovery.isEmpty {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -165,7 +170,7 @@ struct LibraryView: View {
                 Divider()
             }
             ZStack {
-                mainCanvas
+                mainCanvas(items: items, selectedID: currentSelected?.id)
                 if isDropTargeted {
                     dropOverlay
                 }
@@ -181,7 +186,7 @@ struct LibraryView: View {
             }
         }
         .navigationTitle(l10n.t("游戏库", "Library"))
-        .navigationSubtitle(l10n.t("共 \(visibleItemCount) 项", "\(visibleItemCount) items"))
+        .navigationSubtitle(l10n.t("共 \(itemCount) 项", "\(itemCount) items"))
         .searchable(
             text: $searchText,
             placement: .toolbar,
@@ -191,7 +196,7 @@ struct LibraryView: View {
             LibraryInspectorView(
                 service: service,
                 store: store,
-                item: selectedItem,
+                item: currentSelected,
                 onEdit: { editingItem = $0 },
                 onShowLog: { item in
                     service.activeLogFilterID = item.id
@@ -313,11 +318,18 @@ struct LibraryView: View {
         }
     }
 
-    private func syncSelection() {
-        if let current = selectedItemID, filteredItems.contains(where: { $0.id == current }) {
+    private func syncSelection(with items: [LibraryItem]) {
+        syncSelection(with: items.map(\.id))
+    }
+
+    private func syncSelection(with itemIDs: [UUID]) {
+        if let current = selectedItemID, itemIDs.contains(current) {
             return
         }
-        selectedItemID = filteredItems.first?.id
+        let nextID = itemIDs.first
+        if selectedItemID != nextID {
+            selectedItemID = nextID
+        }
     }
 
     private func launchItem(_ item: LibraryItem) {
@@ -397,8 +409,8 @@ struct LibraryView: View {
     }
 
     @ViewBuilder
-    private var mainCanvas: some View {
-        if filteredItems.isEmpty {
+    private func mainCanvas(items: [LibraryItem], selectedID: UUID?) -> some View {
+        if items.isEmpty {
             VStack(spacing: 14) {
                 ContentUnavailableView(
                     store.items.isEmpty
@@ -431,12 +443,12 @@ struct LibraryView: View {
             ScrollView {
                 if viewMode == .grid {
                     LazyVGrid(columns: gridColumns, spacing: 14) {
-                        ForEach(filteredItems) { item in
+                        ForEach(items) { item in
                             LibraryItemCard(
                                 service: service,
                                 store: store,
                                 item: item,
-                                isSelected: selectedItem?.id == item.id,
+                                isSelected: selectedID == item.id,
                                 onSelect: { selectedItemID = item.id },
                                 onEdit: { editingItem = item },
                                 onShowLog: {
@@ -453,12 +465,12 @@ struct LibraryView: View {
                     .padding(18)
                 } else {
                     LazyVStack(spacing: 4) {
-                        ForEach(filteredItems) { item in
+                        ForEach(items) { item in
                             LibraryItemListRow(
                                 service: service,
                                 store: store,
                                 item: item,
-                                isSelected: selectedItem?.id == item.id,
+                                isSelected: selectedID == item.id,
                                 onSelect: { selectedItemID = item.id },
                                 onEdit: { editingItem = item },
                                 onShowLog: {

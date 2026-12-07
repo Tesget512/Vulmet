@@ -196,21 +196,65 @@ public enum SteamIsolationManager {
     ) -> SteamDXVKSources? {
         let fm = FileManager.default
         var candidates: [URL] = []
+        let appendLayerBaseCandidates: (URL) -> Void = { dir in
+            candidates.append(contentsOf: [
+                dir.appendingPathComponent("x86_64-windows", isDirectory: true),
+                dir.appendingPathComponent("x64", isDirectory: true),
+                dir,
+            ])
+        }
+        let appendCurrentJSONCandidates: (URL) -> Void = { folderBase in
+            let currentFile = folderBase.appendingPathComponent("current.json")
+            guard let data = try? Data(contentsOf: currentFile),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return
+            }
+            if let rawPath = (obj["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawPath.isEmpty {
+                let target = rawPath.hasPrefix("/")
+                    ? URL(fileURLWithPath: rawPath, isDirectory: true)
+                    : folderBase.appendingPathComponent(rawPath, isDirectory: true)
+                appendLayerBaseCandidates(target)
+            }
+            if let version = (obj["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !version.isEmpty {
+                appendLayerBaseCandidates(folderBase.appendingPathComponent(version, isDirectory: true))
+            }
+        }
+
         if let dxvkLayerDir, !dxvkLayerDir.isEmpty {
             let base = URL(fileURLWithPath: dxvkLayerDir, isDirectory: true)
-            candidates.append(contentsOf: [
-                base.appendingPathComponent("x86_64-windows", isDirectory: true),
-                base.appendingPathComponent("x64", isDirectory: true),
-                base,
-            ])
+            appendCurrentJSONCandidates(base)
+            appendLayerBaseCandidates(base)
         }
         if let layersDir {
             for folder in ["dxvk", "DXVK-macOS", "DXVK-Upstream"] {
                 let base = layersDir.appendingPathComponent(folder, isDirectory: true)
+                appendCurrentJSONCandidates(base)
                 candidates.append(contentsOf: [
                     base.appendingPathComponent("x86_64-windows", isDirectory: true),
                     base.appendingPathComponent("x64", isDirectory: true),
                 ])
+                if let entries = try? fm.contentsOfDirectory(
+                    at: base,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    let versionDirs = entries
+                        .filter { entry in
+                            let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                            return isDir && entry.lastPathComponent.lowercased().hasPrefix("v")
+                        }
+                        .sorted {
+                            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending
+                        }
+                    for verDir in versionDirs {
+                        candidates.append(contentsOf: [
+                            verDir.appendingPathComponent("x86_64-windows", isDirectory: true),
+                            verDir.appendingPathComponent("x64", isDirectory: true),
+                        ])
+                    }
+                }
             }
         }
         if let wineRoot, !wineRoot.isEmpty {
@@ -433,12 +477,19 @@ public enum SteamIsolationManager {
                 section: appDefaultsSection,
                 updates: overrideStems.map { ("\"\($0)\"", "\"native,builtin\"") }
             )
-        } else {
+        } else if mode == .inProcessDisableGPU {
             // Without app-local DXVK, keep steamwebhelper.exe on builtin software rendering so it never hits GPU quirks.
             userText = WineRegistryEditor.applySectionMutations(
                 in: userText,
                 section: appDefaultsSection,
                 updates: overrideStems.map { ("\"\($0)\"", "\"builtin\"") }
+            )
+        } else {
+            userText = WineRegistryEditor.applySectionMutations(
+                in: userText,
+                section: appDefaultsSection,
+                updates: [],
+                removals: Set(overrideStems.map { "\"\($0)\"" })
             )
         }
         try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
@@ -460,10 +511,15 @@ public enum SteamIsolationManager {
         antiFlickerEnabled: Bool,
         retinaEnabled: Bool,
         prefixDPI: Int,
-        dxvkIsolated: Bool
+        dxvkIsolated: Bool,
+        backend: GraphicsBackendKind = .d3dmetal
     ) -> [String] {
         var args: [String] = []
-        let applyAntiFlicker = antiFlickerEnabled || (!dxvkIsolated && mode == .inProcessDisableGPU)
+        let applyAntiFlicker = SteamCompat.shouldApplyAntiFlicker(
+            forBackend: backend,
+            antiFlickerEnabled: antiFlickerEnabled || (!dxvkIsolated && mode == .inProcessDisableGPU),
+            dxvkIsolated: dxvkIsolated
+        )
         args = SteamCompat.mergeSteamLaunchArguments(
             exePath: "steam.exe",
             existingArgs: args,

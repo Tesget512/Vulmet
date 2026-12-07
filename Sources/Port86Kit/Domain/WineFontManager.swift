@@ -136,6 +136,18 @@ public enum WineFontManager {
     public static let jisCodePageBit: UInt32 = 1 << 17
     public static let gb2312CodePageBit: UInt32 = 1 << 18
 
+    public static let corefontsBasenames: Set<String> = [
+        "andalemo.ttf", "arial.ttf", "arialbd.ttf", "arialbi.ttf", "ariali.ttf", "ariblk.ttf",
+        "comic.ttf", "comicbd.ttf",
+        "cour.ttf", "courbd.ttf", "courbi.ttf", "couri.ttf",
+        "georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf",
+        "impact.ttf",
+        "times.ttf", "timesbd.ttf", "timesbi.ttf", "timesi.ttf",
+        "trebuc.ttf", "trebucbd.ttf", "trebucbi.ttf", "trebucit.ttf",
+        "verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf",
+        "webdings.ttf",
+    ]
+
     private static let conflictingExtensions: Set<String> = ["ttf", "otf", "ttc", "otc"]
     private static let legacyMacOSSymlinkNames: Set<String> = [
         "PingFang.ttc",
@@ -189,6 +201,9 @@ public enum WineFontManager {
     ]
 
     public static let dialogFontKeys: [String] = ["MS Shell Dlg", "MS Shell Dlg 2"]
+    public static let uiFallbackFontKeys: [String] = [
+        "Tahoma", "Microsoft Sans Serif", "Segoe UI", "Arial", "Lucida Sans Unicode",
+    ]
     public static let systemUIFontKeys: [String] = ["System", "Fixedsys"]
     public static let cjkSansKeys: [String] = [
         "Microsoft YaHei", "Microsoft YaHei UI", "\u{5FAE}\u{8F6F}\u{96C5}\u{9ED1}",
@@ -218,7 +233,20 @@ public enum WineFontManager {
     ]
 
     public static var managedFontSubstitutes: [String] {
-        systemUIFontKeys + cjkSansKeys + cjkSongtiKeys + cjkKaitiKeys + cjkFangsongKeys + jpSerifKeys + jpGothicKeys
+        cjkSansKeys
+            + cjkSongtiKeys
+            + cjkKaitiKeys
+            + cjkFangsongKeys
+            + jpSerifKeys
+            + jpGothicKeys
+            + krFontKeys
+    }
+
+    /// Installed Latin/system UI fonts that must stay out of `FontSubstitutes` so Wine's
+    /// `load_system_links` / `populate_system_links` does not discard their `FontLink\SystemLink`
+    /// entries ("SystemLink entry for substituted font, ignoring").
+    public static var systemLinkOnlyUIFonts: [String] {
+        uiFallbackFontKeys + systemUIFontKeys
     }
 
     public static var shiftJISToGB2312Keys: [String] {
@@ -234,6 +262,7 @@ public enum WineFontManager {
         "MS Shell Dlg", "MS Shell Dlg 2", "System", "Fixedsys",
         "SimSun", "NSimSun", "Microsoft YaHei", "Microsoft YaHei UI",
         "Microsoft JhengHei", "MingLiU", "PMingLiU", "SimHei", "KaiTi", "FangSong",
+        "\u{5FAE}\u{8F6F}\u{96C5}\u{9ED1}", "\u{5B8B}\u{4F53}", "\u{65B0}\u{5B8B}\u{4F53}", "\u{9ED1}\u{4F53}",
         "MS Gothic", "MS PGothic", "MS UI Gothic", "MS Mincho", "MS PMincho",
         "Meiryo", "Meiryo UI", "Yu Gothic", "Yu Gothic UI", "Yu Mincho",
         "\u{FF2D}\u{FF33} \u{30B4}\u{30B7}\u{30C3}\u{30AF}",
@@ -241,6 +270,8 @@ public enum WineFontManager {
         "\u{FF2D}\u{FF33} \u{660E}\u{671D}",
         "\u{FF2D}\u{FF33} \u{FF30}\u{660E}\u{671D}",
         "\u{30E1}\u{30A4}\u{30EA}\u{30AA}",
+        "Malgun Gothic",
+        "\u{B9D1}\u{C740} \u{ACE0}\u{B515}",
     ]
 
     private static let systemRegFontsSection = "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts]"
@@ -300,7 +331,14 @@ public enum WineFontManager {
     public static func cjkFontSubstitutes(primaryFamily: String) -> [(key: String, value: String)] {
         var pairs: [(key: String, value: String)] = []
         var seen = Set<String>()
-        for name in dialogFontKeys + managedFontSubstitutes {
+        // Map logical dialog shells to Tahoma so they inherit Tahoma's locale-independent
+        // FontLink\SystemLink to the Pan-CJK TTF without being blocked by FontSubstitutes.
+        for name in dialogFontKeys {
+            if seen.insert(name).inserted {
+                pairs.append((name, "Tahoma"))
+            }
+        }
+        for name in managedFontSubstitutes {
             if seen.insert(name).inserted {
                 pairs.append((name, primaryFamily))
             }
@@ -569,6 +607,34 @@ public enum WineFontManager {
 
     // MARK: - Listing, Adding, Removing & Importing Fonts
 
+    /// Returns `true` if `drive_c/windows/Fonts/` contains `LXGWNeoXiHeiPlus.ttf`
+    /// or another valid non-corefonts `.ttf`/`.otf`/`.ttc` font file (e.g. CJK system/custom fonts).
+    public static func hasPanCJKFontInstalled(prefixPath: String) -> Bool {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL
+        let fontsDir = root.appendingPathComponent("drive_c/windows/Fonts", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: fontsDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        let panCJKLower = defaultPanCJKFilename.lowercased()
+        for entry in entries {
+            let values = try? entry.resourceValues(forKeys: [.isDirectoryKey])
+            if values?.isDirectory == true { continue }
+            let low = entry.lastPathComponent.lowercased()
+            if corefontsBasenames.contains(low) { continue }
+            if low == panCJKLower || FontCatalog.supportedExtensions.contains(entry.pathExtension.lowercased()) {
+                if FontCatalog.validateFontFile(at: entry).isValid {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     public static func listPrefixFonts(prefixPath: String) -> [ManagedPrefixFontItem] {
         let fm = FileManager.default
         let root = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL
@@ -614,6 +680,7 @@ public enum WineFontManager {
             let isBuiltin = low == defaultPanCJKFilename.lowercased()
                 || low.contains("lxgw")
                 || low.contains("notosanscjk")
+            let isCorefont = corefontsBasenames.contains(low)
             let families = (fileToFamilies[low] ?? [entry.deletingPathExtension().lastPathComponent]).sorted()
             let isSym = values?.isSymbolicLink == true
             let size = UInt64(max(0, values?.fileSize ?? 0))
@@ -624,7 +691,7 @@ public enum WineFontManager {
                 sizeBytes: size,
                 isSymlink: isSym,
                 builtin: isBuiltin,
-                custom: !isBuiltin
+                custom: !isBuiltin && !isCorefont
             ))
         }
         return items
@@ -903,11 +970,11 @@ public enum WineFontManager {
         ]
         if panCJKActive && panCJKInstalled {
             fontRegUpdates.append((
-                key: "\"\(defaultPanCJKFamily) (TrueType)\"",
-                value: "\"\(defaultPanCJKFilename)\""
+                key: "\"\(WineRegistryEditor.escapeRegString("\(defaultPanCJKFamily) (TrueType)"))\"",
+                value: "\"\(WineRegistryEditor.escapeRegString(defaultPanCJKFilename))\""
             ))
         } else if !panCJKActive {
-            fontRegRemovals.insert("\"\(defaultPanCJKFamily) (TrueType)\"")
+            fontRegRemovals.insert("\"\(WineRegistryEditor.escapeRegString("\(defaultPanCJKFamily) (TrueType)"))\"")
             fontRegRemovals.insert("\"LXGW Neo Xi Hei Plus (TrueType)\"")
         }
         sysText = WineRegistryEditor.applySectionMutations(
@@ -925,14 +992,18 @@ public enum WineFontManager {
                     value: "\"\(WineRegistryEditor.escapeRegString(pair.value))\""
                 )
             }
+            // Explicitly remove real UI/Latin fonts from FontSubstitutes so Wine honors their
+            // FontLink\SystemLink entries (healing prefixes that previously substituted Tahoma/Arial).
+            let uiSubRemovals = Set(systemLinkOnlyUIFonts.map { "\"\(WineRegistryEditor.escapeRegString($0))\"" })
             sysText = WineRegistryEditor.applySectionMutations(
                 in: sysText,
                 section: fontSubstitutesSection,
-                updates: subUpdates
+                updates: subUpdates,
+                removals: uiSubRemovals
             )
         } else {
             var subRemovals = Set<String>()
-            for name in dialogFontKeys + managedFontSubstitutes {
+            for name in dialogFontKeys + systemLinkOnlyUIFonts + managedFontSubstitutes {
                 subRemovals.insert("\"\(WineRegistryEditor.escapeRegString(name))\"")
             }
             for name in shiftJISToGB2312Keys {
@@ -946,9 +1017,12 @@ public enum WineFontManager {
             )
         }
 
-        // FontLink\SystemLink (Wine system.reg uses str(7):"file,Family\0")
+        // FontLink\SystemLink: use locale-independent filename-only entry (`str(7):"file.ttf\0"`)
+        // so Wine matches the Pan-CJK font regardless of whether LANG=zh_CN registers its localized
+        // Chinese name or LANG=en_US registers its English name.
         if panCJKActive && panCJKInstalled {
-            let multiSzValue = "str(7):\"\(defaultPanCJKFilename),\(defaultPanCJKFamily)\\0\""
+            let multiSzEntry = WineRegistryEditor.escapeRegString(defaultPanCJKFilename)
+            let multiSzValue = "str(7):\"\(multiSzEntry)\\0\""
             let linkUpdates = fontLinkTargets.map { target in
                 (
                     key: "\"\(WineRegistryEditor.escapeRegString(target))\"",

@@ -45,6 +45,20 @@ public enum SteamCompat {
         return base == "steam.exe"
     }
 
+    /// Returns whether Steam CEF `-cef-disable-gpu` / `-cef-disable-gpu-compositing` flags should be applied.
+    /// Under `.accelvk` (RADV) or `.dxvk` (or when Steam CEF is isolated with DXVK), GPU compositing works
+    /// natively and disabling GPU compositing causes Steam CEF 126 to render a solid black window.
+    public static func shouldApplyAntiFlicker(
+        forBackend backend: GraphicsBackendKind,
+        antiFlickerEnabled: Bool,
+        dxvkIsolated: Bool
+    ) -> Bool {
+        if backend == .accelvk || backend == .dxvk || dxvkIsolated {
+            return false
+        }
+        return antiFlickerEnabled
+    }
+
     public static func desktopScalingFactor(forDPI dpi: Int) -> String {
         let effectiveDPI = max(96, dpi)
         let raw = max(1.0, min(4.0, Double(effectiveDPI) / 96.0))

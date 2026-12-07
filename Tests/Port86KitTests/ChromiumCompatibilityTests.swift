@@ -10,11 +10,7 @@ final class ChromiumCompatibilityTests: XCTestCase {
         )
         XCTAssertEqual(
             ChromiumCompatMode.softwareFallback.launchArguments,
-            ["--no-sandbox", "--disable-gpu", "--disable-gpu-compositing"]
-        )
-        XCTAssertFalse(
-            ChromiumCompatMode.softwareFallback.launchArguments.contains("--in-process-gpu"),
-            "--in-process-gpu triggers SwANGLE EGL_NOT_INITIALIZED under Wine .wine mode"
+            ["--no-sandbox", "--in-process-gpu", "--disable-gpu", "--disable-gpu-compositing"]
         )
     }
 
@@ -25,9 +21,9 @@ final class ChromiumCompatibilityTests: XCTestCase {
         )
         XCTAssertEqual(
             merged,
-            ["--disable-gpu", "--lang=zh-CN", "--no-sandbox", "--disable-gpu-compositing"]
+            ["--disable-gpu", "--lang=zh-CN", "--no-sandbox", "--in-process-gpu", "--disable-gpu-compositing"]
         )
-        XCTAssertFalse(merged.contains("--in-process-gpu"))
+        XCTAssertTrue(merged.contains("--in-process-gpu"))
 
         let unchanged = ChromiumCompatibility.mergeLaunchArguments(
             mode: .off,
@@ -98,6 +94,51 @@ final class ChromiumCompatibilityTests: XCTestCase {
             ChromiumCompatibility.isElectronOrChromiumApp(
                 exePath: chromiumDir.appendingPathComponent("app.exe").path,
                 mode: .off
+            )
+        )
+    }
+
+    func testIsElectronOrChromiumAppResolvesWindowsDrivePathWithPrefix() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("port86-electron-winpath-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let prefix = tmp.appendingPathComponent("Prefix", isDirectory: true)
+        let electronResources = prefix.appendingPathComponent("drive_c/Port86Apps/ElectronApp/resources", isDirectory: true)
+        let nativeApp = prefix.appendingPathComponent("drive_c/Port86Apps/NativeApp", isDirectory: true)
+        let externalChromium = tmp.appendingPathComponent("ExternalChromium", isDirectory: true)
+        try fm.createDirectory(at: electronResources, withIntermediateDirectories: true)
+        try fm.createDirectory(at: nativeApp, withIntermediateDirectories: true)
+        try fm.createDirectory(at: externalChromium, withIntermediateDirectories: true)
+
+        try Data("asar".utf8).write(to: electronResources.appendingPathComponent("app.asar"))
+        try Data("mz".utf8).write(to: externalChromium.appendingPathComponent("chrome_elf.dll"))
+        try fm.createSymbolicLink(
+            atPath: prefix.appendingPathComponent("drive_c/Port86Apps/LinkedChromium").path,
+            withDestinationPath: externalChromium.path
+        )
+
+        XCTAssertTrue(
+            ChromiumCompatibility.isElectronOrChromiumApp(
+                exePath: "C:\\Port86Apps\\ElectronApp\\app.exe",
+                mode: .off,
+                prefixPath: prefix.path
+            )
+        )
+        XCTAssertTrue(
+            ChromiumCompatibility.isElectronOrChromiumApp(
+                exePath: "C:\\Port86Apps\\LinkedChromium\\launcher.exe",
+                mode: .off,
+                prefixPath: prefix.path
+            )
+        )
+        XCTAssertFalse(
+            ChromiumCompatibility.isElectronOrChromiumApp(
+                exePath: "C:\\Port86Apps\\NativeApp\\game.exe",
+                mode: .off,
+                prefixPath: prefix.path
             )
         )
     }

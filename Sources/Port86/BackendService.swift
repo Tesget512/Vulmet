@@ -5,6 +5,9 @@ import Port86Kit
 
 @MainActor
 final class BackendService: ObservableObject {
+    nonisolated static let steamClientItemID = UUID(uuidString: "57E4A100-0000-4000-8000-000000000001")!
+    private static let globalSteamAntiFlickerDefaultsKey = "port86.globalSteamAntiFlicker"
+
     @Published var bottlesResponse: BottlesResponse?
     @Published var bottlesState: ResourceState<BottlesResponse> = .loading
     @Published var selectedBottleName: String = ""
@@ -51,7 +54,11 @@ final class BackendService: ObservableObject {
     @Published var hasCachedStartupSnapshot: Bool = false
     @Published var rdnaDetection: AMDRDNADetection = AMDRDNADetection(isAMDRDNA: false)
     @Published var steamHostsStatus: SteamHostsStatus = SteamHostsStatus(detected: false, matchedCount: 0, sampleDomains: [], markerHint: nil)
-    @Published var globalSteamAntiFlicker: Bool = true
+    @Published var globalSteamAntiFlicker: Bool = UserDefaults.standard.object(forKey: "port86.globalSteamAntiFlicker") as? Bool ?? false {
+        didSet {
+            UserDefaults.standard.set(globalSteamAntiFlicker, forKey: Self.globalSteamAntiFlickerDefaultsKey)
+        }
+    }
 
     @Published var liveLog: String = ""
     @Published var lastError: String?
@@ -344,6 +351,7 @@ final class BackendService: ObservableObject {
         let root = steamStatus?.steamRoot ?? ""
         let container = ContainerID.wine(managedSteamPrefixURL.path).rawValue
         return LibraryItem(
+            id: Self.steamClientItemID,
             title: "Steam",
             provider: .steam,
             productID: ProductID.steamClient,
@@ -375,6 +383,7 @@ final class BackendService: ObservableObject {
     }
 
     func completeOperationWithAutoDismiss(id: UUID, delaySeconds: Double = 3.0) {
+        cancelledOperationIDs.remove(id)
         operations.complete(id: id)
         autoDismissTasks[id]?.cancel()
         autoDismissTasks[id] = Task { @MainActor [weak self] in
@@ -426,11 +435,13 @@ final class BackendService: ObservableObject {
         self.prefixesDir = defaultPrefixesRoot.path
         self.layersDir = defaultLayersRoot.path
         operationsActiveCancellable = operations.$operations
-            .map { ops in ops.contains(where: { $0.status == .running }) }
-            .removeDuplicates()
-            .sink { [weak self] active in
-                guard let self, self.hasActiveOperation != active else { return }
-                self.hasActiveOperation = active
+            .sink { [weak self] ops in
+                guard let self else { return }
+                let active = ops.contains(where: { $0.status == .running })
+                if self.hasActiveOperation != active {
+                    self.hasActiveOperation = active
+                }
+                self.pruneCancelledOperationIDs(for: ops)
             }
         hydrateFromStartupSnapshot()
 
@@ -576,6 +587,7 @@ final class BackendService: ObservableObject {
     }
 
     func refreshAll(extraPrefixes: [String] = []) async {
+        guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
         lastError = nil

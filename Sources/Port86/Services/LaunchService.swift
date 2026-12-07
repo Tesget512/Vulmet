@@ -127,8 +127,8 @@ extension BackendService {
                     idx = raw.index(after: nextIdx)
                     continue
                 }
-                if inQuote == nil, (nextChar == "\"" || nextChar == "'") {
-                    cur.append(nextChar!)
+                if inQuote == nil, let nc = nextChar, (nc == "\"" || nc == "'") {
+                    cur.append(nc)
                     idx = raw.index(after: nextIdx)
                     continue
                 }
@@ -946,19 +946,26 @@ extension BackendService {
     func itemHealthIssue(_ item: LibraryItem) -> LibraryItemIssue? {
         let key = itemHealthCacheKey(for: item)
         if itemHealthCheckedKeys[item.id] != key && !itemHealthPendingIDs.contains(item.id) {
-            itemHealthPendingIDs.insert(item.id)
-            let bottleMap: [String: String]? = bottlesResponse.map { resp in
-                Dictionary(uniqueKeysWithValues: resp.bottles.map { ($0.bottle, $0.bottlePath) })
-            }
-            Task { @MainActor [weak self] in
-                let issue = await Task.detached(priority: .utility) {
-                    Self.computeItemHealthIssueSync(item: item, bottlePathsByName: bottleMap)
-                }.value
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.itemHealthPendingIDs.remove(item.id)
-                var map: [UUID: LibraryItemIssue] = [:]
-                if let issue { map[item.id] = issue }
-                self.applyItemHealthUpdate(issues: map, checkedKeys: [item.id: key], replaceAll: false)
+                guard self.itemHealthCheckedKeys[item.id] != key,
+                      !self.itemHealthPendingIDs.contains(item.id) else {
+                    return
+                }
+                self.itemHealthPendingIDs.insert(item.id)
+                let bottleMap: [String: String]? = self.bottlesResponse.map { resp in
+                    Dictionary(uniqueKeysWithValues: resp.bottles.map { ($0.bottle, $0.bottlePath) })
+                }
+                Task { @MainActor [weak self] in
+                    let issue = await Task.detached(priority: .utility) {
+                        Self.computeItemHealthIssueSync(item: item, bottlePathsByName: bottleMap)
+                    }.value
+                    guard let self else { return }
+                    self.itemHealthPendingIDs.remove(item.id)
+                    var map: [UUID: LibraryItemIssue] = [:]
+                    if let issue { map[item.id] = issue }
+                    self.applyItemHealthUpdate(issues: map, checkedKeys: [item.id: key], replaceAll: false)
+                }
             }
         }
         return itemHealthIssues[item.id]

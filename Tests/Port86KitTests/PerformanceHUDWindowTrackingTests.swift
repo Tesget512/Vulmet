@@ -437,4 +437,98 @@ final class PerformanceHUDWindowTrackingTests: XCTestCase {
             )
         )
     }
+
+    func testShouldDisplayHUDRejectsSmallDialogsAndUpdaters() {
+        let minimalSize = CGSize(width: 128, height: 34)
+        let topBarSize = CGSize(width: 560, height: 32)
+        let fullCardSize = CGSize(width: 268, height: 158)
+
+        // Small Steam updater bars -> false for all modes
+        for updaterBounds in [
+            CGRect(x: 500, y: 400, width: 380, height: 140),
+            CGRect(x: 500, y: 400, width: 420, height: 200),
+        ] {
+            for panelSize in [minimalSize, topBarSize, fullCardSize] {
+                XCTAssertFalse(
+                    HUDWindowAnchorCalculator.shouldDisplayHUD(
+                        forWindowBounds: updaterBounds,
+                        panelSize: panelSize
+                    )
+                )
+            }
+        }
+
+        // Small dialogs just below the 480x320 minimum floor -> false
+        XCTAssertFalse(
+            HUDWindowAnchorCalculator.shouldDisplayHUD(
+                forWindowBounds: CGRect(x: 200, y: 200, width: 479, height: 320),
+                panelSize: minimalSize
+            )
+        )
+        XCTAssertFalse(
+            HUDWindowAnchorCalculator.shouldDisplayHUD(
+                forWindowBounds: CGRect(x: 200, y: 200, width: 480, height: 319),
+                panelSize: minimalSize
+            )
+        )
+
+        // Invalid / non-positive / non-finite bounds -> false
+        XCTAssertFalse(
+            HUDWindowAnchorCalculator.shouldDisplayHUD(
+                forWindowBounds: .zero,
+                panelSize: minimalSize
+            )
+        )
+        XCTAssertFalse(
+            HUDWindowAnchorCalculator.shouldDisplayHUD(
+                forWindowBounds: CGRect(x: 0, y: 0, width: 1280, height: 720),
+                panelSize: .zero
+            )
+        )
+    }
+
+    func testShouldDisplayHUDSteamLoginAndFullGameWindows() {
+        let minimalSize = CGSize(width: 128, height: 34)
+        let topBarSize = CGSize(width: 560, height: 32)
+        let fullCardSize = CGSize(width: 268, height: 158)
+
+        // Normal Steam login window (525x330 logical pts = 1050x660 Retina):
+        // - minimalFPS (128x34): passes width/height/multiplier and 2.5% area <= 20% -> true
+        // - topBar (560x32): fails width >= 560*1.8 -> false
+        // - fullCard (268x158): fails area ratio (24.4% > 20%) -> false
+        let steamLoginBounds = CGRect(x: 300, y: 200, width: 525, height: 330)
+        XCTAssertTrue(
+            HUDWindowAnchorCalculator.shouldDisplayHUD(
+                forWindowBounds: steamLoginBounds,
+                panelSize: minimalSize
+            )
+        )
+        XCTAssertFalse(
+            HUDWindowAnchorCalculator.shouldDisplayHUD(
+                forWindowBounds: steamLoginBounds,
+                panelSize: topBarSize
+            )
+        )
+        XCTAssertFalse(
+            HUDWindowAnchorCalculator.shouldDisplayHUD(
+                forWindowBounds: steamLoginBounds,
+                panelSize: fullCardSize
+            )
+        )
+
+        // Full game windows (1280x720, 1920x1080) -> true for all modes
+        for gameBounds in [
+            CGRect(x: 100, y: 80, width: 1280, height: 720),
+            CGRect(x: 0, y: 0, width: 1920, height: 1080),
+        ] {
+            for panelSize in [minimalSize, topBarSize, fullCardSize] {
+                XCTAssertTrue(
+                    HUDWindowAnchorCalculator.shouldDisplayHUD(
+                        forWindowBounds: gameBounds,
+                        panelSize: panelSize
+                    )
+                )
+            }
+        }
+    }
 }

@@ -4,6 +4,78 @@ import Darwin
 import Foundation
 import Port86Kit
 
+private func readAllPipeSafely(_ handle: FileHandle) -> Data {
+    let fd = handle.fileDescriptor
+    guard fd >= 0 else { return Data() }
+    var result = Data()
+    var buffer = [UInt8](repeating: 0, count: 16_384)
+    while true {
+        let n = Darwin.read(fd, &buffer, buffer.count)
+        if n > 0 {
+            result.append(contentsOf: buffer[0..<n])
+        } else if n == 0 {
+            break
+        } else {
+            if errno == EINTR { continue }
+            break
+        }
+    }
+    return result
+}
+
+private func makeSafePipeReadSource(
+    handle: FileHandle,
+    isErr: Bool,
+    queue: DispatchQueue,
+    ioGroup: DispatchGroup,
+    onChunk: @escaping @Sendable (Data, Bool) -> Void
+) -> DispatchSourceRead? {
+    let fd = handle.fileDescriptor
+    guard fd >= 0 else {
+        try? handle.close()
+        return nil
+    }
+    let flags = Darwin.fcntl(fd, F_GETFL, 0)
+    if flags >= 0 {
+        _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+    }
+
+    let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+    ioGroup.enter()
+
+    source.setEventHandler {
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        var reads = 0
+        while reads < 64 {
+            if source.isCancelled { break }
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n > 0 {
+                reads += 1
+                onChunk(Data(buffer[0..<n]), isErr)
+            } else if n == 0 {
+                source.cancel()
+                break
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { break }
+                source.cancel()
+                break
+            }
+        }
+    }
+
+    source.setCancelHandler {
+        // Keep `handle` alive until cancelled; closing exclusively inside cancelHandler
+        // guarantees the FD is never closed concurrently with an active read.
+        try? handle.close()
+        ioGroup.leave()
+    }
+
+    source.resume()
+    return source
+}
+
 struct ProcessResult: Sendable {
     let exitCode: Int32
     let stdout: String
@@ -323,30 +395,38 @@ extension BackendService {
                 do {
                     try proc.run()
                 } catch {
+                    try? outPipe.fileHandleForReading.close()
+                    try? errPipe.fileHandleForReading.close()
                     continuation.resume(returning: ProcessResult(exitCode: 1, stdout: "", stderr: error.localizedDescription))
                     return
                 }
 
-                var outData = Data()
-                var errData = Data()
+                let capture = StreamCaptureState()
+                let outReadHandle = outPipe.fileHandleForReading
+                let errReadHandle = errPipe.fileHandleForReading
                 let group = DispatchGroup()
                 group.enter()
-                DispatchQueue.global().async {
-                    outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let data = readAllPipeSafely(outReadHandle)
+                    if !data.isEmpty { capture.appendOut(data) }
                     group.leave()
                 }
                 group.enter()
-                DispatchQueue.global().async {
-                    errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let data = readAllPipeSafely(errReadHandle)
+                    if !data.isEmpty { capture.appendErr(data) }
                     group.leave()
                 }
                 proc.waitUntilExit()
                 group.wait()
+                try? outReadHandle.close()
+                try? errReadHandle.close()
 
+                let done = capture.finish(remOut: Data(), remErr: Data())
                 continuation.resume(returning: ProcessResult(
                     exitCode: proc.terminationStatus,
-                    stdout: String(data: outData, encoding: .utf8) ?? "",
-                    stderr: String(data: errData, encoding: .utf8) ?? ""
+                    stdout: done.outStr,
+                    stderr: done.errStr
                 ))
             }
         }
@@ -417,33 +497,35 @@ extension BackendService {
                 }
             }
 
+            let ioQueue = DispatchQueue(
+                label: "com.tesget512.port86.process.io.\(spawned.handle.pid)",
+                qos: .userInitiated
+            )
             let ioGroup = DispatchGroup()
-            ioGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                while true {
-                    let data = outHandle.availableData
-                    if data.isEmpty { break }
-                    handleChunk(data, false)
-                }
-                ioGroup.leave()
-            }
-            ioGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                while true {
-                    let data = errHandle.availableData
-                    if data.isEmpty { break }
-                    handleChunk(data, true)
-                }
-                ioGroup.leave()
-            }
+            let outSource = makeSafePipeReadSource(
+                handle: outHandle,
+                isErr: false,
+                queue: ioQueue,
+                ioGroup: ioGroup,
+                onChunk: handleChunk
+            )
+            let errSource = makeSafePipeReadSource(
+                handle: errHandle,
+                isErr: true,
+                queue: ioQueue,
+                ioGroup: ioGroup,
+                onChunk: handleChunk
+            )
 
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let exitCode = ProcessGroupLauncher.waitForExit(pid: spawned.handle.pid)
                 spawned.handle.markExited(status: exitCode)
-                // Wait briefly for stdout/stderr readers to drain after process exit.
+                // Wait briefly for stdout/stderr readers to drain naturally after process exit.
                 _ = ioGroup.wait(timeout: .now() + 2.0)
-                try? outHandle.close()
-                try? errHandle.close()
+                // Cancel any source still held open by descendants; FDs close in cancelHandler.
+                outSource?.cancel()
+                errSource?.cancel()
+                ioGroup.wait()
                 let finalLines = lineState.finish()
                 let done = capture.finish(remOut: Data(), remErr: Data())
                 let visibleFinal = finalLines.filter { !LogNoiseFilter.shouldSuppress(line: $0) }
