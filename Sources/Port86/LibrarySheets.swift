@@ -531,13 +531,11 @@ struct InstallExecutableSheet: View {
 
     private var installLogBox: some View {
         GroupBox(l10n.t("安装输出日志", "Installer Output")) {
-            ScrollView {
-                Text(service.liveLog)
-                    .font(.system(.caption2, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-            }
-            .scrollContentBackground(.hidden)
+            ReadOnlyLogTextView(
+                text: service.liveLog,
+                autoScrollToBottom: true,
+                fontSize: 10.5
+            )
             .frame(height: 110)
         }
     }
@@ -1918,11 +1916,16 @@ struct BatchScanSheet: View {
         folderHits = []
         selectedIDs = []
         let base = URL(fileURLWithPath: rootFolder)
-        let children = (try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+        let subdirs = await Task.detached(priority: .userInitiated) { () -> [URL] in
+            let fm = FileManager.default
+            let children = (try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+            return children.filter { dir in
+                var isDir: ObjCBool = false
+                return fm.fileExists(atPath: dir.path, isDirectory: &isDir) && isDir.boolValue
+            }
+        }.value
         var hits: [FolderHit] = []
-        for dir in children {
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
+        for dir in subdirs {
             if let res = await service.scanFolderExecutables(folderURL: dir, prefixPath: nil), let rec = res.recommended {
                 hits.append(FolderHit(folderURL: dir, exe: rec))
                 selectedIDs.insert(dir.path)

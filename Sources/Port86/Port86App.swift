@@ -165,45 +165,48 @@ private struct MainWindowView: View {
     }
 
     private var detailArea: some View {
-        Group {
-            switch activeRoute {
-            case .library:
-                LibraryView(service: service, store: libraryStore)
-            case .containers:
-                ContainersView(service: service, store: libraryStore)
-            case .settings:
-                SettingsView(service: service, store: libraryStore)
+        VStack(spacing: 0) {
+            if let err = service.lastError, !err.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.caption)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button(l10n.t("关闭", "Dismiss")) {
+                        service.lastError = nil
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(.bar)
+                .overlay(Color.orange.opacity(0.10))
+                Divider()
             }
+
+            OperationCenterView(
+                center: service.operations,
+                onCancel: service.cancelOperation
+            )
+
+            detailContent
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                if let err = service.lastError, !err.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(err)
-                            .font(.caption)
-                            .lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Button(l10n.t("关闭", "Dismiss")) {
-                            service.lastError = nil
-                        }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(.bar)
-                    .overlay(Color.orange.opacity(0.10))
-                    Divider()
-                }
+    }
 
-                OperationCenterView(
-                    center: service.operations,
-                    onCancel: service.cancelOperation
-                )
-            }
+    @ViewBuilder
+    private var detailContent: some View {
+        switch activeRoute {
+        case .library:
+            LibraryView(service: service, store: libraryStore)
+        case .containers:
+            ContainersView(service: service, store: libraryStore)
+        case .settings:
+            SettingsView(service: service, store: libraryStore)
         }
     }
 

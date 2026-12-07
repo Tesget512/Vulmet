@@ -76,6 +76,12 @@ struct LibraryView: View {
 
     private var steamInstalled: Bool { service.steamStatus?.installed == true }
     private var visibleItemCount: Int { filteredItems.count }
+    private var itemHealthRefreshKey: String {
+        let itemSig = store.items.map { "\($0.id.uuidString):\($0.exePath):\($0.winePrefix):\($0.selectedBottle)" }.joined(separator: ";")
+        let prefixCount = service.prefixes.count
+        let bottleCount = service.bottlesResponse?.bottles.count ?? -1
+        return "\(prefixCount)|\(bottleCount)|\(itemSig)"
+    }
 
     var body: some View {
         Group {
@@ -89,6 +95,9 @@ struct LibraryView: View {
         .onAppear {
             consumePendingURLs()
             syncSelection()
+        }
+        .task(id: itemHealthRefreshKey) {
+            await service.refreshItemHealth(items: store.items)
         }
         .onChange(of: service.pendingIncomingURLs) { _, _ in
             consumePendingURLs()
@@ -627,27 +636,15 @@ struct LibraryView: View {
                 .background(Color.blue.opacity(0.12))
             }
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(displayedLog.isEmpty ? l10n.t("暂无日志输出。", "No log output yet.") : displayedLog)
-                            .font(.system(.caption, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 4)
-                            .textSelection(.enabled)
-                        Color.clear
-                            .frame(height: 1)
-                            .id("liveLogBottom")
-                    }
-                }
-                .scrollContentBackground(.hidden)
-                .onChange(of: displayedLog) { _, _ in
-                    if autoScrollLog {
-                        proxy.scrollTo("liveLogBottom", anchor: .bottom)
-                    }
-                }
-            }
+            ReadOnlyLogTextView(
+                text: displayedLog,
+                placeholder: l10n.t("暂无日志输出。", "No log output yet."),
+                autoScrollToBottom: autoScrollLog,
+                fontSize: 11,
+                horizontalInset: 8,
+                verticalInset: 4
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(.bar)
     }

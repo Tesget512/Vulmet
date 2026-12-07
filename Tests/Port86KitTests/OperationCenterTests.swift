@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import Port86Kit
@@ -115,5 +116,30 @@ final class OperationCenterTests: XCTestCase {
         center.update(id: id, progress: 0.25)
 
         XCTAssertEqual(center.operations[0].progress, 0.5)
+    }
+
+    func testActiveTransitionStreamDeduplicatesHighFrequencyProgressAndLogUpdates() {
+        let center = OperationCenter()
+        var transitions: [Bool] = []
+        let cancellable = center.$operations
+            .map { ops in ops.contains(where: { $0.status == .running }) }
+            .removeDuplicates()
+            .sink { transitions.append($0) }
+        defer { cancellable.cancel() }
+
+        let id = center.start(kind: .containerInit, title: "Create Container", cancellable: true)
+        for step in 1...200 {
+            center.update(
+                id: id,
+                phase: "Step \(step)",
+                detail: "Running \(step)/200",
+                progress: Double(step) / 200.0
+            )
+            center.appendLog(id: id, text: "line \(step)")
+        }
+        center.complete(id: id)
+        center.dismiss(id: id)
+
+        XCTAssertEqual(transitions, [false, true, false])
     }
 }

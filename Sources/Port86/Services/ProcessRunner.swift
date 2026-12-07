@@ -95,6 +95,27 @@ final class DownloadSpeedTracker: @unchecked Sendable {
     }
 }
 
+final class ProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private let interval: TimeInterval
+    private var lastEmit: CFAbsoluteTime = 0
+
+    init(interval: TimeInterval = 0.1) {
+        self.interval = interval
+    }
+
+    func shouldEmit(force: Bool = false) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        defer { lock.unlock() }
+        if force || lastEmit == 0 || (now - lastEmit) >= interval {
+            lastEmit = now
+            return true
+        }
+        return false
+    }
+}
+
 final class EngineDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let destinationURL: URL
     private let expectedTotalHint: Int64
@@ -174,7 +195,7 @@ final class EngineDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unche
 
 @MainActor
 extension BackendService {
-    func isLocalPortReachable(host: String, port: UInt16, timeoutMs: Int32 = 150) -> Bool {
+    nonisolated static func isLocalPortReachableSync(host: String, port: UInt16, timeoutMs: Int32 = 150) -> Bool {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
@@ -209,7 +230,11 @@ extension BackendService {
         return soError == 0
     }
 
-    func resolvePreferredProxy() -> (url: String, host: String, port: Int)? {
+    func isLocalPortReachable(host: String, port: UInt16, timeoutMs: Int32 = 150) -> Bool {
+        Self.isLocalPortReachableSync(host: host, port: port, timeoutMs: timeoutMs)
+    }
+
+    nonisolated static func resolvePreferredProxySync() -> (url: String, host: String, port: Int)? {
         let env = ProcessInfo.processInfo.environment
         for key in ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "ALL_PROXY", "all_proxy"] {
             if let raw = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
@@ -228,7 +253,7 @@ extension BackendService {
                    let host = settings[hostKey] as? String, !host.isEmpty,
                    let port = settings[portKey] as? Int, port > 0 {
                     if host == "127.0.0.1" || host == "localhost" {
-                        if isLocalPortReachable(host: "127.0.0.1", port: UInt16(port)) {
+                        if isLocalPortReachableSync(host: "127.0.0.1", port: UInt16(port)) {
                             return ("http://\(host):\(port)", host, port)
                         }
                     } else {
@@ -237,19 +262,29 @@ extension BackendService {
                 }
             }
         }
-        if isLocalPortReachable(host: "127.0.0.1", port: 7890) {
+        if isLocalPortReachableSync(host: "127.0.0.1", port: 7890) {
             return ("http://127.0.0.1:7890", "127.0.0.1", 7890)
         }
         return nil
     }
 
-    func buildHostEnvironment() -> [String: String] {
+    func resolvePreferredProxy() -> (url: String, host: String, port: Int)? {
+        Self.resolvePreferredProxySync()
+    }
+
+    func resolvePreferredProxyAsync() async -> (url: String, host: String, port: Int)? {
+        await Task.detached(priority: .utility) {
+            Self.resolvePreferredProxySync()
+        }.value
+    }
+
+    nonisolated static func buildHostEnvironmentSync() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let basePath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         if !basePath.contains("/usr/bin") {
             env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:" + basePath
         }
-        if env["https_proxy"] == nil && env["HTTPS_PROXY"] == nil, let proxy = resolvePreferredProxy() {
+        if env["https_proxy"] == nil && env["HTTPS_PROXY"] == nil, let proxy = resolvePreferredProxySync() {
             env["http_proxy"] = proxy.url
             env["https_proxy"] = proxy.url
             env["HTTP_PROXY"] = proxy.url
@@ -259,12 +294,21 @@ extension BackendService {
         return env
     }
 
-    func runExecutableDirect(path: String, arguments: [String], extraEnv: [String: String] = [:]) async -> ProcessResult {
-        var env = buildHostEnvironment()
-        for (k, v) in extraEnv { env[k] = v }
+    func buildHostEnvironment() -> [String: String] {
+        Self.buildHostEnvironmentSync()
+    }
 
+    func buildHostEnvironmentAsync() async -> [String: String] {
+        await Task.detached(priority: .utility) {
+            Self.buildHostEnvironmentSync()
+        }.value
+    }
+
+    func runExecutableDirect(path: String, arguments: [String], extraEnv: [String: String] = [:]) async -> ProcessResult {
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
+                var env = Self.buildHostEnvironmentSync()
+                for (k, v) in extraEnv { env[k] = v }
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: path)
                 proc.arguments = arguments
@@ -354,16 +398,21 @@ extension BackendService {
                 guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }
                 let lines = lineState.append(text)
                 guard !lines.isEmpty else { return }
+                let visibleLines = lines.filter { !LogNoiseFilter.shouldSuppress(line: $0) }
+                let visibleBatch = visibleLines.isEmpty ? "" : visibleLines.joined(separator: "\n") + "\n"
+                guard !visibleBatch.isEmpty || onLine != nil else { return }
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    for line in lines {
-                        if !LogNoiseFilter.shouldSuppress(line: line) {
-                            if let operationID {
-                                self.operations.appendLog(id: operationID, text: line)
-                            }
-                            self.appendLiveLog(line + "\n")
+                    if !visibleBatch.isEmpty {
+                        if let operationID {
+                            self.operations.appendLog(id: operationID, text: visibleBatch)
                         }
-                        onLine?(line)
+                        self.appendLiveLog(visibleBatch)
+                    }
+                    if let onLine {
+                        for line in lines {
+                            onLine(line)
+                        }
                     }
                 }
             }
@@ -397,20 +446,24 @@ extension BackendService {
                 try? errHandle.close()
                 let finalLines = lineState.finish()
                 let done = capture.finish(remOut: Data(), remErr: Data())
+                let visibleFinal = finalLines.filter { !LogNoiseFilter.shouldSuppress(line: $0) }
+                let finalBatch = visibleFinal.isEmpty ? "" : visibleFinal.joined(separator: "\n") + "\n"
                 DispatchQueue.main.async {
                     if let self {
                         if let operationID {
                             self.operationProcessGroups.removeValue(forKey: operationID)
                             self.operationProcesses.removeValue(forKey: operationID)
                         }
-                        for line in finalLines {
-                            if !LogNoiseFilter.shouldSuppress(line: line) {
-                                if let operationID {
-                                    self.operations.appendLog(id: operationID, text: line)
-                                }
-                                self.appendLiveLog(line + "\n")
+                        if !finalBatch.isEmpty {
+                            if let operationID {
+                                self.operations.appendLog(id: operationID, text: finalBatch)
                             }
-                            onLine?(line)
+                            self.appendLiveLog(finalBatch)
+                        }
+                        if let onLine {
+                            for line in finalLines {
+                                onLine(line)
+                            }
                         }
                     }
                     if done.shouldResume {
@@ -479,7 +532,10 @@ extension BackendService {
         }
 
         let speedTracker = DownloadSpeedTracker()
+        let throttle = ProgressThrottle(interval: 0.1)
         let progressHandler: @Sendable (Int64, Int64) -> Void = { [weak self] written, total in
+            let isComplete = total > 0 && written >= total
+            guard throttle.shouldEmit(force: isComplete) else { return }
             let speed = speedTracker.record(totalBytesWritten: written)
             let formatted = NativeRuntimeInstaller.formatDownloadProgress(
                 label: label,
@@ -565,7 +621,10 @@ extension BackendService {
         }
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let defaultThrottle = ProgressThrottle(interval: 0.1)
             let progressCallback: @Sendable (Int64, Int64) -> Void = onProgress ?? { [weak self] written, total in
+                let isComplete = total > 0 && written >= total
+                guard defaultThrottle.shouldEmit(force: isComplete) else { return }
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.downloadedBytes = written

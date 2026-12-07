@@ -85,18 +85,18 @@ extension BackendService {
         let splitArgs = splitShellArgs(item.arguments)
         let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
 
-        // Resolve proxy into baseEnv if configured
-        var baseEnv = ProcessInfo.processInfo.environment
-        if baseEnv["https_proxy"] == nil && baseEnv["HTTPS_PROXY"] == nil,
-           let proxy = resolvePreferredProxy() {
-            baseEnv["http_proxy"] = proxy.url
-            baseEnv["https_proxy"] = proxy.url
-            baseEnv["HTTP_PROXY"] = proxy.url
-            baseEnv["HTTPS_PROXY"] = proxy.url
-        }
-
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
+            // Resolve proxy into baseEnv off @MainActor to avoid blocking socket poll().
+            var baseEnv = ProcessInfo.processInfo.environment
+            if baseEnv["https_proxy"] == nil && baseEnv["HTTPS_PROXY"] == nil,
+               let proxy = Self.resolvePreferredProxySync() {
+                baseEnv["http_proxy"] = proxy.url
+                baseEnv["https_proxy"] = proxy.url
+                baseEnv["HTTP_PROXY"] = proxy.url
+                baseEnv["HTTPS_PROXY"] = proxy.url
+            }
+
             var launchWineRoot = baseEngine.wineRoot
             var launchFWDir = baseEngine.frameworksDir
             var launchWineBin = baseEngine.runner
@@ -247,13 +247,21 @@ extension BackendService {
             let errPipe = Pipe()
             proc.standardOutput = outPipe
             proc.standardError = errPipe
+            let lineState = StreamingLineState()
 
             let forwardChunk: @Sendable (Data) -> Void = { [weak self] data in
                 guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+                let lines = lineState.append(text)
+                guard !lines.isEmpty else { return }
+                let visible = lines.filter { !LogNoiseFilter.shouldSuppress(line: $0) }
+                let hudLines = lines.filter { AccelVKWSIStatsParser.parse(line: $0) != nil }
+                guard !visible.isEmpty || !hudLines.isEmpty else { return }
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.appendSessionLog(itemID: itemID, text: text)
-                    for line in text.components(separatedBy: .newlines) where !line.isEmpty {
+                    if !visible.isEmpty {
+                        self.appendVisibleSessionLines(itemID: itemID, lines: visible)
+                    }
+                    for line in hudLines {
                         self.hudManager.ingestLogLine(line)
                     }
                 }
@@ -275,14 +283,20 @@ extension BackendService {
                 errPipe.fileHandleForReading.readabilityHandler = nil
                 let remOut = outPipe.fileHandleForReading.readDataToEndOfFile()
                 let remErr = errPipe.fileHandleForReading.readDataToEndOfFile()
+                var trailingLines: [String] = []
+                if let s = String(data: remOut, encoding: .utf8), !s.isEmpty {
+                    trailingLines.append(contentsOf: lineState.append(s))
+                }
+                if let s = String(data: remErr, encoding: .utf8), !s.isEmpty {
+                    trailingLines.append(contentsOf: lineState.append(s))
+                }
+                trailingLines.append(contentsOf: lineState.finish())
+                let visibleTrailing = trailingLines.filter { !LogNoiseFilter.shouldSuppress(line: $0) }
                 let code = p.terminationStatus
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    if let s = String(data: remOut, encoding: .utf8), !s.isEmpty {
-                        self.appendSessionLog(itemID: itemID, text: s)
-                    }
-                    if let s = String(data: remErr, encoding: .utf8), !s.isEmpty {
-                        self.appendSessionLog(itemID: itemID, text: s)
+                    if !visibleTrailing.isEmpty {
+                        self.appendVisibleSessionLines(itemID: itemID, lines: visibleTrailing)
                     }
                     self.flushSessionLogDecoder(itemID: itemID)
                     self.appendSessionLog(itemID: itemID, text: "\n[Process exited with code \(code)]\n")
@@ -335,7 +349,10 @@ extension BackendService {
         // Find Steam item or build direct launch item for steam.exe
         let steamExe = URL(fileURLWithPath: targetPrefix)
             .appendingPathComponent("drive_c/Program Files (x86)/Steam/steam.exe").path
-        if FileManager.default.fileExists(atPath: steamExe) {
+        let steamExists = await Task.detached(priority: .userInitiated) {
+            FileManager.default.fileExists(atPath: steamExe)
+        }.value
+        if steamExists {
             let item = store.items.first(where: { SteamCompat.isSteamExecutable($0.exePath) && $0.winePrefix == targetPrefix })
                 ?? LibraryItem(
                     title: "Steam",

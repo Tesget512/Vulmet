@@ -17,13 +17,6 @@ struct OperationCenterView: View {
                 VStack(spacing: 6) {
                     ForEach(visibleOperations) { operation in
                         row(operation)
-                            .task(id: operation.status) {
-                                if case .completed = operation.status {
-                                    try? await Task.sleep(nanoseconds: 3_000_000_000)
-                                    guard !Task.isCancelled else { return }
-                                    center.dismiss(id: operation.id)
-                                }
-                            }
                     }
                 }
                 .padding(.horizontal, 14)
@@ -31,7 +24,6 @@ struct OperationCenterView: View {
                 .background(.bar)
                 Divider()
             }
-            .transition(.move(edge: .top).combined(with: .opacity))
         }
     }
 
@@ -77,15 +69,13 @@ struct OperationCenterView: View {
                 }
 
                 if expandedLogID == operation.id, !operation.log.isEmpty {
-                    ScrollView {
-                        Text(operation.log)
-                            .font(.system(.caption2, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .scrollContentBackground(.hidden)
-                    .frame(maxHeight: 120)
-                    .padding(6)
+                    ReadOnlyLogTextView(
+                        text: operation.log,
+                        autoScrollToBottom: true,
+                        fontSize: 10.5
+                    )
+                    .frame(height: 120)
+                    .padding(4)
                     .background(.ultraThinMaterial)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                 }

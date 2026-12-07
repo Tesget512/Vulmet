@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import Port86Kit
 
@@ -82,13 +83,20 @@ final class BackendService: ObservableObject {
     @Published var lastClonePerformance: ClonePerformance?
     @Published var defaultWineEngineRoot: String?
     @Published var containerTemplateCount: Int = 0
+    @Published private(set) var hasActiveOperation: Bool = false
+    @Published private(set) var hasLocalContainersOnDisk: Bool = false
+    @Published private(set) var existingBottlePaths: Set<String> = []
+    @Published private(set) var itemHealthIssues: [UUID: LibraryItemIssue] = [:]
+    var itemHealthCheckedKeys: [UUID: String] = [:]
+    var itemHealthPendingIDs: Set<UUID> = []
 
     let operations = OperationCenter()
     let hudManager = PerformanceHUDManager()
     private var autoDismissTasks: [UUID: Task<Void, Never>] = [:]
+    private var operationsActiveCancellable: AnyCancellable?
 
     var isBusy: Bool {
-        !operations.active.isEmpty
+        hasActiveOperation
             || isInstallingApp
             || isDownloadingEngine
             || isInstallingLayer
@@ -178,35 +186,37 @@ final class BackendService: ObservableObject {
     }
 
     var onboardingState: OnboardingState {
-        let hasLocalContainers = hasManagedContainersOnDisk()
         return OnboardingState.deriveForColdStart(
             loading: coreResourceLoading,
             engineCount: detectedWineEngines.count,
             containerCount: prefixes.count,
             hasCachedSnapshot: hasCachedStartupSnapshot,
             libraryItemCount: 0,
-            hasLocalContainersOnDisk: hasLocalContainers,
+            hasLocalContainersOnDisk: hasLocalContainersOnDisk,
             failure: coreResourceFailure
         )
     }
 
     func onboardingState(libraryItemCount: Int) -> OnboardingState {
-        let hasLocalContainers = hasManagedContainersOnDisk()
         return OnboardingState.deriveForColdStart(
             loading: coreResourceLoading,
             engineCount: detectedWineEngines.count,
             containerCount: prefixes.count,
             hasCachedSnapshot: hasCachedStartupSnapshot,
             libraryItemCount: libraryItemCount,
-            hasLocalContainersOnDisk: hasLocalContainers,
+            hasLocalContainersOnDisk: hasLocalContainersOnDisk,
             failure: coreResourceFailure
         )
     }
 
     func hasManagedContainersOnDisk() -> Bool {
+        hasLocalContainersOnDisk
+    }
+
+    nonisolated static func checkManagedContainersOnDisk(prefixesRoot: URL) -> Bool {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
-            at: defaultPrefixesRoot,
+            at: prefixesRoot,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else {
@@ -215,6 +225,54 @@ final class BackendService: ObservableObject {
         return entries.contains { url in
             fm.fileExists(atPath: url.appendingPathComponent("drive_c").path)
                 || fm.fileExists(atPath: url.appendingPathComponent("system.reg").path)
+        }
+    }
+
+    func refreshHasLocalContainersOnDisk() async {
+        let root = defaultPrefixesRoot
+        let found = await Task.detached(priority: .utility) {
+            Self.checkManagedContainersOnDisk(prefixesRoot: root)
+        }.value
+        if hasLocalContainersOnDisk != found {
+            hasLocalContainersOnDisk = found
+        }
+    }
+
+    func setHasLocalContainersOnDisk(_ value: Bool) {
+        if hasLocalContainersOnDisk != value {
+            hasLocalContainersOnDisk = value
+        }
+    }
+
+    func setExistingBottlePaths(_ paths: Set<String>) {
+        if existingBottlePaths != paths {
+            existingBottlePaths = paths
+        }
+    }
+
+    func applyItemHealthUpdate(
+        issues: [UUID: LibraryItemIssue],
+        checkedKeys: [UUID: String],
+        replaceAll: Bool
+    ) {
+        if replaceAll {
+            itemHealthCheckedKeys = checkedKeys
+            if itemHealthIssues != issues {
+                itemHealthIssues = issues
+            }
+            return
+        }
+        var updated = itemHealthIssues
+        for (id, key) in checkedKeys {
+            itemHealthCheckedKeys[id] = key
+            if let issue = issues[id] {
+                updated[id] = issue
+            } else {
+                updated.removeValue(forKey: id)
+            }
+        }
+        if itemHealthIssues != updated {
+            itemHealthIssues = updated
         }
     }
 
@@ -274,7 +332,7 @@ final class BackendService: ObservableObject {
                 name: $0.bottle,
                 path: $0.bottlePath,
                 kind: .crossover,
-                ready: FileManager.default.fileExists(atPath: $0.bottlePath),
+                ready: existingBottlePaths.contains($0.bottlePath),
                 backend: .wine
             )
         }
@@ -365,12 +423,46 @@ final class BackendService: ObservableObject {
     }
 
     init() {
-        discoverPaths()
         self.prefixesDir = defaultPrefixesRoot.path
         self.layersDir = defaultLayersRoot.path
-        self.rdnaDetection = HardwareProbe.detectAMDRDNAViaIOKit()
-        self.steamHostsStatus = SteamCompat.inspectHostsFile()
+        operationsActiveCancellable = operations.$operations
+            .map { ops in ops.contains(where: { $0.status == .running }) }
+            .removeDuplicates()
+            .sink { [weak self] active in
+                guard let self, self.hasActiveOperation != active else { return }
+                self.hasActiveOperation = active
+            }
         hydrateFromStartupSnapshot()
+
+        let supportDir = port86SupportDir
+        let prefixesRoot = defaultPrefixesRoot
+        let bundleResourceURL = Bundle.main.resourceURL
+        let bundleURL = Bundle.main.bundleURL
+        let cwdPath = FileManager.default.currentDirectoryPath
+        Task { @MainActor [weak self] in
+            let startupProbe = await Task.detached(priority: .utility) {
+                let discovered = Self.discoverPathsSync(
+                    supportDir: supportDir,
+                    bundleResourceURL: bundleResourceURL,
+                    bundleURL: bundleURL,
+                    currentDirectoryPath: cwdPath
+                )
+                let hasLocal = Self.checkManagedContainersOnDisk(prefixesRoot: prefixesRoot)
+                let rdna = HardwareProbe.detectAMDRDNAViaIOKit()
+                let hosts = SteamCompat.inspectHostsFile()
+                return (discovered, hasLocal, rdna, hosts)
+            }.value
+            guard let self else { return }
+            if self.resolvedRuntimePath.isEmpty {
+                self.resolvedRuntimePath = startupProbe.0.runtimePath
+            }
+            if self.defaultWineEngineRoot == nil {
+                self.defaultWineEngineRoot = startupProbe.0.defaultWineEngineRoot
+            }
+            self.hasLocalContainersOnDisk = startupProbe.1 || !self.prefixes.isEmpty
+            self.rdnaDetection = startupProbe.2
+            self.steamHostsStatus = startupProbe.3
+        }
     }
 
     func navigateToEngines() {
@@ -428,6 +520,7 @@ final class BackendService: ObservableObject {
         if let bottles = snap.bottlesResponse {
             bottlesResponse = bottles
             bottlesState = .ready(bottles)
+            existingBottlePaths = Set(bottles.bottles.map(\.bottlePath))
             if selectedBottleName.isEmpty, let first = bottles.bottles.first {
                 selectedBottleName = first.bottle
                 editedOptions = first.options
@@ -439,6 +532,7 @@ final class BackendService: ObservableObject {
         if !snap.prefixes.isEmpty {
             prefixes = snap.prefixes
             prefixesState = .ready(snap.prefixes)
+            hasLocalContainersOnDisk = true
             if selectedPrefixPath.isEmpty, let first = snap.prefixes.first {
                 selectedPrefixPath = first.path
             }
@@ -485,7 +579,7 @@ final class BackendService: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
         lastError = nil
-        discoverPaths()
+        await discoverPathsAsync()
         rdnaDetection = await Task.detached(priority: .utility) {
             HardwareProbe.detectAMDRDNAViaIOKit()
         }.value

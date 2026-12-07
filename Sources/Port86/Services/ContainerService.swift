@@ -26,12 +26,14 @@ extension BackendService {
     func refreshBottles() async {
         let supportDir = port86SupportDir
         let runtimePath = resolvedRuntimePath
-        let native = await Task.detached(priority: .utility) { () -> BottlesResponse in
+        let (native, existingPaths) = await Task.detached(priority: .utility) { () -> (BottlesResponse, Set<String>) in
             let engines = Self.scanWineEnginesNative(supportDir: supportDir)
             let (cxInfo, bottlesDir, bottles) = Self.scanCrossOverInfoNative()
+            let fm = FileManager.default
+            let existing = Set(bottles.filter { fm.fileExists(atPath: $0.bottlePath) }.map(\.bottlePath))
             let rtOK = !runtimePath.isEmpty
             let rt = RuntimeSummary(ok: rtOK, runtimeDir: rtOK ? runtimePath : nil, error: nil, missing: nil, badArch: nil)
-            return BottlesResponse(
+            let response = BottlesResponse(
                 toolVersion: "Port86 Native",
                 airconvVersion: 137,
                 bottlesDir: bottlesDir,
@@ -40,8 +42,10 @@ extension BackendService {
                 runtime: rt,
                 bottles: bottles
             )
+            return (response, existing)
         }.value
         bottlesResponse = native
+        setExistingBottlePaths(existingPaths)
         bottlesState = .ready(native)
         if selectedBottleName.isEmpty || !native.bottles.contains(where: { $0.bottle == selectedBottleName }) {
             if let first = native.bottles.first { selectBottle(first) }
@@ -58,11 +62,15 @@ extension BackendService {
     func refreshPrefixes(extraPrefixes: [String] = []) async {
         let nonEmptyExtra = extraPrefixes.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let supportDir = port86SupportDir
-        let native = await Task.detached(priority: .utility) {
-            Self.scanPrefixesNative(supportDir: supportDir, extraPrefixes: nonEmptyExtra)
+        let prefixesRoot = defaultPrefixesRoot
+        let (native, hasLocalOnDisk) = await Task.detached(priority: .utility) {
+            let scanned = Self.scanPrefixesNative(supportDir: supportDir, extraPrefixes: nonEmptyExtra)
+            let hasLocal = !scanned.prefixes.isEmpty || Self.checkManagedContainersOnDisk(prefixesRoot: prefixesRoot)
+            return (scanned, hasLocal)
         }.value
         prefixesDir = native.prefixesDir
         prefixes = native.prefixes
+        setHasLocalContainersOnDisk(hasLocalOnDisk)
         prefixesState = .ready(native.prefixes)
         if selectedPrefixPath.isEmpty || !native.prefixes.contains(where: { $0.path == selectedPrefixPath }) {
             selectedPrefixPath = native.prefixes.first?.path ?? ""
@@ -96,8 +104,6 @@ extension BackendService {
         let safeFolder = cleanName.replacingOccurrences(of: "/", with: "_")
         let targetURL = defaultPrefixesRoot.appendingPathComponent(safeFolder, isDirectory: true)
         let targetPath = targetURL.path
-        let fm = FileManager.default
-        let existedBefore = fm.fileExists(atPath: targetPath)
 
         lastError = nil
         let operationID = operations.start(
@@ -115,9 +121,24 @@ extension BackendService {
         var prefixInitialized = false
 
         // Stage 1 (0.00 - 0.35): Initialize prefix via cancellable process-group wineboot --init
-        do {
-            try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
-        } catch {
+        let prepResult: Result<(existedBefore: Bool, hostEnv: [String: String]), Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let bgFM = FileManager.default
+                let existed = bgFM.fileExists(atPath: targetPath)
+                try bgFM.createDirectory(at: targetURL, withIntermediateDirectories: true)
+                let hostEnv = Self.buildHostEnvironmentSync()
+                return .success((existed, hostEnv))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        let existedBefore: Bool
+        let hostEnv: [String: String]
+        switch prepResult {
+        case .success(let prepared):
+            existedBefore = prepared.existedBefore
+            hostEnv = prepared.hostEnv
+        case .failure(let error):
             lastError = "创建容器目录失败：\(error.localizedDescription)"
             operations.fail(id: operationID, error: lastError ?? error.localizedDescription)
             return nil
@@ -130,7 +151,7 @@ extension BackendService {
             frameworksDir: engine.frameworksDir,
             prefixPath: targetPath,
             userDLLOverrides: ["mscoree": "", "mshtml": ""],
-            baseEnv: buildHostEnvironment()
+            baseEnv: hostEnv
         ))
         let bootStartedAt = Date()
         let bootHeartbeat = Task { @MainActor [weak self] in
@@ -158,7 +179,9 @@ extension BackendService {
         if cancelledOperationIDs.remove(operationID) != nil {
             _ = await stopPrefixNative(prefixPath: targetPath, wineRoot: engine.wineRoot)
             if !existedBefore {
-                try? fm.removeItem(at: targetURL)
+                await Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: targetURL)
+                }.value
             }
             operations.setCancelDetail(
                 id: operationID,
@@ -170,19 +193,23 @@ extension BackendService {
         }
 
         let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
-        if fm.isExecutableFile(atPath: wineserver) {
-            _ = await Task.detached(priority: .utility) {
-                Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: bootEnv, currentDirectory: nil)
-            }.value
-        }
+        let hasSystemReg = await Task.detached(priority: .utility) { () -> Bool in
+            let bgFM = FileManager.default
+            if bgFM.isExecutableFile(atPath: wineserver) {
+                _ = Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: bootEnv, currentDirectory: nil)
+            }
+            return bgFM.fileExists(atPath: targetURL.appendingPathComponent("system.reg").path)
+        }.value
 
-        if bootRes.exitCode != 0 && !fm.fileExists(atPath: targetURL.appendingPathComponent("system.reg").path) {
+        if bootRes.exitCode != 0 && !hasSystemReg {
             let summary = LogNoiseFilter.errorSummary(bootRes.stderr)
             let msg = summary.isEmpty
                 ? "wineboot --init 失败（exit \(bootRes.exitCode)）"
                 : "wineboot --init 失败（exit \(bootRes.exitCode)）：\(summary)"
             if !existedBefore {
-                try? fm.removeItem(at: targetURL)
+                await Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: targetURL)
+                }.value
             }
             lastError = msg
             operations.fail(id: operationID, error: msg)
@@ -190,18 +217,24 @@ extension BackendService {
             return nil
         }
 
-        do {
-            try Self.applyRetinaAndDPISync(
-                prefixPath: targetPath,
-                engine: engine,
-                retinaEnabled: defaultRetina,
-                dpi: effectiveDPI
-            )
-            WineFontManager.updatePrefixMetadata(
-                root: targetURL,
-                fields: ["wine_root": engine.wineRoot]
-            )
-        } catch {
+        let regResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                try Self.applyRetinaAndDPISync(
+                    prefixPath: targetPath,
+                    engine: engine,
+                    retinaEnabled: defaultRetina,
+                    dpi: effectiveDPI
+                )
+                WineFontManager.updatePrefixMetadata(
+                    root: targetURL,
+                    fields: ["wine_root": engine.wineRoot]
+                )
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        if case .failure(let error) = regResult {
             lastError = "写入容器显示与元数据失败：\(error.localizedDescription)"
             operations.fail(id: operationID, error: lastError ?? error.localizedDescription)
             await refreshPrefixes()
@@ -333,10 +366,17 @@ extension BackendService {
         var panCJKSource: URL? = nil
 
         if needsPanCJK {
-            if FontCatalog.validateFontFile(at: prefixFontURL).isValid {
-                panCJKSource = prefixFontURL
-            } else if FontCatalog.validateFontFile(at: cachedFontURL).isValid {
-                panCJKSource = cachedFontURL
+            let existingFont = await Task.detached(priority: .userInitiated) { () -> URL? in
+                if FontCatalog.validateFontFile(at: prefixFontURL).isValid {
+                    return prefixFontURL
+                }
+                if FontCatalog.validateFontFile(at: cachedFontURL).isValid {
+                    return cachedFontURL
+                }
+                return nil
+            }.value
+            if let existingFont {
+                panCJKSource = existingFont
             } else {
                 operations.update(
                     id: operationID,
@@ -344,17 +384,21 @@ extension BackendService {
                     progress: mapProgress(0.15)
                 )
                 do {
+                    let preferredProxy = await resolvePreferredProxyAsync()
                     try await downloadFileWithProxyFallback(
                         url: WineFontManager.defaultPanCJKDownloadURL,
                         to: cachedFontURL,
                         expectedHint: 24_000_000,
-                        preferredProxy: resolvePreferredProxy(),
+                        preferredProxy: preferredProxy,
                         progressBase: mapProgress(0.15),
                         progressSpan: mapProgress(0.80) - mapProgress(0.15),
                         label: WineFontManager.defaultPanCJKFilename,
                         operationID: operationID
                     )
-                    if FontCatalog.validateFontFile(at: cachedFontURL).isValid {
+                    let downloadedValid = await Task.detached(priority: .userInitiated) {
+                        FontCatalog.validateFontFile(at: cachedFontURL).isValid
+                    }.value
+                    if downloadedValid {
                         panCJKSource = cachedFontURL
                     }
                 } catch {
@@ -554,16 +598,19 @@ extension BackendService {
     func addCustomFonts(prefixPath: String?, crossoverBottle: String? = nil, urls: [URL]) async -> Bool {
         guard !urls.isEmpty else { return false }
         lastError = nil
-        var validURLs: [URL] = []
-        var invalidReasons: [String] = []
-        for url in urls {
-            switch FontCatalog.validateFontFile(at: url) {
-            case .valid:
-                validURLs.append(url)
-            case .invalid(let reason):
-                invalidReasons.append(reason)
+        let (validURLs, invalidReasons) = await Task.detached(priority: .userInitiated) { () -> ([URL], [String]) in
+            var valid: [URL] = []
+            var invalid: [String] = []
+            for url in urls {
+                switch FontCatalog.validateFontFile(at: url) {
+                case .valid:
+                    valid.append(url)
+                case .invalid(let reason):
+                    invalid.append(reason)
+                }
             }
-        }
+            return (valid, invalid)
+        }.value
         if validURLs.isEmpty {
             lastError = invalidReasons.joined(separator: "; ")
             appendConsole("[fonts] validation failed: \(lastError ?? "")")
@@ -702,8 +749,10 @@ extension BackendService {
         if let summary = prefixes.first(where: { $0.path == targetRoot }) {
             currentDPI = summary.dpi
         } else {
-            let ureg = (try? String(contentsOf: URL(fileURLWithPath: targetRoot).appendingPathComponent("user.reg"), encoding: .utf8)) ?? ""
-            currentDPI = Self.parseRegLogPixels(ureg) ?? 96
+            currentDPI = await Task.detached(priority: .userInitiated) {
+                let ureg = (try? String(contentsOf: URL(fileURLWithPath: targetRoot).appendingPathComponent("user.reg"), encoding: .utf8)) ?? ""
+                return Self.parseRegLogPixels(ureg) ?? 96
+            }.value
         }
         let targetDPI: Int
         if enabled {
@@ -922,11 +971,18 @@ extension BackendService {
 
         let supportDir = port86SupportDir
         let prefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
-        let meta = WineFontManager.readPrefixMetadata(root: prefixURL)
-        var appliedVerbs = WinetricksRunner.readInstalledVerbs(
-            prefixPath: prefixPath,
-            recorded: (meta["winetricks_applied"] as? [String]) ?? []
-        )
+        let prepMeta = await Task.detached(priority: .userInitiated) { () -> ([String], [String]) in
+            let meta = WineFontManager.readPrefixMetadata(root: prefixURL)
+            let recordedVerbs = (meta["winetricks_applied"] as? [String]) ?? []
+            let installed = WinetricksRunner.readInstalledVerbs(
+                prefixPath: prefixPath,
+                recorded: recordedVerbs
+            )
+            let presets = (meta["presets_applied"] as? [String]) ?? []
+            return (installed, presets)
+        }.value
+        var appliedVerbs = prepMeta.0
+        var presetsApplied = prepMeta.1
         let selection = WinetricksRunner.selectVerbs(
             preset: preset,
             verbs: verbs,
@@ -946,13 +1002,15 @@ extension BackendService {
         winetricksStepTotal = orderedTotal
         var completedSteps = 0
 
-        let baseWineEnv = Self.prepareMoltenVKFreeWineEnvironmentSync(
-            engine: engine,
-            prefixPath: prefixPath,
-            supportDir: supportDir,
-            userDLLOverrides: ["mscoree": "", "mshtml": ""],
-            baseEnv: buildHostEnvironment()
-        )
+        let baseWineEnv = await Task.detached(priority: .userInitiated) {
+            Self.prepareMoltenVKFreeWineEnvironmentSync(
+                engine: engine,
+                prefixPath: prefixPath,
+                supportDir: supportDir,
+                userDLLOverrides: ["mscoree": "", "mshtml": ""],
+                baseEnv: Self.buildHostEnvironmentSync()
+            )
+        }.value
         let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
 
         // Phase A: Native high-speed direct installers (e.g. vcrun2022) — zero winetricks / 7z dependency
@@ -993,27 +1051,32 @@ extension BackendService {
                 if ownsOperation { await refreshPrefixes() }
                 return false
             }
-            try? NativeRuntimeInstaller.recordInstalledVerb(nativeVerb, prefixPath: prefixPath)
             if !appliedVerbs.contains(where: { $0.lowercased() == nativeVerb.lowercased() }) {
                 appliedVerbs.append(nativeVerb)
             }
-            var presetsApplied = (meta["presets_applied"] as? [String]) ?? []
             if let p = preset?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty,
                !presetsApplied.contains(p), completedSteps == orderedTotal {
                 presetsApplied.append(p)
             }
-            WineFontManager.updatePrefixMetadata(
-                root: prefixURL,
-                fields: [
-                    "winetricks_applied": appliedVerbs,
-                    "presets_applied": presetsApplied,
-                ]
-            )
+            let verbsSnapshot = appliedVerbs
+            let presetsSnapshot = presetsApplied
+            await Task.detached(priority: .utility) {
+                try? NativeRuntimeInstaller.recordInstalledVerb(nativeVerb, prefixPath: prefixPath)
+                WineFontManager.updatePrefixMetadata(
+                    root: prefixURL,
+                    fields: [
+                        "winetricks_applied": verbsSnapshot,
+                        "presets_applied": presetsSnapshot,
+                    ]
+                )
+            }.value
         }
 
         // Phase B: Auto-managed Winetricks only for remaining long-tail verbs
         if !partitioned.winetricks.isEmpty {
-            let hostCheck = WinetricksRunner.inspectHostTools(supportDir: supportDir)
+            let hostCheck = await Task.detached(priority: .userInitiated) {
+                WinetricksRunner.inspectHostTools(supportDir: supportDir)
+            }.value
             if !hostCheck.hasCabextract {
                 lastError = "安装长尾组件（\(partitioned.winetricks.joined(separator: ", "))）需要可选工具 cabextract。请在终端执行：\(hostCheck.cabextractInstallHint)"
                 return false
@@ -1025,24 +1088,39 @@ extension BackendService {
                 let dlStart = mapProgress(Double(completedSteps) / Double(max(1, orderedTotal)))
                 operations.update(id: operationID, phase: "自动获取内建 Winetricks 托管脚本…", progress: dlStart)
                 do {
+                    let preferredProxy = await resolvePreferredProxyAsync()
                     try await downloadFileWithProxyFallback(
                         url: WinetricksRunner.upstreamDownloadURL,
                         to: managedURL,
                         expectedHint: 1_200_000,
-                        preferredProxy: resolvePreferredProxy(),
+                        preferredProxy: preferredProxy,
                         progressBase: dlStart,
                         progressSpan: 0.04,
                         label: "winetricks",
                         operationID: operationID
                     )
-                    let data = try Data(contentsOf: managedURL)
-                    guard WinetricksRunner.isValidWinetricksScript(data) else {
-                        try? FileManager.default.removeItem(at: managedURL)
+                    let validated: Result<Bool, Error> = await Task.detached(priority: .userInitiated) {
+                        do {
+                            let data = try Data(contentsOf: managedURL)
+                            guard WinetricksRunner.isValidWinetricksScript(data) else {
+                                try? FileManager.default.removeItem(at: managedURL)
+                                return .success(false)
+                            }
+                            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: managedURL.path)
+                            return .success(true)
+                        } catch {
+                            return .failure(error)
+                        }
+                    }.value
+                    switch validated {
+                    case .success(true):
+                        winetricksPath = managedURL.path
+                    case .success(false):
                         lastError = "下载的 Winetricks 脚本校验失败，请检查网络连接或代理设置。"
                         return false
+                    case .failure(let err):
+                        throw err
                     }
-                    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: managedURL.path)
-                    winetricksPath = managedURL.path
                 } catch {
                     if cancelledOperationIDs.contains(operationID) {
                         lastError = nil
@@ -1057,12 +1135,13 @@ extension BackendService {
                 return false
             }
 
+            let wtProxyURL = await resolvePreferredProxyAsync()?.url
             let wtEnv = WinetricksRunner.buildEnvironment(
                 wineEnv: baseWineEnv,
                 wineBinary: engine.runner,
                 wineRoot: engine.wineRoot,
                 supportDir: supportDir,
-                proxyURL: resolvePreferredProxy()?.url
+                proxyURL: wtProxyURL
             )
 
             for verb in partitioned.winetricks {
@@ -1138,18 +1217,21 @@ extension BackendService {
                 if !appliedVerbs.contains(where: { $0.lowercased() == verb.lowercased() }) {
                     appliedVerbs.append(verb)
                 }
-                var presetsApplied = (meta["presets_applied"] as? [String]) ?? []
                 if let p = preset?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty,
                    !presetsApplied.contains(p), completedSteps == orderedTotal {
                     presetsApplied.append(p)
                 }
-                WineFontManager.updatePrefixMetadata(
-                    root: prefixURL,
-                    fields: [
-                        "winetricks_applied": appliedVerbs,
-                        "presets_applied": presetsApplied,
-                    ]
-                )
+                let verbsSnapshot = appliedVerbs
+                let presetsSnapshot = presetsApplied
+                await Task.detached(priority: .utility) {
+                    WineFontManager.updatePrefixMetadata(
+                        root: prefixURL,
+                        fields: [
+                            "winetricks_applied": verbsSnapshot,
+                            "presets_applied": presetsSnapshot,
+                        ]
+                    )
+                }.value
             }
         }
 
@@ -1174,7 +1256,6 @@ extension BackendService {
         progressBase: Double,
         progressSpan: Double
     ) async -> Bool {
-        let fm = FileManager.default
         let artifactCount = max(1, pkg.artifacts.count)
         let perArtifactSpan = progressSpan / Double(artifactCount)
 
@@ -1187,12 +1268,16 @@ extension BackendService {
             let installBase = artBase + dlSpan
             let cachedURL = NativeRuntimeInstaller.cachedArtifactURL(for: artifact, supportDir: supportDir)
 
-            let existingCheck = NativeRuntimeInstaller.validatePEExecutable(
-                at: cachedURL,
-                minBytes: artifact.minValidBytes
-            )
+            let existingCheck = await Task.detached(priority: .userInitiated) {
+                NativeRuntimeInstaller.validatePEExecutable(
+                    at: cachedURL,
+                    minBytes: artifact.minValidBytes
+                )
+            }.value
             if !existingCheck.isValid {
-                try? fm.removeItem(at: cachedURL)
+                await Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: cachedURL)
+                }.value
                 operations.update(
                     id: operationID,
                     phase: "运行库 \(stepIndex)/\(stepTotal) · 下载 \(artifact.displayName)",
@@ -1201,11 +1286,12 @@ extension BackendService {
                 )
                 operations.appendLog(id: operationID, text: "[Port86] Downloading native runtime \(artifact.displayName) from \(artifact.downloadURL.absoluteString)")
                 do {
+                    let preferredProxy = await resolvePreferredProxyAsync()
                     try await downloadFileWithProxyFallback(
                         url: artifact.downloadURL,
                         to: cachedURL,
                         expectedHint: artifact.expectedSizeBytes,
-                        preferredProxy: resolvePreferredProxy(),
+                        preferredProxy: preferredProxy,
                         progressBase: artBase,
                         progressSpan: dlSpan,
                         label: artifact.displayName,
@@ -1224,12 +1310,16 @@ extension BackendService {
                 operations.appendLog(id: operationID, text: "[Port86] Using verified cached \(artifact.displayName): \(cachedURL.path)")
             }
 
-            let validation = NativeRuntimeInstaller.validatePEExecutable(
-                at: cachedURL,
-                minBytes: artifact.minValidBytes
-            )
+            let validation = await Task.detached(priority: .userInitiated) {
+                NativeRuntimeInstaller.validatePEExecutable(
+                    at: cachedURL,
+                    minBytes: artifact.minValidBytes
+                )
+            }.value
             if case .invalid(let reason) = validation {
-                try? fm.removeItem(at: cachedURL)
+                await Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: cachedURL)
+                }.value
                 lastError = "\(artifact.displayName) PE 校验失败：\(reason)"
                 operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
                 return false
@@ -1285,15 +1375,16 @@ extension BackendService {
                 return false
             }
 
-            if fm.isExecutableFile(atPath: wineserver) {
-                _ = await Task.detached(priority: .utility) {
-                    Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: wineEnv, currentDirectory: nil)
-                }.value
-            }
-
-            let missingForArtifact = artifact.verifyRelativePaths.filter {
-                !fm.fileExists(atPath: URL(fileURLWithPath: prefixPath).appendingPathComponent($0).path)
-            }
+            let verifyPaths = artifact.verifyRelativePaths
+            let missingForArtifact = await Task.detached(priority: .utility) { () -> [String] in
+                let bgFM = FileManager.default
+                if bgFM.isExecutableFile(atPath: wineserver) {
+                    _ = Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: wineEnv, currentDirectory: nil)
+                }
+                return verifyPaths.filter {
+                    !bgFM.fileExists(atPath: URL(fileURLWithPath: prefixPath).appendingPathComponent($0).path)
+                }
+            }.value
             let exitAcceptable = pkg.acceptedExitCodes.contains(res.exitCode)
             if !exitAcceptable && !missingForArtifact.isEmpty {
                 let errSummary = LogNoiseFilter.errorSummary(res.stderr)
@@ -1573,43 +1664,63 @@ extension BackendService {
     }
 
     func deletePrefixDirectory(path: String) async -> Bool {
-        let fm = FileManager.default
         let allowedRoot = defaultPrefixesRoot.standardizedFileURL.resolvingSymlinksInPath()
         let rawTarget = URL(fileURLWithPath: path).standardizedFileURL
-        if let vals = try? rawTarget.resourceValues(forKeys: [.isSymbolicLinkKey]),
-           vals.isSymbolicLink == true {
-            lastError = "Refusing to delete symbolic link prefix path: \(rawTarget.path)"
-            return false
-        }
-        let resolvedTarget = rawTarget.resolvingSymlinksInPath()
-        let allowedBase = allowedRoot.path.hasSuffix("/") ? allowedRoot.path : allowedRoot.path + "/"
-        guard resolvedTarget.path.hasPrefix(allowedBase),
-              resolvedTarget.path != allowedRoot.path,
-              !resolvedTarget.path.contains("/Applications/CrossOver.app") else {
-            lastError = "Refusing to delete directory outside Port86 Prefixes: \(resolvedTarget.path)"
+        let validation: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+            if let vals = try? rawTarget.resourceValues(forKeys: [.isSymbolicLinkKey]),
+               vals.isSymbolicLink == true {
+                return .failure(NSError(domain: "Port86Delete", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Refusing to delete symbolic link prefix path: \(rawTarget.path)"
+                ]))
+            }
+            let resolvedTarget = rawTarget.resolvingSymlinksInPath()
+            let allowedBase = allowedRoot.path.hasSuffix("/") ? allowedRoot.path : allowedRoot.path + "/"
+            guard resolvedTarget.path.hasPrefix(allowedBase),
+                  resolvedTarget.path != allowedRoot.path,
+                  !resolvedTarget.path.contains("/Applications/CrossOver.app") else {
+                return .failure(NSError(domain: "Port86Delete", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Refusing to delete directory outside Port86 Prefixes: \(resolvedTarget.path)"
+                ]))
+            }
+            return .success(resolvedTarget)
+        }.value
+        let resolvedTarget: URL
+        switch validation {
+        case .success(let target):
+            resolvedTarget = target
+        case .failure(let err):
+            lastError = err.localizedDescription
             return false
         }
 
         await launchPrefixTool(prefixPath: resolvedTarget.path, wineRoot: nil, crossoverBottle: nil, tool: "kill")
 
-        // Detach symlinks under drive_c/Port86Apps (and Program Files*) by unlinking ONLY the symlink entry itself.
-        let driveC = resolvedTarget.appendingPathComponent("drive_c", isDirectory: true)
-        for sub in ["Port86Apps", "Program Files", "Program Files (x86)"] {
-            let parentDir = driveC.appendingPathComponent(sub, isDirectory: true)
-            if let children = try? fm.contentsOfDirectory(at: parentDir, includingPropertiesForKeys: [.isSymbolicLinkKey], options: []) {
-                for child in children {
-                    if let rv = try? child.resourceValues(forKeys: [.isSymbolicLinkKey]), rv.isSymbolicLink == true {
-                        _ = Darwin.unlink(child.path)
+        let trashResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            let bgFM = FileManager.default
+            // Detach symlinks under drive_c/Port86Apps (and Program Files*) by unlinking ONLY the symlink entry itself.
+            let driveC = resolvedTarget.appendingPathComponent("drive_c", isDirectory: true)
+            for sub in ["Port86Apps", "Program Files", "Program Files (x86)"] {
+                let parentDir = driveC.appendingPathComponent(sub, isDirectory: true)
+                if let children = try? bgFM.contentsOfDirectory(at: parentDir, includingPropertiesForKeys: [.isSymbolicLinkKey], options: []) {
+                    for child in children {
+                        if let rv = try? child.resourceValues(forKeys: [.isSymbolicLinkKey]), rv.isSymbolicLink == true {
+                            _ = Darwin.unlink(child.path)
+                        }
                     }
                 }
             }
-        }
-
-        do {
-            try fm.trashItem(at: resolvedTarget, resultingItemURL: nil)
+            do {
+                try bgFM.trashItem(at: resolvedTarget, resultingItemURL: nil)
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch trashResult {
+        case .success:
             await refreshPrefixes()
             return true
-        } catch {
+        case .failure(let error):
             lastError = error.localizedDescription
             return false
         }
@@ -1703,9 +1814,10 @@ extension BackendService {
             let stdPrefix = URL(fileURLWithPath: trimmedPrefix, isDirectory: true).standardizedFileURL
             let sysReg = stdPrefix.appendingPathComponent("system.reg").path
             let supportDir = port86SupportDir
+            let preferredProxy = await resolvePreferredProxyAsync()
             let baseEnvWithProxy: [String: String] = {
                 var e = ProcessInfo.processInfo.environment
-                if e["https_proxy"] == nil && e["HTTPS_PROXY"] == nil, let proxy = resolvePreferredProxy() {
+                if e["https_proxy"] == nil && e["HTTPS_PROXY"] == nil, let proxy = preferredProxy {
                     e["http_proxy"] = proxy.url
                     e["https_proxy"] = proxy.url
                     e["HTTP_PROXY"] = proxy.url

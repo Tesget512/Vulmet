@@ -23,13 +23,22 @@ extension BackendService {
     }
 
     func isValidRuntimeDir(_ path: String) -> Bool {
+        Self.isValidRuntimeDirSync(path)
+    }
+
+    nonisolated static func isValidRuntimeDirSync(_ path: String) -> Bool {
         let fm = FileManager.default
         let dir = URL(fileURLWithPath: path)
         return fm.fileExists(atPath: dir.appendingPathComponent("x86_64-windows/d3d12.dll").path)
             && fm.fileExists(atPath: dir.appendingPathComponent("x86_64-unix/winemetal.so").path)
     }
 
-    func discoverPaths() {
+    nonisolated static func discoverPathsSync(
+        supportDir: URL,
+        bundleResourceURL: URL?,
+        bundleURL: URL,
+        currentDirectoryPath: String
+    ) -> (runtimePath: String, defaultWineEngineRoot: String?) {
         let fm = FileManager.default
         let env = ProcessInfo.processInfo.environment
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -39,7 +48,7 @@ extension BackendService {
             runtimeCandidates.append(envRT)
         }
 
-        if let resURL = Bundle.main.resourceURL {
+        if let resURL = bundleResourceURL {
             runtimeCandidates.append(resURL.appendingPathComponent("runtime").path)
             runtimeCandidates.append(resURL.appendingPathComponent("lib").path)
         }
@@ -52,13 +61,13 @@ extension BackendService {
             }
         }
 
-        var rootsToWalk = [URL(fileURLWithPath: fm.currentDirectoryPath)]
-        let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent()
-        if bundleParent.path != fm.currentDirectoryPath {
+        var rootsToWalk = [URL(fileURLWithPath: currentDirectoryPath)]
+        let bundleParent = bundleURL.deletingLastPathComponent()
+        if bundleParent.path != currentDirectoryPath {
             rootsToWalk.append(bundleParent)
         }
         rootsToWalk.append(bundleParent.appendingPathComponent("../GPTK_For_x86").standardizedFileURL)
-        rootsToWalk.append(URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("../GPTK_For_x86").standardizedFileURL)
+        rootsToWalk.append(URL(fileURLWithPath: currentDirectoryPath).appendingPathComponent("../GPTK_For_x86").standardizedFileURL)
 
         for startRoot in rootsToWalk {
             var cursor = startRoot
@@ -74,8 +83,37 @@ extension BackendService {
             }
         }
 
-        resolvedRuntimePath = runtimeCandidates.first(where: { isValidRuntimeDir($0) }) ?? ""
-        defaultWineEngineRoot = DefaultEngineConfigStore.readDefaultWineRoot(supportDir: port86SupportDir)
+        let foundRuntime = runtimeCandidates.first(where: { isValidRuntimeDirSync($0) }) ?? ""
+        let savedDefault = DefaultEngineConfigStore.readDefaultWineRoot(supportDir: supportDir)
+        return (foundRuntime, savedDefault)
+    }
+
+    func discoverPaths() {
+        let discovered = Self.discoverPathsSync(
+            supportDir: port86SupportDir,
+            bundleResourceURL: Bundle.main.resourceURL,
+            bundleURL: Bundle.main.bundleURL,
+            currentDirectoryPath: FileManager.default.currentDirectoryPath
+        )
+        resolvedRuntimePath = discovered.runtimePath
+        defaultWineEngineRoot = discovered.defaultWineEngineRoot
+    }
+
+    func discoverPathsAsync() async {
+        let supportDir = port86SupportDir
+        let bundleResourceURL = Bundle.main.resourceURL
+        let bundleURL = Bundle.main.bundleURL
+        let cwdPath = FileManager.default.currentDirectoryPath
+        let discovered = await Task.detached(priority: .utility) {
+            Self.discoverPathsSync(
+                supportDir: supportDir,
+                bundleResourceURL: bundleResourceURL,
+                bundleURL: bundleURL,
+                currentDirectoryPath: cwdPath
+            )
+        }.value
+        resolvedRuntimePath = discovered.runtimePath
+        defaultWineEngineRoot = discovered.defaultWineEngineRoot
     }
 
 
@@ -114,7 +152,7 @@ extension BackendService {
         isFetchingReleases = true
         lastError = nil
         let url = "https://api.github.com/repos/Gcenx/macOS_Wine_builds/releases?per_page=10"
-        let preferredProxy = resolvePreferredProxy()
+        let preferredProxy = await resolvePreferredProxyAsync()
         var res: ProcessResult
         if let preferredProxy {
             res = await runExecutableDirect(
@@ -210,17 +248,20 @@ extension BackendService {
         downloadedBytes = 0
         expectedBytes = Int64(release.totalDownloadSize)
         downloadStatusText = "准备下载 \(release.name)…"
-        let preferredProxy = resolvePreferredProxy()
+        let preferredProxy = await resolvePreferredProxyAsync()
         appendConsole("[engine] installing open-source WineCX \(release.id) (proxy: \(preferredProxy?.url ?? "direct"))")
 
-        let fm = FileManager.default
-        let tmpEngine = fm.temporaryDirectory.appendingPathComponent("port86-\(UUID().uuidString)-\(release.id).tar.gz")
-        let tmpFrameworks = fm.temporaryDirectory.appendingPathComponent("port86-\(UUID().uuidString)-\(release.id)-frameworks.tar.xz")
+        let tmpDir = FileManager.default.temporaryDirectory
+        let tmpEngine = tmpDir.appendingPathComponent("port86-\(UUID().uuidString)-\(release.id).tar.gz")
+        let tmpFrameworks = tmpDir.appendingPathComponent("port86-\(UUID().uuidString)-\(release.id)-frameworks.tar.xz")
         let stagingDir = defaultEnginesRoot.appendingPathComponent(".staging-\(release.id)-\(UUID().uuidString)", isDirectory: true)
         defer {
-            try? fm.removeItem(at: tmpEngine)
-            try? fm.removeItem(at: tmpFrameworks)
-            try? fm.removeItem(at: stagingDir)
+            Task.detached(priority: .utility) {
+                let bgFM = FileManager.default
+                try? bgFM.removeItem(at: tmpEngine)
+                try? bgFM.removeItem(at: tmpFrameworks)
+                try? bgFM.removeItem(at: stagingDir)
+            }
         }
 
         func failInstall(_ message: String) -> Bool {
@@ -304,10 +345,18 @@ extension BackendService {
         downloadProgress = 0.92
         downloadStatusText = "正在解压安装 \(release.name)…"
         operations.update(id: operationID, phase: "解压与部署", detail: release.name, progress: 0.93)
-        do {
-            try fm.createDirectory(at: defaultEnginesRoot, withIntermediateDirectories: true)
-            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-        } catch {
+        let enginesRoot = defaultEnginesRoot
+        let createDirsResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let bgFM = FileManager.default
+                try bgFM.createDirectory(at: enginesRoot, withIntermediateDirectories: true)
+                try bgFM.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        if case .failure(let error) = createDirsResult {
             return failInstall("无法创建引擎目录：\(error.localizedDescription)")
         }
 
@@ -317,13 +366,18 @@ extension BackendService {
         }
 
         let engineRootStage = stagingDir.appendingPathComponent("engine", isDirectory: true)
-        guard containsValidWineBinary(in: engineRootStage) else {
+        let hasValidEngine = await Task.detached(priority: .userInitiated) {
+            Self.containsValidWineBinarySync(in: engineRootStage)
+        }.value
+        guard hasValidEngine else {
             return failInstall("解压后的 WineCX 缺少有效 engine/bin/wine 可执行文件。")
         }
 
         if verifiedFrameworksSha != nil {
             let fwDest = stagingDir.appendingPathComponent("frameworks", isDirectory: true)
-            try? fm.createDirectory(at: fwDest, withIntermediateDirectories: true)
+            await Task.detached(priority: .userInitiated) {
+                try? FileManager.default.createDirectory(at: fwDest, withIntermediateDirectories: true)
+            }.value
             var fwArgs = ["-xf", tmpFrameworks.path, "-C", fwDest.path]
             if release.frameworksStripComponents > 0 {
                 fwArgs.append("--strip-components=\(release.frameworksStripComponents)")
@@ -352,18 +406,28 @@ extension BackendService {
             "frameworks_subdir": verifiedFrameworksSha != nil ? "frameworks" : "",
             "installed_at": Int(Date().timeIntervalSince1970),
         ]
-        if let metaData = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]) {
-            try? metaData.write(to: stagingDir.appendingPathComponent("port86-engine.json"), options: .atomic)
+        let metaData = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys])
+        if let metaData {
+            await Task.detached(priority: .userInitiated) {
+                try? metaData.write(to: stagingDir.appendingPathComponent("port86-engine.json"), options: .atomic)
+            }.value
         }
         await stripQuarantineAttribute(at: stagingDir)
 
         let destDir = defaultEnginesRoot.appendingPathComponent(release.id, isDirectory: true)
-        do {
-            if fm.fileExists(atPath: destDir.path) {
-                try fm.removeItem(at: destDir)
+        let deployResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let bgFM = FileManager.default
+                if bgFM.fileExists(atPath: destDir.path) {
+                    try bgFM.removeItem(at: destDir)
+                }
+                try bgFM.moveItem(at: stagingDir, to: destDir)
+                return .success(())
+            } catch {
+                return .failure(error)
             }
-            try fm.moveItem(at: stagingDir, to: destDir)
-        } catch {
+        }.value
+        if case .failure(let error) = deployResult {
             return failInstall("部署 WineCX 到 Engines 目录失败：\(error.localizedDescription)")
         }
 
@@ -380,7 +444,6 @@ extension BackendService {
         activeDownloadOperationID = nil
         downloadPhase = ""
         downloadStatusText = ""
-        operations.complete(id: operationID)
         completeOperationWithAutoDismiss(id: operationID)
         await refreshBottles()
         await refreshDoctor()
@@ -410,12 +473,15 @@ extension BackendService {
         downloadedBytes = 0
         expectedBytes = Int64(asset.size)
         downloadStatusText = "0% · 0 B / \(formatByteCount(asset.size))"
-        let preferredProxy = resolvePreferredProxy()
+        let preferredProxy = await resolvePreferredProxyAsync()
         appendConsole("[engine] downloading \(asset.browserDownloadUrl) (proxy: \(preferredProxy?.url ?? "direct"))")
 
-        let fm = FileManager.default
-        let tmpArchive = fm.temporaryDirectory.appendingPathComponent("port86-\(UUID().uuidString)-\(asset.name)")
-        defer { try? fm.removeItem(at: tmpArchive) }
+        let tmpArchive = FileManager.default.temporaryDirectory.appendingPathComponent("port86-\(UUID().uuidString)-\(asset.name)")
+        defer {
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: tmpArchive)
+            }
+        }
 
         do {
             try await downloadFileWithProgress(
@@ -462,7 +528,9 @@ extension BackendService {
         downloadStatusText = "Extracting & verifying \(asset.name)..."
         let safeTag = tagName.replacingOccurrences(of: "/", with: "_")
         let destDir = defaultEnginesRoot.appendingPathComponent(safeTag, isDirectory: true)
-        try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        await Task.detached(priority: .userInitiated) {
+            try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        }.value
 
         let tarRes = await runExecutableDirect(path: "/usr/bin/tar", arguments: ["-xf", tmpArchive.path, "-C", destDir.path])
         if tarRes.exitCode == 0 {
@@ -477,7 +545,7 @@ extension BackendService {
             operations.fail(id: operationID, error: lastError ?? "Extraction failed.")
             return false
         }
-        operations.complete(id: operationID)
+        completeOperationWithAutoDismiss(id: operationID)
         await refreshBottles()
         await refreshDoctor()
         return true
@@ -485,6 +553,10 @@ extension BackendService {
 
 
     func containsValidWineBinary(in root: URL) -> Bool {
+        Self.containsValidWineBinarySync(in: root)
+    }
+
+    nonisolated static func containsValidWineBinarySync(in root: URL) -> Bool {
         let fm = FileManager.default
         let names = ["wine", "wine64", "wineloader"]
         let directBins = [
@@ -524,7 +596,6 @@ extension BackendService {
     }
 
     func importLocalWineEngine(url: URL) async -> Bool {
-        let fm = FileManager.default
         isDownloadingEngine = true
         let operationID = operations.start(
             kind: .engineInstall,
@@ -536,11 +607,17 @@ extension BackendService {
         activeDownloadOperationID = operationID
         downloadPhase = "extracting"
         lastError = nil
-        try? fm.createDirectory(at: defaultEnginesRoot, withIntermediateDirectories: true)
+        let enginesRoot = defaultEnginesRoot
+        await Task.detached(priority: .userInitiated) {
+            try? FileManager.default.createDirectory(at: enginesRoot, withIntermediateDirectories: true)
+        }.value
 
         let low = url.lastPathComponent.lowercased()
         if url.pathExtension.lowercased() == "app" {
-            guard containsValidWineBinary(in: url) else {
+            let validApp = await Task.detached(priority: .userInitiated) {
+                Self.containsValidWineBinarySync(in: url)
+            }.value
+            guard validApp else {
                 lastError = "所选 .app 中未包含有效的 Wine 可执行文件 (bin/wine, wine64 或 wineloader)。"
                 operations.fail(id: operationID, error: lastError ?? "Invalid Wine engine.")
                 activeDownloadOperationID = nil
@@ -549,11 +626,20 @@ extension BackendService {
                 return false
             }
             let dest = defaultEnginesRoot.appendingPathComponent(url.lastPathComponent, isDirectory: true)
-            try? fm.removeItem(at: dest)
-            do {
-                try fm.copyItem(at: url, to: dest)
+            let copyResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    let bgFM = FileManager.default
+                    try? bgFM.removeItem(at: dest)
+                    try bgFM.copyItem(at: url, to: dest)
+                    return .success(())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            switch copyResult {
+            case .success:
                 await stripQuarantineAttribute(at: dest)
-            } catch {
+            case .failure(let error):
                 lastError = error.localizedDescription
                 operations.fail(id: operationID, error: lastError ?? "Wine import failed.")
                 activeDownloadOperationID = nil
@@ -564,12 +650,20 @@ extension BackendService {
         } else if low.hasSuffix(".tar.xz") || low.hasSuffix(".tar.gz") || low.hasSuffix(".tgz") || low.hasSuffix(".txz") {
             let stem = url.deletingPathExtension().deletingPathExtension().lastPathComponent
             let dest = defaultEnginesRoot.appendingPathComponent(stem.isEmpty ? "ImportedWine" : stem, isDirectory: true)
-            let existedBefore = fm.fileExists(atPath: dest.path)
-            try? fm.createDirectory(at: dest, withIntermediateDirectories: true)
+            let existedBefore = await Task.detached(priority: .userInitiated) { () -> Bool in
+                let bgFM = FileManager.default
+                let existed = bgFM.fileExists(atPath: dest.path)
+                try? bgFM.createDirectory(at: dest, withIntermediateDirectories: true)
+                return existed
+            }.value
             downloadStatusText = "Extracting \(url.lastPathComponent)..."
             let res = await runExecutableDirect(path: "/usr/bin/tar", arguments: ["-xf", url.path, "-C", dest.path])
             if res.exitCode != 0 {
-                if !existedBefore { try? fm.removeItem(at: dest) }
+                if !existedBefore {
+                    await Task.detached(priority: .utility) {
+                        try? FileManager.default.removeItem(at: dest)
+                    }.value
+                }
                 lastError = "Extraction failed: \(res.stderr)"
                 operations.fail(id: operationID, error: lastError ?? "Extraction failed.")
                 activeDownloadOperationID = nil
@@ -578,8 +672,15 @@ extension BackendService {
                 downloadStatusText = ""
                 return false
             }
-            guard containsValidWineBinary(in: dest) else {
-                if !existedBefore { try? fm.removeItem(at: dest) }
+            let hasBinary = await Task.detached(priority: .userInitiated) {
+                Self.containsValidWineBinarySync(in: dest)
+            }.value
+            guard hasBinary else {
+                if !existedBefore {
+                    await Task.detached(priority: .utility) {
+                        try? FileManager.default.removeItem(at: dest)
+                    }.value
+                }
                 lastError = "压缩包中未检测到有效的 Wine 可执行文件 (bin/wine, wine64 或 wineloader)。"
                 operations.fail(id: operationID, error: lastError ?? "Invalid Wine engine.")
                 activeDownloadOperationID = nil
@@ -604,7 +705,7 @@ extension BackendService {
         downloadStatusText = ""
         await refreshBottles()
         await refreshDoctor()
-        operations.complete(id: operationID)
+        completeOperationWithAutoDismiss(id: operationID)
         return true
     }
 
@@ -697,7 +798,7 @@ extension BackendService {
 
         switch result {
         case .success:
-            if managed == .d3dmetal { discoverPaths() }
+            if managed == .d3dmetal { await discoverPathsAsync() }
             await refreshLayers()
             completeOperationWithAutoDismiss(id: operationID)
             return true

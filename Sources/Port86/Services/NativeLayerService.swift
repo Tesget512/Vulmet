@@ -174,7 +174,7 @@ extension BackendService {
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=\(perPage)") else {
             throw NSError(domain: "Port86GitHub", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid GitHub repo URL"])
         }
-        let proxy = resolvePreferredProxy()
+        let proxy = await resolvePreferredProxyAsync()
         let data = try await fetchDataWithProxyFallback(url: url, preferredProxy: proxy)
         return try JSONDecoder().decode([GcenxRelease].self, from: data)
     }
@@ -310,13 +310,18 @@ extension BackendService {
             }
         }
 
-        let fm = FileManager.default
-        let tmpDir = fm.temporaryDirectory.appendingPathComponent("port86-layer-\(UUID().uuidString)", isDirectory: true)
-        try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tmpDir) }
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("port86-layer-\(UUID().uuidString)", isDirectory: true)
+        await Task.detached(priority: .userInitiated) {
+            try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        }.value
+        defer {
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: tmpDir)
+            }
+        }
 
         let tmpArchive = tmpDir.appendingPathComponent(primary.name)
-        let preferredProxy = resolvePreferredProxy()
+        let preferredProxy = await resolvePreferredProxyAsync()
         let prefixLabel = stepPrefix.isEmpty ? "" : "\(stepPrefix) "
 
         // Stage 1: Download archive (0% -> 75% of span)
@@ -325,7 +330,10 @@ extension BackendService {
         layerDownloadStatusText = "\(prefixLabel)下载中 0% · \(primary.name)"
         operations.update(id: opID, phase: "\(prefixLabel)下载中…", detail: primary.name, progress: progressBase)
 
+        let throttle = ProgressThrottle(interval: 0.1)
         let progressHandler: @Sendable (Int64, Int64) -> Void = { [weak self] written, total in
+            let isComplete = total > 0 && written >= total
+            guard throttle.shouldEmit(force: isComplete) else { return }
             DispatchQueue.main.async {
                 guard let self else { return }
                 let frac = total > 0 ? min(1.0, max(0.0, Double(written) / Double(total))) : 0.0
@@ -462,7 +470,7 @@ extension BackendService {
             layerDownloadProgress = progressBase + progressSpan
             layerDownloadStatusText = "\(prefixLabel)完成"
             if kind == .d3dmetal {
-                discoverPaths()
+                await discoverPathsAsync()
             }
             if ownsOp {
                 await refreshLayers()
@@ -557,7 +565,7 @@ extension BackendService {
         }
         let ok = await installManagedLayer(kind: .d3dmetal, release: latest, stepPrefix: "[D3DMetal-x86]")
         if ok {
-            discoverPaths()
+            await discoverPathsAsync()
             await refreshLayers()
             await refreshDoctor()
         }
@@ -634,7 +642,7 @@ extension BackendService {
             }
         }.value
         if managed == .d3dmetal {
-            discoverPaths()
+            await discoverPathsAsync()
         }
         await refreshLayers()
         completeOperationWithAutoDismiss(id: opID)

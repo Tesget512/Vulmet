@@ -59,8 +59,6 @@ extension BackendService {
         }
 
         let supportDir = port86SupportDir
-        let fm = FileManager.default
-        let existedBefore = fm.fileExists(atPath: steamPrefixURL.path)
         let operationID = operations.start(
             kind: .steamInstall,
             title: "安装 Steam（\(steamPrefixURL.lastPathComponent)）",
@@ -75,8 +73,17 @@ extension BackendService {
 
         let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
 
+        let preflight = await Task.detached(priority: .userInitiated) { () -> (existedBefore: Bool, alreadyInstalled: Bool, hasSystemReg: Bool) in
+            let bgFM = FileManager.default
+            let existed = bgFM.fileExists(atPath: steamPrefixURL.path)
+            let installed = SteamIsolationManager.findSteamRoot(in: steamPrefixURL.path) != nil
+            let hasReg = bgFM.fileExists(atPath: steamPrefixURL.appendingPathComponent("system.reg").path)
+            return (existed, installed, hasReg)
+        }.value
+        let existedBefore = preflight.existedBefore
+
         // 1. Reuse already-installed Steam container if present.
-        if SteamIsolationManager.findSteamRoot(in: steamPrefixURL.path) != nil {
+        if preflight.alreadyInstalled {
             setManagedSteamPrefixPath(steamPrefixURL.path)
             operations.update(id: operationID, phase: "Steam 已安装", detail: steamPrefixURL.path, progress: 1.0)
             completeOperationWithAutoDismiss(id: operationID)
@@ -86,11 +93,21 @@ extension BackendService {
         }
 
         // 2. Initialize target Steam prefix if system.reg is absent.
-        if !fm.fileExists(atPath: steamPrefixURL.appendingPathComponent("system.reg").path) {
+        if !preflight.hasSystemReg {
             operations.update(id: operationID, phase: "初始化 Steam 容器 (wineboot)…", detail: steamPrefixURL.path, progress: 0.1)
-            do {
-                try fm.createDirectory(at: steamPrefixURL, withIntermediateDirectories: true)
-            } catch {
+            let createRes: Result<[String: String], Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    try FileManager.default.createDirectory(at: steamPrefixURL, withIntermediateDirectories: true)
+                    return .success(Self.buildHostEnvironmentSync())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            let hostEnv: [String: String]
+            switch createRes {
+            case .success(let env):
+                hostEnv = env
+            case .failure(let error):
                 lastError = "无法创建 Steam 容器目录：\(error.localizedDescription)"
                 operations.fail(id: operationID, error: lastError ?? error.localizedDescription)
                 return false
@@ -103,7 +120,7 @@ extension BackendService {
                 frameworksDir: engine.frameworksDir,
                 prefixPath: steamPrefixURL.path,
                 userDLLOverrides: ["mscoree": "", "mshtml": ""],
-                baseEnv: buildHostEnvironment()
+                baseEnv: hostEnv
             ))
             let bootRes = await runExecutableStreaming(
                 path: engine.runner,
@@ -116,20 +133,24 @@ extension BackendService {
             if cancelledOperationIDs.remove(operationID) != nil {
                 _ = await stopPrefixNative(prefixPath: steamPrefixURL.path, wineRoot: engine.wineRoot)
                 if isCreatingNewContainer && !existedBefore {
-                    try? fm.removeItem(at: steamPrefixURL)
+                    await Task.detached(priority: .utility) {
+                        try? FileManager.default.removeItem(at: steamPrefixURL)
+                    }.value
                 }
                 operations.setCancelDetail(id: operationID, phase: "已取消", detail: "Steam 容器初始化已中止")
                 await refreshPrefixes()
                 return false
             }
 
-            if fm.isExecutableFile(atPath: wineserver) {
-                _ = await Task.detached(priority: .utility) {
-                    Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: bootEnv, currentDirectory: nil)
-                }.value
-            }
+            let hasSysRegAfterBoot = await Task.detached(priority: .utility) { () -> Bool in
+                let bgFM = FileManager.default
+                if bgFM.isExecutableFile(atPath: wineserver) {
+                    _ = Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: bootEnv, currentDirectory: nil)
+                }
+                return bgFM.fileExists(atPath: steamPrefixURL.appendingPathComponent("system.reg").path)
+            }.value
 
-            if bootRes.exitCode != 0 && !fm.fileExists(atPath: steamPrefixURL.appendingPathComponent("system.reg").path) {
+            if bootRes.exitCode != 0 && !hasSysRegAfterBoot {
                 let filteredErr = LogNoiseFilter.errorSummary(bootRes.stderr)
                 let msg = filteredErr.isEmpty
                     ? "Steam 容器初始化失败（exit \(bootRes.exitCode)）"
@@ -140,17 +161,23 @@ extension BackendService {
                 return false
             }
 
-            do {
-                try WineRegistryEditor.applyRetinaMode(
-                    prefixPath: steamPrefixURL.path,
-                    enabled: targetRetinaMode,
-                    dpi: targetDPI
-                )
-                WineFontManager.updatePrefixMetadata(
-                    root: steamPrefixURL,
-                    fields: ["wine_root": engine.wineRoot]
-                )
-            } catch {
+            let displayRes: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    try WineRegistryEditor.applyRetinaMode(
+                        prefixPath: steamPrefixURL.path,
+                        enabled: targetRetinaMode,
+                        dpi: targetDPI
+                    )
+                    WineFontManager.updatePrefixMetadata(
+                        root: steamPrefixURL,
+                        fields: ["wine_root": engine.wineRoot]
+                    )
+                    return .success(())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            if case .failure(let error) = displayRes {
                 lastError = "写入 Steam 容器显示设置失败：\(error.localizedDescription)"
                 operations.fail(id: operationID, error: lastError ?? error.localizedDescription)
                 return false
@@ -160,19 +187,24 @@ extension BackendService {
         // 3. Download official SteamSetup.exe into shared runtime cache and validate PE MZ header + min size.
         let setupURL = NativeRuntimeInstaller.cacheDirectoryURL(supportDir: supportDir)
             .appendingPathComponent("SteamSetup.exe")
-        let precheck = NativeRuntimeInstaller.validatePEExecutable(
-            at: setupURL,
-            minBytes: SteamIsolationManager.steamSetupMinValidBytes
-        )
+        let precheck = await Task.detached(priority: .userInitiated) {
+            NativeRuntimeInstaller.validatePEExecutable(
+                at: setupURL,
+                minBytes: SteamIsolationManager.steamSetupMinValidBytes
+            )
+        }.value
         if !precheck.isValid {
-            try? fm.removeItem(at: setupURL)
+            await Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: setupURL)
+            }.value
             operations.update(id: operationID, phase: "下载官方 SteamSetup.exe…", progress: 0.2)
             do {
+                let preferredProxy = await resolvePreferredProxyAsync()
                 try await downloadFileWithProxyFallback(
                     url: SteamIsolationManager.steamSetupURL,
                     to: setupURL,
                     expectedHint: 2_600_000,
-                    preferredProxy: resolvePreferredProxy(),
+                    preferredProxy: preferredProxy,
                     progressBase: 0.2,
                     progressSpan: 0.35,
                     label: "SteamSetup.exe",
@@ -192,12 +224,16 @@ extension BackendService {
             }
         }
 
-        let validation = NativeRuntimeInstaller.validatePEExecutable(
-            at: setupURL,
-            minBytes: SteamIsolationManager.steamSetupMinValidBytes
-        )
+        let validation = await Task.detached(priority: .userInitiated) {
+            NativeRuntimeInstaller.validatePEExecutable(
+                at: setupURL,
+                minBytes: SteamIsolationManager.steamSetupMinValidBytes
+            )
+        }.value
         if case .invalid(let reason) = validation {
-            try? fm.removeItem(at: setupURL)
+            await Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: setupURL)
+            }.value
             let msg = "SteamSetup.exe 校验失败：\(reason)"
             lastError = msg
             operations.appendLog(id: operationID, text: "[Port86] \(msg)")
@@ -219,13 +255,15 @@ extension BackendService {
             detail: "正在执行 SteamSetup.exe /S（已耗时 00:00）",
             progress: 0.6
         )
-        let wineEnv = Self.prepareMoltenVKFreeWineEnvironmentSync(
-            engine: engine,
-            prefixPath: steamPrefixURL.path,
-            supportDir: supportDir,
-            userDLLOverrides: ["mscoree": "", "mshtml": ""],
-            baseEnv: buildHostEnvironment()
-        )
+        let wineEnv = await Task.detached(priority: .userInitiated) {
+            Self.prepareMoltenVKFreeWineEnvironmentSync(
+                engine: engine,
+                prefixPath: steamPrefixURL.path,
+                supportDir: supportDir,
+                userDLLOverrides: ["mscoree": "", "mshtml": ""],
+                baseEnv: Self.buildHostEnvironmentSync()
+            )
+        }.value
         let heartbeatTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -253,13 +291,12 @@ extension BackendService {
             return false
         }
 
-        if fm.isExecutableFile(atPath: wineserver) {
-            _ = await Task.detached(priority: .utility) {
-                Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: wineEnv, currentDirectory: nil)
-            }.value
-        }
-
-        let installedRoot = SteamIsolationManager.findSteamRoot(in: steamPrefixURL.path)
+        let installedRoot = await Task.detached(priority: .utility) { () -> URL? in
+            if FileManager.default.isExecutableFile(atPath: wineserver) {
+                _ = Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: wineEnv, currentDirectory: nil)
+            }
+            return SteamIsolationManager.findSteamRoot(in: steamPrefixURL.path)
+        }.value
         guard installRes.exitCode == 0, installedRoot != nil else {
             let stderrSummary = LogNoiseFilter.errorSummary(installRes.stderr)
             let fallbackSummary = LogNoiseFilter.errorSummary(installRes.stdout)
@@ -374,7 +411,12 @@ extension BackendService {
         lastError = nil
 
         let prefixURL = managedSteamPrefixURL
-        guard let steamRoot = SteamIsolationManager.findSteamRoot(in: prefixURL.path) else {
+        let launchCheck = await Task.detached(priority: .userInitiated) { () -> (URL?, Bool) in
+            let root = SteamIsolationManager.findSteamRoot(in: prefixURL.path)
+            let isolated = SteamIsolationManager.isDXVKIsolated(prefixPath: prefixURL.path)
+            return (root, isolated)
+        }.value
+        guard let steamRoot = launchCheck.0 else {
             lastError = "Steam 尚未安装在容器 \(prefixURL.path) 中，请先点击「安装 Steam」。"
             return false
         }
@@ -387,7 +429,7 @@ extension BackendService {
         let prefixSummary = prefixes.first(where: { $0.path == prefixURL.path })
         let retinaOn = prefixSummary?.retinaMode ?? false
         let dpi = prefixSummary?.dpi ?? 96
-        let dxvkIsolated = SteamIsolationManager.isDXVKIsolated(prefixPath: prefixURL.path)
+        let dxvkIsolated = launchCheck.1
         let launchArgs = SteamIsolationManager.buildSteamLaunchArguments(
             mode: steamMode,
             language: language,
@@ -440,11 +482,13 @@ extension BackendService {
             phase: "扫描 appmanifest",
             cancellable: false
         )
-        let steamRootURL = SteamIsolationManager.findSteamRoot(in: managedSteamPrefixURL.path)
-            ?? URL(fileURLWithPath: steamStatus?.steamRoot
-                ?? managedSteamPrefixURL.appendingPathComponent("drive_c/Program Files (x86)/Steam").path)
+        let managedPrefix = managedSteamPrefixURL
+        let fallbackSteamRoot = steamStatus?.steamRoot
         let scan = await Task.detached(priority: .utility) {
-            Self.scanSteamGamesNative(steamRoot: steamRootURL)
+            let steamRootURL = SteamIsolationManager.findSteamRoot(in: managedPrefix.path)
+                ?? URL(fileURLWithPath: fallbackSteamRoot
+                    ?? managedPrefix.appendingPathComponent("drive_c/Program Files (x86)/Steam").path)
+            return Self.scanSteamGamesNative(steamRoot: steamRootURL)
         }.value
         steamScanResponse = scan
         guard let steamRoot = steamStatus?.steamRoot ?? scan.libraries.first?.path else {
