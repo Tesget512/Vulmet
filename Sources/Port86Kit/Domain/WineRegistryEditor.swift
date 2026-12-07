@@ -159,6 +159,126 @@ public enum WineRegistryEditor {
         return lines.joined(separator: "\n")
     }
 
+    public static func escapeRegString(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    /// Batch-applies key updates and removals inside a single Wine registry section in one pass.
+    /// Keys in `updates` and `removals` must include surrounding quotes (e.g. `"\"Tahoma\""`).
+    public static func applySectionMutations(
+        in text: String,
+        section: String,
+        updates: [(key: String, value: String)],
+        removals: Set<String> = []
+    ) -> String {
+        var lines = text.components(separatedBy: "\n")
+        let targetLower = section.lowercased()
+        var sectionIdx: Int? = nil
+        var nextSectionIdx = lines.count
+
+        for (idx, rawLine) in lines.enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") {
+                if sectionIdx != nil {
+                    nextSectionIdx = idx
+                    break
+                }
+                let low = trimmed.lowercased()
+                if low == targetLower || low.hasPrefix(targetLower + " ") {
+                    sectionIdx = idx
+                }
+            }
+        }
+
+        let removalLowers = Set(removals.map { $0.lowercased() + "=" })
+        var updateMap: [String: (key: String, value: String)] = [:]
+        var updateOrder: [String] = []
+        for item in updates {
+            let lower = item.key.lowercased() + "="
+            if updateMap[lower] == nil {
+                updateOrder.append(lower)
+            }
+            updateMap[lower] = item
+        }
+
+        if let sIdx = sectionIdx {
+            var updatedKeys = Set<String>()
+            var newBody: [String] = []
+            for i in (sIdx + 1)..<nextSectionIdx {
+                let line = lines[i]
+                let trimmedLower = line.trimmingCharacters(in: .whitespaces).lowercased()
+                if let eqRange = trimmedLower.firstIndex(of: "=") {
+                    let prefix = String(trimmedLower[...eqRange])
+                    if let replacement = updateMap[prefix] {
+                        newBody.append("\(replacement.key)=\(replacement.value)")
+                        updatedKeys.insert(prefix)
+                        continue
+                    }
+                    if removalLowers.contains(prefix) {
+                        continue
+                    }
+                }
+                newBody.append(line)
+            }
+
+            var insertIdx = 0
+            if !newBody.isEmpty && newBody[0].trimmingCharacters(in: .whitespaces).hasPrefix("#time=") {
+                insertIdx = 1
+            }
+            var toInsert: [String] = []
+            for keyPrefix in updateOrder where !updatedKeys.contains(keyPrefix) {
+                if let item = updateMap[keyPrefix] {
+                    toInsert.append("\(item.key)=\(item.value)")
+                }
+            }
+            if !toInsert.isEmpty {
+                newBody.insert(contentsOf: toInsert, at: insertIdx)
+            }
+            lines.replaceSubrange((sIdx + 1)..<nextSectionIdx, with: newBody)
+            return lines.joined(separator: "\n")
+        }
+
+        guard !updates.isEmpty else { return text }
+        if let last = lines.last, !last.isEmpty {
+            lines.append("")
+        }
+        lines.append("\(section) \(Int(Date().timeIntervalSince1970))")
+        for keyPrefix in updateOrder {
+            if let item = updateMap[keyPrefix] {
+                lines.append("\(item.key)=\(item.value)")
+            }
+        }
+        lines.append("")
+        return lines.joined(separator: "\n")
+    }
+
+    /// Removes an entire section (header and all lines up to the next section) if present.
+    public static func removeSection(in text: String, section: String) -> String {
+        var lines = text.components(separatedBy: "\n")
+        let targetLower = section.lowercased()
+        var sectionIdx: Int? = nil
+        var nextSectionIdx = lines.count
+
+        for (idx, rawLine) in lines.enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") {
+                if sectionIdx != nil {
+                    nextSectionIdx = idx
+                    break
+                }
+                let low = trimmed.lowercased()
+                if low == targetLower || low.hasPrefix(targetLower + " ") {
+                    sectionIdx = idx
+                }
+            }
+        }
+        guard let sIdx = sectionIdx else { return text }
+        lines.removeSubrange(sIdx..<nextSectionIdx)
+        return lines.joined(separator: "\n")
+    }
+
     public static func readRegValue(in text: String, section: String, key: String) -> String? {
         let targetLower = section.lowercased()
         let keyPrefixLower = key.lowercased() + "="
