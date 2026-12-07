@@ -155,6 +155,23 @@ struct LibraryInspectorView: View {
                 )
             }
 
+            if item.hudOverride != .inherit {
+                inspectorRow(
+                    label: l10n.t("性能浮层", "HUD"),
+                    value: item.hudOverride.title(l10n)
+                )
+            }
+
+            if item.isSteamProduct || SteamCompat.isSteamExecutable(item.exePath) {
+                if service.steamHostsStatus.detected {
+                    inspectorRow(
+                        label: "hosts 302",
+                        value: service.steamHostsStatus.markerHint
+                            ?? l10n.t("已检测 \(service.steamHostsStatus.matchedCount) 条", "\(service.steamHostsStatus.matchedCount) entries")
+                    )
+                }
+            }
+
             if let warning = resolution.warning {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -232,6 +249,15 @@ struct LibraryInspectorView: View {
                 systemImage: "square.and.arrow.up"
             ) {
                 promptAndExportAppShortcut(for: item, service: service, l10n: l10n)
+            }
+
+            if item.isSteamProduct || SteamCompat.isSteamExecutable(item.exePath) {
+                inspectorActionRow(
+                    title: l10n.t("重启 Steam（应用网络/hosts）", "Restart Steam (Apply Network/hosts)"),
+                    systemImage: "arrow.triangle.2.circlepath"
+                ) {
+                    Task { await service.restartSteamForNetworkChange(prefixPath: item.winePrefix.isEmpty ? nil : item.winePrefix, store: store) }
+                }
             }
 
             if item.isSteamProduct {

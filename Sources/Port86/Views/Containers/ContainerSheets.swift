@@ -10,6 +10,7 @@ struct CreatePrefixSheet: View {
     @State private var cjkFonts = true
     @State private var fontSmooth: FontSmoothMode = .rgb
     @State private var dpi = 96
+    @State private var retinaMode = false
     @State private var preset = "app"
 
     var body: some View {
@@ -54,6 +55,17 @@ struct CreatePrefixSheet: View {
                         Text("120").tag(120)
                         Text("144").tag(144)
                         Text("192").tag(192)
+                    }
+                    Toggle(
+                        l10n.t("Retina 高清模式 (RetinaMode=Y + DPI 144)", "Retina HiDPI Mode (RetinaMode=Y + DPI 144)"),
+                        isOn: $retinaMode
+                    )
+                    .onChange(of: retinaMode) { _, enabled in
+                        if enabled && dpi <= 96 {
+                            dpi = 144
+                        } else if !enabled && dpi == 144 {
+                            dpi = 96
+                        }
                     }
                 }
 
@@ -103,7 +115,8 @@ struct CreatePrefixSheet: View {
                             fontSmooth: fontSmooth.rawValue,
                             dpi: dpi,
                             preset: preset,
-                            noWinetricks: preset == "none"
+                            noWinetricks: preset == "none",
+                            retinaMode: retinaMode
                         )
                         if created != nil { dismiss() }
                     }
@@ -123,6 +136,9 @@ struct CreatePrefixSheet: View {
             if wineRoot.isEmpty {
                 wineRoot = service.preferredWineRoot
             }
+            let isRetinaDisplay = (NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0
+            retinaMode = isRetinaDisplay
+            dpi = isRetinaDisplay ? 144 : 96
         }
     }
 }

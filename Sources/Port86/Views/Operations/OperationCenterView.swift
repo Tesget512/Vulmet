@@ -8,7 +8,7 @@ struct OperationCenterView: View {
     @State private var expandedLogID: UUID?
 
     private var visibleOperations: [OperationRecord] {
-        Array(center.operations.suffix(2).reversed())
+        Array(center.operations.filter { $0.kind != .refresh }.suffix(2).reversed())
     }
 
     var body: some View {
@@ -17,6 +17,13 @@ struct OperationCenterView: View {
                 VStack(spacing: 6) {
                     ForEach(visibleOperations) { operation in
                         row(operation)
+                            .task(id: operation.status) {
+                                if case .completed = operation.status {
+                                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                                    guard !Task.isCancelled else { return }
+                                    center.dismiss(id: operation.id)
+                                }
+                            }
                     }
                 }
                 .padding(.horizontal, 14)
@@ -24,6 +31,7 @@ struct OperationCenterView: View {
                 .background(.bar)
                 Divider()
             }
+            .transition(.move(edge: .top).combined(with: .opacity))
         }
     }
 

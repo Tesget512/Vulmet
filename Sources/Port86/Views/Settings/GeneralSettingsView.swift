@@ -3,6 +3,7 @@ import SwiftUI
 
 struct GeneralSettingsView: View {
     @ObservedObject var service: BackendService
+    @ObservedObject var store: LibraryStore
     let onSelectSection: (SettingsSection) -> Void
     @EnvironmentObject private var l10n: L10n
 
@@ -42,6 +43,16 @@ struct GeneralSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                LabeledContent(l10n.t("默认图形后端", "Default Graphics Backend")) {
+                    HStack(spacing: 6) {
+                        Text(service.recommendedDefaultBackend(isElectron: false).title(l10n))
+                            .font(.caption.weight(.medium))
+                        if service.rdnaDetection.isAMDRDNA {
+                            BadgeChip(text: "AMD RDNA", tint: .green)
+                        }
+                    }
+                }
+
                 LabeledContent(l10n.t("内置图形运行时", "Built-in Graphics Runtime")) {
                     Text(airconvLabel)
                         .font(.caption.monospaced())
@@ -76,6 +87,40 @@ struct GeneralSettingsView: View {
                 }
             }
 
+            Section(l10n.t("原生性能监控浮层", "Native Performance HUD")) {
+                HUDSettingsSectionContent(hudManager: service.hudManager)
+            }
+
+            Section(l10n.t("Steam 兼容与网络", "Steam Compatibility & Network")) {
+                Toggle(
+                    l10n.t(
+                        "Steam 客户端防闪烁（默认附加 -cef-disable-gpu 与 -cef-disable-gpu-compositing，不影响子游戏）",
+                        "Steam Anti-Flicker (passes -cef-disable-gpu & -cef-disable-gpu-compositing to steam.exe only)"
+                    ),
+                    isOn: $service.globalSteamAntiFlicker
+                )
+
+                LabeledContent(l10n.t("/etc/hosts Steam 反代", "/etc/hosts Steam Loopback")) {
+                    HStack(spacing: 8) {
+                        if service.steamHostsStatus.detected {
+                            StatusPill(
+                                label: service.steamHostsStatus.markerHint
+                                    ?? l10n.t("已检测到 \(service.steamHostsStatus.matchedCount) 条", "\(service.steamHostsStatus.matchedCount) entries"),
+                                ok: true
+                            )
+                        } else {
+                            Text(l10n.t("未检测到回环反代", "Not Detected"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button(l10n.t("重启 Steam（应用网络/hosts）", "Restart Steam (Apply Network/hosts)")) {
+                            Task { await service.restartSteamForNetworkChange(store: store) }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+
             Section(l10n.t("数据目录", "Data Storage")) {
                 LabeledContent(l10n.t("Port86 数据根", "Port86 Data Root")) {
                     HStack(spacing: 8) {
@@ -95,5 +140,39 @@ struct GeneralSettingsView: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct HUDSettingsSectionContent: View {
+    @ObservedObject var hudManager: PerformanceHUDManager
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        Picker(l10n.t("显示档位", "Display Mode"), selection: $hudManager.globalMode) {
+            ForEach(HUDDisplayMode.allCases) { mode in
+                Text(mode.title(l10n)).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+
+        Picker(l10n.t("停靠位置", "Screen Corner"), selection: $hudManager.corner) {
+            ForEach(HUDCorner.allCases) { corner in
+                Text(corner.title(l10n)).tag(corner)
+            }
+        }
+        .pickerStyle(.segmented)
+
+        Toggle(
+            l10n.t("在桌面上实时预览性能浮层（1 Hz 轮询，点击穿透）", "Live Preview Overlay on Desktop (1 Hz, Click-Through)"),
+            isOn: $hudManager.isPreviewEnabled
+        )
+
+        Text(l10n.t(
+            "快捷键：⇧⌘O 切换档位 · ⌥⇧⌘O 切换角落。游戏启动时自动显示，退出后自动隐藏并停止轮询。",
+            "Shortcuts: ⇧⌘O cycle mode · ⌥⇧⌘O cycle corner. Shows automatically on game launch and stops polling on exit."
+        ))
+        .font(.caption2)
+        .foregroundStyle(.secondary)
     }
 }

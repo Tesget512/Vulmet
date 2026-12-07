@@ -53,10 +53,18 @@ struct ContainersView: View {
                         .controlSize(.small)
                 }
                 Button {
-                    Task { await service.refreshBottles() }
+                    Task { await service.refreshAll() }
                 } label: {
-                    Label(l10n.t("刷新容器", "Refresh Containers"), systemImage: "arrow.clockwise")
+                    Image(systemName: "arrow.clockwise")
+                        .rotationEffect(.degrees(service.isRefreshing ? 360 : 0))
+                        .animation(
+                            service.isRefreshing
+                                ? .linear(duration: 0.9).repeatForever(autoreverses: false)
+                                : .default,
+                            value: service.isRefreshing
+                        )
                 }
+                .disabled(service.isRefreshing)
                 .help(l10n.t("刷新容器", "Refresh Containers"))
 
                 Button {
@@ -370,7 +378,7 @@ struct ContainersView: View {
             }
 
             Toggle(
-                "RetinaMode",
+                l10n.t("Retina 高清模式（写入 RetinaMode=Y 并同步 LogPixels）", "Retina HiDPI Mode (writes RetinaMode=Y & syncs LogPixels)"),
                 isOn: Binding(
                     get: { prefix.retinaMode },
                     set: { enabled in
@@ -385,6 +393,42 @@ struct ContainersView: View {
                     }
                 )
             )
+
+            LabeledContent("AccelVK (RADV)") {
+                HStack(spacing: 8) {
+                    StatusPill(
+                        label: prefix.accelvkDeployed
+                            ? l10n.t("已部署 \(prefix.accelvkVersion ?? "")", "Deployed \(prefix.accelvkVersion ?? "")").trimmingCharacters(in: .whitespaces)
+                            : l10n.t("未部署", "Not Deployed"),
+                        ok: prefix.accelvkDeployed
+                    )
+                    Button(prefix.accelvkDeployed
+                           ? l10n.t("重新部署 AccelVK", "Redeploy AccelVK")
+                           : l10n.t("部署 AccelVK", "Deploy AccelVK")) {
+                        Task { _ = await service.deployAccelVKToPrefix(prefixPath: prefix.path) }
+                    }
+                    .controlSize(.small)
+                    .disabled(service.isBusy)
+                }
+            }
+
+            if FileManager.default.fileExists(atPath: URL(fileURLWithPath: prefix.path).appendingPathComponent("drive_c/Program Files (x86)/Steam/steam.exe").path) {
+                LabeledContent(l10n.t("Steam 网络 / hosts", "Steam Network / hosts")) {
+                    HStack(spacing: 8) {
+                        if service.steamHostsStatus.detected {
+                            StatusPill(
+                                label: service.steamHostsStatus.markerHint
+                                    ?? l10n.t("已检测 302 反代 (\(service.steamHostsStatus.matchedCount))", "Loopback Proxy (\(service.steamHostsStatus.matchedCount))"),
+                                ok: true
+                            )
+                        }
+                        Button(l10n.t("重启 Steam（应用网络/hosts）", "Restart Steam (Apply Network/hosts)")) {
+                            Task { await service.restartSteamForNetworkChange(prefixPath: prefix.path, store: store) }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
         }
 
         Section(l10n.t("盘符映射", "Drive Mappings")) {

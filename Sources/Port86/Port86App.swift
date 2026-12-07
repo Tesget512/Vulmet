@@ -96,6 +96,18 @@ struct Port86App: App {
                     Task { await service.refreshAll(extraPrefixes: extra) }
                 }
                 .keyboardShortcut("r", modifiers: .command)
+
+                Divider()
+
+                Button(l10n.t("切换性能监控浮层档位", "Cycle Performance HUD Mode")) {
+                    service.hudManager.cycleMode()
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+
+                Button(l10n.t("切换性能监控浮层角落", "Cycle Performance HUD Corner")) {
+                    service.hudManager.cycleCorner()
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift, .option])
             }
         }
     }
@@ -153,32 +165,7 @@ private struct MainWindowView: View {
     }
 
     private var detailArea: some View {
-        VStack(spacing: 0) {
-            if let err = service.lastError, !err.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(err)
-                        .font(.caption)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button(l10n.t("关闭", "Dismiss")) {
-                        service.lastError = nil
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.12))
-                Divider()
-            }
-
-            OperationCenterView(
-                center: service.operations,
-                onCancel: service.cancelOperation
-            )
-
+        Group {
             switch activeRoute {
             case .library:
                 LibraryView(service: service, store: libraryStore)
@@ -189,6 +176,35 @@ private struct MainWindowView: View {
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                if let err = service.lastError, !err.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.caption)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button(l10n.t("关闭", "Dismiss")) {
+                            service.lastError = nil
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(.bar)
+                    .overlay(Color.orange.opacity(0.10))
+                    Divider()
+                }
+
+                OperationCenterView(
+                    center: service.operations,
+                    onCancel: service.cancelOperation
+                )
+            }
+        }
     }
 
     private func routeTitle(_ route: AppRoute) -> String {

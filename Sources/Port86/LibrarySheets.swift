@@ -46,7 +46,8 @@ struct GraphicsBackendPickerView: View {
         BackendCompatibility.resolve(
             containerKind: runnerMode == .crossoverBottle ? .crossover : .wine,
             requested: selection.rawValue,
-            installedLayers: service.installedLayerKinds
+            installedLayers: service.installedLayerKinds,
+            d3dMetalAvailable: service.isD3DMetalAvailable
         )
     }
 
@@ -56,13 +57,23 @@ struct GraphicsBackendPickerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Picker("", selection: $selection) {
-                ForEach(allowedBackends) { b in
-                    Text(b.title(l10n)).tag(b)
+            if allowedBackends.count <= 3 {
+                Picker("", selection: $selection) {
+                    ForEach(allowedBackends) { b in
+                        Text(b.title(l10n)).tag(b)
+                    }
                 }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+            } else {
+                Picker("", selection: $selection) {
+                    ForEach(allowedBackends) { b in
+                        Text(b.title(l10n)).tag(b)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
 
             Text(selection.shortDescription(l10n))
                 .font(.caption2)
@@ -422,7 +433,7 @@ struct InstallExecutableSheet: View {
             preset = "app"
         } else {
             category = .game
-            backend = .d3dmetal
+            backend = service.recommendedDefaultBackend(isElectron: false)
             preset = "game"
         }
         let detection = ChromiumCompatibility.detectElectronOrChromium(forExecutable: url)
@@ -1094,6 +1105,7 @@ struct ImportFolderSheet: View {
         }
         .frame(width: 670, height: 630)
         .onAppear {
+            backend = service.recommendedDefaultBackend(isElectron: false)
             if let initialFolder {
                 folderPath = initialFolder.path
                 appTitle = initialFolder.lastPathComponent
@@ -1184,7 +1196,7 @@ struct ImportFolderSheet: View {
         detectedElectronMarkers = detection.markers
         if detection.detected && chromiumCompatMode == .off {
             chromiumCompatMode = detection.recommendedMode
-            if backend == .d3dmetal {
+            if backend == .d3dmetal || backend == .accelvk {
                 backend = GraphicsBackend(rawValue: detection.recommendedBackend.rawValue) ?? .wineNative
             }
         }
@@ -1388,7 +1400,23 @@ struct EditLibraryItemSheet: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        if (draft.chromiumCompatMode == .off || draft.graphicsBackend == .d3dmetal) && !detectedDraftElectronMarkers.isEmpty {
+                        Picker(
+                            l10n.t("原生性能监控浮层", "Performance HUD Overlay"),
+                            selection: $draft.hudOverride
+                        ) {
+                            ForEach(HUDOverride.allCases) { ov in
+                                Text(ov.title(l10n)).tag(ov)
+                            }
+                        }
+
+                        if SteamCompat.isSteamExecutable(draft.exePath) {
+                            Toggle(
+                                l10n.t("Steam 防闪烁（仅附加于 steam.exe）", "Steam Anti-Flicker (steam.exe only)"),
+                                isOn: $draft.steamAntiFlicker
+                            )
+                        }
+
+                        if (draft.chromiumCompatMode == .off || draft.graphicsBackend == .d3dmetal || draft.graphicsBackend == .accelvk) && !detectedDraftElectronMarkers.isEmpty {
                             HStack(spacing: 8) {
                                 Image(systemName: "sparkles")
                                     .foregroundStyle(Color.accentColor)
@@ -1920,9 +1948,7 @@ struct BatchScanSheet: View {
                 let iconOut = store.iconDestinationPath(for: id)
                 let okIcon = await service.extractIcon(exeHostPath: rec.path, outPngPath: iconOut)
                 let detection = ChromiumCompatibility.detectElectronOrChromium(atDirectory: hit.folderURL)
-                let resolvedBackend: GraphicsBackend = detection.detected
-                    ? (GraphicsBackend(rawValue: detection.recommendedBackend.rawValue) ?? .wineNative)
-                    : .d3dmetal
+                let resolvedBackend = service.recommendedDefaultBackend(isElectron: detection.detected)
                 store.add(LibraryItem(
                     id: id,
                     title: hit.folderURL.lastPathComponent,

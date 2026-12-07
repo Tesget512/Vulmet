@@ -78,7 +78,7 @@ struct LibraryView: View {
 
     var body: some View {
         Group {
-            switch service.onboardingState {
+            switch service.onboardingState(libraryItemCount: store.items.count) {
             case .loading, .failed, .needsEngine, .needsContainer:
                 OnboardingView(service: service)
             case .ready:
@@ -240,9 +240,16 @@ struct LibraryView: View {
                     }))
                     Task { await service.refreshAll(extraPrefixes: extra) }
                 } label: {
-                    Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
+                    Image(systemName: "arrow.clockwise")
+                        .rotationEffect(.degrees(service.isRefreshing ? 360 : 0))
+                        .animation(
+                            service.isRefreshing
+                                ? .linear(duration: 0.9).repeatForever(autoreverses: false)
+                                : .default,
+                            value: service.isRefreshing
+                        )
                 }
-                .disabled(service.isBusy)
+                .disabled(service.isBusy || service.isRefreshing)
                 .help(l10n.t("刷新游戏库", "Refresh Library"))
 
                 Menu {

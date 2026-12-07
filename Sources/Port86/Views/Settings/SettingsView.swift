@@ -12,7 +12,7 @@ struct SettingsView: View {
         Group {
             switch section {
             case .general:
-                GeneralSettingsView(service: service) { next in
+                GeneralSettingsView(service: service, store: store) { next in
                     section = next
                 }
             case .engines:
