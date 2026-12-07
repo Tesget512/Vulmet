@@ -20,6 +20,16 @@ final class WineLaunchEnvironmentTests: XCTestCase {
         }
         XCTAssertNil(env["VK_ICD_FILENAMES"])
         XCTAssertEqual(env["WINE_D3D_CONFIG"], "renderer=gl")
+        XCTAssertEqual(env["WINEDEBUG"], "-vulkan")
+
+        let customDebugEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: "/opt/winecx/engine",
+            frameworksDir: "/opt/winecx/frameworks",
+            prefixPath: "/tmp/test-prefix",
+            userEnv: ["WINEDEBUG": "err+all"]
+        ))
+        XCTAssertEqual(customDebugEnv["WINEDEBUG"], "err+all,-vulkan")
 
         let dyld = env["DYLD_FALLBACK_LIBRARY_PATH"] ?? ""
         XCTAssertTrue(dyld.contains("/opt/winecx/engine/lib64/wine/x86_64-unix"))

@@ -71,14 +71,7 @@ public struct TerminalLaunchScript: Equatable, Sendable {
         }
 
         let invocation: String
-        let trimmedCLI = cliPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedCLI.isEmpty {
-            if let crossoverBottle, !crossoverBottle.isEmpty {
-                invocation = "/usr/bin/python3 \(Self.shellQuote(trimmedCLI)) run --crossover \(Self.shellQuote(crossoverBottle)) --backend d3dmetal --interactive -- cmd"
-            } else {
-                invocation = "/usr/bin/python3 \(Self.shellQuote(trimmedCLI)) run --wine \(Self.shellQuote(wineRoot)) --prefix \(Self.shellQuote(prefixPath)) --backend d3dmetal --interactive -- cmd"
-            }
-        } else if let crossoverBottle, !crossoverBottle.isEmpty {
+        if let crossoverBottle, !crossoverBottle.isEmpty {
             let cxWine = root.appendingPathComponent("bin/wine").path
             invocation = "\(Self.shellQuote(cxWine)) --bottle \(Self.shellQuote(crossoverBottle)) cmd"
         } else {
@@ -86,6 +79,7 @@ public struct TerminalLaunchScript: Equatable, Sendable {
                 .map { "\($0.dll)=\($0.mode)" }
                 .joined(separator: ";")
             exports.append("export WINEDLLOVERRIDES=\(Self.shellQuote(builtinOverrides))")
+            exports.append("export WINEDEBUG='-vulkan'")
             let directWine = root.appendingPathComponent("bin/wine").path
             invocation = "\(Self.shellQuote(directWine)) cmd"
         }

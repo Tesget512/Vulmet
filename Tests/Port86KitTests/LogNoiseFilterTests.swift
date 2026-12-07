@@ -150,4 +150,28 @@ final class LogNoiseFilterTests: XCTestCase {
             )
         )
     }
+
+    func testSuppressesWinebthAndScmdatabaseServiceNoise() {
+        let winebth = #"009c:err:ntoskrnl:ZwLoadDriver failed to create driver L"\Registry\Machine\System\CurrentControlSet\Services\winebth": c00000e5"#
+        let scm = #"0034:fixme:service:scmdatabase_autostart_services Auto-start service L"winebth" failed to start: 1359"#
+        let hid = "0044:err:hid:parse_descriptor failed to parse hid report"
+        let plugplay = "0048:err:plugplay:try_add_device failed"
+        let menubuilder = "0118:err:menubuilder:cx_wineshelllink wineshelllink returned -1073741772"
+
+        for noise in [winebth, scm, hid, plugplay, menubuilder] {
+            XCTAssertTrue(LogNoiseFilter.shouldSuppress(line: noise), "Should suppress: \(noise)")
+            XCTAssertFalse(LogNoiseFilter.isActionableDiagnostic(line: noise), "Must not be actionable: \(noise)")
+        }
+
+        let combined = """
+        \(winebth)
+        \(scm)
+        \(menubuilder)
+        installer error: checksum mismatch for SteamSetup.exe
+        """
+        let summary = LogNoiseFilter.errorSummary(combined)
+        XCTAssertEqual(summary, "installer error: checksum mismatch for SteamSetup.exe")
+        XCTAssertFalse(summary.contains("winebth"))
+        XCTAssertFalse(summary.contains("scmdatabase_autostart_services"))
+    }
 }

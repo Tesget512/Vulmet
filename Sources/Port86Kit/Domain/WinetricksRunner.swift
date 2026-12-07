@@ -201,8 +201,10 @@ public enum WinetricksRunner {
         if let proxyURL, !proxyURL.isEmpty {
             env["http_proxy"] = proxyURL
             env["https_proxy"] = proxyURL
+            env["all_proxy"] = proxyURL
             env["HTTP_PROXY"] = proxyURL
             env["HTTPS_PROXY"] = proxyURL
+            env["ALL_PROXY"] = proxyURL
         }
         SteamCompat.ensureLoopbackNoProxy(in: &env)
         return env

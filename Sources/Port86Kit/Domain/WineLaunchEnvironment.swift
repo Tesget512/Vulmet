@@ -285,6 +285,17 @@ public enum WineLaunchEnvironment {
             env[k] = v
         }
 
+        if input.backend == .wine {
+            // Prevent WineCX 26.3 win32u `vulkan_init_once` from overflowing its debugstr buffer
+            // when formatting dlerror() search paths under MoltenVK-free frameworks.
+            let existingDebug = (env["WINEDEBUG"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if existingDebug.isEmpty {
+                env["WINEDEBUG"] = "-vulkan"
+            } else if !existingDebug.lowercased().contains("vulkan") {
+                env["WINEDEBUG"] = "\(existingDebug),-vulkan"
+            }
+        }
+
         env["WINEDLLOVERRIDES"] = mergeDLLOverrides(
             defaults: defaultOverrides,
             userMap: input.userDLLOverrides,

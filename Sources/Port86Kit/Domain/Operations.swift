@@ -148,9 +148,21 @@ public final class OperationCenter: ObservableObject {
         operations[index].isCancellable = false
     }
 
-    public func cancel(id: UUID) {
+    public func cancel(id: UUID, detail: String? = nil) {
         guard let index = operations.firstIndex(where: { $0.id == id }) else { return }
-        guard operations[index].status == .running else { return }
+        if operations[index].status == .running {
+            operations[index].status = .cancelled
+            operations[index].isCancellable = false
+        }
+        if let detail, !detail.isEmpty {
+            operations[index].detail = detail
+        }
+    }
+
+    public func setCancelDetail(id: UUID, phase: String? = nil, detail: String) {
+        guard let index = operations.firstIndex(where: { $0.id == id }) else { return }
+        if let phase { operations[index].phase = phase }
+        operations[index].detail = detail
         operations[index].status = .cancelled
         operations[index].isCancellable = false
     }

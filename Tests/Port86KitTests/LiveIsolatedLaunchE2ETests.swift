@@ -4,6 +4,177 @@ import XCTest
 @testable import Port86Kit
 
 final class LiveIsolatedLaunchE2ETests: XCTestCase {
+    func testLiveVCRun2022SteamInstallAndCancel() throws {
+        guard ProcessInfo.processInfo.environment["PORT86_LIVE_INSTALL_E2E"] == "1" else {
+            throw XCTSkip("Set PORT86_LIVE_INSTALL_E2E=1 to run real vcrun2022 + SteamSetup.exe + cancel verification.")
+        }
+
+        let fm = FileManager.default
+        let supportDir = Port86Paths.supportDirectory()
+        let enginePkg = supportDir.appendingPathComponent("Engines/winecx-26.3-r35", isDirectory: true)
+        let engineRoot = enginePkg.appendingPathComponent("engine", isDirectory: true)
+        let engineFW = enginePkg.appendingPathComponent("frameworks", isDirectory: true)
+        let wineBin = engineRoot.appendingPathComponent("bin/wine").path
+        let wineserverBin = engineRoot.appendingPathComponent("bin/wineserver").path
+        XCTAssertTrue(fm.isExecutableFile(atPath: wineBin), "Missing WineCX binary at \(wineBin)")
+
+        let sandbox = URL(fileURLWithPath: "/tmp/port86-live-verify-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let prefixDir = sandbox.appendingPathComponent("prefix", isDirectory: true)
+        let cancelPrefixDir = sandbox.appendingPathComponent("prefix-cancel", isDirectory: true)
+        let runtimeCacheDir = sandbox.appendingPathComponent("runtime-cache", isDirectory: true)
+        let downloadDir = sandbox.appendingPathComponent("downloads", isDirectory: true)
+        try fm.createDirectory(at: prefixDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cancelPrefixDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: downloadDir, withIntermediateDirectories: true)
+
+        defer {
+            for p in [prefixDir.path, cancelPrefixDir.path] {
+                var killEnv = ProcessInfo.processInfo.environment
+                killEnv["WINEPREFIX"] = p
+                _ = runSync(executable: wineserverBin, arguments: ["-k"], env: killEnv, timeoutSec: 8)
+            }
+            try? fm.removeItem(at: sandbox)
+        }
+
+        func downloadWithFallback(url: URL, to dest: URL, preferDirectFirst: Bool) throws -> TimeInterval {
+            let t0 = Date()
+            let proxyArgs = ["-fsSL", "--max-time", "120", "-x", "http://127.0.0.1:7890", "-o", dest.path, url.absoluteString]
+            let directArgs = ["-fsSL", "--max-time", "120", "-o", dest.path, url.absoluteString]
+            let first = preferDirectFirst ? directArgs : proxyArgs
+            let second = preferDirectFirst ? proxyArgs : directArgs
+            var res = runSync(executable: "/usr/bin/curl", arguments: first, env: ProcessInfo.processInfo.environment, timeoutSec: 130)
+            if res.code != 0 {
+                res = runSync(executable: "/usr/bin/curl", arguments: second, env: ProcessInfo.processInfo.environment, timeoutSec: 130)
+            }
+            XCTAssertEqual(res.code, 0, "Download failed for \(url.absoluteString): \(res.output)")
+            return Date().timeIntervalSince(t0)
+        }
+
+        // 1. Initialize isolated prefix
+        let bootStart = Date()
+        let bootEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: engineRoot.path,
+            frameworksDir: engineFW.path,
+            prefixPath: prefixDir.path,
+            userDLLOverrides: ["mscoree": "", "mshtml": ""],
+            baseEnv: ProcessInfo.processInfo.environment
+        ))
+        let bootRes = runSync(executable: wineBin, arguments: ["wineboot", "--init"], env: bootEnv, timeoutSec: 45)
+        XCTAssertEqual(bootRes.code, 0, "wineboot --init failed: \(bootRes.output)")
+        _ = runSync(executable: wineserverBin, arguments: ["-w"], env: bootEnv, timeoutSec: 20)
+        let bootElapsed = Date().timeIntervalSince(bootStart)
+        print(String(format: "[LIVE_VERIFY] wineboot_init exit=%d elapsed=%.2fs prefix=%@", bootRes.code, bootElapsed, prefixDir.path))
+
+        // Prepare MoltenVK-free .wine environment with WINEDEBUG=-vulkan
+        let cleanFW = try IsolatedAccelVKRuntimeBuilder.prepareMoltenVKFreeFrameworks(
+            sourceFrameworksDir: engineFW.path,
+            cacheBaseDir: runtimeCacheDir
+        )
+        let wineEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: engineRoot.path,
+            frameworksDir: cleanFW,
+            prefixPath: prefixDir.path,
+            userDLLOverrides: ["mscoree": "", "mshtml": ""],
+            baseEnv: ProcessInfo.processInfo.environment
+        ))
+        XCTAssertTrue((wineEnv["WINEDEBUG"] ?? "").contains("-vulkan"))
+
+        // 2. Native vcrun2022 E2E (real Microsoft CDN download + PE validation + silent x64/x86 install)
+        let vcStart = Date()
+        let vcPkg = NativeRuntimeInstaller.vcrun2022Package
+        for artifact in vcPkg.artifacts {
+            let dest = downloadDir.appendingPathComponent(artifact.cacheFilename)
+            let dlTime = try downloadWithFallback(url: artifact.downloadURL, to: dest, preferDirectFirst: vcPkg.preferDirectFirst)
+            let peCheck = NativeRuntimeInstaller.validatePEExecutable(at: dest, minBytes: artifact.minValidBytes)
+            guard case .valid(let sizeBytes) = peCheck else {
+                XCTFail("PE validation failed for \(artifact.displayName): \(peCheck)")
+                return
+            }
+            let instStart = Date()
+            let instRes = runSync(
+                executable: wineBin,
+                arguments: [dest.path] + artifact.silentArguments,
+                env: wineEnv,
+                timeoutSec: 120
+            )
+            _ = runSync(executable: wineserverBin, arguments: ["-w"], env: wineEnv, timeoutSec: 30)
+            let instElapsed = Date().timeIntervalSince(instStart)
+            print(String(
+                format: "[LIVE_VERIFY] vcrun2022 %@ size=%lld dl=%.2fs install=%.2fs exit=%d",
+                artifact.displayName, sizeBytes, dlTime, instElapsed, instRes.code
+            ))
+            XCTAssertTrue(vcPkg.acceptedExitCodes.contains(instRes.code), "Unexpected exit code \(instRes.code) for \(artifact.displayName): \(instRes.output)")
+            XCTAssertFalse(instRes.output.contains("[mvk-info]"), "MoltenVK must NOT load during .wine install")
+        }
+        let missingVC = NativeRuntimeInstaller.missingVerificationFiles(for: vcPkg, prefixPath: prefixDir.path)
+        XCTAssertEqual(missingVC, [], "Missing vcrun2022 DLLs: \(missingVC)")
+        try NativeRuntimeInstaller.recordInstalledVerb("vcrun2022", prefixPath: prefixDir.path)
+        XCTAssertTrue(WinetricksRunner.readInstalledVerbs(prefixPath: prefixDir.path).contains("vcrun2022"))
+        print(String(format: "[LIVE_VERIFY] vcrun2022_total elapsed=%.2fs verified_dlls=4/4", Date().timeIntervalSince(vcStart)))
+
+        // 3. Real SteamSetup.exe E2E (download + PE MZ validation + silent /S install + noise filter check)
+        let steamStart = Date()
+        let steamSetup = downloadDir.appendingPathComponent("SteamSetup.exe")
+        let steamDlTime = try downloadWithFallback(url: SteamIsolationManager.steamSetupURL, to: steamSetup, preferDirectFirst: false)
+        let steamPE = NativeRuntimeInstaller.validatePEExecutable(at: steamSetup, minBytes: SteamIsolationManager.steamSetupMinValidBytes)
+        guard case .valid(let steamSize) = steamPE else {
+            XCTFail("SteamSetup.exe PE validation failed: \(steamPE)")
+            return
+        }
+        let steamInstStart = Date()
+        let steamRes = runSync(executable: wineBin, arguments: [steamSetup.path, "/S"], env: wineEnv, timeoutSec: 120)
+        _ = runSync(executable: wineserverBin, arguments: ["-w"], env: wineEnv, timeoutSec: 30)
+        let steamInstElapsed = Date().timeIntervalSince(steamInstStart)
+        let foundSteamRoot = SteamIsolationManager.findSteamRoot(in: prefixDir.path)
+        let filteredSteamErr = LogNoiseFilter.errorSummary(steamRes.output)
+        print(String(
+            format: "[LIVE_VERIFY] SteamSetup.exe size=%lld dl=%.2fs install=%.2fs total=%.2fs exit=%d steam_root=%@",
+            steamSize, steamDlTime, steamInstElapsed, Date().timeIntervalSince(steamStart), steamRes.code, foundSteamRoot?.path ?? "NIL"
+        ))
+        print("[LIVE_VERIFY] SteamSetup_filtered_summary=\(filteredSteamErr.isEmpty ? "CLEAN" : filteredSteamErr)")
+        XCTAssertEqual(steamRes.code, 0, "SteamSetup.exe /S failed (exit \(steamRes.code)): \(steamRes.output)")
+        XCTAssertNotNil(foundSteamRoot, "steam.exe must exist under Program Files (x86)/Steam")
+        XCTAssertFalse(steamRes.output.contains("[mvk-info]"), "MoltenVK must NOT load during SteamSetup.exe")
+        XCTAssertFalse(filteredSteamErr.lowercased().contains("winebth"), "winebth noise must never appear in errorSummary")
+        XCTAssertFalse(filteredSteamErr.lowercased().contains("scmdatabase_autostart_services"))
+
+        // 4. Process-group cancellation & cleanup verification with real Wine process
+        let cancelEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: engineRoot.path,
+            frameworksDir: cleanFW,
+            prefixPath: cancelPrefixDir.path,
+            userDLLOverrides: ["mscoree": "", "mshtml": ""],
+            baseEnv: ProcessInfo.processInfo.environment
+        ))
+        let cancelStart = Date()
+        let spawned = try ProcessGroupLauncher.spawn(
+            executable: wineBin,
+            arguments: ["cmd", "/c", "ping -n 30 127.0.0.1 > nul"],
+            environment: cancelEnv,
+            currentDirectory: cancelPrefixDir.path
+        )
+        Thread.sleep(forTimeInterval: 1.2)
+        spawned.handle.terminateProcessGroupSync(graceSeconds: 0.35)
+        let cancelExit = ProcessGroupLauncher.waitForExit(pid: spawned.handle.pid)
+        try? spawned.stdoutHandle.close()
+        try? spawned.stderrHandle.close()
+        _ = runSync(executable: wineserverBin, arguments: ["-k"], env: cancelEnv, timeoutSec: 8)
+        Thread.sleep(forTimeInterval: 0.3)
+
+        let psCheck = runSync(executable: "/bin/ps", arguments: ["aux"], env: ProcessInfo.processInfo.environment, timeoutSec: 5)
+        let orphanLines = psCheck.output
+            .components(separatedBy: .newlines)
+            .filter { $0.contains(cancelPrefixDir.path) }
+        print(String(
+            format: "[LIVE_VERIFY] cancel_pgroup pid=%d exit=%d elapsed=%.2fs orphans=%d",
+            spawned.handle.pid, cancelExit, Date().timeIntervalSince(cancelStart), orphanLines.count
+        ))
+        XCTAssertEqual(orphanLines.count, 0, "Orphan processes left after cancel: \(orphanLines)")
+    }
+
     func testLiveIsolatedWineAndAccelVKLaunch() throws {
         guard ProcessInfo.processInfo.environment["PORT86_LIVE_E2E"] == "1" else {
             throw XCTSkip("Set PORT86_LIVE_E2E=1 to execute live hardware isolated-container verification.")

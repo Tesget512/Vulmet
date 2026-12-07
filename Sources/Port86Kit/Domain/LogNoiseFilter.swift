@@ -49,6 +49,53 @@ public enum LogNoiseFilter {
             && fields.first?.lowercased().hasSuffix("k") == true {
             return true
         }
+        if isHarmlessWineServiceNoise(normalized) {
+            return true
+        }
+        return false
+    }
+
+    /// Suppresses known harmless Wine background service / driver / shell-link messages
+    /// (e.g. `winebth`, `scmdatabase_autostart_services`, `hid`, `plugplay`, `cx_wineshelllink`)
+    /// so they never pollute top-bar errors or obscure actual installer failures.
+    public static func isHarmlessWineServiceNoise(_ normalizedLine: String) -> Bool {
+        let normalized = normalizedLine.lowercased()
+        if normalized.contains("scmdatabase_autostart_services") {
+            return true
+        }
+        if normalized.contains("zwloaddriver") && (
+            normalized.contains("winebth")
+                || normalized.contains("winebus")
+                || normalized.contains("winehid")
+                || normalized.contains("wineusb")
+                || normalized.contains("mountmgr")
+                || normalized.contains("plugplay")
+        ) {
+            return true
+        }
+        if normalized.contains("setupdiinstalldevice") && (
+            normalized.contains("winebth")
+                || normalized.contains("winebus")
+                || normalized.contains("winehid")
+                || normalized.contains("wineusb")
+        ) {
+            return true
+        }
+        if normalized.contains(":hid:") || normalized.contains(":plugplay:") {
+            return true
+        }
+        if normalized.contains("service:") && (
+            normalized.contains("winebth")
+                || normalized.contains("plugplay")
+                || normalized.contains("winebus")
+                || normalized.contains("mountmgr")
+        ) {
+            return true
+        }
+        if normalized.contains("menubuilder:cx_wineshelllink")
+            || normalized.contains("menubuilder:invokeshelllinker") {
+            return true
+        }
         return false
     }
 
@@ -61,6 +108,9 @@ public enum LogNoiseFilter {
 
     public static func isActionableDiagnostic(line: String) -> Bool {
         let normalized = line.lowercased()
+        if shouldSuppress(line: line) {
+            return false
+        }
         if normalized.contains("fixme:") || normalized.contains("trace:") {
             return false
         }
@@ -78,12 +128,16 @@ public enum LogNoiseFilter {
             .filter { !$0.isEmpty && !shouldSuppress(line: $0) }
         let actionable = lines.filter { line in
             let normalized = line.lowercased()
+            if normalized.contains("fixme:") || normalized.contains("trace:") {
+                return false
+            }
             return normalized.contains("error")
                 || normalized.contains("failed")
                 || normalized.contains("failure")
                 || normalized.contains("denied")
                 || normalized.contains("timeout")
                 || normalized.contains("not found")
+                || normalized.contains("invalid")
         }
         let selected = actionable.isEmpty ? Array(lines.suffix(12)) : Array(actionable.suffix(12))
         let joined = selected.joined(separator: "\n")

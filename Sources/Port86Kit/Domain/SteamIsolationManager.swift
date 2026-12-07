@@ -50,6 +50,7 @@ public enum SteamIsolationManager {
     public static let steamSetupURL = URL(
         string: "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe"
     )!
+    public static let steamSetupMinValidBytes: Int64 = 1_000_000
     public static let manifestRelativePath = "drive_c/Port86/steam-dxvk.json"
     public static let wineBuiltinSignature = Data("Wine builtin DLL".utf8)
     public static let dxvkDLLNames = ["d3d10core.dll", "d3d11.dll", "dxgi.dll"]
@@ -79,8 +80,10 @@ public enum SteamIsolationManager {
             root.appendingPathComponent("drive_c/Program Files/Steam", isDirectory: true),
         ]
         for cand in candidates {
-            if fm.fileExists(atPath: cand.appendingPathComponent("steam.exe").path) {
-                return cand
+            for exeName in ["steam.exe", "Steam.exe"] {
+                if fm.fileExists(atPath: cand.appendingPathComponent(exeName).path) {
+                    return cand
+                }
             }
         }
         return nil
