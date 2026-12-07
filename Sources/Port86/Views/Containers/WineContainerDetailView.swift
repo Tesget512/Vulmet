@@ -21,6 +21,7 @@ struct WineContainerDetailView: View {
     @State private var selectedFontSmooth: FontSmoothMode = .rgb
     @State private var selectedFontScriptID = "sc"
     @State private var selectedWinetricksCategory: WinetricksCategory = .cpp
+    @State private var selectedRuntimeVerbs: Set<String> = []
     @State private var selectedVerbs = ""
     @State private var manualVerbsExpanded = false
     @State private var installedFontsExpanded = false
@@ -60,6 +61,7 @@ struct WineContainerDetailView: View {
                     service: service,
                     prefix: prefix,
                     selectedCategory: $selectedWinetricksCategory,
+                    selectedRuntimeVerbs: $selectedRuntimeVerbs,
                     selectedVerbs: $selectedVerbs,
                     manualVerbsExpanded: $manualVerbsExpanded
                 )
@@ -141,6 +143,7 @@ struct WineContainerDetailView: View {
             retinaPendingPrefixPath = nil
             retinaPendingValue = nil
             isApplyingRetina = false
+            selectedRuntimeVerbs = []
             selectedVerbs = ""
             dllOverrides = ""
         } else if let pending = retinaPendingValue, pending == summary.retinaMode {
@@ -523,13 +526,34 @@ private struct WineRuntimesCard: View {
     @ObservedObject var service: BackendService
     let prefix: PrefixSummary
     @Binding var selectedCategory: WinetricksCategory
+    @Binding var selectedRuntimeVerbs: Set<String>
     @Binding var selectedVerbs: String
     @Binding var manualVerbsExpanded: Bool
     @EnvironmentObject private var l10n: L10n
 
+    private var isInstallingRuntimes: Bool {
+        service.winetricksStepTotal > 0
+            || service.activeOperation?.kind == .runtimeInstall
+            || service.activeOperation?.kind == .runtimeRepair
+    }
+
+    private var orderedSelectedVerbs: [String] {
+        let catalogOrder = WinetricksCatalog.items.map(\.verb)
+        var ordered = catalogOrder.filter { selectedRuntimeVerbs.contains($0) }
+        let catalogSet = Set(catalogOrder)
+        let extras = selectedRuntimeVerbs.filter { !catalogSet.contains($0) }.sorted()
+        ordered.append(contentsOf: extras)
+        return ordered
+    }
+
+    private func selectedCount(in category: WinetricksCategory) -> Int {
+        WinetricksCatalog.items(in: category)
+            .filter { selectedRuntimeVerbs.contains($0.verb) }
+            .count
+    }
+
     var body: some View {
         let installedSet = WinetricksCatalog.installedSet(from: prefix.winetricksApplied)
-        let vcrunInstalled = installedSet.contains("vcrun2022")
 
         ContainerSectionCard(
             title: l10n.t("运行库与组件", "Runtimes & Components"),
@@ -553,53 +577,10 @@ private struct WineRuntimesCard: View {
             .controlSize(.small)
             .disabled(service.isBusy)
         } content: {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Image(systemName: vcrunInstalled ? "checkmark.circle.fill" : "bolt.circle.fill")
-                            .foregroundStyle(vcrunInstalled ? Color.green : Color.accentColor)
-                        Text("VC++ 2015–2022 (vcrun2022)")
-                            .font(.subheadline.weight(.semibold))
-                        BadgeChip(
-                            text: l10n.t("原生高速直装", "Native Fast Direct Install"),
-                            tint: .accentColor
-                        )
-                        if vcrunInstalled {
-                            BadgeChip(
-                                text: l10n.t("已安装", "Installed"),
-                                tint: .green
-                            )
-                        }
-                    }
-                    Text(l10n.t(
-                        "现代游戏与桌面应用必备运行库，优先直接静默安装官方 x64/x86 包，无需等待缓慢脚本。",
-                        "Required by modern games and apps; silently installs official x64/x86 redistributables directly."
-                    ))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                Button(
-                    vcrunInstalled
-                        ? l10n.t("重装 vcrun2022", "Reinstall vcrun2022")
-                        : l10n.t("安装 vcrun2022", "Install vcrun2022")
-                ) {
-                    Task {
-                        _ = await service.runWinetricks(
-                            prefixPath: prefix.path,
-                            wineRoot: prefix.wineRoot,
-                            preset: nil,
-                            verbs: ["vcrun2022"]
-                        )
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(service.isBusy)
+            if isInstallingRuntimes || !selectedRuntimeVerbs.isEmpty {
+                batchActionStatusBar
+                Divider()
             }
-
-            Divider()
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(l10n.t("场景一键预设", "One-Click Scene Presets"))
@@ -631,8 +612,10 @@ private struct WineRuntimesCard: View {
 
             Picker("", selection: $selectedCategory) {
                 ForEach(WinetricksCategory.allCases) { category in
+                    let count = selectedCount(in: category)
+                    let baseTitle = l10n.t(category.zhTitle, category.enTitle)
                     Label(
-                        l10n.t(category.zhTitle, category.enTitle),
+                        count > 0 ? "\(baseTitle) (\(count))" : baseTitle,
                         systemImage: category.symbolName
                     )
                     .tag(category)
@@ -642,50 +625,83 @@ private struct WineRuntimesCard: View {
             .labelsHidden()
 
             LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 185), spacing: 8)],
+                columns: [GridItem(.adaptive(minimum: 220), spacing: 8)],
                 alignment: .leading,
-                spacing: 6
+                spacing: 8
             ) {
                 ForEach(WinetricksCatalog.items(in: selectedCategory)) { item in
                     let installed = installedSet.contains(item.verb.lowercased())
+                    let checked = selectedRuntimeVerbs.contains(item.verb)
+                    let isNative = NativeRuntimeInstaller.supportsNativeInstall(verb: item.verb)
                     Button {
-                        Task {
-                            _ = await service.runWinetricks(
-                                prefixPath: prefix.path,
-                                wineRoot: prefix.wineRoot,
-                                preset: nil,
-                                verbs: [item.verb]
-                            )
+                        if checked {
+                            selectedRuntimeVerbs.remove(item.verb)
+                        } else {
+                            selectedRuntimeVerbs.insert(item.verb)
                         }
                     } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 4) {
-                                Image(systemName: installed ? "checkmark.circle.fill" : "circle")
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 5) {
+                                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                    .font(.caption)
+                                    .foregroundStyle(checked ? Color.accentColor : Color.secondary)
                                 Text(item.title)
                                     .font(.caption.weight(.medium))
+                                    .foregroundStyle(.primary)
                                     .lineLimit(1)
+                                if isNative {
+                                    BadgeChip(
+                                        text: l10n.t("原生直装", "Native"),
+                                        tint: .accentColor
+                                    )
+                                }
                                 Spacer(minLength: 0)
+                                if installed {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.green)
+                                        .help(l10n.t("已安装", "Installed"))
+                                }
+                            }
+                            HStack(spacing: 6) {
+                                Text(l10n.t(item.zhSummary, item.enSummary))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 4)
                                 Text(item.verb)
                                     .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(.tertiary)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
-                            Text(
-                                item.verb == "vcrun2022"
-                                    ? l10n.t("原生高速直装 · \(item.zhSummary)", "Native Fast Direct Install · \(item.enSummary)")
-                                    : l10n.t(item.zhSummary, item.enSummary)
-                            )
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
                         }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(
+                                    checked
+                                        ? Color.accentColor.opacity(0.09)
+                                        : (installed ? Color.green.opacity(0.05) : Color.primary.opacity(0.03))
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(
+                                    checked
+                                        ? Color.accentColor
+                                        : (installed ? Color.green.opacity(0.35) : Color.primary.opacity(0.10)),
+                                    lineWidth: checked ? 1.5 : 1
+                                )
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .buttonStyle(.bordered)
-                    .tint(installed ? .green : .secondary)
+                    .buttonStyle(.plain)
                     .disabled(service.isBusy)
                 }
             }
-            .controlSize(.small)
 
             Divider()
 
@@ -721,6 +737,101 @@ private struct WineRuntimesCard: View {
                     )
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var batchActionStatusBar: some View {
+        if isInstallingRuntimes {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    if service.winetricksStepTotal > 0 {
+                        let verb = service.winetricksCurrentVerb.isEmpty
+                            ? l10n.t("运行库", "runtime")
+                            : service.winetricksCurrentVerb
+                        Text(l10n.t(
+                            "正在安装 \(verb)（\(service.winetricksStepIndex)/\(service.winetricksStepTotal)）",
+                            "Installing \(verb) (\(service.winetricksStepIndex)/\(service.winetricksStepTotal))"
+                        ))
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    } else if let op = service.activeOperation {
+                        Text(op.phase.isEmpty ? op.title : op.phase)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                    } else {
+                        Text(l10n.t("正在安装运行库…", "Installing runtimes…"))
+                            .font(.caption.weight(.medium))
+                    }
+                    Spacer(minLength: 0)
+                    if let op = service.activeOperation, !op.detail.isEmpty {
+                        Text(op.detail)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                if let op = service.activeOperation {
+                    ProgressView(value: op.progress)
+                        .progressViewStyle(.linear)
+                } else if service.winetricksStepTotal > 0 {
+                    ProgressView(
+                        value: Double(service.winetricksStepIndex),
+                        total: Double(service.winetricksStepTotal)
+                    )
+                    .progressViewStyle(.linear)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.08))
+            )
+        } else if !selectedRuntimeVerbs.isEmpty {
+            let ordered = orderedSelectedVerbs
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "checklist")
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                Text(ordered.joined(separator: ", "))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                Button(l10n.t("清空选择", "Clear Selection")) {
+                    selectedRuntimeVerbs.removeAll()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(service.isBusy)
+
+                Button(l10n.t("安装已选 (\(ordered.count))", "Install Selected (\(ordered.count))")) {
+                    Task {
+                        let ok = await service.runWinetricks(
+                            prefixPath: prefix.path,
+                            wineRoot: prefix.wineRoot,
+                            preset: nil,
+                            verbs: ordered
+                        )
+                        if ok {
+                            selectedRuntimeVerbs.removeAll()
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(service.isBusy)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.08))
+            )
         }
     }
 }

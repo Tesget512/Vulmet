@@ -25,6 +25,7 @@ struct LibraryView: View {
     @State private var installerPresentation: URLWrapper?
     @State private var folderPresentation: URLWrapper?
     @State private var editingItem: LibraryItem?
+    @State private var uninstallingItem: LibraryItem?
     @State private var showBatchScan = false
     @State private var showInstallSteamSheet = false
     @State private var confirmBrokenRemoval = false
@@ -114,6 +115,9 @@ struct LibraryView: View {
         .sheet(item: $editingItem) { item in
             EditLibraryItemSheet(service: service, store: store, item: item)
         }
+        .sheet(item: $uninstallingItem) { item in
+            UninstallSoftwareSheet(service: service, store: store, item: item)
+        }
         .sheet(isPresented: $showBatchScan) {
             BatchScanSheet(service: service, store: store)
         }
@@ -195,7 +199,8 @@ struct LibraryView: View {
                         showLiveLog = true
                     }
                 },
-                onLaunch: { launchItem($0) }
+                onLaunch: { launchItem($0) },
+                onRequestUninstall: { uninstallingItem = $0 }
             )
             .inspectorColumnWidth(min: 272, ideal: 300, max: 356)
         }
@@ -440,7 +445,8 @@ struct LibraryView: View {
                                         showLiveLog = true
                                     }
                                 },
-                                onLaunch: { launchItem(item) }
+                                onLaunch: { launchItem(item) },
+                                onRequestUninstall: { uninstallingItem = item }
                             )
                         }
                     }
@@ -461,7 +467,8 @@ struct LibraryView: View {
                                         showLiveLog = true
                                     }
                                 },
-                                onLaunch: { launchItem(item) }
+                                onLaunch: { launchItem(item) },
+                                onRequestUninstall: { uninstallingItem = item }
                             )
                         }
                     }
@@ -492,6 +499,10 @@ struct LibraryView: View {
     private var liveLogDrawer: some View {
         let selectedSession = service.activeLogFilterID.flatMap { service.appSessions[$0] }
         let displayedLog = selectedSession?.log ?? service.liveLog
+        let activeLogItem = service.activeLogFilterID
+            .flatMap { id in allProducts.first(where: { $0.id == id }) }
+            ?? service.lastLaunchedItem
+        let missingEntries = groupedMissingVerbEntries
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
@@ -596,27 +607,45 @@ struct LibraryView: View {
                 .padding(.vertical, 2)
             }
 
-            if !service.detectedMissingVerbs.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "wrench.and.screwdriver.fill")
-                        .foregroundStyle(.orange)
-                    Text(l10n.t(
-                        "检测到缺失运行库：\(service.detectedMissingVerbs.map(\.dllName).joined(separator: ", ")) → 推荐安装 \(Array(Set(service.detectedMissingVerbs.map(\.verb))).sorted().joined(separator: ", "))",
-                        "Missing DLLs detected (\(service.detectedMissingVerbs.map(\.dllName).joined(separator: ", "))) → Recommended winetricks: \(Array(Set(service.detectedMissingVerbs.map(\.verb))).sorted().joined(separator: ", "))"
-                    ))
-                    .font(.caption)
-                    .lineLimit(2)
-                    Spacer()
-                    Button(l10n.t("一键用 Winetricks 自动补全", "Auto-Fix via Winetricks")) {
-                        Task { await service.autoFixDetectedVerbs(for: service.lastLaunchedItem) }
+            if !missingEntries.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(missingEntries) { entry in
+                        HStack(spacing: 8) {
+                            Image(systemName: "wrench.and.screwdriver.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Text(l10n.t(
+                                "检测到可能缺失 \(entry.dllLabel)（对应 \(entry.verb)）",
+                                "Possibly missing \(entry.dllLabel) (maps to \(entry.verb))"
+                            ))
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            Spacer(minLength: 6)
+                            Button(l10n.t("立即安装 \(entry.verb)", "Install \(entry.verb) Now")) {
+                                Task { await service.installDetectedVerb(entry.verb, for: activeLogItem) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                            .disabled(service.isBusy)
+
+                            Button {
+                                service.dismissDetectedVerb(entry.verb)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(l10n.t("忽略", "Dismiss"))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(Color.orange.opacity(0.14))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                    .disabled(service.isBusy)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Color.orange.opacity(0.14))
             }
 
             if service.detectedLocaleEmulatorHint {
@@ -649,4 +678,300 @@ struct LibraryView: View {
         .background(.bar)
     }
 
+    private struct MissingVerbBannerEntry: Identifiable {
+        let verb: String
+        let dllNames: [String]
+        var id: String { verb.lowercased() }
+        var dllLabel: String { dllNames.joined(separator: ", ") }
+    }
+
+    private var groupedMissingVerbEntries: [MissingVerbBannerEntry] {
+        var order: [String] = []
+        var byKey: [String: (verb: String, dlls: [String])] = [:]
+        for suggestion in service.detectedMissingVerbs {
+            let key = suggestion.verb.lowercased()
+            if var existing = byKey[key] {
+                if !existing.dlls.contains(suggestion.dllName) {
+                    existing.dlls.append(suggestion.dllName)
+                    byKey[key] = existing
+                }
+            } else {
+                order.append(key)
+                byKey[key] = (verb: suggestion.verb, dlls: [suggestion.dllName])
+            }
+        }
+        return order.compactMap { key in
+            guard let entry = byKey[key] else { return nil }
+            return MissingVerbBannerEntry(verb: entry.verb, dllNames: entry.dlls)
+        }
+    }
+}
+
+private struct UninstallSoftwareSheet: View {
+    @ObservedObject var service: BackendService
+    @ObservedObject var store: LibraryStore
+    let item: LibraryItem
+
+    @EnvironmentObject private var l10n: L10n
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var plan: SoftwareUninstallPlan?
+    @State private var isWorking = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .center, spacing: 12) {
+                LibraryItemIcon(item: item, size: 44)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l10n.t("卸载 / 删除软件", "Uninstall / Delete Software"))
+                        .font(.headline)
+                    Text(item.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if let plan {
+                    kindBadge(for: plan.kind)
+                }
+            }
+
+            Divider()
+
+            if let plan {
+                planDetails(plan)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(l10n.t("正在检查软件安装路径…", "Inspecting installation paths…"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 8)
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .font(.caption)
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+
+            Divider()
+
+            actionButtons
+        }
+        .padding(20)
+        .frame(width: 500)
+        .task(id: item.id) {
+            let computed = service.inspectUninstallPlan(for: item)
+            plan = computed
+        }
+    }
+
+    @ViewBuilder
+    private func kindBadge(for kind: SoftwareUninstallKind) -> some View {
+        switch kind {
+        case .greenSymlink:
+            BadgeChip(text: l10n.t("绿色软链", "Portable Symlink"), tint: .blue)
+        case .containerInstalled:
+            BadgeChip(text: l10n.t("容器内安装", "Container Installed"), tint: .teal)
+        case .crossoverManaged:
+            BadgeChip(text: "CrossOver", tint: .orange)
+        case .externalOrUnsupported:
+            BadgeChip(text: l10n.t("外部路径", "External Path"), tint: .secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func planDetails(_ plan: SoftwareUninstallPlan) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            pathRow(label: l10n.t("可执行文件", "Executable"), path: plan.executablePath)
+
+            switch plan.kind {
+            case let .greenSymlink(symlinkURL, resolvedSourceURL, canTrashSource, sourceRefusalReason):
+                pathRow(label: l10n.t("容器软链", "Symlink"), path: symlinkURL.path)
+                if let resolvedSourceURL {
+                    pathRow(label: l10n.t("源目录", "Source Folder"), path: resolvedSourceURL.path)
+                }
+                if !canTrashSource, let reason = sourceRefusalReason {
+                    safetyNote(reason)
+                }
+            case let .containerInstalled(appDirectoryURL, canTrashDirectory, refusalReason):
+                if let appDirectoryURL {
+                    pathRow(label: l10n.t("程序目录", "App Folder"), path: appDirectoryURL.path)
+                }
+                if !canTrashDirectory, let reason = refusalReason {
+                    safetyNote(reason)
+                }
+            case let .crossoverManaged(bottleName):
+                safetyNote(l10n.t(
+                    "该项目属于 CrossOver 容器「\(bottleName.isEmpty ? "CrossOver" : bottleName)」，Port86 不会直接删除 CrossOver 容器内的文件。",
+                    "This item belongs to CrossOver bottle '\(bottleName.isEmpty ? "CrossOver" : bottleName)'. Direct file deletion is disabled to avoid modifying CrossOver bottles."
+                ))
+            case let .externalOrUnsupported(reason):
+                safetyNote(reason)
+            }
+        }
+    }
+
+    private func pathRow(label: String, path: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text(path)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func safetyNote(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "shield.lefthalf.filled")
+                .foregroundStyle(.orange)
+                .font(.caption)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            if let plan {
+                switch plan.kind {
+                case let .greenSymlink(_, _, canTrashSource, _):
+                    HStack(spacing: 8) {
+                        Button(l10n.t("取消", "Cancel")) {
+                            dismiss()
+                        }
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(isWorking)
+
+                        Spacer(minLength: 0)
+
+                        Button(l10n.t("仅移除容器软链并移出库", "Remove Symlink & Library Entry Only")) {
+                            runAction {
+                                await service.uninstallGreenSymlinkItem(item, trashSource: false, store: store)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isWorking)
+                    }
+
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button(role: .destructive) {
+                            runAction {
+                                await service.uninstallGreenSymlinkItem(item, trashSource: true, store: store)
+                            }
+                        } label: {
+                            Label(
+                                l10n.t("同时将源目录移入废纸篓并移出库", "Move Source Folder to Trash & Remove"),
+                                systemImage: "trash"
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .disabled(isWorking || !canTrashSource)
+                    }
+
+                case let .containerInstalled(_, canTrashDirectory, _):
+                    HStack(spacing: 8) {
+                        Button(l10n.t("取消", "Cancel")) {
+                            dismiss()
+                        }
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(isWorking)
+
+                        Spacer(minLength: 0)
+
+                        Button(l10n.t("启动容器卸载程序（wine uninstaller）", "Launch Container Uninstaller (wine uninstaller)")) {
+                            Task {
+                                await service.launchContainerUninstaller(for: item)
+                            }
+                            dismiss()
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isWorking)
+                    }
+
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button(role: .destructive) {
+                            runAction {
+                                await service.uninstallContainerAppByTrashing(item, store: store)
+                            }
+                        } label: {
+                            Label(
+                                l10n.t("将程序目录移入废纸篓并移出库", "Move App Folder to Trash & Remove"),
+                                systemImage: "trash"
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .disabled(isWorking || !canTrashDirectory)
+                    }
+
+                case .crossoverManaged, .externalOrUnsupported:
+                    HStack(spacing: 8) {
+                        Button(l10n.t("取消", "Cancel")) {
+                            dismiss()
+                        }
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(isWorking)
+
+                        Spacer(minLength: 0)
+
+                        Button(l10n.t("仅从库中移除", "Remove from Library Only")) {
+                            store.delete(id: item.id)
+                            dismiss()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isWorking)
+                    }
+                }
+            } else {
+                HStack {
+                    Spacer(minLength: 0)
+                    Button(l10n.t("取消", "Cancel")) {
+                        dismiss()
+                    }
+                    .keyboardShortcut(.cancelAction)
+                }
+            }
+        }
+    }
+
+    private func runAction(_ work: @escaping () async -> Bool) {
+        isWorking = true
+        errorMessage = nil
+        Task {
+            let ok = await work()
+            isWorking = false
+            if ok {
+                dismiss()
+            } else {
+                errorMessage = service.lastError ?? l10n.t("操作失败，请检查文件权限后重试。", "Operation failed. Please check file permissions and retry.")
+            }
+        }
+    }
 }

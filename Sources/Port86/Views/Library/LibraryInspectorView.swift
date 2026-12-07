@@ -9,6 +9,7 @@ struct LibraryInspectorView: View {
     let onEdit: (LibraryItem) -> Void
     let onShowLog: (LibraryItem) -> Void
     let onLaunch: (LibraryItem) -> Void
+    let onRequestUninstall: (LibraryItem) -> Void
 
     @EnvironmentObject private var l10n: L10n
 
@@ -268,6 +269,24 @@ struct LibraryInspectorView: View {
                     Task { _ = await service.syncSteamLibrary(into: store) }
                 }
             }
+
+            Divider()
+                .padding(.vertical, 2)
+
+            inspectorActionRow(
+                title: l10n.t("从库中移除", "Remove from Library"),
+                systemImage: "minus.circle"
+            ) {
+                store.delete(id: item.id)
+            }
+
+            inspectorActionRow(
+                title: l10n.t("卸载 / 删除软件…", "Uninstall / Delete Software…"),
+                systemImage: "trash",
+                isDestructive: true
+            ) {
+                onRequestUninstall(item)
+            }
         }
     }
 
@@ -290,27 +309,28 @@ struct LibraryInspectorView: View {
     private func inspectorActionRow(
         title: String,
         systemImage: String,
+        isDestructive: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: systemImage)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(isDestructive ? Color.red : Color.secondary)
                     .frame(width: 16, alignment: .center)
                 Text(title)
                     .font(.callout)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(isDestructive ? Color.red : Color.primary)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right")
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(isDestructive ? Color.red.opacity(0.65) : Color.secondary.opacity(0.5))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.primary.opacity(0.04))
+                    .fill(isDestructive ? Color.red.opacity(0.08) : Color.primary.opacity(0.04))
             )
             .contentShape(Rectangle())
         }

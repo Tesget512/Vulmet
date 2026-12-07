@@ -11,7 +11,7 @@ enum SteamInstallDestinationMode: String, CaseIterable, Identifiable {
 
 struct SteamInstallRequest: Sendable {
     enum Target: Sendable {
-        case newContainer(name: String, wineRoot: String, retinaMode: Bool, dpi: Int)
+        case newContainer(name: String, wineRoot: String, retinaMode: Bool, dpi: Int, cjkFonts: Bool = true)
         case existingContainer(prefixPath: String, wineRoot: String?)
     }
 
@@ -28,6 +28,7 @@ struct InstallSteamSheet: View {
     @State private var wineRoot = ""
     @State private var retinaMode = false
     @State private var dpi = 96
+    @State private var applyPanCJKFonts = true
     @State private var selectedExistingPrefixPath = ""
 
     private var hasCrossOverSteamBottle: Bool {
@@ -100,6 +101,13 @@ struct InstallSteamSheet: View {
                                 dpi = 96
                             }
                         }
+                        Toggle(
+                            l10n.t(
+                                "自动配置泛 CJK 字体 (LXGWNeoXiHeiPlus + FontLink)",
+                                "Auto-configure Pan-CJK Fonts (LXGWNeoXiHeiPlus + FontLink)"
+                            ),
+                            isOn: $applyPanCJKFonts
+                        )
                     }
                 } else {
                     Section(l10n.t("选择已有 Wine 容器", "Existing Wine Container")) {
@@ -158,7 +166,8 @@ struct InstallSteamSheet: View {
                                 name: cleanName.isEmpty ? "Steam" : cleanName,
                                 wineRoot: wineRoot,
                                 retinaMode: retinaMode,
-                                dpi: dpi
+                                dpi: dpi,
+                                cjkFonts: applyPanCJKFonts
                             )
                         )
                     case .existingContainer:
@@ -182,7 +191,7 @@ struct InstallSteamSheet: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
-        .frame(width: 520, height: hasCrossOverSteamBottle ? 470 : 410)
+        .frame(width: 520, height: hasCrossOverSteamBottle ? 500 : 440)
         .onAppear {
             if wineRoot.isEmpty {
                 wineRoot = service.preferredWineRoot

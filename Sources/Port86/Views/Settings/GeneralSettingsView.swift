@@ -11,11 +11,30 @@ struct GeneralSettingsView: View {
         Port86Paths.supportDirectory().path
     }
 
-    private var airconvLabel: String {
-        if let ver = service.doctorResponse?.airconvVersion {
-            return "D3DMetal-x86 · AIRCONV v\(ver)"
+    private var installedD3DMetalLayer: GraphicsLayerStatus? {
+        service.graphicsLayers.first(where: {
+            $0.kind == ManagedLayerKind.d3dmetal.rawValue && $0.installed
+        })
+    }
+
+    private var d3dMetalStatusLabel: String? {
+        guard service.isD3DMetalAvailable else { return nil }
+        let layerVersion = installedD3DMetalLayer?.version?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let airconv = service.doctorResponse?.airconvVersion
+        if let layerVersion, !layerVersion.isEmpty {
+            if layerVersion.localizedCaseInsensitiveContains("airconv") {
+                return "D3DMetal-x86 · \(layerVersion)"
+            }
+            if let airconv {
+                return "D3DMetal-x86 \(layerVersion) · AIRCONV v\(airconv)"
+            }
+            return "D3DMetal-x86 \(layerVersion)"
         }
-        return "D3DMetal-x86 · AIRCONV v137"
+        if let airconv {
+            return "D3DMetal-x86 · AIRCONV v\(airconv)"
+        }
+        return "D3DMetal-x86"
     }
 
     var body: some View {
@@ -54,9 +73,21 @@ struct GeneralSettingsView: View {
                 }
 
                 LabeledContent(l10n.t("内置图形运行时", "Built-in Graphics Runtime")) {
-                    Text(airconvLabel)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        if let statusLabel = d3dMetalStatusLabel {
+                            Text(statusLabel)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.primary)
+                        } else {
+                            Text(l10n.t("未安装（可选）", "Not Installed (Optional)"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button(l10n.t("管理…", "Manage…")) {
+                            onSelectSection(.layers)
+                        }
+                        .controlSize(.small)
+                    }
                 }
 
                 LabeledContent(l10n.t("默认 Wine 引擎", "Default Wine Engine")) {
@@ -169,8 +200,8 @@ private struct HUDSettingsSectionContent: View {
         )
 
         Text(l10n.t(
-            "快捷键：⇧⌘O 切换档位 · ⌥⇧⌘O 切换角落。游戏启动时自动显示，退出后自动隐藏并停止轮询。",
-            "Shortcuts: ⇧⌘O cycle mode · ⌥⇧⌘O cycle corner. Shows automatically on game launch and stops polling on exit."
+            "快捷键：⇧⌘O 切换档位 · ⌥⇧⌘O 切换角落。游戏运行时锚定跟随游戏窗口内角，切换后台或退出后自动隐藏并停止轮询。",
+            "Shortcuts: ⇧⌘O cycle mode · ⌥⇧⌘O cycle corner. Anchors inside the active game window and hides automatically when backgrounded or closed."
         ))
         .font(.caption2)
         .foregroundStyle(.secondary)

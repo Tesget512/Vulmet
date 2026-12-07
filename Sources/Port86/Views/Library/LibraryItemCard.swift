@@ -45,6 +45,7 @@ struct LibraryItemCard: View {
     let onEdit: () -> Void
     let onShowLog: () -> Void
     let onLaunch: () -> Void
+    let onRequestUninstall: () -> Void
 
     @EnvironmentObject private var l10n: L10n
     @State private var isHovering = false
@@ -206,9 +207,10 @@ struct LibraryItemCard: View {
             }
         }
         Divider()
-        Button(l10n.t("从库中移除", "Remove from Library"), role: .destructive) {
+        Button(l10n.t("从库中移除", "Remove from Library")) {
             store.delete(id: item.id)
         }
+        Button(l10n.t("卸载 / 删除软件…", "Uninstall / Delete Software…"), role: .destructive, action: onRequestUninstall)
     }
 
     @ViewBuilder
@@ -269,6 +271,7 @@ struct LibraryItemListRow: View {
     let onEdit: () -> Void
     let onShowLog: () -> Void
     let onLaunch: () -> Void
+    let onRequestUninstall: () -> Void
 
     @EnvironmentObject private var l10n: L10n
     @State private var isHovering = false
@@ -351,9 +354,10 @@ struct LibraryItemListRow: View {
                         }
                     }
                     Divider()
-                    Button(l10n.t("从库中移除", "Remove from Library"), role: .destructive) {
+                    Button(l10n.t("从库中移除", "Remove from Library")) {
                         store.delete(id: item.id)
                     }
+                    Button(l10n.t("卸载 / 删除软件…", "Uninstall / Delete Software…"), role: .destructive, action: onRequestUninstall)
                 } label: {
                     Image(systemName: "ellipsis")
                         .frame(width: 22, height: 22)
@@ -395,9 +399,10 @@ struct LibraryItemListRow: View {
                 service.revealItemDirectory(item)
             }
             Divider()
-            Button(l10n.t("从库中移除", "Remove from Library"), role: .destructive) {
+            Button(l10n.t("从库中移除", "Remove from Library")) {
                 store.delete(id: item.id)
             }
+            Button(l10n.t("卸载 / 删除软件…", "Uninstall / Delete Software…"), role: .destructive, action: onRequestUninstall)
         }
     }
 
