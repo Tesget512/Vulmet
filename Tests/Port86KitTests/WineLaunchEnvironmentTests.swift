@@ -1,0 +1,146 @@
+import XCTest
+@testable import Port86Kit
+
+final class WineLaunchEnvironmentTests: XCTestCase {
+    func testWineModeForcesBuiltinD3DOverridesWithoutOverwritingUserSettings() {
+        let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: "/opt/winecx/engine",
+            frameworksDir: "/opt/winecx/frameworks",
+            prefixPath: "/tmp/test-prefix",
+            userDLLOverrides: ["d3d9": "n", "customdll": "n,b"],
+            baseEnv: ["https_proxy": "http://127.0.0.1:7890"]
+        ))
+
+        let overrides = env["WINEDLLOVERRIDES"] ?? ""
+        XCTAssertTrue(overrides.contains("d3d9=n"), "User manual override must be preserved")
+        XCTAssertTrue(overrides.contains("customdll=n,b"))
+        for dll in ["d3d12=b", "d3d12core=b", "dxgi=b", "d3d11=b", "d3d10=b", "d3d10_1=b", "d3d10core=b"] {
+            XCTAssertTrue(overrides.contains(dll), "Missing required builtin override \(dll) in \(overrides)")
+        }
+        XCTAssertNil(env["VK_ICD_FILENAMES"])
+        XCTAssertEqual(env["WINE_D3D_CONFIG"], "renderer=gl")
+
+        let dyld = env["DYLD_FALLBACK_LIBRARY_PATH"] ?? ""
+        XCTAssertTrue(dyld.contains("/opt/winecx/engine/lib64/wine/x86_64-unix"))
+        XCTAssertTrue(dyld.contains("/opt/winecx/engine/lib64"))
+        XCTAssertTrue(dyld.contains("/opt/winecx/engine/lib/wine/x86_64-unix"))
+        XCTAssertTrue(dyld.contains("/opt/winecx/engine/lib"))
+        XCTAssertTrue(dyld.contains("/opt/winecx/frameworks"))
+        XCTAssertFalse(dyld.contains("moltenvkcx"))
+
+        XCTAssertTrue((env["NO_PROXY"] ?? "").contains("127.0.0.1"))
+        XCTAssertTrue((env["no_proxy"] ?? "").contains("localhost"))
+        XCTAssertTrue((env["NO_PROXY"] ?? "").contains("::1"))
+    }
+
+    func testAccelVKModeSetsNativeOverridesICDAndFullDYLDPaths() {
+        let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/tmp/isolated/engine",
+            frameworksDir: "/tmp/isolated/frameworks",
+            prefixPath: "/tmp/test-prefix",
+            accelVKDir: "/tmp/Layers/AccelVK/v0.1.0",
+            vkd3dCacheDir: "/tmp/cache/vkd3d",
+            baseEnv: ["DYLD_FALLBACK_LIBRARY_PATH": "/bad/moltenvk/dir:/custom/lib"],
+            hudEnabled: true
+        ))
+
+        let overrides = env["WINEDLLOVERRIDES"] ?? ""
+        for dll in ["d3d12=n", "d3d12core=n", "dxgi=n", "d3d11=n", "d3d10core=n", "d3d9=n"] {
+            XCTAssertTrue(overrides.contains(dll), "Missing AccelVK native override \(dll) in \(overrides)")
+        }
+        XCTAssertEqual(env["VK_ICD_FILENAMES"], "/tmp/Layers/AccelVK/v0.1.0/accelvk_icd.json")
+        XCTAssertEqual(env["VKD3D_SHADER_CACHE_PATH"], "/tmp/cache/vkd3d")
+        XCTAssertEqual(env["ACCELVK_WSI_STATS"], "1")
+
+        let dyld = env["DYLD_FALLBACK_LIBRARY_PATH"] ?? ""
+        XCTAssertTrue(dyld.hasPrefix("/tmp/Layers/AccelVK/v0.1.0:"))
+        XCTAssertTrue(dyld.contains("/tmp/isolated/engine/lib64/wine/x86_64-unix"))
+        XCTAssertTrue(dyld.contains("/tmp/isolated/engine/lib64"))
+        XCTAssertTrue(dyld.contains("/tmp/isolated/engine/lib/wine/x86_64-unix"))
+        XCTAssertTrue(dyld.contains("/tmp/isolated/engine/lib"))
+        XCTAssertTrue(dyld.contains("/tmp/isolated/frameworks"))
+        XCTAssertFalse(dyld.localizedCaseInsensitiveContains("moltenvk"))
+    }
+
+    func testIsolatedAccelVKRuntimeBuilderCreatesAllThreeSymlinkLocationsAndPurgesMoltenVK() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("port86-iso-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let fakePkg = tmp.appendingPathComponent("winecx-fake", isDirectory: true)
+        let fakeEngine = fakePkg.appendingPathComponent("engine", isDirectory: true)
+        let fakeFW = fakePkg.appendingPathComponent("frameworks", isDirectory: true)
+        try fm.createDirectory(at: fakeEngine.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: fakeEngine.appendingPathComponent("lib"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: fakeFW.appendingPathComponent("moltenvkcx"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: fakeFW.appendingPathComponent("renderer/apple_gptk"), withIntermediateDirectories: true)
+
+        let fakeWine = fakeEngine.appendingPathComponent("bin/wine")
+        try Data("#!/bin/sh\n".utf8).write(to: fakeWine)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeWine.path)
+        try Data("old-mvk".utf8).write(to: fakeEngine.appendingPathComponent("lib/libMoltenVK.dylib"))
+        try Data("old-mvk".utf8).write(to: fakeFW.appendingPathComponent("libMoltenVK.dylib"))
+        try Data("old-mvk".utf8).write(to: fakeFW.appendingPathComponent("moltenvkcx/libMoltenVK.dylib"))
+
+        let fakeAccel = tmp.appendingPathComponent("AccelVK", isDirectory: true)
+        try fm.createDirectory(at: fakeAccel, withIntermediateDirectories: true)
+        let fakeVk = fakeAccel.appendingPathComponent("libvulkan.1.dylib")
+        try Data("accelvk-loader".utf8).write(to: fakeVk)
+
+        let result = try IsolatedAccelVKRuntimeBuilder.prepare(
+            sourceWineRoot: fakeEngine.path,
+            sourceRunner: fakeWine.path,
+            sourceFrameworksDir: fakeFW.path,
+            accelVKDir: fakeAccel.path,
+            cacheBaseDir: tmp.appendingPathComponent("Cache", isDirectory: true)
+        )
+
+        let clonedEngine = URL(fileURLWithPath: result.wineRoot)
+        let clonedFW = URL(fileURLWithPath: try XCTUnwrap(result.frameworksDir))
+        let expectedDirs = [
+            clonedEngine.appendingPathComponent("lib"),
+            clonedEngine.appendingPathComponent("lib64"),
+            clonedFW,
+            clonedFW.appendingPathComponent("moltenvkcx"),
+        ]
+        for dir in expectedDirs {
+            for link in ["libMoltenVK.dylib", "libvulkan.1.dylib", "libvulkan.dylib"] {
+                let target = try fm.destinationOfSymbolicLink(atPath: dir.appendingPathComponent(link).path)
+                XCTAssertEqual(target, fakeVk.path, "Symlink \(dir.lastPathComponent)/\(link) must point to AccelVK libvulkan.1.dylib")
+            }
+        }
+        XCTAssertFalse(fm.fileExists(atPath: clonedFW.appendingPathComponent("renderer/apple_gptk").path))
+        // Source engine must remain 100% untouched!
+        XCTAssertEqual(try String(contentsOf: fakeFW.appendingPathComponent("moltenvkcx/libMoltenVK.dylib")), "old-mvk")
+    }
+
+    func testMoltenVKFreeFrameworksShadowExcludesVulkanAndPreservesHelperLibs() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("port86-nomvk-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let fw = tmp.appendingPathComponent("frameworks", isDirectory: true)
+        try fm.createDirectory(at: fw.appendingPathComponent("moltenvkcx"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: fw.appendingPathComponent("renderer"), withIntermediateDirectories: true)
+        try Data("mvk".utf8).write(to: fw.appendingPathComponent("libMoltenVK.dylib"))
+        try Data("vk".utf8).write(to: fw.appendingPathComponent("libvulkan.1.dylib"))
+        try Data("ft".utf8).write(to: fw.appendingPathComponent("libfreetype.6.dylib"))
+
+        let shadowPath = try IsolatedAccelVKRuntimeBuilder.prepareMoltenVKFreeFrameworks(
+            sourceFrameworksDir: fw.path,
+            cacheBaseDir: tmp.appendingPathComponent("cache", isDirectory: true)
+        )
+        let shadow = URL(fileURLWithPath: shadowPath)
+        XCTAssertTrue(fm.fileExists(atPath: shadow.appendingPathComponent("libfreetype.6.dylib").path))
+        XCTAssertFalse(fm.fileExists(atPath: shadow.appendingPathComponent("libMoltenVK.dylib").path))
+        XCTAssertFalse(fm.fileExists(atPath: shadow.appendingPathComponent("libvulkan.1.dylib").path))
+        XCTAssertFalse(fm.fileExists(atPath: shadow.appendingPathComponent("moltenvkcx").path))
+        XCTAssertFalse(fm.fileExists(atPath: shadow.appendingPathComponent("renderer").path))
+        // Original frameworks remain untouched!
+        XCTAssertTrue(fm.fileExists(atPath: fw.appendingPathComponent("libMoltenVK.dylib").path))
+    }
+}

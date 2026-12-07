@@ -5,209 +5,19 @@ import Port86Kit
 
 // MARK: - Pure Swift Direct Wine Launcher & Isolated AccelVK Runtime Builder
 
-struct IsolatedAccelVKRuntime: Sendable {
-    let wineRoot: String
-    let frameworksDir: String?
-    let wineBinary: String
-    let cacheDir: String
-}
-
-private struct IsolatedRuntimeStamp: Codable {
-    let sourceWineRoot: String
-    let sourceFrameworksDir: String?
-    let accelvkDir: String
-    let accelvkLibMTime: Int
-    let schemaVersion: Int
-}
-
 @MainActor
 extension BackendService {
     nonisolated static func prepareIsolatedAccelVKRuntimeSync(
         engine: WineEngineInfo,
         accelVKDir: String,
         supportDir: URL
-    ) throws -> IsolatedAccelVKRuntime {
-        let fm = FileManager.default
-        let accelLib = URL(fileURLWithPath: accelVKDir).appendingPathComponent("libvulkan.1.dylib")
-        guard fm.fileExists(atPath: accelLib.path) else {
-            throw NSError(domain: "Port86AccelVK", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "AccelVK 缺少 libvulkan.1.dylib：\(accelLib.path)"
-            ])
-        }
-        let libMTime = Int(((try? fm.attributesOfItem(atPath: accelLib.path)[.modificationDate] as? Date)?.timeIntervalSince1970) ?? 0)
-
-        let keyStr = "\(engine.wineRoot)|\(engine.frameworksDir ?? "")|\(accelVKDir)|v2"
-        let keyHash = SHA256.hash(data: Data(keyStr.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
-        let cacheRoot = supportDir
-            .appendingPathComponent("RuntimeCache", isDirectory: true)
-            .appendingPathComponent("AccelVK-\(keyHash)", isDirectory: true)
-        let stampURL = cacheRoot.appendingPathComponent(".port86-accelvk-runtime.json")
-
-        let desiredStamp = IsolatedRuntimeStamp(
+    ) throws -> IsolatedAccelVKRuntimeResult {
+        try IsolatedAccelVKRuntimeBuilder.prepare(
             sourceWineRoot: engine.wineRoot,
+            sourceRunner: engine.runner,
             sourceFrameworksDir: engine.frameworksDir,
-            accelvkDir: accelVKDir,
-            accelvkLibMTime: libMTime,
-            schemaVersion: 2
-        )
-
-        // Determine relative layout inside the clone
-        let srcWineURL = URL(fileURLWithPath: engine.wineRoot, isDirectory: true).standardizedFileURL
-        let srcFWURL = engine.frameworksDir.map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
-        let cloneParentPackage: Bool
-        let sourceCopyRoot: URL
-        let relWineSubpath: String
-        let relFWSubpath: String?
-
-        if let fw = srcFWURL, fw.deletingLastPathComponent() == srcWineURL.deletingLastPathComponent() {
-            cloneParentPackage = true
-            sourceCopyRoot = srcWineURL.deletingLastPathComponent()
-            relWineSubpath = srcWineURL.lastPathComponent
-            relFWSubpath = fw.lastPathComponent
-        } else {
-            cloneParentPackage = false
-            sourceCopyRoot = srcWineURL
-            relWineSubpath = ""
-            relFWSubpath = nil
-        }
-
-        let clonedBase = cacheRoot.appendingPathComponent("runtime", isDirectory: true)
-        let clonedWineRoot = relWineSubpath.isEmpty ? clonedBase : clonedBase.appendingPathComponent(relWineSubpath, isDirectory: true)
-        let clonedFWDir: URL?
-        if let relFW = relFWSubpath {
-            clonedFWDir = clonedBase.appendingPathComponent(relFW, isDirectory: true)
-        } else if srcFWURL != nil {
-            clonedFWDir = cacheRoot.appendingPathComponent("frameworks", isDirectory: true)
-        } else {
-            clonedFWDir = nil
-        }
-
-        // Check whether existing isolated clone is fresh & valid
-        let runnerName = URL(fileURLWithPath: engine.runner).lastPathComponent
-        let expectedRunner = clonedWineRoot.appendingPathComponent("bin/\(runnerName)").path
-        if let data = try? Data(contentsOf: stampURL),
-           let existing = try? JSONDecoder().decode(IsolatedRuntimeStamp.self, from: data),
-           existing.sourceWineRoot == desiredStamp.sourceWineRoot,
-           existing.sourceFrameworksDir == desiredStamp.sourceFrameworksDir,
-           existing.accelvkDir == desiredStamp.accelvkDir,
-           existing.accelvkLibMTime == desiredStamp.accelvkLibMTime,
-           existing.schemaVersion == desiredStamp.schemaVersion,
-           fm.isExecutableFile(atPath: expectedRunner),
-           fm.fileExists(atPath: clonedWineRoot.appendingPathComponent("lib/libMoltenVK.dylib").path),
-           fm.fileExists(atPath: clonedWineRoot.appendingPathComponent("lib64/libMoltenVK.dylib").path) {
-            return IsolatedAccelVKRuntime(
-                wineRoot: clonedWineRoot.path,
-                frameworksDir: clonedFWDir?.path,
-                wineBinary: expectedRunner,
-                cacheDir: cacheRoot.path
-            )
-        }
-
-        // Rebuild clean isolated CoW clone (never modifies source engine or /Applications/CrossOver.app)
-        let tmpStage = supportDir
-            .appendingPathComponent("RuntimeCache", isDirectory: true)
-            .appendingPathComponent("AccelVK-\(keyHash).tmp-\(UUID().uuidString.prefix(6))", isDirectory: true)
-        try fm.createDirectory(at: tmpStage, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tmpStage) }
-
-        func cowCopy(from src: URL, to dst: URL) throws {
-            var res = runProcessSync(
-                executable: "/bin/cp",
-                arguments: ["-cR", src.path, dst.path],
-                environment: [:],
-                currentDirectory: nil
-            )
-            if res.exitCode != 0 {
-                try? fm.removeItem(at: dst)
-                res = runProcessSync(
-                    executable: "/bin/cp",
-                    arguments: ["-R", src.path, dst.path],
-                    environment: [:],
-                    currentDirectory: nil
-                )
-            }
-            if res.exitCode != 0 {
-                throw NSError(domain: "Port86AccelVK", code: Int(res.exitCode), userInfo: [
-                    NSLocalizedDescriptionKey: "克隆隔离 Wine 运行时失败：\(res.stderr)"
-                ])
-            }
-        }
-
-        let stageRuntime = tmpStage.appendingPathComponent("runtime", isDirectory: true)
-        try cowCopy(from: sourceCopyRoot, to: stageRuntime)
-        if !cloneParentPackage, let fw = srcFWURL {
-            try cowCopy(from: fw, to: tmpStage.appendingPathComponent("frameworks", isDirectory: true))
-        }
-
-        let stageWineRoot = relWineSubpath.isEmpty ? stageRuntime : stageRuntime.appendingPathComponent(relWineSubpath, isDirectory: true)
-        let stageFWDir: URL?
-        if let relFW = relFWSubpath {
-            stageFWDir = stageRuntime.appendingPathComponent(relFW, isDirectory: true)
-        } else if srcFWURL != nil {
-            stageFWDir = tmpStage.appendingPathComponent("frameworks", isDirectory: true)
-        } else {
-            stageFWDir = nil
-        }
-
-        // 1. Remove ALL MoltenVK, Vulkan loader, and apple_gptk copies inside the isolated clone
-        func purgeVulkanArtifacts(in dir: URL) {
-            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
-            for item in items {
-                let name = item.lastPathComponent
-                if name.hasPrefix("libMoltenVK") || name.hasPrefix("libvulkan") || name == "apple_gptk" {
-                    try? fm.removeItem(at: item)
-                }
-            }
-        }
-
-        let libDir = stageWineRoot.appendingPathComponent("lib", isDirectory: true)
-        let lib64Dir = stageWineRoot.appendingPathComponent("lib64", isDirectory: true)
-        try fm.createDirectory(at: libDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: lib64Dir, withIntermediateDirectories: true)
-
-        purgeVulkanArtifacts(in: libDir)
-        purgeVulkanArtifacts(in: lib64Dir)
-        purgeVulkanArtifacts(in: libDir.appendingPathComponent("wine/x86_64-unix", isDirectory: true))
-        purgeVulkanArtifacts(in: lib64Dir.appendingPathComponent("wine/x86_64-unix", isDirectory: true))
-
-        var symlinkTargetDirs: [URL] = [libDir, lib64Dir]
-
-        if let stageFWDir, fm.fileExists(atPath: stageFWDir.path) {
-            purgeVulkanArtifacts(in: stageFWDir)
-            try? fm.removeItem(at: stageFWDir.appendingPathComponent("renderer/apple_gptk", isDirectory: true))
-            try? fm.removeItem(at: stageFWDir.appendingPathComponent("GStreamer.framework/Versions/1.0/lib/libMoltenVK.dylib"))
-            symlinkTargetDirs.append(stageFWDir)
-
-            let mvkCX = stageFWDir.appendingPathComponent("moltenvkcx", isDirectory: true)
-            if fm.fileExists(atPath: mvkCX.path) {
-                purgeVulkanArtifacts(in: mvkCX)
-                symlinkTargetDirs.append(mvkCX)
-            }
-        }
-
-        // 2. Symlink libMoltenVK.dylib, libvulkan.1.dylib, libvulkan.dylib -> AccelVK libvulkan.1.dylib
-        //    in ALL required locations: wineRoot/lib/, wineRoot/lib64/, and frameworks[/moltenvkcx]/
-        let symlinkNames = ["libMoltenVK.dylib", "libvulkan.1.dylib", "libvulkan.dylib"]
-        for targetDir in symlinkTargetDirs {
-            try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
-            for linkName in symlinkNames {
-                let linkURL = targetDir.appendingPathComponent(linkName)
-                try? fm.removeItem(at: linkURL)
-                try fm.createSymbolicLink(atPath: linkURL.path, withDestinationPath: accelLib.path)
-            }
-        }
-
-        let stampData = try JSONEncoder().encode(desiredStamp)
-        try stampData.write(to: tmpStage.appendingPathComponent(".port86-accelvk-runtime.json"), options: .atomic)
-
-        try? fm.removeItem(at: cacheRoot)
-        try fm.moveItem(at: tmpStage, to: cacheRoot)
-
-        return IsolatedAccelVKRuntime(
-            wineRoot: clonedWineRoot.path,
-            frameworksDir: clonedFWDir?.path,
-            wineBinary: expectedRunner,
-            cacheDir: cacheRoot.path
+            accelVKDir: accelVKDir,
+            cacheBaseDir: supportDir.appendingPathComponent("RuntimeCache", isDirectory: true)
         )
     }
 
@@ -290,6 +100,16 @@ extension BackendService {
             var launchWineRoot = baseEngine.wineRoot
             var launchFWDir = baseEngine.frameworksDir
             var launchWineBin = baseEngine.runner
+
+            if backendKind == .wine, let fwDir = baseEngine.frameworksDir, !fwDir.isEmpty {
+                let cacheBase = supportDir.appendingPathComponent("RuntimeCache", isDirectory: true)
+                if let cleanFW = try? IsolatedAccelVKRuntimeBuilder.prepareMoltenVKFreeFrameworks(
+                    sourceFrameworksDir: fwDir,
+                    cacheBaseDir: cacheBase
+                ) {
+                    launchFWDir = cleanFW
+                }
+            }
 
             if backendKind == .accelvk, let accelDir = accelVKDir {
                 // Ensure vkd3d-proton / DXVK DLLs are deployed into prefix if missing

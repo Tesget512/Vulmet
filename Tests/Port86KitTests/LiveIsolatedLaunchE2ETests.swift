@@ -1,0 +1,334 @@
+import CoreGraphics
+import Foundation
+import XCTest
+@testable import Port86Kit
+
+final class LiveIsolatedLaunchE2ETests: XCTestCase {
+    func testLiveIsolatedWineAndAccelVKLaunch() throws {
+        guard ProcessInfo.processInfo.environment["PORT86_LIVE_E2E"] == "1" else {
+            throw XCTSkip("Set PORT86_LIVE_E2E=1 to execute live hardware isolated-container verification.")
+        }
+
+        let fm = FileManager.default
+        let supportDir = Port86Paths.supportDirectory()
+        let enginePkg = supportDir.appendingPathComponent("Engines/winecx-26.3-r35", isDirectory: true)
+        let engineRoot = enginePkg.appendingPathComponent("engine", isDirectory: true)
+        let engineFW = enginePkg.appendingPathComponent("frameworks", isDirectory: true)
+        let wineBin = engineRoot.appendingPathComponent("bin/wine").path
+        let wineserverBin = engineRoot.appendingPathComponent("bin/wineserver").path
+        let accelVKDir = supportDir.appendingPathComponent("Layers/AccelVK/v0.1.0", isDirectory: true)
+        let vkd3dDir = supportDir.appendingPathComponent("Layers/vkd3d-proton/v3.2", isDirectory: true)
+        let dxvkDir = supportDir.appendingPathComponent("Layers/DXVK-Upstream/v3.2", isDirectory: true)
+        let helloTriangle = "/Users/tesget/Documents/GPTK_For_x86/build/alloy-tests/hello_triangle.exe"
+
+        XCTAssertTrue(fm.isExecutableFile(atPath: wineBin), "Missing WineCX binary at \(wineBin)")
+        XCTAssertTrue(fm.fileExists(atPath: accelVKDir.appendingPathComponent("libvulkan_radeon.dylib").path))
+        XCTAssertTrue(fm.fileExists(atPath: helloTriangle))
+
+        // Brand-new temporary isolated test sandbox (never touches DefaultApps / DailyApps!)
+        let sandbox = fm.temporaryDirectory.appendingPathComponent("port86-live-e2e-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let prefixDir = sandbox.appendingPathComponent("prefix", isDirectory: true)
+        let runtimeCacheDir = sandbox.appendingPathComponent("runtime-cache", isDirectory: true)
+        try fm.createDirectory(at: prefixDir, withIntermediateDirectories: true)
+        defer {
+            // Kill temp wineserver and remove entire temporary sandbox
+            var killEnv = ProcessInfo.processInfo.environment
+            killEnv["WINEPREFIX"] = prefixDir.path
+            _ = runSync(executable: wineserverBin, arguments: ["-k"], env: killEnv, timeoutSec: 8)
+            try? fm.removeItem(at: sandbox)
+        }
+
+        // 1. Initialize isolated prefix via wineboot --init
+        let initEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: engineRoot.path,
+            frameworksDir: engineFW.path,
+            prefixPath: prefixDir.path,
+            baseEnv: ProcessInfo.processInfo.environment
+        ))
+        let bootRes = runSync(executable: wineBin, arguments: ["wineboot", "--init"], env: initEnv, timeoutSec: 30)
+        XCTAssertEqual(bootRes.code, 0, "wineboot --init failed: \(bootRes.output)")
+        _ = runSync(executable: wineserverBin, arguments: ["-w"], env: initEnv, timeoutSec: 15)
+
+        // 2. Deploy vkd3d-proton + DXVK-Upstream DLLs into the isolated prefix system32/
+        let sys32 = prefixDir.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+        for dll in ["d3d12.dll", "d3d12core.dll"] {
+            let src = vkd3dDir.appendingPathComponent("x64/\(dll)")
+            let dst = sys32.appendingPathComponent(dll)
+            try? fm.removeItem(at: dst)
+            try fm.copyItem(at: src, to: dst)
+        }
+        for dll in ["dxgi.dll", "d3d11.dll", "d3d10core.dll", "d3d9.dll"] {
+            let src = dxvkDir.appendingPathComponent("x64/\(dll)")
+            let dst = sys32.appendingPathComponent(dll)
+            try? fm.removeItem(at: dst)
+            try fm.copyItem(at: src, to: dst)
+        }
+
+        // ============================================================
+        // TEST 1: .accelvk mode (isolated CoW runtime + RADV + 60 frames)
+        // ============================================================
+        let isolated = try IsolatedAccelVKRuntimeBuilder.prepare(
+            sourceWineRoot: engineRoot.path,
+            sourceRunner: wineBin,
+            sourceFrameworksDir: engineFW.path,
+            accelVKDir: accelVKDir.path,
+            cacheBaseDir: runtimeCacheDir
+        )
+        let accelUserEnv: [String: String] = [
+            "ACCELVK_INFO_LOG": "1",
+            "VKD3D_DEBUG": "info",
+            "DYLD_PRINT_LIBRARIES": "1",
+            "WINEDEBUG": "-all,+loaddll",
+        ]
+        let accelEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: isolated.wineRoot,
+            frameworksDir: isolated.frameworksDir,
+            prefixPath: prefixDir.path,
+            accelVKDir: accelVKDir.path,
+            vkd3dCacheDir: sandbox.appendingPathComponent("vkd3d-cache").path,
+            userEnv: accelUserEnv,
+            baseEnv: ProcessInfo.processInfo.environment,
+            hudEnabled: true
+        ))
+        let accelRes = runSync(
+            executable: isolated.wineBinary,
+            arguments: [helloTriangle, "--frames", "60"],
+            env: accelEnv,
+            timeoutSec: 30
+        )
+        _ = runSync(executable: wineserverBin, arguments: ["-k"], env: accelEnv, timeoutSec: 8)
+
+        print("=== [E2E .accelvk] exit=\(accelRes.code) ===")
+        print("WINEDLLOVERRIDES=\(accelEnv["WINEDLLOVERRIDES"] ?? "")")
+        print("VK_ICD_FILENAMES=\(accelEnv["VK_ICD_FILENAMES"] ?? "")")
+        let accelInteresting = accelRes.output
+            .components(separatedBy: .newlines)
+            .filter { l in
+                l.contains("libvulkan_radeon")
+                    || l.contains("radv")
+                    || l.contains("RADV")
+                    || l.contains("MoltenVK")
+                    || l.contains("mvk-")
+                    || l.contains("hello_triangle")
+                    || l.contains("vkd3d")
+                    || l.contains("Loaded L\"C:\\\\windows\\\\system32\\\\d3d12")
+                    || l.contains("Loaded L\"C:\\\\windows\\\\system32\\\\dxgi")
+            }
+        for line in accelInteresting.prefix(40) {
+            print("  [accelvk] \(line)")
+        }
+
+        XCTAssertEqual(accelRes.code, 0, "hello_triangle.exe under .accelvk failed (exit \(accelRes.code))")
+        XCTAssertTrue(
+            accelRes.output.contains("libvulkan_radeon.dylib") || accelRes.output.contains("radv-wsi-macos:"),
+            "Expected AccelVK RADV (libvulkan_radeon.dylib / radv-wsi-macos) in output!"
+        )
+        let realMoltenVKLoadedInAccel = accelRes.output
+            .components(separatedBy: .newlines)
+            .filter { $0.contains("dyld[") && $0.contains("MoltenVK") && !$0.contains("AccelVK") }
+        XCTAssertTrue(
+            realMoltenVKLoadedInAccel.isEmpty && !accelRes.output.contains("[mvk-info]"),
+            "Real MoltenVK must NEVER load in .accelvk mode! Found: \(realMoltenVKLoadedInAccel)"
+        )
+
+        // ============================================================
+        // TEST 2: .wine mode (IN THE SAME PREFIX with DXVK/vkd3d DLLs!)
+        // ============================================================
+        let cleanWineFW = try IsolatedAccelVKRuntimeBuilder.prepareMoltenVKFreeFrameworks(
+            sourceFrameworksDir: engineFW.path,
+            cacheBaseDir: runtimeCacheDir
+        )
+        let wineEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: engineRoot.path,
+            frameworksDir: cleanWineFW,
+            prefixPath: prefixDir.path,
+            userEnv: [
+                "WINEDEBUG": "-all,+loaddll",
+                "DYLD_PRINT_LIBRARIES": "1",
+            ],
+            baseEnv: ProcessInfo.processInfo.environment
+        ))
+        // Launch Wine's dxdiag (loads dxgi, d3d11, d3d9!) + notepad window verification
+        let dxdiagTxt = prefixDir.appendingPathComponent("drive_c/dxdiag_out.txt")
+        let dxdiagRes = runSync(
+            executable: wineBin,
+            arguments: ["dxdiag", "/t", "C:\\dxdiag_out.txt"],
+            env: wineEnv,
+            timeoutSec: 25
+        )
+        // Also launch windowed notepad briefly and confirm a visible Wine window renders cleanly
+        let notepadCheck = runWindowedCheck(
+            executable: wineBin,
+            arguments: ["notepad"],
+            env: wineEnv,
+            holdSeconds: 2.5
+        )
+        _ = runSync(executable: wineserverBin, arguments: ["-k"], env: wineEnv, timeoutSec: 8)
+
+        let combinedWineOutput = dxdiagRes.output + "\n" + notepadCheck.output
+        print("=== [E2E .wine] dxdiag_exit=\(dxdiagRes.code) notepad_window_seen=\(notepadCheck.sawWindow) ===")
+        print("WINEDLLOVERRIDES=\(wineEnv["WINEDLLOVERRIDES"] ?? "")")
+        let wineInteresting = combinedWineOutput
+            .components(separatedBy: .newlines)
+            .filter { l in
+                l.contains("d3d11.dll")
+                    || l.contains("dxgi.dll")
+                    || l.contains("d3d9.dll")
+                    || l.contains("d3d12.dll")
+                    || l.contains("wined3d")
+                    || l.contains("MoltenVK")
+                    || l.contains("libvulkan")
+                    || l.contains("mvk-")
+            }
+        for line in wineInteresting.prefix(40) {
+            print("  [wine] \(line)")
+        }
+
+        let wineOverrides = wineEnv["WINEDLLOVERRIDES"] ?? ""
+        XCTAssertTrue(wineOverrides.contains("d3d11=b"))
+        XCTAssertTrue(wineOverrides.contains("dxgi=b"))
+        XCTAssertTrue(wineOverrides.contains("d3d12=b"))
+        XCTAssertTrue(wineOverrides.contains("d3d9=b"))
+        XCTAssertEqual(dxdiagRes.code, 0, "dxdiag under .wine failed")
+        XCTAssertTrue(fm.fileExists(atPath: dxdiagTxt.path), "dxdiag report should be generated")
+
+        // Verify ZERO native DXVK/vkd3d/D3DMetal DLLs loaded in .wine mode!
+        let nativeD3DLoads = combinedWineOutput
+            .components(separatedBy: .newlines)
+            .filter { l in
+                l.contains("loaddll") && l.contains("native PE module")
+                    && (l.contains("d3d11.dll") || l.contains("dxgi.dll") || l.contains("d3d12.dll") || l.contains("d3d9.dll"))
+            }
+        XCTAssertTrue(
+            nativeD3DLoads.isEmpty,
+            ".wine mode must NEVER load native DXVK/vkd3d/D3DMetal DLLs! Found: \(nativeD3DLoads)"
+        )
+
+        // Verify ZERO MoltenVK loaded in .wine mode!
+        let mvkInWine = combinedWineOutput
+            .components(separatedBy: .newlines)
+            .filter { $0.contains("MoltenVK") || $0.contains("[mvk-info]") }
+        XCTAssertTrue(
+            mvkInWine.isEmpty,
+            ".wine mode must NEVER load MoltenVK! Found: \(mvkInWine)"
+        )
+        XCTAssertTrue(notepadCheck.sawWindow, "Expected visible Wine window rendered in .wine mode")
+    }
+
+    private func runSync(
+        executable: String,
+        arguments: [String],
+        env: [String: String],
+        timeoutSec: Double
+    ) -> (code: Int32, output: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+        proc.environment = env
+        proc.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+
+        var outData = Data()
+        let lock = NSLock()
+        pipe.fileHandleForReading.readabilityHandler = { h in
+            let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil; return }
+            lock.lock()
+            outData.append(d)
+            lock.unlock()
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            Thread.sleep(forTimeInterval: 0.3)
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+        }
+        proc.waitUntilExit()
+        pipe.fileHandleForReading.readabilityHandler = nil
+        let rem = pipe.fileHandleForReading.readDataToEndOfFile()
+        lock.lock()
+        outData.append(rem)
+        lock.unlock()
+        return (proc.terminationStatus, String(data: outData, encoding: .utf8) ?? "")
+    }
+
+    private func runWindowedCheck(
+        executable: String,
+        arguments: [String],
+        env: [String: String],
+        holdSeconds: Double
+    ) -> (sawWindow: Bool, output: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+        proc.environment = env
+        proc.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+
+        var outData = Data()
+        let lock = NSLock()
+        pipe.fileHandleForReading.readabilityHandler = { h in
+            let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil; return }
+            lock.lock()
+            outData.append(d)
+            lock.unlock()
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            return (false, error.localizedDescription)
+        }
+
+        var sawWindow = false
+        let deadline = Date().addingTimeInterval(holdSeconds + 5.0)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.25)
+            if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
+                for info in list {
+                    let owner = (info[kCGWindowOwnerName as String] as? String) ?? ""
+                    let name = (info[kCGWindowName as String] as? String) ?? ""
+                    if owner.localizedCaseInsensitiveContains("wine") || name.localizedCaseInsensitiveContains("notepad") {
+                        sawWindow = true
+                        break
+                    }
+                }
+            }
+            if sawWindow {
+                Thread.sleep(forTimeInterval: 0.5)
+                break
+            }
+        }
+
+        if proc.isRunning {
+            proc.terminate()
+            Thread.sleep(forTimeInterval: 0.3)
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+        }
+        proc.waitUntilExit()
+        pipe.fileHandleForReading.readabilityHandler = nil
+        let rem = pipe.fileHandleForReading.readDataToEndOfFile()
+        lock.lock()
+        outData.append(rem)
+        lock.unlock()
+        return (sawWindow, String(data: outData, encoding: .utf8) ?? "")
+    }
+}

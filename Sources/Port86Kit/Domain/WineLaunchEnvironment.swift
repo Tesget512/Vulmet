@@ -73,6 +73,8 @@ public enum WineLaunchEnvironment {
         ("d3d10_1", "b"),
         ("d3d10core", "b"),
         ("d3d9", "b"),
+        ("winevulkan", ""),
+        ("vulkan-1", ""),
     ]
 
     /// Native overrides forced by default in `.accelvk` mode so Wine loads vkd3d-proton & DXVK.
@@ -124,7 +126,7 @@ public enum WineLaunchEnvironment {
         for name in userMap.keys.sorted() {
             let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
             let mode = (userMap[name] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedName.isEmpty, !mode.isEmpty else { continue }
+            guard !trimmedName.isEmpty else { continue }
             let key = trimmedName.lowercased()
             if let idx = entries.firstIndex(where: { $0.dll.lowercased() == key }) {
                 entries[idx] = (trimmedName, mode)
