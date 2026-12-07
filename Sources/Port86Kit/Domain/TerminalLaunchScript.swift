@@ -7,14 +7,16 @@ public struct TerminalLaunchScript: Equatable, Sendable {
     public let runtimePath: String?
     public let cliPath: String
     public let crossoverBottle: String?
+    public let frameworksDir: String?
 
     public init(
         containerName: String,
         prefixPath: String,
         wineRoot: String,
         runtimePath: String?,
-        cliPath: String,
-        crossoverBottle: String? = nil
+        cliPath: String = "",
+        crossoverBottle: String? = nil,
+        frameworksDir: String? = nil
     ) {
         self.containerName = containerName
         self.prefixPath = prefixPath
@@ -22,6 +24,7 @@ public struct TerminalLaunchScript: Equatable, Sendable {
         self.runtimePath = runtimePath
         self.cliPath = cliPath
         self.crossoverBottle = crossoverBottle
+        self.frameworksDir = frameworksDir
     }
 
     public static func shellQuote(_ value: String) -> String {
@@ -38,10 +41,18 @@ public struct TerminalLaunchScript: Equatable, Sendable {
             .appendingPathComponent("drive_c")
             .path
 
+        var dyldParts = [wineUnixLib, wineLib]
+        if let fw = frameworksDir, !fw.isEmpty {
+            let wineLib64Unix = root.appendingPathComponent("lib64/wine/x86_64-unix").path
+            let wineLib64 = root.appendingPathComponent("lib64").path
+            dyldParts = [wineLib64Unix, wineLib64, wineUnixLib, wineLib, fw]
+        }
+        let dyldExpr = dyldParts.joined(separator: ":")
+
         var exports = [
             "export WINEPREFIX=\(Self.shellQuote(prefixPath))",
             "export PATH=\(Self.shellQuote(wineBin)):\"$PATH\"",
-            "export DYLD_FALLBACK_LIBRARY_PATH=\(Self.shellQuote("\(wineUnixLib):\(wineLib)")):\"${DYLD_FALLBACK_LIBRARY_PATH:-}\"",
+            "export DYLD_FALLBACK_LIBRARY_PATH=\(Self.shellQuote(dyldExpr)):\"${DYLD_FALLBACK_LIBRARY_PATH:-}\"",
         ]
 
         if let crossoverBottle, !crossoverBottle.isEmpty {
@@ -60,10 +71,23 @@ public struct TerminalLaunchScript: Equatable, Sendable {
         }
 
         let invocation: String
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            invocation = "/usr/bin/python3 \(Self.shellQuote(cliPath)) run --crossover \(Self.shellQuote(crossoverBottle)) --backend d3dmetal --interactive -- cmd"
+        let trimmedCLI = cliPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCLI.isEmpty {
+            if let crossoverBottle, !crossoverBottle.isEmpty {
+                invocation = "/usr/bin/python3 \(Self.shellQuote(trimmedCLI)) run --crossover \(Self.shellQuote(crossoverBottle)) --backend d3dmetal --interactive -- cmd"
+            } else {
+                invocation = "/usr/bin/python3 \(Self.shellQuote(trimmedCLI)) run --wine \(Self.shellQuote(wineRoot)) --prefix \(Self.shellQuote(prefixPath)) --backend d3dmetal --interactive -- cmd"
+            }
+        } else if let crossoverBottle, !crossoverBottle.isEmpty {
+            let cxWine = root.appendingPathComponent("bin/wine").path
+            invocation = "\(Self.shellQuote(cxWine)) --bottle \(Self.shellQuote(crossoverBottle)) cmd"
         } else {
-            invocation = "/usr/bin/python3 \(Self.shellQuote(cliPath)) run --wine \(Self.shellQuote(wineRoot)) --prefix \(Self.shellQuote(prefixPath)) --backend d3dmetal --interactive -- cmd"
+            let builtinOverrides = WineLaunchEnvironment.wineModeDefaultOverrides
+                .map { "\($0.dll)=\($0.mode)" }
+                .joined(separator: ";")
+            exports.append("export WINEDLLOVERRIDES=\(Self.shellQuote(builtinOverrides))")
+            let directWine = root.appendingPathComponent("bin/wine").path
+            invocation = "\(Self.shellQuote(directWine)) cmd"
         }
 
         return """
