@@ -66,6 +66,35 @@ final class StreamingLineState: @unchecked Sendable {
     }
 }
 
+final class DownloadSpeedTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private let startedAt = Date()
+    private var lastSampleDate = Date()
+    private var lastSampleBytes: Int64 = 0
+    private var smoothedSpeed: Double = 0
+
+    func record(totalBytesWritten: Int64) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        let dt = now.timeIntervalSince(lastSampleDate)
+        if dt >= 0.35 {
+            let delta = max(0, totalBytesWritten - lastSampleBytes)
+            let instant = Double(delta) / dt
+            smoothedSpeed = smoothedSpeed <= 0 ? instant : (smoothedSpeed * 0.65 + instant * 0.35)
+            lastSampleDate = now
+            lastSampleBytes = totalBytesWritten
+            return smoothedSpeed
+        }
+        if smoothedSpeed > 0 {
+            return smoothedSpeed
+        }
+        let totalElapsed = now.timeIntervalSince(startedAt)
+        guard totalElapsed > 0.1, totalBytesWritten > 0 else { return nil }
+        return Double(totalBytesWritten) / totalElapsed
+    }
+}
+
 final class EngineDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let destinationURL: URL
     private let expectedTotalHint: Int64
@@ -291,19 +320,30 @@ extension BackendService {
         let lineState = StreamingLineState()
 
         return await withCheckedContinuation { continuation in
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: path)
-            proc.arguments = arguments
-            proc.environment = environment
-            if let currentDirectory, !currentDirectory.isEmpty {
-                proc.currentDirectoryURL = URL(fileURLWithPath: currentDirectory)
+            let spawned: SpawnedProcessGroup
+            do {
+                spawned = try ProcessGroupLauncher.spawn(
+                    executable: path,
+                    arguments: arguments,
+                    environment: environment,
+                    currentDirectory: currentDirectory
+                )
+            } catch {
+                if capture.claimResume() {
+                    continuation.resume(returning: ProcessResult(exitCode: 1, stdout: "", stderr: error.localizedDescription))
+                }
+                return
             }
-            proc.standardInput = FileHandle.nullDevice
 
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            proc.standardOutput = outPipe
-            proc.standardError = errPipe
+            if let operationID {
+                self.operationProcessGroups[operationID] = spawned.handle
+                if self.cancelledOperationIDs.contains(operationID) {
+                    spawned.handle.terminateProcessGroup()
+                }
+            }
+
+            let outHandle = spawned.stdoutHandle
+            let errHandle = spawned.stderrHandle
 
             let handleChunk: @Sendable (Data, Bool) -> Void = { [weak self] data, isErr in
                 if isErr {
@@ -328,27 +368,39 @@ extension BackendService {
                 }
             }
 
-            outPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty { handle.readabilityHandler = nil; return }
-                handleChunk(data, false)
+            let ioGroup = DispatchGroup()
+            ioGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                while true {
+                    let data = outHandle.availableData
+                    if data.isEmpty { break }
+                    handleChunk(data, false)
+                }
+                ioGroup.leave()
             }
-            errPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty { handle.readabilityHandler = nil; return }
-                handleChunk(data, true)
+            ioGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                while true {
+                    let data = errHandle.availableData
+                    if data.isEmpty { break }
+                    handleChunk(data, true)
+                }
+                ioGroup.leave()
             }
 
-            proc.terminationHandler = { [weak self] terminated in
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                let remOut = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let remErr = errPipe.fileHandleForReading.readDataToEndOfFile()
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let exitCode = ProcessGroupLauncher.waitForExit(pid: spawned.handle.pid)
+                spawned.handle.markExited(status: exitCode)
+                // Wait briefly for stdout/stderr readers to drain after process exit.
+                _ = ioGroup.wait(timeout: .now() + 2.0)
+                try? outHandle.close()
+                try? errHandle.close()
                 let finalLines = lineState.finish()
-                let done = capture.finish(remOut: remOut, remErr: remErr)
+                let done = capture.finish(remOut: Data(), remErr: Data())
                 DispatchQueue.main.async {
                     if let self {
                         if let operationID {
+                            self.operationProcessGroups.removeValue(forKey: operationID)
                             self.operationProcesses.removeValue(forKey: operationID)
                         }
                         for line in finalLines {
@@ -363,24 +415,11 @@ extension BackendService {
                     }
                     if done.shouldResume {
                         continuation.resume(returning: ProcessResult(
-                            exitCode: terminated.terminationStatus,
+                            exitCode: exitCode,
                             stdout: done.outStr,
                             stderr: done.errStr
                         ))
                     }
-                }
-            }
-
-            do {
-                try proc.run()
-                if let operationID {
-                    self.operationProcesses[operationID] = proc
-                }
-            } catch {
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                if capture.claimResume() {
-                    continuation.resume(returning: ProcessResult(exitCode: 1, stdout: "", stderr: error.localizedDescription))
                 }
             }
         }
@@ -428,9 +467,26 @@ extension BackendService {
         progressBase: Double,
         progressSpan: Double,
         label: String,
-        operationID: UUID
+        operationID: UUID,
+        preferDirectFirst: Bool = false
     ) async throws {
+        let previousDownloadOp = activeDownloadOperationID
+        activeDownloadOperationID = operationID
+        defer {
+            if activeDownloadOperationID == operationID {
+                activeDownloadOperationID = previousDownloadOp
+            }
+        }
+
+        let speedTracker = DownloadSpeedTracker()
         let progressHandler: @Sendable (Int64, Int64) -> Void = { [weak self] written, total in
+            let speed = speedTracker.record(totalBytesWritten: written)
+            let formatted = NativeRuntimeInstaller.formatDownloadProgress(
+                label: label,
+                writtenBytes: written,
+                totalBytes: total,
+                bytesPerSecond: speed
+            )
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.downloadedBytes = written
@@ -438,34 +494,47 @@ extension BackendService {
                 let localFraction = total > 0 ? min(1.0, max(0.0, Double(written) / Double(total))) : 0.0
                 let combined = min(1.0, max(0.0, progressBase + localFraction * progressSpan))
                 self.downloadProgress = combined
-                let pct = Int(combined * 100.0)
-                let wStr = formatByteCount(UInt64(max(0, written)))
-                let tStr = total > 0 ? formatByteCount(UInt64(total)) : "?"
-                self.downloadStatusText = "\(label) · \(pct)% · \(wStr) / \(tStr)"
+                self.downloadStatusText = formatted
                 self.operations.update(
                     id: operationID,
-                    phase: "下载",
-                    detail: self.downloadStatusText,
+                    phase: "下载 \(label)",
+                    detail: formatted,
                     progress: combined
                 )
             }
         }
+
+        let firstProxy: (host: String, port: Int)? = preferDirectFirst
+            ? nil
+            : preferredProxy.map { ($0.host, $0.port) }
+        let secondProxy: (host: String, port: Int)? = preferDirectFirst
+            ? preferredProxy.map { ($0.host, $0.port) }
+            : nil
+        let canRetry = preferredProxy != nil
+
         do {
             try await downloadFileWithProgress(
                 url: url,
                 to: destURL,
                 expectedHint: expectedHint,
-                proxy: preferredProxy.map { ($0.host, $0.port) },
+                proxy: firstProxy,
                 onProgress: progressHandler
             )
         } catch {
-            if preferredProxy != nil {
-                downloadStatusText = "\(label) · 代理失败，尝试直连…"
+            if cancelledOperationIDs.contains(operationID) {
+                throw error
+            }
+            if canRetry {
+                let fallbackMsg = preferDirectFirst
+                    ? "\(label) · 直连失败，正在通过代理重试…"
+                    : "\(label) · 代理失败，尝试直连…"
+                downloadStatusText = fallbackMsg
+                operations.update(id: operationID, phase: "下载 \(label)", detail: fallbackMsg)
                 try await downloadFileWithProgress(
                     url: url,
                     to: destURL,
                     expectedHint: expectedHint,
-                    proxy: nil,
+                    proxy: secondProxy,
                     onProgress: progressHandler
                 )
             } else {

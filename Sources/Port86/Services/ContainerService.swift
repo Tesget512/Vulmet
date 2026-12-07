@@ -2,6 +2,23 @@ import AppKit
 import Foundation
 import Port86Kit
 
+private final class LatestLineState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = ""
+
+    func set(_ line: String) {
+        lock.lock()
+        value = line
+        lock.unlock()
+    }
+
+    func latest() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 // MARK: - Container & Prefix Domain Service
 
 @MainActor
@@ -64,54 +81,206 @@ extension BackendService {
         noWinetricks: Bool = false,
         retinaMode: Bool? = nil
     ) async -> PrefixSummary? {
-        let defaultRetina = retinaMode ?? ((NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0)
-        let effectiveDPI = (defaultRetina && dpi <= 96) ? 144 : dpi
-        guard let created = await createPrefixNative(
-            name: name,
-            wineRoot: wineRoot,
-            dpi: effectiveDPI,
-            retinaMode: defaultRetina
-        ) else {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else {
+            lastError = "Prefix name is required."
             return nil
         }
-        let targetPath = created.path
-        let effectiveWineRoot = wineRoot.isEmpty ? preferredWineRoot : wineRoot
-        if !effectiveWineRoot.isEmpty {
-            WineFontManager.updatePrefixMetadata(
-                root: URL(fileURLWithPath: targetPath, isDirectory: true),
-                fields: ["wine_root": effectiveWineRoot]
-            )
+        guard let engine = resolveWineEngine(forRoot: wineRoot) else {
+            lastError = "未检测到已安装的 Wine 引擎，请先下载或导入 Wine 引擎。"
+            return nil
         }
+
+        let defaultRetina = retinaMode ?? ((NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0)
+        let effectiveDPI = (defaultRetina && dpi <= 96) ? 144 : dpi
+        let safeFolder = cleanName.replacingOccurrences(of: "/", with: "_")
+        let targetURL = defaultPrefixesRoot.appendingPathComponent(safeFolder, isDirectory: true)
+        let targetPath = targetURL.path
+        let fm = FileManager.default
+        let existedBefore = fm.fileExists(atPath: targetPath)
+
+        lastError = nil
+        let operationID = operations.start(
+            kind: .containerInit,
+            title: "创建容器 \(cleanName)",
+            phase: "初始化 Wine 容器 (wineboot)…",
+            detail: targetPath,
+            cancellable: true
+        )
+        operationPrefixTargets[operationID] = (prefixPath: targetPath, wineRoot: engine.wineRoot)
+        defer {
+            operationPrefixTargets.removeValue(forKey: operationID)
+        }
+
+        var prefixInitialized = false
+
+        // Stage 1 (0.00 - 0.35): Initialize prefix via cancellable process-group wineboot --init
+        do {
+            try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
+        } catch {
+            lastError = "创建容器目录失败：\(error.localizedDescription)"
+            operations.fail(id: operationID, error: lastError ?? error.localizedDescription)
+            return nil
+        }
+
+        // Headless wineboot --init registers wine.inf (including winevulkan.dll) and requires base frameworks.
+        let bootEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: engine.wineRoot,
+            frameworksDir: engine.frameworksDir,
+            prefixPath: targetPath,
+            userDLLOverrides: ["mscoree": "", "mshtml": ""],
+            baseEnv: buildHostEnvironment()
+        ))
+        let bootStartedAt = Date()
+        let bootHeartbeat = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { break }
+                let elapsed = NativeRuntimeInstaller.formatElapsed(Date().timeIntervalSince(bootStartedAt))
+                self.operations.update(
+                    id: operationID,
+                    phase: "1/3 初始化 Wine 容器",
+                    detail: "正在执行 wineboot --init（已耗时 \(elapsed)）",
+                    progress: 0.15
+                )
+            }
+        }
+        let bootRes = await runExecutableStreaming(
+            path: engine.runner,
+            arguments: ["wineboot", "--init"],
+            environment: bootEnv,
+            currentDirectory: targetPath,
+            operationID: operationID
+        )
+        bootHeartbeat.cancel()
+
+        if cancelledOperationIDs.remove(operationID) != nil {
+            _ = await stopPrefixNative(prefixPath: targetPath, wineRoot: engine.wineRoot)
+            if !existedBefore {
+                try? fm.removeItem(at: targetURL)
+            }
+            operations.setCancelDetail(
+                id: operationID,
+                phase: "已取消",
+                detail: "已取消创建容器，未完成目录已清理"
+            )
+            await refreshPrefixes()
+            return nil
+        }
+
+        let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
+        if fm.isExecutableFile(atPath: wineserver) {
+            _ = await Task.detached(priority: .utility) {
+                Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: bootEnv, currentDirectory: nil)
+            }.value
+        }
+
+        if bootRes.exitCode != 0 && !fm.fileExists(atPath: targetURL.appendingPathComponent("system.reg").path) {
+            let summary = LogNoiseFilter.errorSummary(bootRes.stderr)
+            let msg = summary.isEmpty
+                ? "wineboot --init 失败（exit \(bootRes.exitCode)）"
+                : "wineboot --init 失败（exit \(bootRes.exitCode)）：\(summary)"
+            if !existedBefore {
+                try? fm.removeItem(at: targetURL)
+            }
+            lastError = msg
+            operations.fail(id: operationID, error: msg)
+            await refreshPrefixes()
+            return nil
+        }
+
+        do {
+            try Self.applyRetinaAndDPISync(
+                prefixPath: targetPath,
+                engine: engine,
+                retinaEnabled: defaultRetina,
+                dpi: effectiveDPI
+            )
+            WineFontManager.updatePrefixMetadata(
+                root: targetURL,
+                fields: ["wine_root": engine.wineRoot]
+            )
+        } catch {
+            lastError = "写入容器显示与元数据失败：\(error.localizedDescription)"
+            operations.fail(id: operationID, error: lastError ?? error.localizedDescription)
+            await refreshPrefixes()
+            return nil
+        }
+
+        prefixInitialized = true
+        operations.update(id: operationID, phase: "1/3 基础容器初始化完成", progress: 0.35)
+
+        // Stage 2 (0.35 - 0.55): Fonts & smoothing within the same operation
         if cjkFonts {
+            operations.update(id: operationID, phase: "2/3 配置中/日文字库…", progress: 0.38)
             _ = await applyCJKFonts(
                 prefixPath: targetPath,
-                wineRoot: effectiveWineRoot,
+                wineRoot: engine.wineRoot,
                 crossoverBottle: nil,
                 mode: fontMode,
                 smooth: fontSmooth,
-                dpi: effectiveDPI
+                dpi: effectiveDPI,
+                parentOperationID: operationID,
+                progressRange: 0.35...0.55
             )
         } else if !fontSmooth.isEmpty {
-            _ = await applyFontSmooth(
-                prefixPath: targetPath,
-                wineRoot: effectiveWineRoot,
-                crossoverBottle: nil,
-                mode: fontSmooth
-            )
+            operations.update(id: operationID, phase: "2/3 配置字体平滑…", progress: 0.45)
+            _ = await Task.detached(priority: .userInitiated) {
+                try? WineFontManager.applyFontSmoothing(prefixPath: targetPath, mode: fontSmooth)
+            }.value
         }
+
+        if cancelledOperationIDs.remove(operationID) != nil {
+            _ = await stopPrefixNative(prefixPath: targetPath, wineRoot: engine.wineRoot)
+            await refreshPrefixes()
+            selectedPrefixPath = targetPath
+            operations.setCancelDetail(
+                id: operationID,
+                phase: "已中止",
+                detail: "基础容器已创建，运行库安装已中止，可稍后点击修复运行库"
+            )
+            return prefixes.first(where: { $0.path == targetPath })
+        }
+
+        // Stage 3 (0.55 - 1.00): Runtimes (native vcrun2022 + managed winetricks tail verbs)
         let cleanPreset = preset.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !noWinetricks && !cleanPreset.isEmpty && cleanPreset != "none" {
-            _ = await runWinetricks(
+            operations.update(id: operationID, phase: "3/3 安装运行库…", progress: 0.55)
+            let rtOK = await runWinetricks(
                 prefixPath: targetPath,
-                wineRoot: effectiveWineRoot,
+                wineRoot: engine.wineRoot,
                 preset: cleanPreset,
                 verbs: [],
-                force: false
+                force: false,
+                parentOperationID: operationID,
+                progressRange: 0.55...1.0
             )
+            if cancelledOperationIDs.remove(operationID) != nil {
+                _ = await stopPrefixNative(prefixPath: targetPath, wineRoot: engine.wineRoot)
+                await refreshPrefixes()
+                selectedPrefixPath = targetPath
+                operations.setCancelDetail(
+                    id: operationID,
+                    phase: "已中止",
+                    detail: "基础容器已创建，运行库安装已中止，可稍后点击修复运行库"
+                )
+                return prefixes.first(where: { $0.path == targetPath })
+            }
+            if !rtOK && prefixInitialized {
+                await refreshPrefixes()
+                selectedPrefixPath = targetPath
+                let reason = lastError?.isEmpty == false ? lastError! : "运行库安装未完成"
+                operations.fail(id: operationID, error: "基础容器已创建，但运行库安装失败：\(reason)")
+                return prefixes.first(where: { $0.path == targetPath })
+            }
         }
+
         await refreshPrefixes()
         selectedPrefixPath = targetPath
         await refreshPrefixFonts(prefixPath: targetPath)
+        operations.update(id: operationID, phase: "容器创建完成", detail: cleanName, progress: 1.0)
+        completeOperationWithAutoDismiss(id: operationID)
         return prefixes.first(where: { $0.path == targetPath })
     }
 
@@ -133,14 +302,17 @@ extension BackendService {
         crossoverBottle: String?,
         mode: String = "noto",
         smooth: String? = nil,
-        dpi: Int? = nil
+        dpi: Int? = nil,
+        parentOperationID: UUID? = nil,
+        progressRange: ClosedRange<Double> = 0.0...1.0
     ) async -> Bool {
         lastError = nil
         guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
             lastError = "A Wine container or CrossOver bottle is required."
             return false
         }
-        let operationID = operations.start(
+        let ownsOperation = parentOperationID == nil
+        let operationID = parentOperationID ?? operations.start(
             kind: .fontSetup,
             title: mode == "galgame-cn"
                 ? "应用汉化视觉小说强覆写 (Galgame-CN)"
@@ -149,6 +321,9 @@ extension BackendService {
             detail: mode,
             cancellable: true
         )
+        let mapProgress: (Double) -> Double = { local in
+            progressRange.lowerBound + min(1.0, max(0.0, local)) * (progressRange.upperBound - progressRange.lowerBound)
+        }
 
         let normalized = (try? WineFontManager.normalizeFontMode(mode)) ?? mode.lowercased()
         let needsPanCJK = normalized == "noto" || normalized == "galgame-cn"
@@ -163,15 +338,19 @@ extension BackendService {
             } else if FontCatalog.validateFontFile(at: cachedFontURL).isValid {
                 panCJKSource = cachedFontURL
             } else {
-                operations.update(id: operationID, phase: "下载开源泛 CJK 字体 (LXGW Neo XiHei Plus)…", progress: 0.15)
+                operations.update(
+                    id: operationID,
+                    phase: "下载开源泛 CJK 字体 (LXGW Neo XiHei Plus)…",
+                    progress: mapProgress(0.15)
+                )
                 do {
                     try await downloadFileWithProxyFallback(
                         url: WineFontManager.defaultPanCJKDownloadURL,
                         to: cachedFontURL,
                         expectedHint: 24_000_000,
                         preferredProxy: resolvePreferredProxy(),
-                        progressBase: 0.15,
-                        progressSpan: 0.65,
+                        progressBase: mapProgress(0.15),
+                        progressSpan: mapProgress(0.80) - mapProgress(0.15),
                         label: WineFontManager.defaultPanCJKFilename,
                         operationID: operationID
                     )
@@ -179,12 +358,19 @@ extension BackendService {
                         panCJKSource = cachedFontURL
                     }
                 } catch {
+                    if cancelledOperationIDs.contains(operationID) {
+                        return false
+                    }
                     appendConsole("[fonts] Warning: could not download \(WineFontManager.defaultPanCJKFilename): \(error.localizedDescription)")
                 }
             }
         }
 
-        operations.update(id: operationID, phase: "写入字体注册表与 OS/2 补丁…", progress: 0.85)
+        if cancelledOperationIDs.contains(operationID) {
+            return false
+        }
+
+        operations.update(id: operationID, phase: "写入字体注册表与 OS/2 补丁…", progress: mapProgress(0.85))
         let effectiveWineRoot = wineRoot ?? preferredWineRoot
         let result: Result<FontApplyResult, Error> = await Task.detached(priority: .userInitiated) {
             do {
@@ -207,16 +393,24 @@ extension BackendService {
             let msg = "[fonts] Applied mode=\(applied.normalizedMode) panCJK=\(applied.panCJKFontInstalled) ttfPatched=\(applied.ttfPatched) count=\(applied.fonts.count)"
             appendConsole(msg)
             operations.appendLog(id: operationID, text: msg)
-            operations.update(id: operationID, phase: "完成", progress: 1.0)
-            completeOperationWithAutoDismiss(id: operationID)
+            if ownsOperation {
+                operations.update(id: operationID, phase: "完成", progress: 1.0)
+                completeOperationWithAutoDismiss(id: operationID)
+            } else {
+                operations.update(id: operationID, phase: "字体配置完成", progress: mapProgress(1.0))
+            }
             if let prefixPath, !prefixPath.isEmpty, prefixPath == selectedPrefixPath {
                 selectedPrefixFonts = applied.fonts.map(Self.mapManagedFontItem)
             }
-            await refreshPrefixes()
+            if ownsOperation {
+                await refreshPrefixes()
+            }
             return true
         case .failure(let err):
             lastError = err.localizedDescription
-            operations.fail(id: operationID, error: err.localizedDescription)
+            if ownsOperation {
+                operations.fail(id: operationID, error: err.localizedDescription)
+            }
             return false
         }
     }
@@ -678,25 +872,40 @@ extension BackendService {
         }
     }
 
-    func runWinetricks(prefixPath: String, wineRoot: String?, preset: String?, verbs: [String], force: Bool = false) async -> Bool {
+    func runWinetricks(
+        prefixPath: String,
+        wineRoot: String?,
+        preset: String?,
+        verbs: [String],
+        force: Bool = false,
+        parentOperationID: UUID? = nil,
+        progressRange: ClosedRange<Double> = 0.0...1.0
+    ) async -> Bool {
         lastError = nil
         var operationSucceeded = false
-        let operationID = operations.start(
+        let ownsOperation = parentOperationID == nil
+        let operationID = parentOperationID ?? operations.start(
             kind: .runtimeInstall,
             title: verbs.isEmpty ? "修复容器运行库" : "安装容器运行库",
-            phase: "准备 Winetricks",
+            phase: "准备运行库安装…",
             cancellable: true
         )
+        let mapProgress: (Double) -> Double = { local in
+            progressRange.lowerBound + min(1.0, max(0.0, local)) * (progressRange.upperBound - progressRange.lowerBound)
+        }
         defer {
-            if cancelledOperationIDs.remove(operationID) != nil {
-                operations.cancel(id: operationID)
-            } else if operationSucceeded {
-                operations.complete(id: operationID)
-            } else {
-                operations.fail(
-                    id: operationID,
-                    error: lastError?.isEmpty == false ? lastError! : "运行库安装失败。"
-                )
+            if ownsOperation {
+                operationPrefixTargets.removeValue(forKey: operationID)
+                if cancelledOperationIDs.remove(operationID) != nil {
+                    operations.cancel(id: operationID)
+                } else if operationSucceeded {
+                    completeOperationWithAutoDismiss(id: operationID)
+                } else {
+                    operations.fail(
+                        id: operationID,
+                        error: lastError?.isEmpty == false ? lastError! : "运行库安装失败。"
+                    )
+                }
             }
             winetricksStepIndex = 0
             winetricksStepTotal = 0
@@ -707,47 +916,11 @@ extension BackendService {
             lastError = "未检测到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
             return false
         }
+        if ownsOperation {
+            operationPrefixTargets[operationID] = (prefixPath: prefixPath, wineRoot: engine.wineRoot)
+        }
 
         let supportDir = port86SupportDir
-        let hostCheck = WinetricksRunner.inspectHostTools(supportDir: supportDir)
-        if !hostCheck.hasCabextract {
-            lastError = "Winetricks 缺少 cabextract 依赖。请在终端执行：\(hostCheck.cabextractInstallHint)"
-            return false
-        }
-
-        var winetricksPath = hostCheck.winetricksPath
-        if winetricksPath == nil {
-            let managedURL = WinetricksRunner.managedWinetricksURL(supportDir: supportDir)
-            operations.update(id: operationID, phase: "下载 Winetricks 脚本…", progress: 0.05)
-            do {
-                try await downloadFileWithProxyFallback(
-                    url: WinetricksRunner.upstreamDownloadURL,
-                    to: managedURL,
-                    expectedHint: 1_200_000,
-                    preferredProxy: resolvePreferredProxy(),
-                    progressBase: 0.05,
-                    progressSpan: 0.15,
-                    label: "winetricks",
-                    operationID: operationID
-                )
-                let data = try Data(contentsOf: managedURL)
-                guard WinetricksRunner.isValidWinetricksScript(data) else {
-                    try? FileManager.default.removeItem(at: managedURL)
-                    lastError = "下载的 Winetricks 脚本校验失败，请检查网络连接或代理设置。"
-                    return false
-                }
-                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: managedURL.path)
-                winetricksPath = managedURL.path
-            } catch {
-                lastError = "自动下载 Winetricks 失败：\(error.localizedDescription)"
-                return false
-            }
-        }
-        guard let resolvedWinetricksPath = winetricksPath else {
-            lastError = "未找到可用的 Winetricks 可执行脚本。"
-            return false
-        }
-
         let prefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
         let meta = WineFontManager.readPrefixMetadata(root: prefixURL)
         var appliedVerbs = WinetricksRunner.readInstalledVerbs(
@@ -762,73 +935,71 @@ extension BackendService {
         )
         if selection.selected.isEmpty {
             appendConsole("[winetricks] All requested verbs already installed: \(selection.skipped.joined(separator: ", "))")
-            operations.update(id: operationID, phase: "组件均已安装", progress: 1.0)
+            operations.update(id: operationID, phase: "运行库均已安装", progress: mapProgress(1.0))
             operationSucceeded = true
-            await refreshPrefixes()
+            if ownsOperation { await refreshPrefixes() }
             return true
         }
+
+        let partitioned = NativeRuntimeInstaller.partitionVerbs(selection.selected)
+        let orderedTotal = partitioned.native.count + partitioned.winetricks.count
+        winetricksStepTotal = orderedTotal
+        var completedSteps = 0
 
         let baseWineEnv = Self.prepareMoltenVKFreeWineEnvironmentSync(
             engine: engine,
             prefixPath: prefixPath,
             supportDir: supportDir,
+            userDLLOverrides: ["mscoree": "", "mshtml": ""],
             baseEnv: buildHostEnvironment()
         )
-        let wtEnv = WinetricksRunner.buildEnvironment(
-            wineEnv: baseWineEnv,
-            wineBinary: engine.runner,
-            wineRoot: engine.wineRoot,
-            supportDir: supportDir,
-            proxyURL: resolvePreferredProxy()?.url
-        )
+        let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
 
-        winetricksStepTotal = selection.selected.count
-        for (idx, verb) in selection.selected.enumerated() {
+        // Phase A: Native high-speed direct installers (e.g. vcrun2022) — zero winetricks / 7z dependency
+        for nativeVerb in partitioned.native {
             if cancelledOperationIDs.contains(operationID) {
                 lastError = nil
-                await refreshPrefixes()
+                if ownsOperation { await refreshPrefixes() }
                 return false
             }
-            winetricksStepIndex = idx + 1
-            winetricksCurrentVerb = verb
-            let progress = 0.2 + 0.8 * (Double(idx) / Double(max(1, selection.selected.count)))
-            operations.update(
-                id: operationID,
-                phase: "Winetricks \(idx + 1)/\(selection.selected.count)",
-                detail: verb,
-                progress: progress
+            guard let pkg = NativeRuntimeInstaller.package(for: nativeVerb) else { continue }
+            completedSteps += 1
+            winetricksStepIndex = completedSteps
+            winetricksCurrentVerb = nativeVerb
+            let stepStart = Double(completedSteps - 1) / Double(max(1, orderedTotal))
+            let stepEnd = Double(completedSteps) / Double(max(1, orderedTotal))
+            let stepSpan = stepEnd - stepStart
+
+            let ok = await installNativeRuntimePackage(
+                pkg,
+                prefixPath: prefixPath,
+                engine: engine,
+                wineEnv: baseWineEnv,
+                wineserver: wineserver,
+                supportDir: supportDir,
+                operationID: operationID,
+                stepIndex: completedSteps,
+                stepTotal: orderedTotal,
+                progressBase: mapProgress(stepStart),
+                progressSpan: mapProgress(stepEnd) - mapProgress(stepStart)
             )
-            let shArgs = WinetricksRunner.buildShellArguments(
-                winetricksPath: resolvedWinetricksPath,
-                verb: verb,
-                force: force
-            )
-            appendConsole("$ /bin/sh " + shArgs.joined(separator: " "))
-            let res = await runExecutableStreaming(
-                path: "/bin/sh",
-                arguments: shArgs,
-                environment: wtEnv,
-                currentDirectory: prefixPath,
-                operationID: operationID
-            )
+            _ = stepSpan
             if cancelledOperationIDs.contains(operationID) {
                 lastError = nil
-                await refreshPrefixes()
+                if ownsOperation { await refreshPrefixes() }
                 return false
             }
-            if res.exitCode != 0 {
-                let errSummary = LogNoiseFilter.errorSummary(res.stderr)
-                let outSummary = LogNoiseFilter.errorSummary(res.stdout)
-                lastError = !errSummary.isEmpty ? errSummary : (!outSummary.isEmpty ? outSummary : "Winetricks 安装 \(verb) 失败 (exit \(res.exitCode))")
-                await refreshPrefixes()
+            guard ok else {
+                if ownsOperation { await refreshPrefixes() }
                 return false
             }
-            if !appliedVerbs.contains(where: { $0.lowercased() == verb.lowercased() }) {
-                appliedVerbs.append(verb)
+            try? NativeRuntimeInstaller.recordInstalledVerb(nativeVerb, prefixPath: prefixPath)
+            if !appliedVerbs.contains(where: { $0.lowercased() == nativeVerb.lowercased() }) {
+                appliedVerbs.append(nativeVerb)
             }
             var presetsApplied = (meta["presets_applied"] as? [String]) ?? []
             if let p = preset?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty,
-               !presetsApplied.contains(p), idx == selection.selected.count - 1 {
+               !presetsApplied.contains(p), completedSteps == orderedTotal {
                 presetsApplied.append(p)
             }
             WineFontManager.updatePrefixMetadata(
@@ -839,8 +1010,309 @@ extension BackendService {
                 ]
             )
         }
-        await refreshPrefixes()
+
+        // Phase B: Auto-managed Winetricks only for remaining long-tail verbs
+        if !partitioned.winetricks.isEmpty {
+            let hostCheck = WinetricksRunner.inspectHostTools(supportDir: supportDir)
+            if !hostCheck.hasCabextract {
+                lastError = "安装长尾组件（\(partitioned.winetricks.joined(separator: ", "))）需要可选工具 cabextract。请在终端执行：\(hostCheck.cabextractInstallHint)"
+                return false
+            }
+
+            var winetricksPath = hostCheck.winetricksPath
+            if winetricksPath == nil {
+                let managedURL = WinetricksRunner.managedWinetricksURL(supportDir: supportDir)
+                let dlStart = mapProgress(Double(completedSteps) / Double(max(1, orderedTotal)))
+                operations.update(id: operationID, phase: "自动获取内建 Winetricks 托管脚本…", progress: dlStart)
+                do {
+                    try await downloadFileWithProxyFallback(
+                        url: WinetricksRunner.upstreamDownloadURL,
+                        to: managedURL,
+                        expectedHint: 1_200_000,
+                        preferredProxy: resolvePreferredProxy(),
+                        progressBase: dlStart,
+                        progressSpan: 0.04,
+                        label: "winetricks",
+                        operationID: operationID
+                    )
+                    let data = try Data(contentsOf: managedURL)
+                    guard WinetricksRunner.isValidWinetricksScript(data) else {
+                        try? FileManager.default.removeItem(at: managedURL)
+                        lastError = "下载的 Winetricks 脚本校验失败，请检查网络连接或代理设置。"
+                        return false
+                    }
+                    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: managedURL.path)
+                    winetricksPath = managedURL.path
+                } catch {
+                    if cancelledOperationIDs.contains(operationID) {
+                        lastError = nil
+                        return false
+                    }
+                    lastError = "自动下载 Winetricks 失败：\(error.localizedDescription)"
+                    return false
+                }
+            }
+            guard let resolvedWinetricksPath = winetricksPath else {
+                lastError = "未找到可用的 Winetricks 托管脚本。"
+                return false
+            }
+
+            let wtEnv = WinetricksRunner.buildEnvironment(
+                wineEnv: baseWineEnv,
+                wineBinary: engine.runner,
+                wineRoot: engine.wineRoot,
+                supportDir: supportDir,
+                proxyURL: resolvePreferredProxy()?.url
+            )
+
+            for verb in partitioned.winetricks {
+                if cancelledOperationIDs.contains(operationID) {
+                    lastError = nil
+                    if ownsOperation { await refreshPrefixes() }
+                    return false
+                }
+                completedSteps += 1
+                winetricksStepIndex = completedSteps
+                winetricksCurrentVerb = verb
+                let localProg = Double(completedSteps - 1) / Double(max(1, orderedTotal))
+                let verbStartedAt = Date()
+                let latestLineBox = LatestLineState()
+
+                operations.update(
+                    id: operationID,
+                    phase: "运行库 \(completedSteps)/\(orderedTotal) · \(verb)",
+                    detail: "正在执行 \(verb)（已耗时 00:00）",
+                    progress: mapProgress(localProg)
+                )
+
+                let heartbeatTask = Task { @MainActor [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        guard !Task.isCancelled, let self else { break }
+                        let elapsed = NativeRuntimeInstaller.formatElapsed(Date().timeIntervalSince(verbStartedAt))
+                        let latest = latestLineBox.latest()
+                        let subtitle = latest.isEmpty
+                            ? "正在执行 \(verb)（已耗时 \(elapsed)）"
+                            : "正在执行 \(verb)（已耗时 \(elapsed)）· \(latest)"
+                        self.operations.update(id: operationID, detail: subtitle)
+                    }
+                }
+
+                let shArgs = WinetricksRunner.buildShellArguments(
+                    winetricksPath: resolvedWinetricksPath,
+                    verb: verb,
+                    force: force
+                )
+                appendConsole("$ /bin/sh " + shArgs.joined(separator: " "))
+                operations.appendLog(id: operationID, text: "[Port86] Executing managed winetricks verb: \(verb)")
+
+                let res = await runExecutableStreaming(
+                    path: "/bin/sh",
+                    arguments: shArgs,
+                    environment: wtEnv,
+                    currentDirectory: prefixPath,
+                    operationID: operationID,
+                    onLine: { line in
+                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty && !LogNoiseFilter.shouldSuppress(line: trimmed) {
+                            latestLineBox.set(String(trimmed.prefix(140)))
+                        }
+                    }
+                )
+                heartbeatTask.cancel()
+
+                if cancelledOperationIDs.contains(operationID) {
+                    _ = await stopPrefixNative(prefixPath: prefixPath, wineRoot: engine.wineRoot)
+                    lastError = nil
+                    if ownsOperation { await refreshPrefixes() }
+                    return false
+                }
+                if res.exitCode != 0 {
+                    let errSummary = LogNoiseFilter.errorSummary(res.stderr)
+                    let outSummary = LogNoiseFilter.errorSummary(res.stdout)
+                    lastError = !errSummary.isEmpty ? errSummary : (!outSummary.isEmpty ? outSummary : "Winetricks 安装 \(verb) 失败 (exit \(res.exitCode))")
+                    operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
+                    if ownsOperation { await refreshPrefixes() }
+                    return false
+                }
+                if !appliedVerbs.contains(where: { $0.lowercased() == verb.lowercased() }) {
+                    appliedVerbs.append(verb)
+                }
+                var presetsApplied = (meta["presets_applied"] as? [String]) ?? []
+                if let p = preset?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty,
+                   !presetsApplied.contains(p), completedSteps == orderedTotal {
+                    presetsApplied.append(p)
+                }
+                WineFontManager.updatePrefixMetadata(
+                    root: prefixURL,
+                    fields: [
+                        "winetricks_applied": appliedVerbs,
+                        "presets_applied": presetsApplied,
+                    ]
+                )
+            }
+        }
+
+        if ownsOperation {
+            await refreshPrefixes()
+        }
+        operations.update(id: operationID, phase: "运行库安装完成", progress: mapProgress(1.0))
         operationSucceeded = true
+        return true
+    }
+
+    private func installNativeRuntimePackage(
+        _ pkg: NativeRuntimePackage,
+        prefixPath: String,
+        engine: WineEngineInfo,
+        wineEnv: [String: String],
+        wineserver: String,
+        supportDir: URL,
+        operationID: UUID,
+        stepIndex: Int,
+        stepTotal: Int,
+        progressBase: Double,
+        progressSpan: Double
+    ) async -> Bool {
+        let fm = FileManager.default
+        let artifactCount = max(1, pkg.artifacts.count)
+        let perArtifactSpan = progressSpan / Double(artifactCount)
+
+        for (aIdx, artifact) in pkg.artifacts.enumerated() {
+            if cancelledOperationIDs.contains(operationID) {
+                return false
+            }
+            let artBase = progressBase + Double(aIdx) * perArtifactSpan
+            let dlSpan = perArtifactSpan * 0.55
+            let installBase = artBase + dlSpan
+            let cachedURL = NativeRuntimeInstaller.cachedArtifactURL(for: artifact, supportDir: supportDir)
+
+            let existingCheck = NativeRuntimeInstaller.validatePEExecutable(
+                at: cachedURL,
+                minBytes: artifact.minValidBytes
+            )
+            if !existingCheck.isValid {
+                try? fm.removeItem(at: cachedURL)
+                operations.update(
+                    id: operationID,
+                    phase: "运行库 \(stepIndex)/\(stepTotal) · 下载 \(artifact.displayName)",
+                    detail: "正在连接微软官方 CDN 下载 \(artifact.displayName)…",
+                    progress: artBase
+                )
+                operations.appendLog(id: operationID, text: "[Port86] Downloading native runtime \(artifact.displayName) from \(artifact.downloadURL.absoluteString)")
+                do {
+                    try await downloadFileWithProxyFallback(
+                        url: artifact.downloadURL,
+                        to: cachedURL,
+                        expectedHint: artifact.expectedSizeBytes,
+                        preferredProxy: resolvePreferredProxy(),
+                        progressBase: artBase,
+                        progressSpan: dlSpan,
+                        label: artifact.displayName,
+                        operationID: operationID,
+                        preferDirectFirst: pkg.preferDirectFirst
+                    )
+                } catch {
+                    if cancelledOperationIDs.contains(operationID) {
+                        return false
+                    }
+                    lastError = "下载 \(artifact.displayName) 失败：\(error.localizedDescription)"
+                    operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
+                    return false
+                }
+            } else {
+                operations.appendLog(id: operationID, text: "[Port86] Using verified cached \(artifact.displayName): \(cachedURL.path)")
+            }
+
+            let validation = NativeRuntimeInstaller.validatePEExecutable(
+                at: cachedURL,
+                minBytes: artifact.minValidBytes
+            )
+            if case .invalid(let reason) = validation {
+                try? fm.removeItem(at: cachedURL)
+                lastError = "\(artifact.displayName) PE 校验失败：\(reason)"
+                operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
+                return false
+            }
+
+            if cancelledOperationIDs.contains(operationID) {
+                return false
+            }
+
+            let execStartedAt = Date()
+            let latestLineBox = LatestLineState()
+            operations.update(
+                id: operationID,
+                phase: "运行库 \(stepIndex)/\(stepTotal) · 安装 \(artifact.displayName)",
+                detail: "正在静默安装 \(artifact.displayName)（已耗时 00:00）",
+                progress: installBase
+            )
+            operations.appendLog(
+                id: operationID,
+                text: "[Port86] Installing \(artifact.displayName) \(artifact.silentArguments.joined(separator: " "))"
+            )
+
+            let heartbeatTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard !Task.isCancelled, let self else { break }
+                    let elapsed = NativeRuntimeInstaller.formatElapsed(Date().timeIntervalSince(execStartedAt))
+                    let latest = latestLineBox.latest()
+                    let detail = latest.isEmpty
+                        ? "正在静默安装 \(artifact.displayName)（已耗时 \(elapsed)）"
+                        : "正在静默安装 \(artifact.displayName)（已耗时 \(elapsed)）· \(latest)"
+                    self.operations.update(id: operationID, detail: detail)
+                }
+            }
+
+            let res = await runExecutableStreaming(
+                path: engine.runner,
+                arguments: [cachedURL.path] + artifact.silentArguments,
+                environment: wineEnv,
+                currentDirectory: prefixPath,
+                operationID: operationID,
+                onLine: { line in
+                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty && !LogNoiseFilter.shouldSuppress(line: trimmed) {
+                        latestLineBox.set(String(trimmed.prefix(140)))
+                    }
+                }
+            )
+            heartbeatTask.cancel()
+
+            if cancelledOperationIDs.contains(operationID) {
+                _ = await stopPrefixNative(prefixPath: prefixPath, wineRoot: engine.wineRoot)
+                return false
+            }
+
+            if fm.isExecutableFile(atPath: wineserver) {
+                _ = await Task.detached(priority: .utility) {
+                    Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: wineEnv, currentDirectory: nil)
+                }.value
+            }
+
+            let missingForArtifact = artifact.verifyRelativePaths.filter {
+                !fm.fileExists(atPath: URL(fileURLWithPath: prefixPath).appendingPathComponent($0).path)
+            }
+            let exitAcceptable = pkg.acceptedExitCodes.contains(res.exitCode)
+            if !exitAcceptable && !missingForArtifact.isEmpty {
+                let errSummary = LogNoiseFilter.errorSummary(res.stderr)
+                let outSummary = LogNoiseFilter.errorSummary(res.stdout)
+                let detail = !errSummary.isEmpty ? errSummary : (!outSummary.isEmpty ? outSummary : "退出码 \(res.exitCode)")
+                lastError = "安装 \(artifact.displayName) 失败：\(detail)"
+                operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
+                return false
+            }
+            if !missingForArtifact.isEmpty {
+                lastError = "安装 \(artifact.displayName) 后缺少关键 DLL：\(missingForArtifact.joined(separator: ", "))"
+                operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
+                return false
+            }
+            operations.appendLog(
+                id: operationID,
+                text: "[Port86] Verified \(artifact.displayName) (exit \(res.exitCode)): \(artifact.verifyRelativePaths.joined(separator: ", "))"
+            )
+        }
         return true
     }
 

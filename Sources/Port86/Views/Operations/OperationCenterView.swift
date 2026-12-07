@@ -53,9 +53,14 @@ struct OperationCenterView: View {
                     }
                     Spacer(minLength: 0)
                     if case .running = operation.status {
-                        Text("\(Int(operation.progress * 100))%")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        TimelineView(.periodic(from: operation.startedAt, by: 1.0)) { context in
+                            let elapsed = NativeRuntimeInstaller.formatElapsed(
+                                context.date.timeIntervalSince(operation.startedAt)
+                            )
+                            Text("\(elapsed) · \(Int(operation.progress * 100))%")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
 
@@ -68,7 +73,7 @@ struct OperationCenterView: View {
                     Text(operation.detail)
                         .font(.caption2)
                         .foregroundStyle(statusColor(operation.status))
-                        .lineLimit(1)
+                        .lineLimit(2)
                 }
 
                 if expandedLogID == operation.id, !operation.log.isEmpty {

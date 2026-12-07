@@ -15,83 +15,157 @@ extension BackendService {
         steamState = .ready(nativeStatus)
     }
 
-    func installSteam() async -> Bool {
+    func installSteam(request: SteamInstallRequest? = nil) async -> Bool {
         isSteamBusy = true
         defer { isSteamBusy = false }
         lastError = nil
 
-        guard let engine = preferredWineEngine else {
+        let defaultRetina = (NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0
+        let effectiveRequest = request ?? SteamInstallRequest(
+            target: .newContainer(
+                name: "Steam",
+                wineRoot: preferredWineRoot,
+                retinaMode: defaultRetina,
+                dpi: defaultRetina ? 144 : 96
+            )
+        )
+
+        let steamPrefixURL: URL
+        let requestedWineRoot: String
+        let targetRetinaMode: Bool
+        let targetDPI: Int
+        let isCreatingNewContainer: Bool
+
+        switch effectiveRequest.target {
+        case .newContainer(let rawName, let wineRoot, let retinaMode, let dpi):
+            let cleanName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeFolder = (cleanName.isEmpty ? "Steam" : cleanName).replacingOccurrences(of: "/", with: "_")
+            steamPrefixURL = defaultPrefixesRoot.appendingPathComponent(safeFolder, isDirectory: true)
+            requestedWineRoot = wineRoot
+            targetRetinaMode = retinaMode
+            targetDPI = (retinaMode && dpi <= 96) ? 144 : dpi
+            isCreatingNewContainer = true
+        case .existingContainer(let prefixPath, let wineRoot):
+            steamPrefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL
+            requestedWineRoot = wineRoot ?? ""
+            targetRetinaMode = defaultRetina
+            targetDPI = defaultRetina ? 144 : 96
+            isCreatingNewContainer = false
+        }
+
+        guard let engine = resolveWineEngine(forRoot: requestedWineRoot) else {
             lastError = "未检测到已安装的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
             return false
         }
 
-        let steamPrefixURL = managedSteamPrefixURL
         let supportDir = port86SupportDir
+        let fm = FileManager.default
+        let existedBefore = fm.fileExists(atPath: steamPrefixURL.path)
         let operationID = operations.start(
             kind: .steamInstall,
-            title: "安装 Steam",
+            title: "安装 Steam（\(steamPrefixURL.lastPathComponent)）",
             phase: "准备 Steam 容器…",
             detail: steamPrefixURL.path,
             cancellable: true
         )
+        operationPrefixTargets[operationID] = (prefixPath: steamPrefixURL.path, wineRoot: engine.wineRoot)
+        defer {
+            operationPrefixTargets.removeValue(forKey: operationID)
+        }
+
+        let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
 
         // 1. Reuse already-installed Steam container if present.
         if SteamIsolationManager.findSteamRoot(in: steamPrefixURL.path) != nil {
+            setManagedSteamPrefixPath(steamPrefixURL.path)
             operations.update(id: operationID, phase: "Steam 已安装", detail: steamPrefixURL.path, progress: 1.0)
             completeOperationWithAutoDismiss(id: operationID)
+            await refreshPrefixes()
             await refreshSteamStatus()
             return true
         }
 
-        // 2. Initialize managed Steam prefix if system.reg is absent.
-        let fm = FileManager.default
+        // 2. Initialize target Steam prefix if system.reg is absent.
         if !fm.fileExists(atPath: steamPrefixURL.appendingPathComponent("system.reg").path) {
-            operations.update(id: operationID, phase: "初始化 Steam 隔离容器…", progress: 0.1)
-            let initRes: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
-                do {
-                    try fm.createDirectory(at: steamPrefixURL, withIntermediateDirectories: true)
-                    let bootEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
-                        backend: .wine,
-                        wineRoot: engine.wineRoot,
-                        frameworksDir: engine.frameworksDir,
-                        prefixPath: steamPrefixURL.path,
-                        baseEnv: ProcessInfo.processInfo.environment
-                    ))
-                    let res = Self.runProcessSync(
-                        executable: engine.runner,
-                        arguments: ["wineboot", "--init"],
-                        environment: bootEnv,
-                        currentDirectory: steamPrefixURL.path
-                    )
-                    guard res.exitCode == 0 else {
-                        throw NSError(
-                            domain: "Port86Steam",
-                            code: Int(res.exitCode),
-                            userInfo: [NSLocalizedDescriptionKey: "wineboot --init failed: \(res.stderr)"]
-                        )
-                    }
-                    let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
-                    if fm.isExecutableFile(atPath: wineserver) {
-                        _ = Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: bootEnv, currentDirectory: nil)
-                    }
-                    let isRetina = true
-                    try WineRegistryEditor.applyRetinaMode(prefixPath: steamPrefixURL.path, enabled: isRetina, dpi: 144)
-                    return .success(())
-                } catch {
-                    return .failure(error)
+            operations.update(id: operationID, phase: "初始化 Steam 容器 (wineboot)…", detail: steamPrefixURL.path, progress: 0.1)
+            do {
+                try fm.createDirectory(at: steamPrefixURL, withIntermediateDirectories: true)
+            } catch {
+                lastError = "无法创建 Steam 容器目录：\(error.localizedDescription)"
+                operations.fail(id: operationID, error: lastError ?? error.localizedDescription)
+                return false
+            }
+
+            // Headless wineboot --init requires base frameworks to register wine.inf cleanly.
+            let bootEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+                backend: .wine,
+                wineRoot: engine.wineRoot,
+                frameworksDir: engine.frameworksDir,
+                prefixPath: steamPrefixURL.path,
+                userDLLOverrides: ["mscoree": "", "mshtml": ""],
+                baseEnv: buildHostEnvironment()
+            ))
+            let bootRes = await runExecutableStreaming(
+                path: engine.runner,
+                arguments: ["wineboot", "--init"],
+                environment: bootEnv,
+                currentDirectory: steamPrefixURL.path,
+                operationID: operationID
+            )
+
+            if cancelledOperationIDs.remove(operationID) != nil {
+                _ = await stopPrefixNative(prefixPath: steamPrefixURL.path, wineRoot: engine.wineRoot)
+                if isCreatingNewContainer && !existedBefore {
+                    try? fm.removeItem(at: steamPrefixURL)
                 }
-            }.value
-            if case .failure(let err) = initRes {
-                lastError = err.localizedDescription
-                operations.fail(id: operationID, error: err.localizedDescription)
+                operations.setCancelDetail(id: operationID, phase: "已取消", detail: "Steam 容器初始化已中止")
+                await refreshPrefixes()
+                return false
+            }
+
+            if fm.isExecutableFile(atPath: wineserver) {
+                _ = await Task.detached(priority: .utility) {
+                    Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: bootEnv, currentDirectory: nil)
+                }.value
+            }
+
+            if bootRes.exitCode != 0 && !fm.fileExists(atPath: steamPrefixURL.appendingPathComponent("system.reg").path) {
+                let filteredErr = LogNoiseFilter.errorSummary(bootRes.stderr)
+                let msg = filteredErr.isEmpty
+                    ? "Steam 容器初始化失败（exit \(bootRes.exitCode)）"
+                    : "Steam 容器初始化失败（exit \(bootRes.exitCode)）：\(filteredErr)"
+                lastError = msg
+                operations.appendLog(id: operationID, text: "[Port86] \(msg)")
+                operations.fail(id: operationID, error: msg)
+                return false
+            }
+
+            do {
+                try WineRegistryEditor.applyRetinaMode(
+                    prefixPath: steamPrefixURL.path,
+                    enabled: targetRetinaMode,
+                    dpi: targetDPI
+                )
+                WineFontManager.updatePrefixMetadata(
+                    root: steamPrefixURL,
+                    fields: ["wine_root": engine.wineRoot]
+                )
+            } catch {
+                lastError = "写入 Steam 容器显示设置失败：\(error.localizedDescription)"
+                operations.fail(id: operationID, error: lastError ?? error.localizedDescription)
                 return false
             }
         }
 
-        // 3. Download official SteamSetup.exe if missing or truncated.
-        let setupURL = steamPrefixURL.appendingPathComponent("drive_c/Port86Downloads/SteamSetup.exe")
-        let existingSize = ((try? fm.attributesOfItem(atPath: setupURL.path)[.size]) as? NSNumber)?.int64Value ?? 0
-        if existingSize < 1_000_000 {
+        // 3. Download official SteamSetup.exe into shared runtime cache and validate PE MZ header + min size.
+        let setupURL = NativeRuntimeInstaller.cacheDirectoryURL(supportDir: supportDir)
+            .appendingPathComponent("SteamSetup.exe")
+        let precheck = NativeRuntimeInstaller.validatePEExecutable(
+            at: setupURL,
+            minBytes: SteamIsolationManager.steamSetupMinValidBytes
+        )
+        if !precheck.isValid {
+            try? fm.removeItem(at: setupURL)
             operations.update(id: operationID, phase: "下载官方 SteamSetup.exe…", progress: 0.2)
             do {
                 try await downloadFileWithProxyFallback(
@@ -102,28 +176,67 @@ extension BackendService {
                     progressBase: 0.2,
                     progressSpan: 0.35,
                     label: "SteamSetup.exe",
-                    operationID: operationID
+                    operationID: operationID,
+                    preferDirectFirst: false
                 )
             } catch {
+                if cancelledOperationIDs.remove(operationID) != nil {
+                    operations.setCancelDetail(id: operationID, phase: "已取消", detail: "已取消下载 SteamSetup.exe")
+                    await refreshPrefixes()
+                    return false
+                }
                 lastError = "下载 Steam 安装包失败：\(error.localizedDescription)"
+                operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
                 operations.fail(id: operationID, error: lastError ?? error.localizedDescription)
                 return false
             }
         }
 
-        if cancelledOperationIDs.remove(operationID) != nil {
-            operations.cancel(id: operationID)
+        let validation = NativeRuntimeInstaller.validatePEExecutable(
+            at: setupURL,
+            minBytes: SteamIsolationManager.steamSetupMinValidBytes
+        )
+        if case .invalid(let reason) = validation {
+            try? fm.removeItem(at: setupURL)
+            let msg = "SteamSetup.exe 校验失败：\(reason)"
+            lastError = msg
+            operations.appendLog(id: operationID, text: "[Port86] \(msg)")
+            operations.fail(id: operationID, error: msg)
             return false
         }
 
-        // 4. Execute SteamSetup.exe silently inside MoltenVK-free .wine environment.
-        operations.update(id: operationID, phase: "静默安装 Steam 客户端…", detail: setupURL.lastPathComponent, progress: 0.6)
+        if cancelledOperationIDs.remove(operationID) != nil {
+            operations.setCancelDetail(id: operationID, phase: "已取消", detail: "已取消 Steam 安装")
+            await refreshPrefixes()
+            return false
+        }
+
+        // 4. Execute SteamSetup.exe silently inside MoltenVK-free .wine environment (with WINEDEBUG=-vulkan).
+        let installStartedAt = Date()
+        operations.update(
+            id: operationID,
+            phase: "静默安装 Steam 客户端…",
+            detail: "正在执行 SteamSetup.exe /S（已耗时 00:00）",
+            progress: 0.6
+        )
         let wineEnv = Self.prepareMoltenVKFreeWineEnvironmentSync(
             engine: engine,
             prefixPath: steamPrefixURL.path,
             supportDir: supportDir,
+            userDLLOverrides: ["mscoree": "", "mshtml": ""],
             baseEnv: buildHostEnvironment()
         )
+        let heartbeatTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { break }
+                let elapsed = NativeRuntimeInstaller.formatElapsed(Date().timeIntervalSince(installStartedAt))
+                self.operations.update(
+                    id: operationID,
+                    detail: "正在执行 SteamSetup.exe /S（已耗时 \(elapsed)）"
+                )
+            }
+        }
         let installRes = await runExecutableStreaming(
             path: engine.runner,
             arguments: [setupURL.path, "/S"],
@@ -131,27 +244,45 @@ extension BackendService {
             currentDirectory: steamPrefixURL.path,
             operationID: operationID
         )
+        heartbeatTask.cancel()
 
         if cancelledOperationIDs.remove(operationID) != nil {
-            operations.cancel(id: operationID)
+            _ = await stopPrefixNative(prefixPath: steamPrefixURL.path, wineRoot: engine.wineRoot)
+            operations.setCancelDetail(id: operationID, phase: "已取消", detail: "已中止 Steam 安装进程")
+            await refreshPrefixes()
             return false
         }
 
-        let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
         if fm.isExecutableFile(atPath: wineserver) {
             _ = await Task.detached(priority: .utility) {
                 Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: wineEnv, currentDirectory: nil)
             }.value
         }
 
-        guard installRes.exitCode == 0,
-              SteamIsolationManager.findSteamRoot(in: steamPrefixURL.path) != nil else {
+        let installedRoot = SteamIsolationManager.findSteamRoot(in: steamPrefixURL.path)
+        guard installRes.exitCode == 0, installedRoot != nil else {
             let stderrSummary = LogNoiseFilter.errorSummary(installRes.stderr)
             let fallbackSummary = LogNoiseFilter.errorSummary(installRes.stdout)
-            lastError = !stderrSummary.isEmpty ? stderrSummary : (!fallbackSummary.isEmpty ? fallbackSummary : "Steam 安装失败（exit \(installRes.exitCode)）")
-            operations.fail(id: operationID, error: lastError ?? "Steam 安装失败")
+            let coreReason: String
+            if !stderrSummary.isEmpty {
+                coreReason = stderrSummary
+            } else if !fallbackSummary.isEmpty {
+                coreReason = fallbackSummary
+            } else if installRes.exitCode == 0 && installedRoot == nil {
+                coreReason = "安装程序返回退出码 0，但未在容器内检测到 steam.exe（Program Files (x86)/Steam）"
+            } else {
+                coreReason = "未捕获到额外错误输出，请展开日志查看完整诊断"
+            }
+            let fullError = "Steam 安装失败（退出码 \(installRes.exitCode)）：\(coreReason)"
+            lastError = fullError
+            operations.appendLog(id: operationID, text: "[Port86] \(fullError)")
+            operations.fail(id: operationID, error: fullError)
+            await refreshPrefixes()
             return false
         }
+
+        setManagedSteamPrefixPath(steamPrefixURL.path)
+        selectedPrefixPath = steamPrefixURL.path
 
         operations.update(id: operationID, phase: "配置 Steam CEF 隔离补丁…", progress: 0.9)
         let dxvkLayer = installedLayerPath(for: .dxvk)

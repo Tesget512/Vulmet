@@ -69,27 +69,6 @@ struct CreatePrefixSheet: View {
                     }
                 }
 
-                if let operation = service.activeOperation {
-                    Section(l10n.t("初始化进度", "Initialization Progress")) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ProgressView(value: operation.progress, total: 1)
-                            Text(operation.phase)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        if !operation.log.isEmpty {
-                            ScrollView {
-                                Text(operation.log)
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(6)
-                            }
-                            .scrollContentBackground(.hidden)
-                            .frame(height: 110)
-                        }
-                    }
-                }
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
@@ -99,26 +78,30 @@ struct CreatePrefixSheet: View {
             HStack {
                 Spacer()
                 Button(l10n.t("取消", "Cancel")) {
-                    if let operation = service.activeOperation, operation.isCancellable {
-                        service.cancelActivePrefixTask()
-                    }
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
                 Button(l10n.t("创建", "Create")) {
+                    let targetName = name
+                    let targetWineRoot = wineRoot
+                    let useCJKFonts = cjkFonts
+                    let smoothMode = fontSmooth.rawValue
+                    let targetDPI = dpi
+                    let targetPreset = preset
+                    let targetRetina = retinaMode
+                    dismiss()
                     Task {
-                        let created = await service.createPrefix(
-                            name: name,
-                            wineRoot: wineRoot,
-                            cjkFonts: cjkFonts,
+                        _ = await service.createPrefix(
+                            name: targetName,
+                            wineRoot: targetWineRoot,
+                            cjkFonts: useCJKFonts,
                             fontMode: "noto",
-                            fontSmooth: fontSmooth.rawValue,
-                            dpi: dpi,
-                            preset: preset,
-                            noWinetricks: preset == "none",
-                            retinaMode: retinaMode
+                            fontSmooth: smoothMode,
+                            dpi: targetDPI,
+                            preset: targetPreset,
+                            noWinetricks: targetPreset == "none",
+                            retinaMode: targetRetina
                         )
-                        if created != nil { dismiss() }
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -131,7 +114,7 @@ struct CreatePrefixSheet: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
-        .frame(width: 540, height: 500)
+        .frame(width: 540, height: 430)
         .onAppear {
             if wineRoot.isEmpty {
                 wineRoot = service.preferredWineRoot

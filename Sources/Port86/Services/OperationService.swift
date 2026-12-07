@@ -62,21 +62,40 @@ extension BackendService {
     }
 
     func cancelProcess(for operationID: UUID) {
-        guard let process = operationProcesses[operationID], process.isRunning else {
-            return
+        if let groupHandle = operationProcessGroups[operationID] {
+            groupHandle.terminateProcessGroup()
         }
-        let pid = process.processIdentifier
-        if pid > 0 {
+        if let process = operationProcesses[operationID], process.isRunning {
+            let pid = process.processIdentifier
+            if pid > 0 {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let killer = Process()
+                    killer.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+                    killer.arguments = ["-TERM", "-P", "\(pid)"]
+                    killer.standardInput = FileHandle.nullDevice
+                    try? killer.run()
+                    killer.waitUntilExit()
+                }
+            }
+            process.terminate()
+        }
+        if let target = operationPrefixTargets[operationID] {
+            let wineserver = URL(fileURLWithPath: target.wineRoot)
+                .appendingPathComponent("bin/wineserver")
+                .path
+            let prefixPath = target.prefixPath
             DispatchQueue.global(qos: .userInitiated).async {
-                let killer = Process()
-                killer.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-                killer.arguments = ["-TERM", "-P", "\(pid)"]
-                killer.standardInput = FileHandle.nullDevice
-                try? killer.run()
-                killer.waitUntilExit()
+                guard FileManager.default.isExecutableFile(atPath: wineserver) else { return }
+                var env = ProcessInfo.processInfo.environment
+                env["WINEPREFIX"] = prefixPath
+                _ = Self.runProcessSync(
+                    executable: wineserver,
+                    arguments: ["-k"],
+                    environment: env,
+                    currentDirectory: nil
+                )
             }
         }
-        process.terminate()
     }
 
 }

@@ -562,19 +562,25 @@ extension BackendService {
             badArch: nil
         )
 
-        func checkTool(_ name: String, candidates: [String], hint: String) -> DoctorHostToolStatus {
-            let fm = FileManager.default
-            let foundPath = candidates.first(where: { fm.isExecutableFile(atPath: $0) })
-            return DoctorHostToolStatus(name: name, found: foundPath != nil, path: foundPath, installHint: hint)
-        }
-
+        let wtCheck = WinetricksRunner.inspectHostTools(supportDir: supportDir)
         let hostTools = DoctorHostTools(
-            cabextract: checkTool("cabextract", candidates: ["/opt/homebrew/bin/cabextract", "/usr/local/bin/cabextract"], hint: "brew install cabextract"),
-            sevenzip: checkTool("7z", candidates: ["/opt/homebrew/bin/7z", "/usr/local/bin/7z", "/usr/local/bin/7zz"], hint: "brew install sevenzip"),
-            winetricks: checkTool(
-                "winetricks",
-                candidates: WinetricksRunner.winetricksSearchCandidates(supportDir: supportDir),
-                hint: "brew install winetricks"
+            cabextract: DoctorHostToolStatus(
+                name: "cabextract",
+                found: wtCheck.hasCabextract,
+                path: wtCheck.cabextractPath,
+                installHint: wtCheck.cabextractInstallHint
+            ),
+            sevenzip: DoctorHostToolStatus(
+                name: "7z",
+                found: true,
+                path: "Port86 Native (not required for core runtimes)",
+                installHint: ""
+            ),
+            winetricks: DoctorHostToolStatus(
+                name: "winetricks",
+                found: true,
+                path: wtCheck.winetricksPath,
+                installHint: ""
             )
         )
 

@@ -26,6 +26,7 @@ struct LibraryView: View {
     @State private var folderPresentation: URLWrapper?
     @State private var editingItem: LibraryItem?
     @State private var showBatchScan = false
+    @State private var showInstallSteamSheet = false
     @State private var confirmBrokenRemoval = false
 
     private let gridColumns = [
@@ -106,6 +107,9 @@ struct LibraryView: View {
         }
         .sheet(isPresented: $showBatchScan) {
             BatchScanSheet(service: service, store: store)
+        }
+        .sheet(isPresented: $showInstallSteamSheet) {
+            InstallSteamSheet(service: service)
         }
         .confirmationDialog(
             l10n.t("移除失效库条目？", "Remove Broken Library Items?"),
@@ -276,7 +280,7 @@ struct LibraryView: View {
                         }
                     } else {
                         Button(l10n.t("安装 Steam", "Install Steam")) {
-                            Task { _ = await service.installSteam() }
+                            showInstallSteamSheet = true
                         }
                     }
                 } label: {

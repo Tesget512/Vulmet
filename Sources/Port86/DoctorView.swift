@@ -28,17 +28,13 @@ struct DoctorView: View {
                 if let doc = service.doctorResponse {
                     Form {
                         Section {
+                            let badge = graphicsBadge(for: doc)
                             HStack(spacing: 10) {
                                 StatusPill(
-                                    label: doc.hardware.d3d12Ready
-                                        ? l10n.t("D3D12 Metal 3 就绪", "D3D12 Metal 3 Ready")
-                                        : l10n.t("未就绪", "Not Ready"),
-                                    ok: doc.hardware.d3d12Ready
+                                    label: l10n.t(badge.zhLabel, badge.enLabel),
+                                    ok: badge.ok
                                 )
-                                Text(l10n.t(
-                                    "工具 \(doc.toolVersion) · AIRCONV v\(doc.airconvVersion)",
-                                    "Tool \(doc.toolVersion) · AIRCONV v\(doc.airconvVersion)"
-                                ))
+                                Text(l10n.t(badge.zhSubtitle, badge.enSubtitle))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 Spacer()
@@ -105,12 +101,12 @@ struct DoctorView: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.trailing)
             }
-            LabeledContent(l10n.t("内置运行时", "Embedded Runtime")) {
+            LabeledContent(l10n.t("D3DMetal-x86 运行时", "D3DMetal-x86 Runtime")) {
                 Text(doc.runtime.ok
                      ? "\(doc.runtime.runtimeDir ?? "") [\(l10n.t("校验通过", "Verified"))]"
-                     : (doc.runtime.error ?? l10n.t("无效", "Invalid")))
+                     : l10n.t("未安装（可选，可在图形转译层下载）", "Not installed (optional — download in Graphics Layers)"))
                     .font(.caption2.monospaced())
-                    .foregroundStyle(doc.runtime.ok ? Color.secondary : Color.red)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
@@ -125,43 +121,52 @@ struct DoctorView: View {
         }
     }
 
+    private func graphicsBadge(for doc: DoctorResponse) -> DoctorGraphicsBadge {
+        let d3dMetalInstalled = doc.runtime.ok
+            || doc.graphicsLayers.first(where: { $0.kind == "d3dmetal" })?.installed == true
+        let accelVKInstalled = doc.graphicsLayers.first(where: { $0.kind == ManagedLayerKind.accelvk.rawValue })?.installed == true
+        let dxvkInstalled = doc.graphicsLayers.first(where: { $0.kind == "dxvk" })?.installed == true
+        let dxmtInstalled = doc.graphicsLayers.first(where: { $0.kind == "dxmt" })?.installed == true
+        return DoctorPresentation.graphicsBadge(
+            hardwareD3D12Ready: doc.hardware.d3d12Ready,
+            d3dMetalInstalled: d3dMetalInstalled,
+            accelVKInstalled: accelVKInstalled,
+            dxvkInstalled: dxvkInstalled,
+            dxmtInstalled: dxmtInstalled,
+            toolVersion: doc.toolVersion,
+            airconvVersion: doc.airconvVersion
+        )
+    }
+
     private func hostToolsSection(_ doc: DoctorResponse) -> some View {
-        Section(l10n.t("环境工具依赖体检 (Homebrew / Winetricks)", "Host CLI Dependencies (Homebrew / Winetricks)")) {
-            if let tools = doc.hostTools {
-                ForEach(tools.all) { tool in
-                    HStack(spacing: 8) {
-                        StatusPill(
-                            label: tool.found ? l10n.t("就绪", "Ready") : l10n.t("缺失", "Missing"),
-                            ok: tool.found
-                        )
-                        Text(tool.name)
-                            .font(.caption.weight(.semibold))
-                            .frame(width: 90, alignment: .leading)
-                        if let p = tool.path, !p.isEmpty {
-                            Text(p)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        } else {
-                            Text(l10n.t("未安装，建议终端执行：\(tool.installHint)", "Not installed. Run: \(tool.installHint)"))
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
+        let rows = DoctorPresentation.capabilityRows(
+            winetricksPath: doc.hostTools?.winetricks.path,
+            cabextractPath: doc.hostTools?.cabextract.path
+        )
+        return Section(l10n.t("运行库与环境能力体检", "Runtime & Host Tool Capabilities")) {
+            ForEach(rows) { row in
+                HStack(spacing: 8) {
+                    StatusPill(
+                        label: l10n.t(row.zhStatus, row.enStatus),
+                        ok: row.ok || !row.isOptional
+                    )
+                    Text(row.name)
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 112, alignment: .leading)
+                    Text(l10n.t(row.zhDetail, row.enDetail))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                    Spacer()
+                    if let cmd = row.copyCommand, !cmd.isEmpty {
+                        Button(l10n.t("复制命令", "Copy Cmd")) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(cmd, forType: .string)
                         }
-                        Spacer()
-                        if !tool.found {
-                            Button(l10n.t("复制命令", "Copy Cmd")) {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(tool.installHint, forType: .string)
-                            }
-                            .controlSize(.mini)
-                        }
+                        .controlSize(.mini)
                     }
                 }
-            } else {
-                Text(l10n.t("未能获取宿主机工具依赖详情，请尝试重新探测。", "Host tool probe details unavailable."))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
     }

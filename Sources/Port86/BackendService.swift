@@ -111,6 +111,8 @@ final class BackendService: ObservableObject {
     var lastInstallBeforePF: Set<String> = []
     var lastInstallStartedAt: Date?
     var operationProcesses: [UUID: Process] = [:]
+    var operationProcessGroups: [UUID: ProcessGroupHandle] = [:]
+    var operationPrefixTargets: [UUID: (prefixPath: String, wineRoot: String)] = [:]
     var cancelledOperationIDs: Set<UUID> = []
     var activeDownloadOperationID: UUID?
     var activeDownloadTask: URLSessionDownloadTask?
@@ -344,8 +346,22 @@ final class BackendService: ObservableObject {
         port86SupportDir.appendingPathComponent("Layers", isDirectory: true)
     }
 
+    private static let managedSteamPrefixDefaultsKey = "port86.managedSteamPrefixPath"
+
     var managedSteamPrefixURL: URL {
-        defaultPrefixesRoot.appendingPathComponent("Steam", isDirectory: true)
+        if let saved = UserDefaults.standard.string(forKey: Self.managedSteamPrefixDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !saved.isEmpty {
+            return URL(fileURLWithPath: saved, isDirectory: true).standardizedFileURL
+        }
+        return defaultPrefixesRoot.appendingPathComponent("Steam", isDirectory: true)
+    }
+
+    func setManagedSteamPrefixPath(_ path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let std = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL.path
+        UserDefaults.standard.set(std, forKey: Self.managedSteamPrefixDefaultsKey)
     }
 
     init() {
