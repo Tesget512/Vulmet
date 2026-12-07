@@ -76,7 +76,6 @@ final class BackendService: ObservableObject {
     @Published var steamMode: SteamCEFMode = .inProcessDisableGPU
     @Published var isSteamBusy: Bool = false
 
-    @Published var cliScriptPath: String = ""
     @Published var resolvedRuntimePath: String = ""
     @Published var pendingIncomingURLs: [URL] = []
     @Published var requestedContainerID: ContainerID?

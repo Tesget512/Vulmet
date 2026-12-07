@@ -33,20 +33,13 @@ extension BackendService {
         let fm = FileManager.default
         let env = ProcessInfo.processInfo.environment
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        let home = fm.homeDirectoryForCurrentUser
-
-        var cliCandidates: [String] = []
         var runtimeCandidates: [String] = []
 
-        if let envCLI = env["PORT86_CLI_PATH"] ?? env["GPTK_X86_CLI"], !envCLI.isEmpty {
-            cliCandidates.append(envCLI)
-        }
         if let envRT = env["PORT86_RUNTIME_DIR"] ?? env["GPTK_X86_RUNTIME_DIR"], !envRT.isEmpty {
             runtimeCandidates.append(envRT)
         }
 
         if let resURL = Bundle.main.resourceURL {
-            cliCandidates.append(resURL.appendingPathComponent("bin/gptk-x86").path)
             runtimeCandidates.append(resURL.appendingPathComponent("runtime").path)
             runtimeCandidates.append(resURL.appendingPathComponent("lib").path)
         }
@@ -54,16 +47,10 @@ extension BackendService {
         if let appSupport {
             for folder in ["Port86", "GPTK-x86"] {
                 let base = appSupport.appendingPathComponent(folder)
-                cliCandidates.append(base.appendingPathComponent("bin/gptk-x86").path)
                 runtimeCandidates.append(base.appendingPathComponent("runtime").path)
                 runtimeCandidates.append(base.appendingPathComponent("lib").path)
             }
         }
-        cliCandidates.append(contentsOf: [
-            "/usr/local/bin/gptk-x86",
-            "/opt/homebrew/bin/gptk-x86",
-            home.appendingPathComponent(".local/bin/gptk-x86").path,
-        ])
 
         var rootsToWalk = [URL(fileURLWithPath: fm.currentDirectoryPath)]
         let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent()
@@ -76,12 +63,10 @@ extension BackendService {
         for startRoot in rootsToWalk {
             var cursor = startRoot
             for _ in 0..<8 {
-                cliCandidates.append(cursor.appendingPathComponent("tools/gptk-x86/gptk-x86").path)
                 runtimeCandidates.append(cursor.appendingPathComponent("build/runtime").path)
                 runtimeCandidates.append(cursor.appendingPathComponent("build/dist/D3DMetal-x86-latest/lib").path)
                 runtimeCandidates.append(cursor.appendingPathComponent("build/install-x86").path)
                 let sibling = cursor.appendingPathComponent("GPTK_For_x86", isDirectory: true)
-                cliCandidates.append(sibling.appendingPathComponent("tools/gptk-x86/gptk-x86").path)
                 runtimeCandidates.append(sibling.appendingPathComponent("build/runtime").path)
                 runtimeCandidates.append(sibling.appendingPathComponent("build/dist/D3DMetal-x86-latest/lib").path)
                 runtimeCandidates.append(sibling.appendingPathComponent("build/install-x86").path)
@@ -89,7 +74,6 @@ extension BackendService {
             }
         }
 
-        cliScriptPath = cliCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) ?? ""
         resolvedRuntimePath = runtimeCandidates.first(where: { isValidRuntimeDir($0) }) ?? ""
         defaultWineEngineRoot = DefaultEngineConfigStore.readDefaultWineRoot(supportDir: port86SupportDir)
     }
@@ -131,7 +115,7 @@ extension BackendService {
         lastError = nil
         let url = "https://api.github.com/repos/Gcenx/macOS_Wine_builds/releases?per_page=10"
         let preferredProxy = resolvePreferredProxy()
-        var res: CLIResult
+        var res: ProcessResult
         if let preferredProxy {
             res = await runExecutableDirect(
                 path: "/usr/bin/curl",

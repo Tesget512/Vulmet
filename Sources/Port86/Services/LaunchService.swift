@@ -125,43 +125,6 @@ extension BackendService {
     }
 
 
-    func optionArguments(from opts: BottleOptions, includeClearDirs: Bool) -> [String] {
-        var args: [String] = []
-        args.append(opts.hud ? "--hud" : "--no-hud")
-        args.append(opts.extendedHud ? "--extended-hud" : "--no-extended-hud")
-        args.append(opts.metalfx ? "--metalfx" : "--no-metalfx")
-        if opts.metalfxSpatial {
-            let clamped = max(1.0, min(4.0, opts.metalfxSpatialFactor))
-            args.append("--metalfx-spatial=\(String(format: "%.2f", clamped))")
-        } else {
-            args.append("--no-metalfx-spatial")
-        }
-        args.append(opts.msync ? "--msync" : "--no-msync")
-        args.append(opts.esync ? "--esync" : "--no-esync")
-        args.append(opts.dxrEnabled ? "--dxr" : "--no-dxr")
-        args.append(opts.gpuErrors ? "--gpu-errors" : "--no-gpu-errors")
-        args.append(opts.debugMetal ? "--debug-metal" : "--no-debug-metal")
-        if includeClearDirs {
-            args.append(opts.nativeVcruntime ? "--native-vcruntime" : "--no-native-vcruntime")
-        }
-
-        let cdir = opts.cacheDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cdir.isEmpty {
-            args += ["--cache-dir", cdir]
-        } else if includeClearDirs {
-            args.append("--clear-cache-dir")
-        }
-
-        let ldir = opts.logDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !ldir.isEmpty {
-            args += ["--log-dir", ldir]
-        } else if includeClearDirs {
-            args.append("--clear-log-dir")
-        }
-        return args
-    }
-
-
     func splitShellArgs(_ raw: String) -> [String] {
         var out: [String] = []
         var cur = ""
@@ -208,115 +171,34 @@ extension BackendService {
         return out
     }
 
-    func buildRunArguments(item: LibraryItem, dryRun: Bool) -> [String]? {
+    func launchLibraryItem(_ item: LibraryItem, store: LibraryStore) {
+        guard !isItemRunning(item.id) else { return }
+        let resolution = backendResolution(for: item)
+        let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? item.graphicsBackend
+
+        if item.runnerMode == .customWine {
+            launchDirectWineItem(item, store: store, effectiveBackend: effectiveBackend)
+            return
+        }
+
+        launchCrossOverItem(item, store: store)
+    }
+
+    func launchCrossOverItem(_ item: LibraryItem, store: LibraryStore) {
         let exe = item.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !exe.isEmpty else {
             lastError = "Executable path is empty."
-            return nil
+            return
         }
+        let bottleName = item.selectedBottle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bottleName.isEmpty else {
+            lastError = "No CrossOver bottle selected."
+            return
+        }
+        let bottleInfo = bottlesResponse?.bottles.first(where: { $0.bottle == bottleName })
+        let bottlePath = bottleInfo?.bottlePath ?? resolveContainerRoot(prefixPath: nil, crossoverBottle: bottleName)
+        let effectiveHUD = hudManager.effectiveMode(for: item.hudOverride) != .off
 
-        var args = ["run"]
-        switch item.runnerMode {
-        case .crossoverBottle:
-            guard !item.selectedBottle.isEmpty else {
-                lastError = "No CrossOver bottle selected."
-                return nil
-            }
-            args += ["--crossover", item.selectedBottle]
-        case .customWine:
-            guard !item.winePrefix.isEmpty else {
-                lastError = "Target Wine prefix is required."
-                return nil
-            }
-            guard FileManager.default.fileExists(atPath: item.winePrefix) else {
-                lastError = "目标 Wine 容器目录不存在：\(item.winePrefix)"
-                return nil
-            }
-            if !item.wineRoot.isEmpty && item.wineRoot != "auto" && !FileManager.default.fileExists(atPath: item.wineRoot) {
-                lastError = "指定的 Wine 引擎目录不存在：\(item.wineRoot)"
-                return nil
-            }
-            args += ["--wine", item.wineRoot.isEmpty ? "auto" : item.wineRoot, "--prefix", item.winePrefix]
-        }
-
-        let backendResolution = backendResolution(for: item)
-        if let warning = backendResolution.warning {
-            lastError = warning
-            return nil
-        }
-        let effectiveBackend = GraphicsBackend(rawValue: backendResolution.effective.rawValue) ?? .d3dmetal
-
-        args += ["--backend", effectiveBackend.rawValue]
-        let cwd = item.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cwd.isEmpty {
-            args += ["--cwd", cwd]
-        }
-        let loc = item.locale.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !loc.isEmpty {
-            args += ["--locale", loc]
-        }
-        var effectiveOverrides = item.dllOverrides
-        if effectiveBackend == .wineNative {
-            for def in WineLaunchEnvironment.wineModeDefaultOverrides {
-                let exists = effectiveOverrides.keys.contains { $0.lowercased() == def.dll.lowercased() }
-                if !exists {
-                    effectiveOverrides[def.dll] = def.mode
-                }
-            }
-        } else if effectiveBackend == .accelvk {
-            for def in WineLaunchEnvironment.accelVKModeDefaultOverrides {
-                let exists = effectiveOverrides.keys.contains { $0.lowercased() == def.dll.lowercased() }
-                if !exists {
-                    effectiveOverrides[def.dll] = def.mode
-                }
-            }
-        }
-        for key in effectiveOverrides.keys.sorted() {
-            if let mode = effectiveOverrides[key], !key.isEmpty {
-                args += ["--dll-override", "\(key)=\(mode)"]
-            }
-        }
-        if item.virtualDesktopEnabled {
-            let res = item.virtualDesktopResolution.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !res.isEmpty {
-                args += ["--virtual-desktop", res]
-            }
-        }
-        var mergedEnv = item.customEnv
-        if effectiveBackend == .dxvk {
-            if mergedEnv["MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS"] == nil {
-                mergedEnv["MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS"] = item.dxvkDisableMetalArgBuffers ? "0" : "1"
-            }
-            let hud = item.dxvkHud.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !hud.isEmpty && mergedEnv["DXVK_HUD"] == nil {
-                mergedEnv["DXVK_HUD"] = hud
-            }
-            if item.dxvkFrameRate > 0 && mergedEnv["DXVK_FRAME_RATE"] == nil {
-                mergedEnv["DXVK_FRAME_RATE"] = "\(item.dxvkFrameRate)"
-            }
-        } else if effectiveBackend == .dxmt {
-            if item.dxmtHud && mergedEnv["DXMT_HUD"] == nil {
-                mergedEnv["DXMT_HUD"] = "1"
-            }
-        }
-        for key in mergedEnv.keys.sorted() {
-            if let val = mergedEnv[key], !key.isEmpty {
-                args += ["--env", "\(key)=\(val)"]
-            }
-        }
-
-        if dryRun { args.append("--dry-run") }
-        var effectiveOpts = item.options
-        if effectiveBackend == .dxmt && item.dxmtHud {
-            effectiveOpts.hud = true
-        }
-        if item.noCache { effectiveOpts.cacheDir = "" }
-        args.append(contentsOf: optionArguments(from: effectiveOpts, includeClearDirs: false))
-        if item.noCache { args.append("--no-cache") }
-        if item.profile { args.append("--profile") }
-        args.append("--")
-        args.append(exe)
-        let prefixSummary = prefixes.first(where: { $0.path == item.winePrefix })
         var effectiveArgs = ChromiumCompatibility.mergeLaunchArguments(
             mode: item.chromiumCompatMode,
             existingArgs: splitShellArgs(item.arguments)
@@ -325,32 +207,26 @@ extension BackendService {
             exePath: exe,
             existingArgs: effectiveArgs,
             antiFlickerEnabled: globalSteamAntiFlicker && item.steamAntiFlicker,
-            retinaEnabled: prefixSummary?.retinaMode ?? false,
-            prefixDPI: prefixSummary?.dpi ?? 96
+            retinaEnabled: false,
+            prefixDPI: 96
         )
-        args.append(contentsOf: effectiveArgs)
-        return args
-    }
 
-    func launchLibraryItem(_ item: LibraryItem, store: LibraryStore) {
-        guard !isItemRunning(item.id) else { return }
-        let resolution = backendResolution(for: item)
-        let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? item.graphicsBackend
-
-        // Use pure-Swift direct Wine launcher for standalone Wine containers whenever:
-        // - backend is `.accelvk` (isolated CoW runtime + RADV ICD)
-        // - backend is `.wineNative` (forced builtin overrides + WineD3D GL, zero MoltenVK/DXVK hijack)
-        // - or `gptk-x86` CLI is absent (standalone decoupled mode)
-        if item.runnerMode == .customWine && (effectiveBackend == .accelvk || effectiveBackend == .wineNative || cliScriptPath.isEmpty) {
-            launchDirectWineItem(item, store: store, effectiveBackend: effectiveBackend)
+        let command = CrossOverBottleManager.buildLaunchCommand(
+            bottleName: bottleName,
+            bottlePath: bottlePath,
+            cxRoot: bottleInfo?.cxRoot,
+            exePath: exe,
+            arguments: effectiveArgs,
+            virtualDesktopResolution: item.virtualDesktopEnabled ? item.virtualDesktopResolution : nil,
+            locale: item.locale,
+            hudEnabled: effectiveHUD,
+            customEnv: item.customEnv,
+            baseEnv: buildHostEnvironment()
+        )
+        guard FileManager.default.isExecutableFile(atPath: command.executable) else {
+            lastError = "未找到 CrossOver Wine 可执行文件：\(command.executable)"
             return
         }
-
-        guard !cliScriptPath.isEmpty else {
-            lastError = "CrossOver 容器启动需要 D3DMetal-x86 CLI，可在「设置 → 图形转译层」一键下载安装。"
-            return
-        }
-        guard let args = buildRunArguments(item: item, dryRun: false) else { return }
 
         lastError = nil
         detectedMissingVerbs = []
@@ -358,7 +234,16 @@ extension BackendService {
 
         let itemID = item.id
         let preCmd = item.preLaunchCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        let header = "$ gptk-x86 " + args.joined(separator: " ") + "\n"
+        let workDir: String?
+        let rawCwd = item.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawCwd.isEmpty, FileManager.default.fileExists(atPath: rawCwd) {
+            workDir = rawCwd
+        } else if FileManager.default.fileExists(atPath: exe) {
+            workDir = URL(fileURLWithPath: exe).deletingLastPathComponent().path
+        } else {
+            workDir = nil
+        }
+        let header = "[Port86 CrossOver] \(command.executable) \(command.arguments.joined(separator: " "))\n"
         appSessions[itemID] = AppRunSession(
             id: itemID,
             title: item.title,
@@ -377,12 +262,11 @@ extension BackendService {
         hudManager.sessionStarted(id: itemID, override: item.hudOverride)
 
         if preCmd.isEmpty {
-            spawnWineProcess(itemID: itemID, args: args)
+            spawnWineProcess(itemID: itemID, command: command, workingDirectory: workDir)
         } else {
             appendSessionLog(itemID: itemID, text: "[pre-launch] \(preCmd)\n")
-            let cliEnv = buildCLIEnvironment()
             Task { @MainActor in
-                let preRes = await runPreLaunchCommand(preCmd, env: cliEnv, itemID: itemID)
+                let preRes = await runPreLaunchCommand(preCmd, env: command.environment, itemID: itemID)
                 if preRes.exitCode != 0 {
                     self.appendSessionLog(itemID: itemID, text: "\n[pre-launch exited with code \(preRes.exitCode)]\n")
                     if var s = self.appSessions[itemID] {
@@ -395,12 +279,12 @@ extension BackendService {
                     return
                 }
                 guard self.appSessions[itemID]?.isRunning == true else { return }
-                self.spawnWineProcess(itemID: itemID, args: args)
+                self.spawnWineProcess(itemID: itemID, command: command, workingDirectory: workDir)
             }
         }
     }
 
-    func runPreLaunchCommand(_ command: String, env: [String: String], itemID: UUID) async -> CLIResult {
+    func runPreLaunchCommand(_ command: String, env: [String: String], itemID: UUID) async -> ProcessResult {
         await withCheckedContinuation { cont in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -437,7 +321,7 @@ extension BackendService {
                 let remErr = errPipe.fileHandleForReading.readDataToEndOfFile()
                 let res = state.finish(remOut: remOut, remErr: remErr)
                 if res.shouldResume {
-                    cont.resume(returning: CLIResult(exitCode: terminated.terminationStatus, stdout: res.outStr, stderr: res.errStr))
+                    cont.resume(returning: ProcessResult(exitCode: terminated.terminationStatus, stdout: res.outStr, stderr: res.errStr))
                 }
             }
             do {
@@ -445,17 +329,20 @@ extension BackendService {
                 self.sessionProcesses[itemID] = proc
             } catch {
                 if state.claimResume() {
-                    cont.resume(returning: CLIResult(exitCode: 127, stdout: "", stderr: error.localizedDescription))
+                    cont.resume(returning: ProcessResult(exitCode: 127, stdout: "", stderr: error.localizedDescription))
                 }
             }
         }
     }
 
-    func spawnWineProcess(itemID: UUID, args: [String]) {
+    func spawnWineProcess(itemID: UUID, command: CrossOverLaunchCommand, workingDirectory: String?) {
         let proc = Process()
-        proc.executableURL = BackendService.resolvedPython3URL()
-        proc.arguments = [cliScriptPath] + args
-        proc.environment = buildCLIEnvironment()
+        proc.executableURL = URL(fileURLWithPath: command.executable)
+        proc.arguments = command.arguments
+        proc.environment = command.environment
+        if let workingDirectory, !workingDirectory.isEmpty {
+            proc.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
+        }
         proc.standardInput = FileHandle.nullDevice
 
         let outPipe = Pipe()

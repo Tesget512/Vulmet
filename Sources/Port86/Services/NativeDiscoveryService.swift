@@ -249,22 +249,33 @@ extension BackendService {
             options: [.skipsHiddenFiles]
         ) {
             for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let conf = entry.appendingPathComponent("cxbottle.conf")
-                guard fm.fileExists(atPath: conf.path) else { continue }
-                let confText = (try? String(contentsOf: conf, encoding: .utf8)) ?? ""
-                let hasOverlay = confText.contains("CX_ROOT") && confText.contains("Port86")
+                guard let inspected = CrossOverBottleManager.inspectBottle(at: entry) else { continue }
+                var opts = BottleOptions()
+                opts.hud = inspected.options.hud
+                opts.extendedHud = inspected.options.extendedHud
+                opts.metalfx = inspected.options.metalfx
+                opts.metalfxSpatial = inspected.options.metalfxSpatial
+                opts.metalfxSpatialFactor = inspected.options.metalfxSpatialFactor
+                opts.msync = inspected.options.msync
+                opts.esync = inspected.options.esync
+                opts.dxrEnabled = inspected.options.dxrEnabled
+                opts.gpuErrors = inspected.options.gpuErrors
+                opts.debugMetal = inspected.options.debugMetal
+                opts.nativeVcruntime = inspected.options.nativeVcruntime
+                opts.cacheDir = inspected.options.cacheDir
+                opts.logDir = inspected.options.logDir
                 bottles.append(BottleInfo(
-                    bottle: entry.lastPathComponent,
-                    bottlePath: entry.path,
-                    installed: hasOverlay,
-                    cxRoot: nil,
-                    cxGraphicsBackend: nil,
-                    backupPresent: fm.fileExists(atPath: entry.appendingPathComponent("cxbottle.conf.port86.bak").path),
-                    checksumOk: nil,
-                    mismatches: [],
-                    nativeVcruntimeDllsPresent: nil,
-                    options: BottleOptions(),
-                    env: [:]
+                    bottle: inspected.bottleName,
+                    bottlePath: inspected.bottlePath,
+                    installed: inspected.installed,
+                    cxRoot: inspected.cxRoot,
+                    cxGraphicsBackend: inspected.cxGraphicsBackend,
+                    backupPresent: inspected.backupPresent,
+                    checksumOk: inspected.checksumOK,
+                    mismatches: inspected.mismatches,
+                    nativeVcruntimeDllsPresent: inspected.nativeVcruntimeDllsPresent,
+                    options: opts,
+                    env: inspected.env
                 ))
             }
         }
@@ -323,6 +334,7 @@ extension BackendService {
 
         let userReg = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? ""
         let systemReg = (try? String(contentsOf: systemRegURL, encoding: .utf8)) ?? ""
+        let meta = WineFontManager.readPrefixMetadata(root: dir)
 
         let dpi = parseRegLogPixels(userReg) ?? 96
         let retinaMode = parseRegRetinaMode(userReg)
@@ -338,7 +350,11 @@ extension BackendService {
         }
         let customFonts = fontFiles.filter { !cjkFiles.contains($0) && !$0.hasPrefix(".") }
         let fontMode: String
-        if userReg.contains("LXGW Neo XiHei") || !cjkFiles.isEmpty {
+        if let metaMode = meta["font_mode"] as? String, !metaMode.isEmpty {
+            fontMode = metaMode
+        } else if userReg.contains("[Software\\\\Wine\\\\Fonts\\\\Replacements]") {
+            fontMode = "galgame-cn"
+        } else if userReg.contains("LXGW Neo XiHei") || !cjkFiles.isEmpty {
             fontMode = "noto"
         } else {
             fontMode = "reset"
@@ -379,6 +395,11 @@ extension BackendService {
                 && fm.fileExists(atPath: sys32.appendingPathComponent("dxgi.dll").path)
         }
 
+        let recordedVerbs = (meta["winetricks_applied"] as? [String]) ?? []
+        let installedVerbs = WinetricksRunner.readInstalledVerbs(prefixPath: path, recorded: recordedVerbs)
+        let recordedPresets = (meta["presets_applied"] as? [String]) ?? []
+        let recordedWineRoot = meta["wine_root"] as? String
+
         return PrefixSummary(
             name: dir.lastPathComponent,
             path: path,
@@ -394,9 +415,9 @@ extension BackendService {
             drives: drives,
             customFonts: customFonts,
             dpi: dpi,
-            wineRoot: nil,
-            winetricksApplied: [],
-            presetsApplied: [],
+            wineRoot: recordedWineRoot,
+            winetricksApplied: installedVerbs,
+            presetsApplied: recordedPresets,
             accelvkDeployed: accelvkDeployed,
             accelvkVersion: accelvkVersion
         )
@@ -440,13 +461,7 @@ extension BackendService {
     }
 
     nonisolated static func parseRegFontSmooth(_ reg: String) -> String {
-        if reg.contains("\"FontSmoothingType\"=dword:00000002") {
-            return "rgb"
-        }
-        if reg.contains("\"FontSmoothingType\"=dword:00000001") {
-            return "gray"
-        }
-        return "rgb"
+        WineFontManager.parseFontSmoothing(userReg: reg)
     }
 
     nonisolated static func parseRegWinver(_ reg: String) -> String {
@@ -556,7 +571,11 @@ extension BackendService {
         let hostTools = DoctorHostTools(
             cabextract: checkTool("cabextract", candidates: ["/opt/homebrew/bin/cabextract", "/usr/local/bin/cabextract"], hint: "brew install cabextract"),
             sevenzip: checkTool("7z", candidates: ["/opt/homebrew/bin/7z", "/usr/local/bin/7z", "/usr/local/bin/7zz"], hint: "brew install sevenzip"),
-            winetricks: checkTool("winetricks", candidates: ["/opt/homebrew/bin/winetricks", "/usr/local/bin/winetricks"], hint: "brew install winetricks")
+            winetricks: checkTool(
+                "winetricks",
+                candidates: WinetricksRunner.winetricksSearchCandidates(supportDir: supportDir),
+                hint: "brew install winetricks"
+            )
         )
 
         return DoctorResponse(
@@ -600,20 +619,32 @@ extension BackendService {
     }
 
     nonisolated static func scanSteamStatusNative(steamPrefixURL: URL) -> SteamStatus {
+        guard let steamRoot = SteamIsolationManager.findSteamRoot(in: steamPrefixURL.path) else {
+            return SteamStatus(
+                installed: false,
+                steamRoot: nil,
+                updatesPaused: false,
+                patchedHelpers: 0,
+                proxyInstalled: false,
+                games: 0
+            )
+        }
         let fm = FileManager.default
-        let steamRoot = steamPrefixURL.appendingPathComponent("drive_c/Program Files (x86)/Steam", isDirectory: true)
-        let steamExe = steamRoot.appendingPathComponent("steam.exe")
-        let installed = fm.fileExists(atPath: steamExe.path)
-        let webHelperPatched = fm.fileExists(atPath: steamRoot.appendingPathComponent("bin/cef/cef.win7x64/steamwebhelper.exe.port86.bak").path)
-        let steamCfg = steamRoot.appendingPathComponent("steam.cfg")
-        let updatesPaused = (try? String(contentsOf: steamCfg, encoding: .utf8))?.contains("BootStrapperInhibitAll") ?? false
-        let games = installed ? scanSteamGamesNative(steamRoot: steamRoot).apps.count : 0
+        let cefDirs = SteamIsolationManager.findCEF64Directories(steamRoot: steamRoot)
+        let dxvkIsolated = SteamIsolationManager.isDXVKIsolated(prefixPath: steamPrefixURL.path)
+        let helperPatchedCount = cefDirs.filter { dir in
+            fm.fileExists(atPath: dir.appendingPathComponent("port86-helper.json").path)
+                || fm.fileExists(atPath: dir.appendingPathComponent("steamwebhelper.exe.port86.bak").path)
+        }.count
+        let effectivePatched = dxvkIsolated ? max(1, cefDirs.count) : helperPatchedCount
+        let updatesPaused = SteamIsolationManager.readSteamCfgPaused(steamRoot: steamRoot)
+        let games = scanSteamGamesNative(steamRoot: steamRoot).apps.count
         return SteamStatus(
-            installed: installed,
-            steamRoot: installed ? steamRoot.path : nil,
+            installed: true,
+            steamRoot: steamRoot.path,
             updatesPaused: updatesPaused,
-            patchedHelpers: webHelperPatched ? 1 : 0,
-            proxyInstalled: webHelperPatched,
+            patchedHelpers: effectivePatched,
+            proxyInstalled: dxvkIsolated || helperPatchedCount > 0,
             games: games
         )
     }
@@ -899,7 +930,7 @@ extension BackendService {
         arguments: [String],
         environment: [String: String],
         currentDirectory: String?
-    ) -> CLIResult {
+    ) -> ProcessResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
@@ -915,7 +946,7 @@ extension BackendService {
         do {
             try proc.run()
         } catch {
-            return CLIResult(exitCode: 1, stdout: "", stderr: error.localizedDescription)
+            return ProcessResult(exitCode: 1, stdout: "", stderr: error.localizedDescription)
         }
         var outData = Data()
         var errData = Data()
@@ -932,7 +963,7 @@ extension BackendService {
         }
         proc.waitUntilExit()
         group.wait()
-        return CLIResult(
+        return ProcessResult(
             exitCode: proc.terminationStatus,
             stdout: String(data: outData, encoding: .utf8) ?? "",
             stderr: String(data: errData, encoding: .utf8) ?? ""

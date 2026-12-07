@@ -159,7 +159,7 @@ struct DoctorView: View {
                     }
                 }
             } else {
-                Text(l10n.t("当前内置 gptk-x86 未返回工具依赖详情，请尝试重新探测。", "Host tool probe details unavailable."))
+                Text(l10n.t("未能获取宿主机工具依赖详情，请尝试重新探测。", "Host tool probe details unavailable."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

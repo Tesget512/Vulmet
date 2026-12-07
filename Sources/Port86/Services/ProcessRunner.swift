@@ -4,7 +4,7 @@ import Darwin
 import Foundation
 import Port86Kit
 
-struct CLIResult: Sendable {
+struct ProcessResult: Sendable {
     let exitCode: Int32
     let stdout: String
     let stderr: String
@@ -121,6 +121,7 @@ final class EngineDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unche
         }
         let fm = FileManager.default
         do {
+            try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             if fm.fileExists(atPath: destinationURL.path) {
                 try fm.removeItem(at: destinationURL)
             }
@@ -140,8 +141,7 @@ final class EngineDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unche
     }
 }
 
-
-// MARK: - CLIClient Domain Service
+// MARK: - Pure Swift Process, Proxy & Download Runner
 
 @MainActor
 extension BackendService {
@@ -214,19 +214,11 @@ extension BackendService {
         return nil
     }
 
-    func buildCLIEnvironment() -> [String: String] {
+    func buildHostEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let basePath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         if !basePath.contains("/usr/bin") {
             env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:" + basePath
-        }
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        if env["DEVELOPER_DIR"] == nil,
-           FileManager.default.fileExists(atPath: "/Library/Developer/CommandLineTools/usr/bin/python3") {
-            env["DEVELOPER_DIR"] = "/Library/Developer/CommandLineTools"
-        }
-        if !resolvedRuntimePath.isEmpty {
-            env["GPTK_X86_RUNTIME_DIR"] = resolvedRuntimePath
         }
         if env["https_proxy"] == nil && env["HTTPS_PROXY"] == nil, let proxy = resolvePreferredProxy() {
             env["http_proxy"] = proxy.url
@@ -238,208 +230,10 @@ extension BackendService {
         return env
     }
 
-    nonisolated static func resolvedPython3URL() -> URL {
-        let fm = FileManager.default
-        let candidates = [
-            "/Library/Developer/CommandLineTools/usr/bin/python3",
-            "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
-            "/usr/bin/python3",
-        ]
-        for path in candidates where fm.isExecutableFile(atPath: path) {
-            return URL(fileURLWithPath: path)
-        }
-        return URL(fileURLWithPath: "/usr/bin/python3")
-    }
-
-    func runCLI(arguments: [String], extraEnv: [String: String] = [:]) async -> CLIResult {
-        guard !cliScriptPath.isEmpty else {
-            return CLIResult(exitCode: 127, stdout: "", stderr: "gptk-x86 helper script not found.")
-        }
-
-        let script = cliScriptPath
-        var env = buildCLIEnvironment()
+    func runExecutableDirect(path: String, arguments: [String], extraEnv: [String: String] = [:]) async -> ProcessResult {
+        var env = buildHostEnvironment()
         for (k, v) in extraEnv { env[k] = v }
 
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = BackendService.resolvedPython3URL()
-                proc.arguments = [script] + arguments
-                proc.environment = env
-                proc.standardInput = FileHandle.nullDevice
-
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                proc.standardOutput = outPipe
-                proc.standardError = errPipe
-
-                do {
-                    try proc.run()
-                } catch {
-                    continuation.resume(returning: CLIResult(exitCode: 1, stdout: "", stderr: error.localizedDescription))
-                    return
-                }
-
-                var outData = Data()
-                var errData = Data()
-                let group = DispatchGroup()
-                group.enter()
-                DispatchQueue.global().async {
-                    outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
-                }
-                group.enter()
-                DispatchQueue.global().async {
-                    errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
-                }
-                proc.waitUntilExit()
-                group.wait()
-
-                let outStr = String(data: outData, encoding: .utf8) ?? ""
-                let errStr = String(data: errData, encoding: .utf8) ?? ""
-                continuation.resume(returning: CLIResult(exitCode: proc.terminationStatus, stdout: outStr, stderr: errStr))
-            }
-        }
-    }
-
-
-    func runCLIStreaming(
-        arguments: [String],
-        extraEnv: [String: String] = [:],
-        operation: OperationRequest? = nil,
-        existingOperationID: UUID? = nil
-    ) async -> CLIResult {
-        guard !cliScriptPath.isEmpty else {
-            return CLIResult(exitCode: 127, stdout: "", stderr: "gptk-x86 helper script not found.")
-        }
-
-        let ownsOperation = existingOperationID == nil
-        let operationID: UUID
-        if let existingOperationID {
-            operationID = existingOperationID
-        } else {
-            let request = operation ?? OperationCatalog.infer(arguments: arguments)
-            operationID = operations.start(
-                kind: request.kind,
-                title: request.title,
-                phase: "准备中",
-                cancellable: request.cancellable
-            )
-        }
-        operations.appendLog(
-            id: operationID,
-            text: "$ gptk-x86 \(arguments.map(shellQuoteForLog).joined(separator: " "))"
-        )
-
-        let script = cliScriptPath
-        var env = buildCLIEnvironment()
-        for (k, v) in extraEnv { env[k] = v }
-
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = BackendService.resolvedPython3URL()
-                proc.arguments = [script] + arguments
-                proc.environment = env
-                proc.standardInput = FileHandle.nullDevice
-
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                proc.standardOutput = outPipe
-                proc.standardError = errPipe
-
-                let capture = StreamCaptureState()
-                let lineState = StreamingLineState()
-
-                outPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let d = handle.availableData
-                    if d.isEmpty { handle.readabilityHandler = nil; return }
-                    capture.appendOut(d)
-                }
-                errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-                    let d = handle.availableData
-                    if d.isEmpty { handle.readabilityHandler = nil; return }
-                    capture.appendErr(d)
-                    if let t = String(data: d, encoding: .utf8) {
-                        let lines = lineState.append(t)
-                        DispatchQueue.main.async {
-                            guard let self else { return }
-                            let visibleLines = lines.filter {
-                                !LogNoiseFilter.shouldSuppress(line: $0)
-                            }
-                            for line in visibleLines {
-                                self.handleStreamingProgressLine(line, operationID: operationID)
-                                self.operations.appendLog(id: operationID, text: line)
-                            }
-                        }
-                    }
-                }
-
-                do {
-                    try proc.run()
-                } catch {
-                    if ownsOperation {
-                        DispatchQueue.main.async {
-                            self.operations.fail(
-                                id: operationID,
-                                error: error.localizedDescription
-                            )
-                        }
-                    }
-                    outPipe.fileHandleForReading.readabilityHandler = nil
-                    errPipe.fileHandleForReading.readabilityHandler = nil
-                    continuation.resume(returning: CLIResult(exitCode: 1, stdout: "", stderr: error.localizedDescription))
-                    return
-                }
-
-                DispatchQueue.main.async {
-                    self.operationProcesses[operationID] = proc
-                }
-
-                proc.waitUntilExit()
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                // A launcher such as Wine's start.exe can exit while its UI child
-                // keeps inherited pipe descriptors open. Do not wait for EOF.
-                try? outPipe.fileHandleForReading.close()
-                try? errPipe.fileHandleForReading.close()
-                let done = capture.finish(remOut: Data(), remErr: Data())
-                let remainingLines = lineState.finish()
-
-                DispatchQueue.main.async {
-                    for line in remainingLines where !LogNoiseFilter.shouldSuppress(line: line) {
-                        self.handleStreamingProgressLine(line, operationID: operationID)
-                        self.operations.appendLog(id: operationID, text: line)
-                    }
-                    self.operationProcesses.removeValue(forKey: operationID)
-                    if ownsOperation {
-                        if self.cancelledOperationIDs.remove(operationID) != nil {
-                            self.operations.cancel(id: operationID)
-                        } else if proc.terminationStatus == 0 {
-                            self.completeOperationWithAutoDismiss(id: operationID)
-                        } else {
-                            let message = LogNoiseFilter.errorSummary(done.errStr)
-                            self.operations.fail(
-                                id: operationID,
-                                error: message.isEmpty ? "命令执行失败。" : message
-                            )
-                        }
-                    }
-                }
-                continuation.resume(returning: CLIResult(
-                    exitCode: proc.terminationStatus,
-                    stdout: done.outStr,
-                    stderr: done.errStr
-                ))
-            }
-        }
-    }
-
-
-    func runExecutableDirect(path: String, arguments: [String], extraEnv: [String: String] = [:]) async -> CLIResult {
-        var env = buildCLIEnvironment()
-        for (k, v) in extraEnv { env[k] = v }
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
@@ -456,7 +250,7 @@ extension BackendService {
                 do {
                     try proc.run()
                 } catch {
-                    continuation.resume(returning: CLIResult(exitCode: 1, stdout: "", stderr: error.localizedDescription))
+                    continuation.resume(returning: ProcessResult(exitCode: 1, stdout: "", stderr: error.localizedDescription))
                     return
                 }
 
@@ -476,7 +270,7 @@ extension BackendService {
                 proc.waitUntilExit()
                 group.wait()
 
-                continuation.resume(returning: CLIResult(
+                continuation.resume(returning: ProcessResult(
                     exitCode: proc.terminationStatus,
                     stdout: String(data: outData, encoding: .utf8) ?? "",
                     stderr: String(data: errData, encoding: .utf8) ?? ""
@@ -485,6 +279,112 @@ extension BackendService {
         }
     }
 
+    func runExecutableStreaming(
+        path: String,
+        arguments: [String],
+        environment: [String: String],
+        currentDirectory: String? = nil,
+        operationID: UUID? = nil,
+        onLine: (@MainActor @Sendable (String) -> Void)? = nil
+    ) async -> ProcessResult {
+        let capture = StreamCaptureState()
+        let lineState = StreamingLineState()
+
+        return await withCheckedContinuation { continuation in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: path)
+            proc.arguments = arguments
+            proc.environment = environment
+            if let currentDirectory, !currentDirectory.isEmpty {
+                proc.currentDirectoryURL = URL(fileURLWithPath: currentDirectory)
+            }
+            proc.standardInput = FileHandle.nullDevice
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+
+            let handleChunk: @Sendable (Data, Bool) -> Void = { [weak self] data, isErr in
+                if isErr {
+                    capture.appendErr(data)
+                } else {
+                    capture.appendOut(data)
+                }
+                guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }
+                let lines = lineState.append(text)
+                guard !lines.isEmpty else { return }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    for line in lines {
+                        if !LogNoiseFilter.shouldSuppress(line: line) {
+                            if let operationID {
+                                self.operations.appendLog(id: operationID, text: line)
+                            }
+                            self.appendLiveLog(line + "\n")
+                        }
+                        onLine?(line)
+                    }
+                }
+            }
+
+            outPipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty { handle.readabilityHandler = nil; return }
+                handleChunk(data, false)
+            }
+            errPipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty { handle.readabilityHandler = nil; return }
+                handleChunk(data, true)
+            }
+
+            proc.terminationHandler = { [weak self] terminated in
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                let remOut = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let remErr = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let finalLines = lineState.finish()
+                let done = capture.finish(remOut: remOut, remErr: remErr)
+                DispatchQueue.main.async {
+                    if let self {
+                        if let operationID {
+                            self.operationProcesses.removeValue(forKey: operationID)
+                        }
+                        for line in finalLines {
+                            if !LogNoiseFilter.shouldSuppress(line: line) {
+                                if let operationID {
+                                    self.operations.appendLog(id: operationID, text: line)
+                                }
+                                self.appendLiveLog(line + "\n")
+                            }
+                            onLine?(line)
+                        }
+                    }
+                    if done.shouldResume {
+                        continuation.resume(returning: ProcessResult(
+                            exitCode: terminated.terminationStatus,
+                            stdout: done.outStr,
+                            stderr: done.errStr
+                        ))
+                    }
+                }
+            }
+
+            do {
+                try proc.run()
+                if let operationID {
+                    self.operationProcesses[operationID] = proc
+                }
+            } catch {
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                if capture.claimResume() {
+                    continuation.resume(returning: ProcessResult(exitCode: 1, stdout: "", stderr: error.localizedDescription))
+                }
+            }
+        }
+    }
 
     func sha256Hex(of fileURL: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: fileURL)
@@ -499,6 +399,28 @@ extension BackendService {
     }
 
     func downloadArchiveWithFallback(
+        url: URL,
+        to destURL: URL,
+        expectedHint: Int64,
+        preferredProxy: (url: String, host: String, port: Int)?,
+        progressBase: Double,
+        progressSpan: Double,
+        label: String,
+        operationID: UUID
+    ) async throws {
+        try await downloadFileWithProxyFallback(
+            url: url,
+            to: destURL,
+            expectedHint: expectedHint,
+            preferredProxy: preferredProxy,
+            progressBase: progressBase,
+            progressSpan: progressSpan,
+            label: label,
+            operationID: operationID
+        )
+    }
+
+    func downloadFileWithProxyFallback(
         url: URL,
         to destURL: URL,
         expectedHint: Int64,
@@ -611,9 +533,7 @@ extension BackendService {
         activeDownloadSession = nil
     }
 
-
     func stripQuarantineAttribute(at url: URL) async {
         _ = await runExecutableDirect(path: "/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", url.path])
     }
-
 }

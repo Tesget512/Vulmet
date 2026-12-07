@@ -23,7 +23,7 @@ extension BackendService {
 
     func launchDirectWineItem(
         _ item: LibraryItem,
-        store: LibraryStore,
+        store: LibraryStore? = nil,
         effectiveBackend: GraphicsBackend
     ) {
         let exe = item.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -67,7 +67,7 @@ extension BackendService {
         sessionOrder.append(itemID)
         activeLogFilterID = itemID
         lastLaunchedItem = item
-        store.markLaunched(id: itemID)
+        store?.markLaunched(id: itemID)
         hudManager.sessionStarted(id: itemID, override: item.hudOverride)
 
         let prefixSummary = prefixes.first(where: { $0.path == item.winePrefix })

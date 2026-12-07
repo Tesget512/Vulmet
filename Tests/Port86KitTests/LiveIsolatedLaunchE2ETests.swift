@@ -72,6 +72,48 @@ final class LiveIsolatedLaunchE2ETests: XCTestCase {
         XCTAssertEqual(overridesAfter["d3dcompiler_47"], "n,b")
         XCTAssertEqual(overridesAfter["vcruntime140"], "n")
 
+        // 1b2. Pure-Swift font smoothing, custom font + CJK registration, and prefix clone + drive mappings
+        try WineFontManager.applyFontSmoothing(prefixPath: prefixDir.path, mode: "rgb")
+        let userRegSmooth = try String(contentsOf: prefixDir.appendingPathComponent("user.reg"), encoding: .utf8)
+        XCTAssertEqual(WineFontManager.parseFontSmoothing(userReg: userRegSmooth), "rgb")
+
+        let cachedPanCJK = WineFontManager.cachedPanCJKFontURL(supportDir: supportDir)
+        let panCJKSource: URL? = fm.fileExists(atPath: cachedPanCJK.path) ? cachedPanCJK : nil
+        let fontRes = try WineFontManager.applyCJKFontConfiguration(
+            prefixPath: prefixDir.path,
+            mode: "noto",
+            panCJKFontSource: panCJKSource,
+            wineRoot: engineRoot.path,
+            smooth: "rgb",
+            dpi: 144
+        )
+        XCTAssertEqual(fontRes.normalizedMode, "noto")
+        let sysRegFonts = try String(contentsOf: prefixDir.appendingPathComponent("system.reg"), encoding: .utf8)
+        XCTAssertEqual(
+            WineRegistryEditor.readRegValue(in: sysRegFonts, section: "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes]", key: "\"MS Shell Dlg\""),
+            "\"LXGW Neo XiHei Plus\""
+        )
+
+        let clonedRes = try PrefixCloneAndDrives.clonePrefix(
+            sourcePath: prefixDir.path,
+            newName: "prefix-clone",
+            destinationParent: sandbox
+        )
+        let clonedURL = URL(fileURLWithPath: clonedRes.destination, isDirectory: true)
+        XCTAssertTrue(fm.fileExists(atPath: clonedURL.appendingPathComponent("system.reg").path))
+        let mapDir = sandbox.appendingPathComponent("MappedDrive", isDirectory: true)
+        try fm.createDirectory(at: mapDir, withIntermediateDirectories: true)
+        let driveAfterSet = try PrefixCloneAndDrives.manageDrives(
+            prefixPath: clonedURL.path,
+            setMapping: (letter: "D", directory: mapDir)
+        )
+        XCTAssertTrue(driveAfterSet.drives.contains(where: { $0.letter == "D" }))
+        let driveAfterDel = try PrefixCloneAndDrives.manageDrives(
+            prefixPath: clonedURL.path,
+            removeLetter: "D"
+        )
+        XCTAssertFalse(driveAfterDel.drives.contains(where: { $0.letter == "D" }))
+
         // 1c. Pure-Swift green-folder import + heuristic .exe scan (zero gptk-x86)
         let greenSrc = sandbox.appendingPathComponent("AlloyDemo", isDirectory: true)
         try fm.createDirectory(at: greenSrc, withIntermediateDirectories: true)

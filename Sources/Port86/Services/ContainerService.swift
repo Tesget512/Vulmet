@@ -9,26 +9,6 @@ extension BackendService {
     func refreshBottles() async {
         let supportDir = port86SupportDir
         let runtimePath = resolvedRuntimePath
-
-        if !cliScriptPath.isEmpty {
-            let res = await runCLI(arguments: ["bottles", "--json"])
-            if res.exitCode == 0,
-               let data = res.stdout.data(using: .utf8),
-               let decoded = try? JSONDecoder().decode(BottlesResponse.self, from: data) {
-                bottlesResponse = decoded
-                bottlesState = .ready(decoded)
-                if let dir = decoded.runtime.runtimeDir, !dir.isEmpty {
-                    resolvedRuntimePath = dir
-                }
-                if selectedBottleName.isEmpty || !decoded.bottles.contains(where: { $0.bottle == selectedBottleName }) {
-                    if let first = decoded.bottles.first { selectBottle(first) }
-                } else if let current = decoded.bottles.first(where: { $0.bottle == selectedBottleName }) {
-                    editedOptions = current.options
-                }
-                return
-            }
-        }
-
         let native = await Task.detached(priority: .utility) { () -> BottlesResponse in
             let engines = Self.scanWineEnginesNative(supportDir: supportDir)
             let (cxInfo, bottlesDir, bottles) = Self.scanCrossOverInfoNative()
@@ -86,73 +66,65 @@ extension BackendService {
     ) async -> PrefixSummary? {
         let defaultRetina = retinaMode ?? ((NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0)
         let effectiveDPI = (defaultRetina && dpi <= 96) ? 144 : dpi
-
-        if cliScriptPath.isEmpty {
-            return await createPrefixNative(
-                name: name,
-                wineRoot: wineRoot,
-                dpi: effectiveDPI,
-                retinaMode: defaultRetina
+        guard let created = await createPrefixNative(
+            name: name,
+            wineRoot: wineRoot,
+            dpi: effectiveDPI,
+            retinaMode: defaultRetina
+        ) else {
+            return nil
+        }
+        let targetPath = created.path
+        let effectiveWineRoot = wineRoot.isEmpty ? preferredWineRoot : wineRoot
+        if !effectiveWineRoot.isEmpty {
+            WineFontManager.updatePrefixMetadata(
+                root: URL(fileURLWithPath: targetPath, isDirectory: true),
+                fields: ["wine_root": effectiveWineRoot]
             )
         }
-
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else {
-            lastError = "Prefix name is required."
-            return nil
-        }
-        guard !wineRoot.isEmpty || !detectedWineEngines.isEmpty else {
-            lastError = "No standalone Wine engine installed. Download open-source WineCX or import a Wine engine first."
-            return nil
-        }
-
-        let safeFolder = cleanName.replacingOccurrences(of: "/", with: "_")
-        let targetPath = defaultPrefixesRoot.appendingPathComponent(safeFolder).path
-
-        lastError = nil
-        var args = [
-            "prefix", "init",
-            "--prefix", targetPath,
-            "--wine", wineRoot.isEmpty ? "auto" : wineRoot,
-            "--name", cleanName,
-            "--font-mode", fontMode,
-            "--smooth", fontSmooth,
-            "--dpi", "\(effectiveDPI)",
-            "--preset", preset,
-            "--json",
-        ]
-        if cjkFonts { args.append("--cjk-fonts") }
-        if noWinetricks { args.append("--no-winetricks") }
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .containerInit,
-                title: "创建容器 \(cleanName)",
-                cancellable: true
-            )
-        )
-        if operations.operations.last?.status == .cancelled {
-            lastError = nil
-            return nil
-        }
-        if res.exitCode != 0 {
-            lastError = res.stderr.isEmpty ? res.stdout : res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            return nil
-        }
-        if defaultRetina {
-            _ = await applyRetinaAndDPINative(
+        if cjkFonts {
+            _ = await applyCJKFonts(
                 prefixPath: targetPath,
-                wineRoot: wineRoot.isEmpty ? preferredWineRoot : wineRoot,
-                retinaEnabled: true,
+                wineRoot: effectiveWineRoot,
+                crossoverBottle: nil,
+                mode: fontMode,
+                smooth: fontSmooth,
                 dpi: effectiveDPI
+            )
+        } else if !fontSmooth.isEmpty {
+            _ = await applyFontSmooth(
+                prefixPath: targetPath,
+                wineRoot: effectiveWineRoot,
+                crossoverBottle: nil,
+                mode: fontSmooth
+            )
+        }
+        let cleanPreset = preset.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !noWinetricks && !cleanPreset.isEmpty && cleanPreset != "none" {
+            _ = await runWinetricks(
+                prefixPath: targetPath,
+                wineRoot: effectiveWineRoot,
+                preset: cleanPreset,
+                verbs: [],
+                force: false
             )
         }
         await refreshPrefixes()
         selectedPrefixPath = targetPath
         await refreshPrefixFonts(prefixPath: targetPath)
         return prefixes.first(where: { $0.path == targetPath })
+    }
+
+    private static func mapManagedFontItem(_ item: ManagedPrefixFontItem) -> PrefixFontItem {
+        PrefixFontItem(
+            filename: item.filename,
+            path: item.path,
+            families: item.families,
+            sizeBytes: item.sizeBytes,
+            isSymlink: item.isSymlink,
+            builtin: item.builtin,
+            custom: item.custom
+        )
     }
 
     func applyCJKFonts(
@@ -164,42 +136,89 @@ extension BackendService {
         dpi: Int? = nil
     ) async -> Bool {
         lastError = nil
-        var args = ["prefix", "cjk-fonts", "--mode", mode, "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-            if let wineRoot, !wineRoot.isEmpty {
-                args += ["--wine", wineRoot]
-            }
-        } else {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
+            lastError = "A Wine container or CrossOver bottle is required."
             return false
         }
-        if let smooth, !smooth.isEmpty {
-            args += ["--smooth", smooth]
-        }
-        if let dpi {
-            args += ["--dpi", "\(dpi)"]
-        }
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .fontSetup,
-                title: mode == "galgame-cn"
-                    ? "应用汉化视觉小说强覆写 (Galgame-CN)"
-                    : (mode == "noto" ? "应用开源中/日文字库" : "更新字体映射"),
-                cancellable: true
-            )
+        let operationID = operations.start(
+            kind: .fontSetup,
+            title: mode == "galgame-cn"
+                ? "应用汉化视觉小说强覆写 (Galgame-CN)"
+                : (mode == "noto" || mode == "lxgw" ? "应用开源中/日文字库" : "更新字体映射"),
+            phase: "准备中文字体配置…",
+            detail: mode,
+            cancellable: true
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.isEmpty ? res.stdout : res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let normalized = (try? WineFontManager.normalizeFontMode(mode)) ?? mode.lowercased()
+        let needsPanCJK = normalized == "noto" || normalized == "galgame-cn"
+        let cachedFontURL = WineFontManager.cachedPanCJKFontURL(supportDir: port86SupportDir)
+        let prefixFontURL = URL(fileURLWithPath: targetRoot, isDirectory: true)
+            .appendingPathComponent("drive_c/windows/Fonts/\(WineFontManager.defaultPanCJKFilename)")
+        var panCJKSource: URL? = nil
+
+        if needsPanCJK {
+            if FontCatalog.validateFontFile(at: prefixFontURL).isValid {
+                panCJKSource = prefixFontURL
+            } else if FontCatalog.validateFontFile(at: cachedFontURL).isValid {
+                panCJKSource = cachedFontURL
+            } else {
+                operations.update(id: operationID, phase: "下载开源泛 CJK 字体 (LXGW Neo XiHei Plus)…", progress: 0.15)
+                do {
+                    try await downloadFileWithProxyFallback(
+                        url: WineFontManager.defaultPanCJKDownloadURL,
+                        to: cachedFontURL,
+                        expectedHint: 24_000_000,
+                        preferredProxy: resolvePreferredProxy(),
+                        progressBase: 0.15,
+                        progressSpan: 0.65,
+                        label: WineFontManager.defaultPanCJKFilename,
+                        operationID: operationID
+                    )
+                    if FontCatalog.validateFontFile(at: cachedFontURL).isValid {
+                        panCJKSource = cachedFontURL
+                    }
+                } catch {
+                    appendConsole("[fonts] Warning: could not download \(WineFontManager.defaultPanCJKFilename): \(error.localizedDescription)")
+                }
+            }
         }
-        await refreshPrefixes()
-        if let prefixPath, !prefixPath.isEmpty, prefixPath == selectedPrefixPath {
-            await refreshPrefixFonts(prefixPath: prefixPath)
+
+        operations.update(id: operationID, phase: "写入字体注册表与 OS/2 补丁…", progress: 0.85)
+        let effectiveWineRoot = wineRoot ?? preferredWineRoot
+        let result: Result<FontApplyResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let res = try WineFontManager.applyCJKFontConfiguration(
+                    prefixPath: targetRoot,
+                    mode: mode,
+                    panCJKFontSource: panCJKSource,
+                    wineRoot: effectiveWineRoot.isEmpty ? nil : effectiveWineRoot,
+                    smooth: smooth,
+                    dpi: dpi
+                )
+                return .success(res)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success(let applied):
+            let msg = "[fonts] Applied mode=\(applied.normalizedMode) panCJK=\(applied.panCJKFontInstalled) ttfPatched=\(applied.ttfPatched) count=\(applied.fonts.count)"
+            appendConsole(msg)
+            operations.appendLog(id: operationID, text: msg)
+            operations.update(id: operationID, phase: "完成", progress: 1.0)
+            completeOperationWithAutoDismiss(id: operationID)
+            if let prefixPath, !prefixPath.isEmpty, prefixPath == selectedPrefixPath {
+                selectedPrefixFonts = applied.fonts.map(Self.mapManagedFontItem)
+            }
+            await refreshPrefixes()
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
         }
-        return res.exitCode == 0
     }
 
     func applyFontSmooth(
@@ -208,60 +227,76 @@ extension BackendService {
         crossoverBottle: String?,
         mode: String
     ) async -> Bool {
+        _ = wineRoot
         lastError = nil
-        var args = ["prefix", "font-smooth", "--mode", mode, "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-            if let wineRoot, !wineRoot.isEmpty {
-                args += ["--wine", wineRoot]
-            }
-        } else {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
+            lastError = "A Wine container or CrossOver bottle is required."
             return false
         }
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .fontSetup,
-                title: "配置字体平滑",
-                cancellable: true
-            )
+        let operationID = operations.start(
+            kind: .fontSetup,
+            title: "配置字体平滑",
+            phase: "写入 user.reg FontSmoothing (\(mode))…",
+            detail: targetRoot,
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                try WineFontManager.applyFontSmoothing(prefixPath: targetRoot, mode: mode)
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success:
+            appendConsole("[fonts] Font smoothing set to \(mode) for \(targetRoot)")
+            completeOperationWithAutoDismiss(id: operationID)
+            await refreshPrefixes()
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
         }
-        await refreshPrefixes()
-        return res.exitCode == 0
     }
 
     func cleanConflictingFonts(
         prefixPath: String,
         wineRoot: String?
     ) async -> Bool {
+        _ = wineRoot
         lastError = nil
-        var args = ["prefix", "fonts", "--prefix", prefixPath, "--clean-conflicts", "--json"]
-        if let wineRoot, !wineRoot.isEmpty {
-            args += ["--wine", wineRoot]
-        }
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .fontSetup,
-                title: "清理冲突字库",
-                cancellable: true
-            )
+        let operationID = operations.start(
+            kind: .fontSetup,
+            title: "清理冲突字库",
+            phase: "扫描并清理冲突字体文件…",
+            detail: prefixPath,
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.isEmpty ? res.stdout : res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result: Result<FontCleanupResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try WineFontManager.cleanConflictingFonts(prefixPath: prefixPath))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let summary):
+            let msg = "[fonts] Cleaned \(summary.removedFiles.count) conflicting font(s), freed \(formatByteCount(summary.freedBytes))"
+            appendConsole(msg)
+            operations.appendLog(id: operationID, text: msg)
+            completeOperationWithAutoDismiss(id: operationID)
+            await refreshPrefixes()
+            if prefixPath == selectedPrefixPath {
+                await refreshPrefixFonts(prefixPath: prefixPath)
+            }
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
         }
-        await refreshPrefixes()
-        if prefixPath == selectedPrefixPath {
-            await refreshPrefixFonts(prefixPath: prefixPath)
-        }
-        return res.exitCode == 0
     }
 
     func importWindowsFontsDirectory(
@@ -271,56 +306,55 @@ extension BackendService {
         directoryURL: URL,
         smooth: String? = nil
     ) async -> Bool {
+        _ = wineRoot
         lastError = nil
-        var args = ["prefix", "fonts", "--import-windows-dir", directoryURL.path, "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-            if let wineRoot, !wineRoot.isEmpty {
-                args += ["--wine", wineRoot]
-            }
-        } else {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
+            lastError = "A Wine container or CrossOver bottle is required."
             return false
         }
-        if let smooth, !smooth.isEmpty {
-            args += ["--smooth", smooth]
-        }
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .fontSetup,
-                title: "导入 Windows 字体",
-                cancellable: true
-            )
+        let operationID = operations.start(
+            kind: .fontSetup,
+            title: "导入 Windows 字体",
+            phase: "复制并注册 Windows 字体目录…",
+            detail: directoryURL.lastPathComponent,
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if let data = res.stdout.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode(PrefixFontsResponse.self, from: data) {
-            selectedPrefixFonts = decoded.fonts
+        let result: Result<(importedCount: Int, fonts: [ManagedPrefixFontItem]), Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try WineFontManager.importWindowsFontsDirectory(
+                    prefixPath: targetRoot,
+                    directoryURL: directoryURL,
+                    smooth: smooth
+                ))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let res):
+            selectedPrefixFonts = res.fonts.map(Self.mapManagedFontItem)
+            let msg = "[fonts] Imported \(res.importedCount) Windows font(s) into \(targetRoot)"
+            appendConsole(msg)
+            operations.appendLog(id: operationID, text: msg)
+            completeOperationWithAutoDismiss(id: operationID)
+            await refreshPrefixes()
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
         }
-        await refreshPrefixes()
-        return res.exitCode == 0
     }
 
     func refreshPrefixFonts(prefixPath: String?, crossoverBottle: String? = nil) async {
-        var args = ["prefix", "fonts", "--list", "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-        } else {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
             selectedPrefixFonts = []
             return
         }
-        let res = await runCLI(arguments: args)
-        guard res.exitCode == 0, let data = res.stdout.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(PrefixFontsResponse.self, from: data) else {
-            return
-        }
-        selectedPrefixFonts = decoded.fonts
+        let fonts = await Task.detached(priority: .utility) {
+            WineFontManager.listPrefixFonts(prefixPath: targetRoot)
+        }.value
+        selectedPrefixFonts = fonts.map(Self.mapManagedFontItem)
     }
 
     func addCustomFonts(prefixPath: String?, crossoverBottle: String? = nil, urls: [URL]) async -> Bool {
@@ -344,46 +378,40 @@ extension BackendService {
         if !invalidReasons.isEmpty {
             appendConsole("[fonts] skipped invalid font(s): \(invalidReasons.joined(separator: "; "))")
         }
-        var args = ["prefix", "fonts", "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-        } else {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
+            lastError = "A Wine container or CrossOver bottle is required."
             return false
         }
-        args.append("--add")
-        args.append(contentsOf: validURLs.map(\.path))
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .fontSetup,
-                title: "导入自定义字体",
-                cancellable: true
-            )
+        let operationID = operations.start(
+            kind: .fontSetup,
+            title: "导入自定义字体",
+            phase: "复制并注册 \(validURLs.count) 个字体…",
+            detail: targetRoot,
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if let data = res.stdout.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode(PrefixFontsResponse.self, from: data) {
-            selectedPrefixFonts = decoded.fonts
+        let urlsToCopy = validURLs
+        let result: Result<[ManagedPrefixFontItem], Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try WineFontManager.addCustomFonts(prefixPath: targetRoot, urls: urlsToCopy))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let updated):
+            selectedPrefixFonts = updated.map(Self.mapManagedFontItem)
+            appendConsole("[fonts] Added \(urlsToCopy.count) custom font(s) to \(targetRoot)")
+            completeOperationWithAutoDismiss(id: operationID)
+            await refreshPrefixes()
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
         }
-        await refreshPrefixes()
-        return res.exitCode == 0
     }
 
     func refreshContainerTemplates() async {
-        if !cliScriptPath.isEmpty {
-            let res = await runCLI(arguments: ["prefix", "template", "--json"])
-            if res.exitCode == 0,
-               let data = res.stdout.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let templates = json["templates"] as? [[String: Any]] {
-                containerTemplateCount = templates.filter { ($0["ready"] as? Bool) == true }.count
-                return
-            }
-        }
         let templatesRoot = port86SupportDir.appendingPathComponent("Templates", isDirectory: true)
         let count = await Task.detached(priority: .utility) {
             let entries = (try? FileManager.default.contentsOfDirectory(atPath: templatesRoot.path)) ?? []
@@ -403,32 +431,36 @@ extension BackendService {
 
     func removeCustomFont(prefixPath: String?, crossoverBottle: String? = nil, filename: String) async -> Bool {
         lastError = nil
-        var args = ["prefix", "fonts", "--json"]
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            args += ["--crossover", crossoverBottle]
-        } else if let prefixPath, !prefixPath.isEmpty {
-            args += ["--prefix", prefixPath]
-        } else {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
+            lastError = "A Wine container or CrossOver bottle is required."
             return false
         }
-        args += ["--remove", filename]
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .fontSetup,
-                title: "移除自定义字体",
-                cancellable: true
-            )
+        let operationID = operations.start(
+            kind: .fontSetup,
+            title: "移除自定义字体",
+            phase: "移除 \(filename)…",
+            detail: targetRoot,
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if let data = res.stdout.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode(PrefixFontsResponse.self, from: data) {
-            selectedPrefixFonts = decoded.fonts
+        let result: Result<[ManagedPrefixFontItem], Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try WineFontManager.removeCustomFont(prefixPath: targetRoot, filename: filename))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let updated):
+            selectedPrefixFonts = updated.map(Self.mapManagedFontItem)
+            appendConsole("[fonts] Removed font '\(filename)' from \(targetRoot)")
+            completeOperationWithAutoDismiss(id: operationID)
+            await refreshPrefixes()
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
         }
-        await refreshPrefixes()
-        return res.exitCode == 0
     }
 
     func applyDPI(prefixPath: String?, wineRoot: String?, crossoverBottle: String?, dpi: Int) async -> Bool {
@@ -570,42 +602,40 @@ extension BackendService {
             phase: "APFS CoW 复制",
             cancellable: false
         )
-        let args = ["prefix", "clone", "--source", sourcePath, "--name", clean, "--json"]
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLI(arguments: args)
-        if !res.stdout.isEmpty { appendConsole(res.stdout) }
-        if !res.stderr.isEmpty { appendConsole(res.stderr) }
-        var clonedDest: String?
-        if res.exitCode == 0,
-           let data = res.stdout.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode(PrefixCloneResponse.self, from: data) {
-            clonedDest = decoded.dest
+        let result: Result<PrefixCloneResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try PrefixCloneAndDrives.clonePrefix(sourcePath: sourcePath, newName: clean))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let cloned):
             lastClonePerformance = ClonePerformance(
-                dest: decoded.dest,
-                cowUsed: decoded.cowUsed,
-                elapsedMs: decoded.elapsedMs
+                dest: cloned.destination,
+                cowUsed: cloned.cowUsed,
+                elapsedMs: cloned.elapsedMs
             )
+            let msg = "[prefix] Cloned \(sourcePath) -> \(cloned.destination) (cow=\(cloned.cowUsed), \(cloned.elapsedMs) ms)"
+            appendConsole(msg)
+            operations.appendLog(id: operationID, text: msg)
             operations.update(
                 id: operationID,
-                phase: decoded.cowUsed ? "APFS 克隆完成" : "完整复制完成",
-                detail: decoded.elapsedMs.map { "耗时 \($0) ms" } ?? "",
+                phase: cloned.cowUsed ? "APFS 克隆完成" : "完整复制完成",
+                detail: "耗时 \(cloned.elapsedMs) ms",
                 progress: 1
             )
-            operations.complete(id: operationID)
-        } else if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            operations.fail(
-                id: operationID,
-                error: lastError ?? "容器克隆失败。"
-            )
-        } else {
-            operations.complete(id: operationID)
+            completeOperationWithAutoDismiss(id: operationID)
+            await refreshPrefixes()
+            if prefixes.contains(where: { $0.path == cloned.destination }) {
+                selectedPrefixPath = cloned.destination
+            }
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
         }
-        await refreshPrefixes()
-        if let clonedDest, prefixes.contains(where: { $0.path == clonedDest }) {
-            selectedPrefixPath = clonedDest
-        }
-        return res.exitCode == 0
     }
 
     func managePrefixDrives(
@@ -615,30 +645,37 @@ extension BackendService {
         zDrive: Bool? = nil
     ) async -> Bool {
         lastError = nil
-        var args = ["prefix", "drives", "--prefix", prefixPath, "--json"]
-        if let setMapping {
-            args += ["--set", "\(setMapping.letter)=\(setMapping.folderURL.path)"]
-        }
-        if let removeLetter, !removeLetter.isEmpty {
-            args += ["--remove", removeLetter]
-        }
-        if let zDrive {
-            args += ["--z-drive", zDrive ? "on" : "off"]
-        }
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .containerConfig,
-                title: "更新盘符映射",
-                cancellable: true
-            )
+        let operationID = operations.start(
+            kind: .containerConfig,
+            title: "更新盘符映射",
+            phase: "更新 dosdevices 符号链接…",
+            detail: prefixPath,
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mapping = setMapping.map { (letter: $0.letter, directory: $0.folderURL) }
+        let result: Result<(zDriveEnabled: Bool, drives: [PrefixDriveEntry]), Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try PrefixCloneAndDrives.manageDrives(
+                    prefixPath: prefixPath,
+                    setMapping: mapping,
+                    removeLetter: removeLetter,
+                    zDriveEnabled: zDrive
+                ))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let updated):
+            appendConsole("[prefix] Updated drives for \(prefixPath): \(updated.drives.map(\.letter).joined(separator: ", "))")
+            completeOperationWithAutoDismiss(id: operationID)
+            await refreshPrefixes()
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
         }
-        await refreshPrefixes()
-        return res.exitCode == 0
     }
 
     func runWinetricks(prefixPath: String, wineRoot: String?, preset: String?, verbs: [String], force: Bool = false) async -> Bool {
@@ -666,100 +703,145 @@ extension BackendService {
             winetricksCurrentVerb = ""
         }
 
-        if (preset == nil || preset?.isEmpty == true) && verbs.count > 1 {
-            winetricksStepTotal = verbs.count
-            for (idx, verb) in verbs.enumerated() {
-                winetricksStepIndex = idx + 1
-                winetricksCurrentVerb = verb
-                operations.update(
-                    id: operationID,
-                    phase: "Winetricks \(idx + 1)/\(verbs.count)",
-                    detail: verb,
-                    progress: Double(idx) / Double(max(1, verbs.count))
+        guard let engine = resolveWineEngine(forRoot: wineRoot ?? "") else {
+            lastError = "未检测到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
+            return false
+        }
+
+        let supportDir = port86SupportDir
+        let hostCheck = WinetricksRunner.inspectHostTools(supportDir: supportDir)
+        if !hostCheck.hasCabextract {
+            lastError = "Winetricks 缺少 cabextract 依赖。请在终端执行：\(hostCheck.cabextractInstallHint)"
+            return false
+        }
+
+        var winetricksPath = hostCheck.winetricksPath
+        if winetricksPath == nil {
+            let managedURL = WinetricksRunner.managedWinetricksURL(supportDir: supportDir)
+            operations.update(id: operationID, phase: "下载 Winetricks 脚本…", progress: 0.05)
+            do {
+                try await downloadFileWithProxyFallback(
+                    url: WinetricksRunner.upstreamDownloadURL,
+                    to: managedURL,
+                    expectedHint: 1_200_000,
+                    preferredProxy: resolvePreferredProxy(),
+                    progressBase: 0.05,
+                    progressSpan: 0.15,
+                    label: "winetricks",
+                    operationID: operationID
                 )
-                var args = ["prefix", "winetricks", "--prefix", prefixPath, "--json"]
-                if let wineRoot, !wineRoot.isEmpty {
-                    args += ["--wine", wineRoot]
-                }
-                args += ["--verbs", verb]
-                if force { args.append("--force") }
-                appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-                let res = await runCLIStreaming(
-                    arguments: args,
-                    existingOperationID: operationID
-                )
-                if !res.stdout.isEmpty { appendConsole(res.stdout) }
-                if cancelledOperationIDs.contains(operationID) {
-                    lastError = nil
-                    await refreshPrefixes()
+                let data = try Data(contentsOf: managedURL)
+                guard WinetricksRunner.isValidWinetricksScript(data) else {
+                    try? FileManager.default.removeItem(at: managedURL)
+                    lastError = "下载的 Winetricks 脚本校验失败，请检查网络连接或代理设置。"
                     return false
                 }
-                if res.exitCode != 0 {
-                    if let data = res.stdout.data(using: .utf8),
-                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                       let missingDep = obj["missing_dependency"] as? String,
-                       missingDep == "cabextract" {
-                        let hint = (obj["install_hint"] as? String) ?? "brew install cabextract"
-                        lastError = "Winetricks 缺少 cabextract 依赖。请在终端执行：\(hint)"
-                    } else {
-                        lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
-                    await refreshPrefixes()
-                    return false
-                }
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: managedURL.path)
+                winetricksPath = managedURL.path
+            } catch {
+                lastError = "自动下载 Winetricks 失败：\(error.localizedDescription)"
+                return false
             }
-            await refreshPrefixes()
+        }
+        guard let resolvedWinetricksPath = winetricksPath else {
+            lastError = "未找到可用的 Winetricks 可执行脚本。"
+            return false
+        }
+
+        let prefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
+        let meta = WineFontManager.readPrefixMetadata(root: prefixURL)
+        var appliedVerbs = WinetricksRunner.readInstalledVerbs(
+            prefixPath: prefixPath,
+            recorded: (meta["winetricks_applied"] as? [String]) ?? []
+        )
+        let selection = WinetricksRunner.selectVerbs(
+            preset: preset,
+            verbs: verbs,
+            alreadyApplied: appliedVerbs,
+            force: force
+        )
+        if selection.selected.isEmpty {
+            appendConsole("[winetricks] All requested verbs already installed: \(selection.skipped.joined(separator: ", "))")
+            operations.update(id: operationID, phase: "组件均已安装", progress: 1.0)
             operationSucceeded = true
+            await refreshPrefixes()
             return true
         }
 
-        winetricksStepTotal = verbs.isEmpty ? 0 : 1
-        winetricksStepIndex = verbs.isEmpty ? 0 : 1
-        winetricksCurrentVerb = verbs.first ?? (preset ?? "")
-        operations.update(
-            id: operationID,
-            phase: preset.map { "预设 \($0)" } ?? "Winetricks",
-            detail: verbs.joined(separator: ", ")
+        let baseWineEnv = Self.prepareMoltenVKFreeWineEnvironmentSync(
+            engine: engine,
+            prefixPath: prefixPath,
+            supportDir: supportDir,
+            baseEnv: buildHostEnvironment()
         )
-        var args = ["prefix", "winetricks", "--prefix", prefixPath, "--json"]
-        if let wineRoot, !wineRoot.isEmpty {
-            args += ["--wine", wineRoot]
-        }
-        if let preset, !preset.isEmpty {
-            args += ["--preset", preset]
-        }
-        if !verbs.isEmpty {
-            args.append("--verbs")
-            args.append(contentsOf: verbs)
-        }
-        if force {
-            args.append("--force")
-        }
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            existingOperationID: operationID
+        let wtEnv = WinetricksRunner.buildEnvironment(
+            wineEnv: baseWineEnv,
+            wineBinary: engine.runner,
+            wineRoot: engine.wineRoot,
+            supportDir: supportDir,
+            proxyURL: resolvePreferredProxy()?.url
         )
-        if !res.stdout.isEmpty { appendConsole(res.stdout) }
-        if cancelledOperationIDs.contains(operationID) {
-            lastError = nil
-            await refreshPrefixes()
-            return false
-        }
-        if res.exitCode != 0 {
-            if let data = res.stdout.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let missingDep = obj["missing_dependency"] as? String,
-               missingDep == "cabextract" {
-                let hint = (obj["install_hint"] as? String) ?? "brew install cabextract"
-                lastError = "Winetricks 缺少 cabextract 依赖。请在终端执行：\(hint)"
-            } else {
-                lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        winetricksStepTotal = selection.selected.count
+        for (idx, verb) in selection.selected.enumerated() {
+            if cancelledOperationIDs.contains(operationID) {
+                lastError = nil
+                await refreshPrefixes()
+                return false
             }
+            winetricksStepIndex = idx + 1
+            winetricksCurrentVerb = verb
+            let progress = 0.2 + 0.8 * (Double(idx) / Double(max(1, selection.selected.count)))
+            operations.update(
+                id: operationID,
+                phase: "Winetricks \(idx + 1)/\(selection.selected.count)",
+                detail: verb,
+                progress: progress
+            )
+            let shArgs = WinetricksRunner.buildShellArguments(
+                winetricksPath: resolvedWinetricksPath,
+                verb: verb,
+                force: force
+            )
+            appendConsole("$ /bin/sh " + shArgs.joined(separator: " "))
+            let res = await runExecutableStreaming(
+                path: "/bin/sh",
+                arguments: shArgs,
+                environment: wtEnv,
+                currentDirectory: prefixPath,
+                operationID: operationID
+            )
+            if cancelledOperationIDs.contains(operationID) {
+                lastError = nil
+                await refreshPrefixes()
+                return false
+            }
+            if res.exitCode != 0 {
+                let errSummary = LogNoiseFilter.errorSummary(res.stderr)
+                let outSummary = LogNoiseFilter.errorSummary(res.stdout)
+                lastError = !errSummary.isEmpty ? errSummary : (!outSummary.isEmpty ? outSummary : "Winetricks 安装 \(verb) 失败 (exit \(res.exitCode))")
+                await refreshPrefixes()
+                return false
+            }
+            if !appliedVerbs.contains(where: { $0.lowercased() == verb.lowercased() }) {
+                appliedVerbs.append(verb)
+            }
+            var presetsApplied = (meta["presets_applied"] as? [String]) ?? []
+            if let p = preset?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty,
+               !presetsApplied.contains(p), idx == selection.selected.count - 1 {
+                presetsApplied.append(p)
+            }
+            WineFontManager.updatePrefixMetadata(
+                root: prefixURL,
+                fields: [
+                    "winetricks_applied": appliedVerbs,
+                    "presets_applied": presetsApplied,
+                ]
+            )
         }
         await refreshPrefixes()
-        operationSucceeded = res.exitCode == 0
-        return res.exitCode == 0
+        operationSucceeded = true
+        return true
     }
 
     func applyPrefixDLLOverrides(
@@ -1248,7 +1330,7 @@ extension BackendService {
         liveLog = "[Port86 Installer] \(executablePath) \(launchArgs.joined(separator: " "))\n[Port86 Installer] WINEPREFIX=\(targetRoot)\n"
         let workDir = installerURL.deletingLastPathComponent()
 
-        let result: CLIResult = await withCheckedContinuation { continuation in
+        let result: ProcessResult = await withCheckedContinuation { continuation in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: executablePath)
             proc.arguments = launchArgs
@@ -1296,7 +1378,7 @@ extension BackendService {
                     if let t = String(data: remOut, encoding: .utf8), !t.isEmpty { self?.appendLiveLog(t) }
                     if let t = String(data: remErr, encoding: .utf8), !t.isEmpty { self?.appendLiveLog(t) }
                     if done.shouldResume {
-                        continuation.resume(returning: CLIResult(exitCode: terminated.terminationStatus, stdout: done.outStr, stderr: done.errStr))
+                        continuation.resume(returning: ProcessResult(exitCode: terminated.terminationStatus, stdout: done.outStr, stderr: done.errStr))
                     }
                 }
             }
@@ -1308,7 +1390,7 @@ extension BackendService {
                 outPipe.fileHandleForReading.readabilityHandler = nil
                 errPipe.fileHandleForReading.readabilityHandler = nil
                 if capture.claimResume() {
-                    continuation.resume(returning: CLIResult(exitCode: 1, stdout: "", stderr: error.localizedDescription))
+                    continuation.resume(returning: ProcessResult(exitCode: 1, stdout: "", stderr: error.localizedDescription))
                 }
             }
         }
@@ -1565,7 +1647,7 @@ extension BackendService {
         arguments: [String],
         environment: [String: String],
         timeoutSeconds: TimeInterval
-    ) -> CLIResult {
+    ) -> ProcessResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
@@ -1578,7 +1660,7 @@ extension BackendService {
         do {
             try proc.run()
         } catch {
-            return CLIResult(exitCode: 1, stdout: "", stderr: error.localizedDescription)
+            return ProcessResult(exitCode: 1, stdout: "", stderr: error.localizedDescription)
         }
         var outData = Data()
         var errData = Data()
@@ -1606,7 +1688,7 @@ extension BackendService {
         }
         proc.waitUntilExit()
         group.wait()
-        return CLIResult(
+        return ProcessResult(
             exitCode: proc.terminationStatus,
             stdout: String(data: outData, encoding: .utf8) ?? "",
             stderr: String(data: errData, encoding: .utf8) ?? ""
@@ -1630,37 +1712,91 @@ extension BackendService {
 
     func applyPatch(bottleName: String, options: BottleOptions) async {
         lastError = nil
-        var args = ["install", "--crossover", bottleName]
-        args.append(contentsOf: optionArguments(from: options, includeClearDirs: true))
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .graphicsLayer,
-                title: "部署 D3DMetal-x86",
-                cancellable: true
-            )
+        guard let bottlePath = resolveContainerRoot(prefixPath: nil, crossoverBottle: bottleName) else {
+            lastError = "未找到 CrossOver 容器：\(bottleName)"
+            return
+        }
+        let operationID = operations.start(
+            kind: .graphicsLayer,
+            title: "部署 D3DMetal-x86",
+            phase: "生成隔离覆盖层并更新 cxbottle.conf…",
+            detail: bottleName,
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let runtimeURL: URL? = resolvedRuntimePath.isEmpty ? nil : URL(fileURLWithPath: resolvedRuntimePath, isDirectory: true)
+        let supportDir = port86SupportDir
+        let envOpts = CrossOverBottleEnvOptions(
+            hud: options.hud,
+            extendedHud: options.extendedHud,
+            metalfx: options.metalfx,
+            metalfxSpatial: options.metalfxSpatial,
+            metalfxSpatialFactor: options.metalfxSpatialFactor,
+            msync: options.msync,
+            esync: options.esync,
+            dxrEnabled: options.dxrEnabled,
+            gpuErrors: options.gpuErrors,
+            debugMetal: options.debugMetal,
+            nativeVcruntime: options.nativeVcruntime,
+            cacheDir: options.cacheDir,
+            logDir: options.logDir
+        )
+        let result: Result<CrossOverBottleInspection, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let inspected = try CrossOverBottleManager.applyOverlayAndOptions(
+                    bottleURL: URL(fileURLWithPath: bottlePath, isDirectory: true),
+                    options: envOpts,
+                    runtimeDir: runtimeURL,
+                    supportDir: supportDir
+                )
+                return .success(inspected)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let inspected):
+            let msg = "[crossover] Updated bottle '\(inspected.bottleName)' (installed=\(inspected.installed), cxRoot=\(inspected.cxRoot ?? "stock"))"
+            appendConsole(msg)
+            operations.appendLog(id: operationID, text: msg)
+            completeOperationWithAutoDismiss(id: operationID)
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
         }
         await refreshBottles()
     }
 
     func restoreBottle(bottleName: String) async {
         lastError = nil
-        let args = ["uninstall", "--crossover", bottleName]
-        appendConsole("$ gptk-x86 " + args.joined(separator: " "))
-        let res = await runCLIStreaming(
-            arguments: args,
-            operation: OperationRequest(
-                kind: .graphicsLayer,
-                title: "恢复 CrossOver 容器",
-                cancellable: false
-            )
+        guard let bottlePath = resolveContainerRoot(prefixPath: nil, crossoverBottle: bottleName) else {
+            lastError = "未找到 CrossOver 容器：\(bottleName)"
+            return
+        }
+        let operationID = operations.start(
+            kind: .graphicsLayer,
+            title: "恢复 CrossOver 容器",
+            phase: "还原 cxbottle.conf 并清理隔离覆盖层…",
+            detail: bottleName,
+            cancellable: false
         )
-        if res.exitCode != 0 {
-            lastError = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result: Result<(restoredConf: String, removedOverlay: String?), Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try CrossOverBottleManager.restoreBottle(
+                    at: URL(fileURLWithPath: bottlePath, isDirectory: true)
+                ))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let restored):
+            let msg = "[crossover] Restored \(restored.restoredConf)" + (restored.removedOverlay.map { " (removed overlay \($0))" } ?? "")
+            appendConsole(msg)
+            operations.appendLog(id: operationID, text: msg)
+            completeOperationWithAutoDismiss(id: operationID)
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
         }
         await refreshBottles()
     }
