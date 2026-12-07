@@ -1,0 +1,1189 @@
+import AppKit
+import Port86Kit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct WineContainerDetailView: View {
+    @ObservedObject var service: BackendService
+    @ObservedObject var store: LibraryStore
+    let prefix: PrefixSummary
+    let onRequestClone: () -> Void
+    let onRequestDelete: () -> Void
+
+    @EnvironmentObject private var l10n: L10n
+
+    @State private var selectedWinver: PrefixWinverOption = .win10
+    @State private var selectedDPI = 96
+    @State private var retinaPendingPrefixPath: String?
+    @State private var retinaPendingValue: Bool?
+    @State private var isApplyingRetina = false
+    @State private var selectedFontMode: FontPolicyMode = .noto
+    @State private var selectedFontSmooth: FontSmoothMode = .rgb
+    @State private var selectedFontScriptID = "sc"
+    @State private var selectedWinetricksCategory: WinetricksCategory = .cpp
+    @State private var selectedVerbs = ""
+    @State private var manualVerbsExpanded = false
+    @State private var installedFontsExpanded = false
+    @State private var advancedExpanded = false
+    @State private var dllOverrides = ""
+    @State private var newDriveLetter = "D"
+
+    private var linkedItems: [LibraryItem] {
+        store.items.filter {
+            $0.runnerMode == .customWine && $0.winePrefix == prefix.path
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                WineOverviewCard(
+                    service: service,
+                    prefix: prefix,
+                    onLaunchTool: { launchTool($0) },
+                    onRequestClone: onRequestClone
+                )
+
+                WineGraphicsDisplayCard(
+                    service: service,
+                    prefix: prefix,
+                    selectedWinver: $selectedWinver,
+                    selectedDPI: $selectedDPI,
+                    retinaDisplayValue: retinaPendingValue ?? prefix.retinaMode,
+                    isApplyingRetina: isApplyingRetina,
+                    onToggleRetina: { enabled in
+                        applyRetinaToggle(enabled)
+                    }
+                )
+
+                WineRuntimesCard(
+                    service: service,
+                    prefix: prefix,
+                    selectedCategory: $selectedWinetricksCategory,
+                    selectedVerbs: $selectedVerbs,
+                    manualVerbsExpanded: $manualVerbsExpanded
+                )
+
+                WineFontsCard(
+                    service: service,
+                    prefix: prefix,
+                    selectedDPI: selectedDPI,
+                    selectedFontMode: $selectedFontMode,
+                    selectedFontSmooth: $selectedFontSmooth,
+                    selectedFontScriptID: $selectedFontScriptID,
+                    installedFontsExpanded: $installedFontsExpanded,
+                    onImportCustomFonts: { importCustomFontFiles() },
+                    onImportWindowsFonts: { importWindowsFonts() }
+                )
+
+                ContainerLinkedAppsCard(
+                    service: service,
+                    store: store,
+                    items: linkedItems
+                )
+
+                WineAdvancedConfigCard(
+                    service: service,
+                    store: store,
+                    prefix: prefix,
+                    isExpanded: $advancedExpanded,
+                    dllOverrides: $dllOverrides,
+                    newDriveLetter: $newDriveLetter,
+                    availableDriveLetters: availableDriveLetters(for: prefix),
+                    onAddDriveMapping: { addDriveMapping() }
+                )
+
+                WineDangerZoneCard(
+                    isBusy: service.isBusy,
+                    onRequestDelete: onRequestDelete
+                )
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+        }
+        .onAppear {
+            syncConfiguration(from: prefix, resetTransient: true)
+        }
+        .onChange(of: prefix) { oldPrefix, newPrefix in
+            syncConfiguration(
+                from: newPrefix,
+                resetTransient: oldPrefix.path != newPrefix.path
+            )
+        }
+    }
+
+    private func syncConfiguration(from summary: PrefixSummary, resetTransient: Bool) {
+        if selectedDPI != summary.dpi {
+            selectedDPI = summary.dpi
+        }
+        let resolvedWinver = summary.resolvedWinver
+        if selectedWinver != resolvedWinver {
+            selectedWinver = resolvedWinver
+        }
+        let resolvedFontMode: FontPolicyMode = summary.resolvedFontMode == .windowsNative
+            ? .reset
+            : summary.resolvedFontMode
+        if selectedFontMode != resolvedFontMode {
+            selectedFontMode = resolvedFontMode
+        }
+        let resolvedSmooth = summary.resolvedFontSmooth
+        if selectedFontSmooth != resolvedSmooth {
+            selectedFontSmooth = resolvedSmooth
+        }
+        let available = availableDriveLetters(for: summary)
+        if !available.contains(newDriveLetter) {
+            let nextLetter = available.first ?? "D"
+            if newDriveLetter != nextLetter {
+                newDriveLetter = nextLetter
+            }
+        }
+        if resetTransient {
+            retinaPendingPrefixPath = nil
+            retinaPendingValue = nil
+            isApplyingRetina = false
+            selectedVerbs = ""
+            dllOverrides = ""
+        } else if let pending = retinaPendingValue, pending == summary.retinaMode {
+            retinaPendingPrefixPath = nil
+            retinaPendingValue = nil
+        }
+    }
+
+    private func applyRetinaToggle(_ enabled: Bool) {
+        let currentValue = retinaPendingValue ?? prefix.retinaMode
+        guard enabled != currentValue, !isApplyingRetina else { return }
+        let targetPath = prefix.path
+        let targetWineRoot = prefix.wineRoot
+        retinaPendingPrefixPath = targetPath
+        retinaPendingValue = enabled
+        isApplyingRetina = true
+        Task {
+            _ = await service.applyRetinaMode(
+                prefixPath: targetPath,
+                wineRoot: targetWineRoot,
+                crossoverBottle: nil,
+                enabled: enabled
+            )
+            if retinaPendingPrefixPath == targetPath {
+                retinaPendingPrefixPath = nil
+                retinaPendingValue = nil
+                isApplyingRetina = false
+            }
+        }
+    }
+
+    private func launchTool(_ tool: String) {
+        Task {
+            await service.launchPrefixTool(
+                prefixPath: prefix.path,
+                wineRoot: prefix.wineRoot,
+                crossoverBottle: nil,
+                tool: tool
+            )
+        }
+    }
+
+    private func availableDriveLetters(for summary: PrefixSummary) -> [String] {
+        let used = Set(summary.drives.map { $0.letter.uppercased() })
+        return (68...89)
+            .compactMap { UnicodeScalar($0).map(String.init) }
+            .filter { !used.contains($0) }
+    }
+
+    private func addDriveMapping() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = l10n.t("选择要映射进容器的目录", "Choose a folder to map into the container")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let targetPath = prefix.path
+        let letter = newDriveLetter
+        Task {
+            _ = await service.managePrefixDrives(
+                prefixPath: targetPath,
+                setMapping: (letter, url)
+            )
+        }
+    }
+
+    private func importWindowsFonts() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = l10n.t("选择 Windows Fonts 文件夹", "Choose the Windows Fonts folder")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let targetPath = prefix.path
+        let targetWineRoot = prefix.wineRoot
+        let smooth = selectedFontSmooth.rawValue
+        Task {
+            _ = await service.importWindowsFontsDirectory(
+                prefixPath: targetPath,
+                wineRoot: targetWineRoot,
+                crossoverBottle: nil,
+                directoryURL: url,
+                smooth: smooth
+            )
+        }
+    }
+
+    private func importCustomFontFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.font]
+        panel.prompt = l10n.t("校验并导入", "Validate & Import")
+        panel.message = l10n.t(
+            "选择 .ttf / .otf / .ttc 字体文件（导入前自动校验字体文件头）",
+            "Select .ttf / .otf / .ttc font files (binary header validated before import)"
+        )
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let targetPath = prefix.path
+        let urls = panel.urls
+        Task {
+            _ = await service.addCustomFonts(
+                prefixPath: targetPath,
+                crossoverBottle: nil,
+                urls: urls
+            )
+        }
+    }
+}
+
+// MARK: - Level 1: Overview & Quick Actions
+
+private struct WineOverviewCard: View {
+    @ObservedObject var service: BackendService
+    let prefix: PrefixSummary
+    let onLaunchTool: (String) -> Void
+    let onRequestClone: () -> Void
+    @EnvironmentObject private var l10n: L10n
+
+    private var engineLabel: String? {
+        guard let enginePath = prefix.wineRoot, !enginePath.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: enginePath)
+        if url.lastPathComponent == "engine" {
+            return url.deletingLastPathComponent().lastPathComponent
+        }
+        return url.lastPathComponent
+    }
+
+    var body: some View {
+        ContainerSectionCard {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: "shippingbox.fill")
+                    .font(.title2)
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 38, height: 38)
+                    .background(
+                        Color.accentColor.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(prefix.name)
+                            .font(.title3.weight(.semibold))
+                            .lineLimit(1)
+                        if let engineLabel {
+                            BadgeChip(text: engineLabel, tint: .secondary)
+                        }
+                    }
+                    Text(prefix.path)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                Spacer(minLength: 8)
+                StatusPill(
+                    label: prefix.initialized
+                        ? l10n.t("就绪", "Ready")
+                        : l10n.t("未初始化", "Not Initialized"),
+                    ok: prefix.initialized
+                )
+            }
+
+            if let performance = service.lastClonePerformance,
+               URL(fileURLWithPath: performance.dest).lastPathComponent == prefix.name {
+                HStack(spacing: 8) {
+                    Image(systemName: performance.cowUsed ? "bolt.fill" : "doc.on.doc.fill")
+                        .foregroundStyle(performance.cowUsed ? .green : .orange)
+                    Text(
+                        performance.elapsedMs.map {
+                            l10n.t(
+                                "APFS CoW 克隆耗时 \($0) ms",
+                                "APFS CoW clone took \($0) ms"
+                            )
+                        } ?? l10n.t("容器克隆完成", "Container clone completed")
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+
+            ContainerFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                Button {
+                    service.revealInFinder(path: prefix.path + "/drive_c")
+                } label: {
+                    Label(l10n.t("打开 C 盘", "Open C: Drive"), systemImage: "folder")
+                }
+
+                Button {
+                    onLaunchTool("terminal")
+                } label: {
+                    Label(l10n.t("在终端中打开", "Open in Terminal"), systemImage: "terminal")
+                }
+
+                Menu {
+                    Button("winecfg") { onLaunchTool("winecfg") }
+                    Button("regedit") { onLaunchTool("regedit") }
+                    Button("taskmgr") { onLaunchTool("taskmgr") }
+                    Button("uninstaller") { onLaunchTool("uninstaller") }
+                } label: {
+                    Label(l10n.t("Windows 工具", "Windows Tools"), systemImage: "wrench.and.screwdriver")
+                }
+                .fixedSize()
+
+                Button {
+                    onRequestClone()
+                } label: {
+                    Label(l10n.t("克隆", "Clone"), systemImage: "doc.on.doc")
+                }
+
+                Button(role: .destructive) {
+                    onLaunchTool("kill")
+                } label: {
+                    Label(l10n.t("Kill Wineserver", "Kill Wineserver"), systemImage: "xmark.octagon")
+                }
+                .accessibilityLabel("Kill Wineserver")
+            }
+            .controlSize(.small)
+        }
+    }
+}
+
+// MARK: - Level 1: Graphics Layer & Display
+
+private struct WineGraphicsDisplayCard: View {
+    @ObservedObject var service: BackendService
+    let prefix: PrefixSummary
+    @Binding var selectedWinver: PrefixWinverOption
+    @Binding var selectedDPI: Int
+    let retinaDisplayValue: Bool
+    let isApplyingRetina: Bool
+    let onToggleRetina: (Bool) -> Void
+    @EnvironmentObject private var l10n: L10n
+
+    private var accelVKHostHint: String {
+        let hostVersion = service.graphicsLayers
+            .first(where: { $0.kind == ManagedLayerKind.accelvk.rawValue && $0.installed })?
+            .version
+        if service.isAccelVKStackComplete {
+            if let hostVersion, !hostVersion.isEmpty {
+                return l10n.t(
+                    "本机 AccelVK 三件套已就绪（\(hostVersion) · RADV + vkd3d-proton + DXVK）",
+                    "Host AccelVK stack ready (\(hostVersion) · RADV + vkd3d-proton + DXVK)"
+                )
+            }
+            return l10n.t(
+                "本机 AccelVK 三件套已就绪（RADV + vkd3d-proton + DXVK）",
+                "Host AccelVK stack ready (RADV + vkd3d-proton + DXVK)"
+            )
+        }
+        if service.isAccelVKInstalled {
+            return l10n.t(
+                "已安装 AccelVK，请在「设置 → 图形转译层」补齐 vkd3d-proton / DXVK",
+                "AccelVK installed; complete vkd3d-proton / DXVK in Settings → Graphics Layers"
+            )
+        }
+        return l10n.t(
+            "本机尚未安装 AccelVK 三件套，请先前往「设置 → 图形转译层」安装",
+            "AccelVK stack not installed yet; install it in Settings → Graphics Layers"
+        )
+    }
+
+    var body: some View {
+        ContainerSectionCard(
+            title: l10n.t("图形转译层与显示", "Graphics Layer & Display"),
+            systemImage: "display"
+        ) {
+            ContainerLabeledRow("AccelVK (RADV)", subtitle: accelVKHostHint) {
+                HStack(spacing: 8) {
+                    StatusPill(
+                        label: prefix.accelvkDeployed
+                            ? l10n.t(
+                                "已部署 \(prefix.accelvkVersion ?? "")",
+                                "Deployed \(prefix.accelvkVersion ?? "")"
+                            ).trimmingCharacters(in: .whitespaces)
+                            : l10n.t("未部署", "Not Deployed"),
+                        ok: prefix.accelvkDeployed
+                    )
+                    Button(
+                        prefix.accelvkDeployed
+                            ? l10n.t("重新部署 AccelVK", "Redeploy AccelVK")
+                            : l10n.t("部署 AccelVK", "Deploy AccelVK")
+                    ) {
+                        Task { _ = await service.deployAccelVKToPrefix(prefixPath: prefix.path) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(service.isBusy)
+                }
+            }
+
+            Divider()
+
+            ContainerLabeledRow(l10n.t("Windows 版本", "Windows Version")) {
+                HStack(spacing: 8) {
+                    Picker("", selection: $selectedWinver) {
+                        ForEach(PrefixWinverOption.allCases) { version in
+                            Text(version.title(l10n)).tag(version)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 170)
+                    Button(l10n.t("应用", "Apply")) {
+                        Task {
+                            _ = await service.applyWinver(
+                                prefixPath: prefix.path,
+                                wineRoot: prefix.wineRoot,
+                                crossoverBottle: nil,
+                                version: selectedWinver.rawValue
+                            )
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(service.isBusy)
+                }
+            }
+
+            Divider()
+
+            ContainerLabeledRow("DPI") {
+                HStack(spacing: 8) {
+                    Picker("", selection: $selectedDPI) {
+                        Text("96").tag(96)
+                        Text("120").tag(120)
+                        Text("144").tag(144)
+                        Text("192").tag(192)
+                    }
+                    .labelsHidden()
+                    .frame(width: 100)
+                    Button(l10n.t("应用", "Apply")) {
+                        Task {
+                            _ = await service.applyDPI(
+                                prefixPath: prefix.path,
+                                wineRoot: prefix.wineRoot,
+                                crossoverBottle: nil,
+                                dpi: selectedDPI
+                            )
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(service.isBusy)
+                }
+            }
+
+            Divider()
+
+            ContainerLabeledRow(
+                l10n.t("Retina 高清模式", "Retina HiDPI Mode"),
+                subtitle: l10n.t(
+                    "仅主动切换时写入 RetinaMode=Y 并同步 LogPixels",
+                    "Writes RetinaMode=Y & syncs LogPixels only when toggled"
+                )
+            ) {
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { retinaDisplayValue },
+                        set: { enabled in
+                            onToggleRetina(enabled)
+                        }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(isApplyingRetina || service.isBusy)
+                .accessibilityLabel(l10n.t("Retina 高清模式", "Retina HiDPI Mode"))
+            }
+        }
+    }
+}
+
+// MARK: - Level 1: Runtimes & Components
+
+private struct WineRuntimesCard: View {
+    @ObservedObject var service: BackendService
+    let prefix: PrefixSummary
+    @Binding var selectedCategory: WinetricksCategory
+    @Binding var selectedVerbs: String
+    @Binding var manualVerbsExpanded: Bool
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        let installedSet = WinetricksCatalog.installedSet(from: prefix.winetricksApplied)
+        let vcrunInstalled = installedSet.contains("vcrun2022")
+
+        ContainerSectionCard(
+            title: l10n.t("运行库与组件", "Runtimes & Components"),
+            systemImage: "cube.box"
+        ) {
+            Button {
+                Task {
+                    _ = await service.runWinetricks(
+                        prefixPath: prefix.path,
+                        wineRoot: prefix.wineRoot,
+                        preset: "app",
+                        verbs: []
+                    )
+                }
+            } label: {
+                Label(
+                    l10n.t("一键修复运行库", "Repair Runtimes"),
+                    systemImage: "wrench.adjustable"
+                )
+            }
+            .controlSize(.small)
+            .disabled(service.isBusy)
+        } content: {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Image(systemName: vcrunInstalled ? "checkmark.circle.fill" : "bolt.circle.fill")
+                            .foregroundStyle(vcrunInstalled ? Color.green : Color.accentColor)
+                        Text("VC++ 2015–2022 (vcrun2022)")
+                            .font(.subheadline.weight(.semibold))
+                        BadgeChip(
+                            text: l10n.t("原生高速直装", "Native Fast Direct Install"),
+                            tint: .accentColor
+                        )
+                        if vcrunInstalled {
+                            BadgeChip(
+                                text: l10n.t("已安装", "Installed"),
+                                tint: .green
+                            )
+                        }
+                    }
+                    Text(l10n.t(
+                        "现代游戏与桌面应用必备运行库，优先直接静默安装官方 x64/x86 包，无需等待缓慢脚本。",
+                        "Required by modern games and apps; silently installs official x64/x86 redistributables directly."
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Button(
+                    vcrunInstalled
+                        ? l10n.t("重装 vcrun2022", "Reinstall vcrun2022")
+                        : l10n.t("安装 vcrun2022", "Install vcrun2022")
+                ) {
+                    Task {
+                        _ = await service.runWinetricks(
+                            prefixPath: prefix.path,
+                            wineRoot: prefix.wineRoot,
+                            preset: nil,
+                            verbs: ["vcrun2022"]
+                        )
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(service.isBusy)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n.t("场景一键预设", "One-Click Scene Presets"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                ContainerFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                    ForEach(WinetricksCatalog.presets) { preset in
+                        Button {
+                            Task {
+                                _ = await service.runWinetricks(
+                                    prefixPath: prefix.path,
+                                    wineRoot: prefix.wineRoot,
+                                    preset: preset.id,
+                                    verbs: []
+                                )
+                            }
+                        } label: {
+                            Text(l10n.t(preset.zhTitle, preset.enTitle))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(service.isBusy)
+                        .help(l10n.t(preset.zhSummary, preset.enSummary))
+                    }
+                }
+            }
+
+            Divider()
+
+            Picker("", selection: $selectedCategory) {
+                ForEach(WinetricksCategory.allCases) { category in
+                    Label(
+                        l10n.t(category.zhTitle, category.enTitle),
+                        systemImage: category.symbolName
+                    )
+                    .tag(category)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 185), spacing: 8)],
+                alignment: .leading,
+                spacing: 6
+            ) {
+                ForEach(WinetricksCatalog.items(in: selectedCategory)) { item in
+                    let installed = installedSet.contains(item.verb.lowercased())
+                    Button {
+                        Task {
+                            _ = await service.runWinetricks(
+                                prefixPath: prefix.path,
+                                wineRoot: prefix.wineRoot,
+                                preset: nil,
+                                verbs: [item.verb]
+                            )
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 4) {
+                                Image(systemName: installed ? "checkmark.circle.fill" : "circle")
+                                Text(item.title)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                                Text(item.verb)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(
+                                item.verb == "vcrun2022"
+                                    ? l10n.t("原生高速直装 · \(item.zhSummary)", "Native Fast Direct Install · \(item.enSummary)")
+                                    : l10n.t(item.zhSummary, item.enSummary)
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(installed ? .green : .secondary)
+                    .disabled(service.isBusy)
+                }
+            }
+            .controlSize(.small)
+
+            Divider()
+
+            ContainerDisclosureSection(
+                title: l10n.t("手动输入 Winetricks verbs", "Manual Winetricks Verbs"),
+                isExpanded: $manualVerbsExpanded
+            ) {
+                HStack(spacing: 8) {
+                    TextField(
+                        l10n.t("逗号分隔的 verbs，例如 d3dcompiler_47, faudio", "Comma-separated verbs, e.g. d3dcompiler_47, faudio"),
+                        text: $selectedVerbs
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption.monospaced())
+                    Button(l10n.t("安装", "Install")) {
+                        let verbs = selectedVerbs
+                            .split(separator: ",")
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        Task {
+                            _ = await service.runWinetricks(
+                                prefixPath: prefix.path,
+                                wineRoot: prefix.wineRoot,
+                                preset: nil,
+                                verbs: verbs
+                            )
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(
+                        service.isBusy
+                            || selectedVerbs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Level 1: Multilingual Fonts
+
+private struct WineFontsCard: View {
+    @ObservedObject var service: BackendService
+    let prefix: PrefixSummary
+    let selectedDPI: Int
+    @Binding var selectedFontMode: FontPolicyMode
+    @Binding var selectedFontSmooth: FontSmoothMode
+    @Binding var selectedFontScriptID: String
+    @Binding var installedFontsExpanded: Bool
+    let onImportCustomFonts: () -> Void
+    let onImportWindowsFonts: () -> Void
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        let custom = Set(prefix.customFonts)
+        let builtin = prefix.cjkFontsFiles.filter { !custom.contains($0) }
+        let inventory = ContainerFontInventory(
+            mode: prefix.fontMode,
+            smooth: prefix.fontSmooth,
+            builtinFiles: builtin,
+            customFiles: prefix.customFonts
+        )
+        let presentation = fontStatusPresentation(for: inventory)
+        let activeScript = FontCatalog.scriptPacks.first(where: { $0.id == selectedFontScriptID })
+            ?? FontCatalog.scriptPacks[0]
+        let allInstalledFonts = Array(Set(prefix.cjkFontsFiles + prefix.customFonts)).sorted()
+
+        ContainerSectionCard(
+            title: l10n.t("多语种字库（简中 / 繁中 / 日文 / 韩文）", "Multi-Language Fonts (SC / TC / JP / KR)"),
+            systemImage: "textformat"
+        ) {
+            HStack(alignment: .top, spacing: 10) {
+                Circle()
+                    .fill(presentation.dotColor)
+                    .frame(width: 8, height: 8)
+                    .padding(.top, 5)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(presentation.statusText)
+                            .font(.subheadline.weight(.medium))
+                        BadgeChip(text: presentation.badgeText, tint: presentation.badgeTint)
+                    }
+                    Text(l10n.t(
+                        "平滑：\(inventory.smooth.uppercased()) · 内置 \(inventory.builtinCount) · 自定义 \(inventory.customCount) · 33 项核心系统字体自动注册",
+                        "Smoothing: \(inventory.smooth.uppercased()) · Built-in \(inventory.builtinCount) · Custom \(inventory.customCount) · 33 core system fonts registered"
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    Text(presentation.hint)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+
+            Picker(l10n.t("语言预览", "Script Preview"), selection: $selectedFontScriptID) {
+                ForEach(FontCatalog.scriptPacks) { pack in
+                    Text(l10n.t(pack.zhTitle, pack.enTitle)).tag(pack.id)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(activeScript.sampleText)
+                    .font(.callout)
+                Text(
+                    l10n.t("映射 Windows 字体：", "Mapped Windows families: ")
+                        + activeScript.windowsFamilies.joined(separator: ", ")
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 2)
+
+            Divider()
+
+            ContainerLabeledRow(l10n.t("字体平滑", "Font Smoothing")) {
+                Picker("", selection: $selectedFontSmooth) {
+                    ForEach(FontSmoothMode.allCases) { mode in
+                        Text(l10n.t(mode.labelZh, mode.labelEn)).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 240)
+            }
+
+            ContainerLabeledRow(l10n.t("兼容模式", "Compatibility Mode")) {
+                Picker("", selection: $selectedFontMode) {
+                    Text(l10n.t("标准开源泛 CJK（霞鹜新晰黑）", "Standard Pan-CJK (LXGW Neo XiHei)")).tag(FontPolicyMode.noto)
+                    Text(l10n.t("汉化视觉小说强覆写（Galgame-CN）", "Galgame-CN Forced Override (JP → Pan-CJK)")).tag(FontPolicyMode.galgameCN)
+                    Text(l10n.t("Windows 原生字体（清空覆写）", "Windows Native (Clear Overrides)")).tag(FontPolicyMode.reset)
+                }
+                .labelsHidden()
+                .frame(width: 280)
+            }
+
+            ContainerFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                Button(
+                    selectedFontMode == .galgameCN
+                        ? l10n.t("应用 Galgame-CN 强覆写", "Apply Galgame-CN Override")
+                        : (selectedFontMode == .reset
+                            ? l10n.t("恢复原生字体", "Reset to Native")
+                            : l10n.t("应用开源字库", "Apply Open-Source Fonts"))
+                ) {
+                    Task {
+                        _ = await service.applyCJKFonts(
+                            prefixPath: prefix.path,
+                            wineRoot: prefix.wineRoot,
+                            crossoverBottle: nil,
+                            mode: selectedFontMode.rawValue,
+                            smooth: selectedFontSmooth.rawValue,
+                            dpi: selectedDPI
+                        )
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(service.isBusy)
+
+                Button(l10n.t("导入字体文件…", "Add Font File…")) {
+                    onImportCustomFonts()
+                }
+                .disabled(service.isBusy)
+
+                Button(l10n.t("导入 Windows 字体…", "Import Windows Fonts…")) {
+                    onImportWindowsFonts()
+                }
+                .disabled(service.isBusy)
+
+                if activeScript.id == "kr" {
+                    Button(l10n.t("安装韩文字体包", "Install KR Pack")) {
+                        Task {
+                            _ = await service.runWinetricks(
+                                prefixPath: prefix.path,
+                                wineRoot: prefix.wineRoot,
+                                preset: nil,
+                                verbs: ["cjkfonts"]
+                            )
+                        }
+                    }
+                    .disabled(service.isBusy)
+                }
+
+                Button(l10n.t("恢复默认", "Reset")) {
+                    Task {
+                        _ = await service.applyCJKFonts(
+                            prefixPath: prefix.path,
+                            wineRoot: prefix.wineRoot,
+                            crossoverBottle: nil,
+                            mode: "reset",
+                            smooth: selectedFontSmooth.rawValue
+                        )
+                    }
+                }
+                .disabled(service.isBusy)
+
+                Button(l10n.t("清理冲突字库", "Clean Conflicts")) {
+                    Task {
+                        _ = await service.cleanConflictingFonts(
+                            prefixPath: prefix.path,
+                            wineRoot: prefix.wineRoot
+                        )
+                    }
+                }
+                .disabled(service.isBusy)
+            }
+            .controlSize(.small)
+
+            if !allInstalledFonts.isEmpty {
+                Divider()
+                ContainerDisclosureSection(
+                    title: l10n.t(
+                        "查看已安装字体（\(allInstalledFonts.count)）",
+                        "Installed fonts (\(allInstalledFonts.count))"
+                    ),
+                    isExpanded: $installedFontsExpanded
+                ) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(allInstalledFonts, id: \.self) { file in
+                            Text(file)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func fontStatusPresentation(
+        for inventory: ContainerFontInventory
+    ) -> (statusText: String, badgeText: String, badgeTint: Color, dotColor: Color, hint: String) {
+        if inventory.usesGalgameCNOverride {
+            return (
+                l10n.t("已启用汉化视觉小说强覆写（Galgame-CN）", "Galgame-CN Forced Font Override Enabled"),
+                "Galgame-CN",
+                .accentColor,
+                .green,
+                l10n.t(
+                    "通过 HKCU\\Software\\Wine\\Fonts\\Replacements 强制将 MS Gothic / MS PGothic / MS Mincho / Meiryo / Yu Gothic / ＭＳ ゴシック 指向泛 CJK 静态字库，并启用 ,128 → ,134 映射与首顺位 FontLink。",
+                    "Forces MS Gothic / MS PGothic / MS Mincho / Meiryo / Yu Gothic to the pan-CJK static TrueType font via Wine Replacements, with ,128 -> ,134 charset substitutes and first-priority SystemLink."
+                )
+            )
+        }
+        if inventory.usesOpenSourceCJK {
+            return (
+                l10n.t("已启用开源中/日文 TrueType 字库（霞鹜新晰黑）", "Open-Source Chinese/Japanese TrueType fonts enabled"),
+                l10n.t("标准泛 CJK", "Standard Pan-CJK"),
+                .green,
+                .green,
+                l10n.t(
+                    "已配置 ,128 → ,134 字符集映射并将泛 CJK 静态 TTF 置于 FontLink 首位；若容器已安装 cjkfonts 日文字体导致汉化视觉小说缺字，请切换至 Galgame-CN 强覆写。",
+                    "Configured ,128 -> ,134 charset substitutes with pan-CJK static TTF first in SystemLink; switch to Galgame-CN Forced Override if installed cjkfonts bypass FontSubstitutes."
+                )
+            )
+        }
+        if inventory.usesWindowsNativeFonts {
+            return (
+                l10n.t("Windows 原生字体模式", "Windows Native Font Mode"),
+                l10n.t("原生字体", "Native"),
+                .secondary,
+                .secondary,
+                l10n.t(
+                    "已清空强制字体替换与映射；如需兼容原生日语汉化视觉小说，可一键应用 Galgame-CN 强覆写模式。",
+                    "Forced substitutions and replacements are cleared; apply Galgame-CN Forced Override for Chinese-translated Japanese visual novels."
+                )
+            )
+        }
+        return (
+            l10n.t("字体状态待确认", "Font status needs review"),
+            prefix.fontMode,
+            .orange,
+            .orange,
+            l10n.t(
+                "建议应用开源字库或汉化视觉小说强覆写（Galgame-CN）以补全字库注册与映射。",
+                "Apply Open-Source CJK or Galgame-CN Forced Override to complete font registration and mappings."
+            )
+        )
+    }
+}
+
+// MARK: - Collapsed Advanced Container Settings (Low-Frequency Expert Items Only)
+
+private struct WineAdvancedConfigCard: View {
+    @ObservedObject var service: BackendService
+    @ObservedObject var store: LibraryStore
+    let prefix: PrefixSummary
+    @Binding var isExpanded: Bool
+    @Binding var dllOverrides: String
+    @Binding var newDriveLetter: String
+    let availableDriveLetters: [String]
+    let onAddDriveMapping: () -> Void
+    @EnvironmentObject private var l10n: L10n
+
+    private var hasSteamExecutable: Bool {
+        let steamPath = URL(fileURLWithPath: prefix.path)
+            .appendingPathComponent("drive_c/Program Files (x86)/Steam/steam.exe")
+            .path
+        return FileManager.default.fileExists(atPath: steamPath)
+    }
+
+    var body: some View {
+        ContainerSectionCard {
+            ContainerDisclosureSection(
+                title: l10n.t("高级容器配置", "Advanced Container Settings"),
+                subtitle: l10n.t(
+                    "盘符映射 (dosdevices)、DLL 手动覆写与 Steam /etc/hosts 302 诊断",
+                    "Drive mappings (dosdevices), manual DLL overrides, and Steam /etc/hosts 302 diagnostics"
+                ),
+                systemImage: "slider.horizontal.3",
+                isExpanded: $isExpanded
+            ) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Divider()
+
+                    // 1. Drive Mappings (dosdevices)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(l10n.t("盘符映射 (dosdevices)", "Drive Mappings (dosdevices)"))
+                            .font(.subheadline.weight(.semibold))
+
+                        if prefix.drives.isEmpty {
+                            Text(l10n.t("暂无盘符映射记录。", "No drive mappings found."))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(prefix.drives) { drive in
+                                    HStack(spacing: 8) {
+                                        Text("\(drive.letter):")
+                                            .font(.caption.monospaced().bold())
+                                            .frame(width: 24, alignment: .leading)
+                                        Text(drive.resolved.isEmpty ? drive.target : drive.resolved)
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .textSelection(.enabled)
+                                        Spacer(minLength: 8)
+                                        if !drive.protected {
+                                            Button(role: .destructive) {
+                                                Task {
+                                                    _ = await service.managePrefixDrives(
+                                                        prefixPath: prefix.path,
+                                                        removeLetter: drive.letter
+                                                    )
+                                                }
+                                            } label: {
+                                                Image(systemName: "trash")
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .disabled(service.isBusy)
+                                            .help(l10n.t("移除盘符映射", "Remove Drive Mapping"))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            if !availableDriveLetters.isEmpty {
+                                Picker("", selection: $newDriveLetter) {
+                                    ForEach(availableDriveLetters, id: \.self) { letter in
+                                        Text("\(letter):").tag(letter)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 66)
+                            }
+                            Button {
+                                onAddDriveMapping()
+                            } label: {
+                                Label(l10n.t("添加盘符映射…", "Add Drive Mapping…"), systemImage: "plus")
+                            }
+                            .controlSize(.small)
+                            .disabled(service.isBusy || availableDriveLetters.isEmpty)
+                        }
+                    }
+
+                    Divider()
+
+                    // 2. Manual DLL Overrides
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(l10n.t("DLL 手动覆写", "Manual DLL Overrides"))
+                            .font(.subheadline.weight(.semibold))
+                        HStack(spacing: 8) {
+                            TextField("d3dcompiler_47=n,b; winmm=native,builtin", text: $dllOverrides)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption.monospaced())
+                            Button(l10n.t("应用", "Apply")) {
+                                Task {
+                                    _ = await service.applyPrefixDLLOverrides(
+                                        prefixPath: prefix.path,
+                                        wineRoot: prefix.wineRoot,
+                                        specifications: dllOverrides
+                                    )
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(
+                                service.isBusy
+                                    || dllOverrides.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            )
+                        }
+                    }
+
+                    Divider()
+
+                    // 3. Steam Network / /etc/hosts 302 Diagnostics
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 8) {
+                            Text(l10n.t("Steam 网络 / /etc/hosts 302 诊断", "Steam Network & /etc/hosts 302 Diagnostics"))
+                                .font(.subheadline.weight(.semibold))
+                            Spacer(minLength: 8)
+                            if service.steamHostsStatus.detected {
+                                StatusPill(
+                                    label: service.steamHostsStatus.markerHint
+                                        ?? l10n.t(
+                                            "已检测 302 反代 (\(service.steamHostsStatus.matchedCount))",
+                                            "Loopback Proxy (\(service.steamHostsStatus.matchedCount))"
+                                        ),
+                                    ok: true
+                                )
+                            } else {
+                                BadgeChip(
+                                    text: l10n.t("未检测到 302 hosts 规则", "No hosts 302 rules"),
+                                    tint: .secondary
+                                )
+                            }
+                        }
+
+                        if !service.steamHostsStatus.sampleDomains.isEmpty {
+                            Text(
+                                l10n.t("命中域名：", "Matched domains: ")
+                                    + service.steamHostsStatus.sampleDomains.joined(separator: ", ")
+                            )
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        }
+
+                        if hasSteamExecutable {
+                            Button(l10n.t("重启 Steam（应用网络/hosts）", "Restart Steam (Apply Network/hosts)")) {
+                                Task {
+                                    await service.restartSteamForNetworkChange(
+                                        prefixPath: prefix.path,
+                                        store: store
+                                    )
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(service.isBusy)
+                        } else {
+                            Text(l10n.t(
+                                "当前容器未检测到 Steam 客户端；安装 Steam 后可在此一键重启以应用 /etc/hosts 变更。",
+                                "Steam is not installed in this container; once installed, restart Steam here to apply /etc/hosts changes."
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Level 1: Standalone Danger Zone
+
+private struct WineDangerZoneCard: View {
+    let isBusy: Bool
+    let onRequestDelete: () -> Void
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        ContainerSectionCard(
+            title: l10n.t("危险操作", "Danger Zone"),
+            subtitle: l10n.t(
+                "删除容器将永久移除该 Wine 前缀目录及内部配置，操作前需二次确认。",
+                "Deleting a container permanently removes its Wine prefix directory and configuration after confirmation."
+            ),
+            systemImage: "exclamationmark.triangle.fill",
+            isDestructive: true
+        ) {
+            HStack {
+                Spacer()
+                Button(role: .destructive) {
+                    onRequestDelete()
+                } label: {
+                    Label(l10n.t("删除容器", "Delete Container"), systemImage: "trash")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+                .disabled(isBusy)
+                .accessibilityLabel(l10n.t("删除容器", "Delete Container"))
+            }
+        }
+    }
+}
