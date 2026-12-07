@@ -373,8 +373,12 @@ public enum WineLaunchEnvironment {
             env["LC_ALL"] = locale
         }
 
-        if input.msync {
+        // Electron/Chromium multi-process Mojo IPC stalls under WineCX 26.3 msync (`WINEMSYNC=1`).
+        // Suppress automatic msync for Electron/Chromium unless explicitly overridden in `userEnv`.
+        if input.msync && !input.isElectronOrChromium {
             env["WINEMSYNC"] = "1"
+        } else if input.isElectronOrChromium {
+            env.removeValue(forKey: "WINEMSYNC")
         }
         if input.esync {
             env["WINEESYNC"] = "1"

@@ -171,9 +171,11 @@ final class WineLaunchEnvironmentTests: XCTestCase {
             backend: .wine,
             wineRoot: "/opt/winecx/engine",
             prefixPath: "/tmp/test-prefix",
+            msync: true,
             isElectronOrChromium: true
         ))
         XCTAssertEqual(electronEnv["ELECTRON_NO_ATTACH_CONSOLE"], "1")
+        XCTAssertNil(electronEnv["WINEMSYNC"], "Electron/Chromium must suppress WINEMSYNC to avoid Mojo IPC stalls")
 
         let overriddenEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
             backend: .wine,
