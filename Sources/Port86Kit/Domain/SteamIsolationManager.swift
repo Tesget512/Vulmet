@@ -18,12 +18,20 @@ public struct SteamIsolationResult: Equatable, Sendable {
     public let cefDirs: [String]
     public let updatesPaused: Bool
     public let registryUpdated: Bool
+    public let gpuAccelWebViewsDisabled: Bool
 
-    public init(dxvkIsolated: Bool, cefDirs: [String], updatesPaused: Bool, registryUpdated: Bool) {
+    public init(
+        dxvkIsolated: Bool,
+        cefDirs: [String],
+        updatesPaused: Bool,
+        registryUpdated: Bool,
+        gpuAccelWebViewsDisabled: Bool = false
+    ) {
         self.dxvkIsolated = dxvkIsolated
         self.cefDirs = cefDirs
         self.updatesPaused = updatesPaused
         self.registryUpdated = registryUpdated
+        self.gpuAccelWebViewsDisabled = gpuAccelWebViewsDisabled
     }
 }
 
@@ -56,6 +64,8 @@ public enum SteamIsolationManager {
     public static let dxvkDLLNames = ["d3d10core.dll", "d3d11.dll", "dxgi.dll"]
     public static let overrideStems = ["d3d10core", "d3d11", "dxgi"]
     public static let appDefaultsSection = "[Software\\\\Wine\\\\AppDefaults\\\\steamwebhelper.exe\\\\DllOverrides]"
+    public static let valveSteamSection = "[Software\\\\Valve\\\\Steam]"
+    public static let gpuAccelWebViewsKey = "\"GPUAccelWebViews\""
 
     /// Zeroes Wine's 16-byte DOS-stub `"Wine builtin DLL"` marker at PE offset `0x40`
     /// so Wine loads the app-local DLL copy in `Steam/bin/cef/cef.win*` as native instead
@@ -395,6 +405,48 @@ public enum SteamIsolationManager {
         }
     }
 
+    /// Writes CrossOver 26.3's zero-invasion Steam anti-flicker policy to `user.reg`:
+    /// `HKCU\Software\Valve\Steam\GPUAccelWebViews = dword:00000000` (when `disableGPUAccel == true`)
+    /// or `dword:00000001` (when `disableGPUAccel == false`).
+    @discardableResult
+    public static func applyGPUAccelWebViewsPolicy(prefixPath: String, disableGPUAccel: Bool) throws -> Bool {
+        let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
+        let userRegURL = root.appendingPathComponent("user.reg")
+        let existing = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        let value = disableGPUAccel ? "dword:00000000" : "dword:00000001"
+        let updated = WineRegistryEditor.upsertRegValue(
+            in: existing,
+            section: valveSteamSection,
+            key: gpuAccelWebViewsKey,
+            value: value
+        )
+        try updated.write(to: userRegURL, atomically: true, encoding: .utf8)
+        return disableGPUAccel
+    }
+
+    /// Returns `true` iff `[Software\\Valve\\Steam]` sets `"GPUAccelWebViews"=dword:00000000`.
+    public static func parseGPUAccelWebViewsDisabled(userReg: String) -> Bool {
+        guard let raw = WineRegistryEditor.readRegValue(
+            in: userReg,
+            section: valveSteamSection,
+            key: gpuAccelWebViewsKey
+        ) else {
+            return false
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "dword:00000000"
+    }
+
+    /// Reads `user.reg` in `prefixPath` and checks whether `GPUAccelWebViews` is disabled (`dword:00000000`).
+    public static func isGPUAccelWebViewsDisabled(prefixPath: String) -> Bool {
+        let userRegURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
+            .standardizedFileURL
+            .appendingPathComponent("user.reg")
+        guard let text = try? String(contentsOf: userRegURL, encoding: .utf8) else {
+            return false
+        }
+        return parseGPUAccelWebViewsDisabled(userReg: text)
+    }
+
     /// Applies `AppDefaults\steamwebhelper.exe\DllOverrides` to `user.reg`, and when DXVK sources
     /// are available strips `"Wine builtin DLL"` and deploys isolated DLLs into `Steam/bin/cef/cef.win*64*`.
     @discardableResult
@@ -402,7 +454,8 @@ public enum SteamIsolationManager {
         prefixPath: String,
         mode: SteamCEFMode,
         resumeUpdates: Bool,
-        dxvkSources: SteamDXVKSources?
+        dxvkSources: SteamDXVKSources?,
+        disableGPUAccelWebViews: Bool = true
     ) throws -> SteamIsolationResult {
         let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
         let fm = FileManager.default
@@ -492,18 +545,26 @@ public enum SteamIsolationManager {
                 removals: Set(overrideStems.map { "\"\($0)\"" })
             )
         }
+        userText = WineRegistryEditor.upsertRegValue(
+            in: userText,
+            section: valveSteamSection,
+            key: gpuAccelWebViewsKey,
+            value: disableGPUAccelWebViews ? "dword:00000000" : "dword:00000001"
+        )
         try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
 
         return SteamIsolationResult(
             dxvkIsolated: dxvkDeployed,
             cefDirs: deployedDirPaths,
             updatesPaused: shouldPauseUpdates,
-            registryUpdated: true
+            registryUpdated: true,
+            gpuAccelWebViewsDisabled: disableGPUAccelWebViews
         )
     }
 
-    /// Composes Steam command-line arguments merging CEF anti-flicker switches, Retina scaling,
-    /// UI language, and optional `-silent -applaunch <appid>`.
+    /// Composes Steam command-line arguments merging Retina scaling, UI language,
+    /// and optional `-silent -applaunch <appid>`. Anti-flicker is handled via
+    /// `HKCU\Software\Valve\Steam\GPUAccelWebViews=0` rather than `-cef-disable-gpu*` flags.
     public static func buildSteamLaunchArguments(
         mode: SteamCEFMode,
         language: SteamLanguage?,
@@ -515,15 +576,10 @@ public enum SteamIsolationManager {
         backend: GraphicsBackendKind = .d3dmetal
     ) -> [String] {
         var args: [String] = []
-        let applyAntiFlicker = SteamCompat.shouldApplyAntiFlicker(
-            forBackend: backend,
-            antiFlickerEnabled: antiFlickerEnabled || (!dxvkIsolated && mode == .inProcessDisableGPU),
-            dxvkIsolated: dxvkIsolated
-        )
         args = SteamCompat.mergeSteamLaunchArguments(
             exePath: "steam.exe",
             existingArgs: args,
-            antiFlickerEnabled: applyAntiFlicker,
+            antiFlickerEnabled: false,
             retinaEnabled: retinaEnabled,
             prefixDPI: prefixDPI
         )

@@ -308,10 +308,18 @@ extension BackendService {
             }
 
             var steamInhibitClearedNote: String? = nil
-            if SteamCompat.isSteamExecutable(exe),
-               let steamRoot = SteamIsolationManager.findSteamRoot(in: item.winePrefix),
-               (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: steamRoot)) == true {
-                steamInhibitClearedNote = "[Port86 Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
+            var steamGPUAccelNote: String? = nil
+            if SteamCompat.isSteamExecutable(exe) {
+                if let steamRoot = SteamIsolationManager.findSteamRoot(in: item.winePrefix),
+                   (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: steamRoot)) == true {
+                    steamInhibitClearedNote = "[Port86 Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
+                }
+                if let applied = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(
+                    prefixPath: item.winePrefix,
+                    disableGPUAccel: steamAntiFlickerOn
+                ) {
+                    steamGPUAccelNote = "[Port86 Steam] Applied HKCU\\Software\\Valve\\Steam\\GPUAccelWebViews=\(applied ? 0 : 1)"
+                }
             }
 
             let resolveExistingDir: (String?) -> String? = { rawPath in
@@ -433,6 +441,7 @@ extension BackendService {
                 "[Port86 Direct] ARGS=\(wineArgs.joined(separator: " "))",
                 autoProxyNote,
                 steamInhibitClearedNote ?? "",
+                steamGPUAccelNote ?? "",
                 isElectronApp ? "[Port86 Direct] Electron/Chromium mode: stdout -> /dev/null, stderr -> regular log file, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
             ].filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
 

@@ -112,6 +112,23 @@ APP_BUNDLE="$DIST_ROOT/${APP_DISPLAY_NAME}.app"
 ZIP_NAME="Port86-${VER_SAFE}-macos-x86_64.zip"
 ZIP_PATH="$DIST_ROOT/$ZIP_NAME"
 
+BUNDLED_WINETRICKS="$REPO_ROOT/Resources/tools/winetricks"
+if [ ! -f "$BUNDLED_WINETRICKS" ]; then
+  echo "build-app: missing bundled winetricks script $BUNDLED_WINETRICKS" >&2
+  exit 1
+fi
+case "$(head -n 1 "$BUNDLED_WINETRICKS")" in
+  '#!'*) ;;
+  *)
+    echo "build-app: invalid bundled winetricks script (missing #! shebang): $BUNDLED_WINETRICKS" >&2
+    exit 1
+    ;;
+esac
+if ! head -c 4096 "$BUNDLED_WINETRICKS" | grep -qi "winetricks"; then
+  echo "build-app: invalid bundled winetricks script (missing winetricks header): $BUNDLED_WINETRICKS" >&2
+  exit 1
+fi
+
 mkdir -p "$DIST_ROOT"
 
 echo "[1/5] Building Port86 SwiftUI release binary (x86_64)..."
@@ -130,11 +147,13 @@ PATH="$SYS_PATH" "$REPO_ROOT/scripts/build-wine-app.sh" "$TMP_ICON/Wine.app"
 
 echo "[3/5] Assembling ${APP_BUNDLE}..."
 rm -rf "$APP_BUNDLE"
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/share"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/share" "$APP_BUNDLE/Contents/Resources/tools"
 cp -p "$SWIFT_BIN" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp -p "$TMP_ICON/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp -R "$TMP_ICON/Wine.app" "$APP_BUNDLE/Contents/Resources/Wine.app"
+cp -p "$BUNDLED_WINETRICKS" "$APP_BUNDLE/Contents/Resources/tools/winetricks"
+chmod 755 "$APP_BUNDLE/Contents/Resources/tools/winetricks"
 cp -p "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/share/Port86-LICENSE"
 cp -p "$REPO_ROOT/README.md" "$APP_BUNDLE/Contents/Resources/share/Port86-README.md"
 

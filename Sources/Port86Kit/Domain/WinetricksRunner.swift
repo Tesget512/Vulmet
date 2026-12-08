@@ -37,6 +37,12 @@ public enum WinetricksRunner {
         string: "https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks"
     )!
 
+    public static func bundledWinetricksURL(bundleResourceURL: URL? = Bundle.main.resourceURL) -> URL? {
+        bundleResourceURL?
+            .appendingPathComponent("tools", isDirectory: true)
+            .appendingPathComponent("winetricks")
+    }
+
     public static func managedWinetricksURL(supportDir: URL) -> URL {
         supportDir
             .appendingPathComponent("Tools", isDirectory: true)
@@ -47,14 +53,27 @@ public enum WinetricksRunner {
         supportDir.appendingPathComponent("Cache/Winetricks", isDirectory: true)
     }
 
-    public static func winetricksSearchCandidates(supportDir: URL, extraPaths: [String] = []) -> [String] {
-        var candidates: [String] = [
-            managedWinetricksURL(supportDir: supportDir).path,
-            "/usr/local/bin/winetricks",
-            "/opt/homebrew/bin/winetricks",
-        ]
+    public static func winetricksSearchCandidates(
+        supportDir: URL,
+        extraPaths: [String] = [],
+        bundleResourceURL: URL? = Bundle.main.resourceURL
+    ) -> [String] {
+        var candidates: [String] = []
+        var seen = Set<String>()
+        func appendUnique(_ path: String) {
+            if !path.isEmpty && seen.insert(path).inserted {
+                candidates.append(path)
+            }
+        }
+
+        if let bundled = bundledWinetricksURL(bundleResourceURL: bundleResourceURL) {
+            appendUnique(bundled.path)
+        }
+        appendUnique(managedWinetricksURL(supportDir: supportDir).path)
+        appendUnique("/opt/homebrew/bin/winetricks")
+        appendUnique("/usr/local/bin/winetricks")
         for dir in extraPaths where !dir.isEmpty {
-            candidates.append(URL(fileURLWithPath: dir).appendingPathComponent("winetricks").path)
+            appendUnique(URL(fileURLWithPath: dir).appendingPathComponent("winetricks").path)
         }
         return candidates
     }
@@ -73,14 +92,19 @@ public enum WinetricksRunner {
 
     public static func inspectHostTools(
         supportDir: URL,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        bundleResourceURL: URL? = Bundle.main.resourceURL
     ) -> WinetricksHostCheck {
         let fm = FileManager.default
         let pathDirs = (environment["PATH"] ?? "")
             .split(separator: ":")
             .map(String.init)
             .filter { !$0.isEmpty }
-        let wtPath = winetricksSearchCandidates(supportDir: supportDir, extraPaths: pathDirs)
+        let wtPath = winetricksSearchCandidates(
+            supportDir: supportDir,
+            extraPaths: pathDirs,
+            bundleResourceURL: bundleResourceURL
+        )
             .first(where: { fm.isExecutableFile(atPath: $0) })
         let cabPath = cabextractSearchCandidates(extraPaths: pathDirs)
             .first(where: { fm.isExecutableFile(atPath: $0) })

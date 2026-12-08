@@ -87,6 +87,10 @@ extension BackendService {
 
         // 1. Reuse already-installed Steam container if present.
         if preflight.alreadyInstalled {
+            let disableGPUAccel = globalSteamAntiFlicker
+            await Task.detached(priority: .utility) {
+                _ = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(prefixPath: steamPrefixURL.path, disableGPUAccel: disableGPUAccel)
+            }.value
             setManagedSteamPrefixPath(steamPrefixURL.path)
             operations.update(id: operationID, phase: "Steam 已安装", detail: steamPrefixURL.path, progress: 1.0)
             completeOperationWithAutoDismiss(id: operationID)
@@ -366,6 +370,7 @@ extension BackendService {
         let layersRoot = defaultLayersRoot
         let mode = steamMode
         let wineRoot = engine.wineRoot
+        let disableGPUAccel = globalSteamAntiFlicker
         let patchOutcome = await Task.detached(priority: .utility) { () -> (bootstrapReady: Bool, result: SteamIsolationResult?) in
             let bootstrapReady = SteamIsolationManager.isBootstrapComplete(steamRoot: steamRootForPatch)
             if !bootstrapReady {
@@ -380,8 +385,15 @@ extension BackendService {
                 prefixPath: steamPrefixURL.path,
                 mode: mode,
                 resumeUpdates: !bootstrapReady,
-                dxvkSources: sources
+                dxvkSources: sources,
+                disableGPUAccelWebViews: disableGPUAccel
             )
+            if res == nil {
+                _ = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(
+                    prefixPath: steamPrefixURL.path,
+                    disableGPUAccel: disableGPUAccel
+                )
+            }
             return (bootstrapReady, res)
         }.value
         if !patchOutcome.bootstrapReady {
@@ -408,6 +420,7 @@ extension BackendService {
         let dxvkLayer = installedLayerPath(for: .dxvk) ?? installedLayerPath(for: .dxvkUpstream)
         let wineRoot = preferredWineRoot
         let layersRoot = defaultLayersRoot
+        let disableGPUAccel = globalSteamAntiFlicker
         let operationID = operations.start(
             kind: .graphicsLayer,
             title: "配置 Steam WebHelper 兼容补丁",
@@ -427,7 +440,8 @@ extension BackendService {
                     prefixPath: prefixPath,
                     mode: mode,
                     resumeUpdates: resumeUpdates,
-                    dxvkSources: sources
+                    dxvkSources: sources,
+                    disableGPUAccelWebViews: disableGPUAccel
                 )
                 return .success(res)
             } catch {
@@ -437,9 +451,10 @@ extension BackendService {
 
         switch result {
         case .success(let info):
+            let gpuAccelTag = "GPUAccelWebViews=\(info.gpuAccelWebViewsDisabled ? 0 : 1)"
             let summary = info.dxvkIsolated
-                ? "[steam] Deployed isolated DXVK to \(info.cefDirs.count) CEF dir(s) + AppDefaults\\steamwebhelper.exe\\DllOverrides"
-                : "[steam] Applied AppDefaults\\steamwebhelper.exe\\DllOverrides (builtin CEF fallback; updatesPaused=\(info.updatesPaused))"
+                ? "[steam] Deployed isolated DXVK to \(info.cefDirs.count) CEF dir(s) + AppDefaults\\steamwebhelper.exe\\DllOverrides + \(gpuAccelTag)"
+                : "[steam] Applied AppDefaults\\steamwebhelper.exe\\DllOverrides + \(gpuAccelTag) (builtin CEF fallback; updatesPaused=\(info.updatesPaused))"
             appendConsole(summary)
             operations.appendLog(id: operationID, text: summary)
             operations.update(id: operationID, phase: "完成", progress: 1.0)
@@ -462,12 +477,17 @@ extension BackendService {
         lastError = nil
 
         let prefixURL = managedSteamPrefixURL
+        let disableGPUAccel = globalSteamAntiFlicker
         let launchCheck = await Task.detached(priority: .userInitiated) { () -> (URL?, Bool, Bool) in
             let root = SteamIsolationManager.findSteamRoot(in: prefixURL.path)
             var clearedInhibit = false
             if let root {
                 clearedInhibit = (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: root)) ?? false
             }
+            _ = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(
+                prefixPath: prefixURL.path,
+                disableGPUAccel: disableGPUAccel
+            )
             let isolated = SteamIsolationManager.isDXVKIsolated(prefixPath: prefixURL.path)
             return (root, isolated, clearedInhibit)
         }.value
@@ -496,11 +516,6 @@ extension BackendService {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
-        let effectiveAntiFlicker = SteamCompat.shouldApplyAntiFlicker(
-            forBackend: backendKind,
-            antiFlickerEnabled: globalSteamAntiFlicker,
-            dxvkIsolated: dxvkIsolated
-        )
         let launchArgs = SteamIsolationManager.buildSteamLaunchArguments(
             mode: steamMode,
             language: language,
@@ -536,7 +551,7 @@ extension BackendService {
             wineRoot: preferredWineRoot,
             winePrefix: prefixURL.path,
             graphicsBackend: effectiveBackend,
-            steamAntiFlicker: effectiveAntiFlicker,
+            steamAntiFlicker: globalSteamAntiFlicker,
             customEnv: customEnv
         )
         launchDirectWineItem(item, store: nil, effectiveBackend: effectiveBackend)

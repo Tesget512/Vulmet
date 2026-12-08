@@ -45,18 +45,16 @@ public enum SteamCompat {
         return base == "steam.exe"
     }
 
-    /// Returns whether Steam CEF `-cef-disable-gpu` / `-cef-disable-gpu-compositing` flags should be applied.
-    /// Under `.accelvk` (RADV) or `.dxvk` (or when Steam CEF is isolated with DXVK), GPU compositing works
-    /// natively and disabling GPU compositing causes Steam CEF 126 to render a solid black window.
+    /// Returns whether Steam CEF `-cef-disable-gpu` / `-cef-disable-gpu-compositing` CLI flags should be applied.
+    /// CrossOver 26.3's pure registry policy (`HKCU\Software\Valve\Steam\GPUAccelWebViews=0`) supersedes
+    /// `-cef-disable-gpu*` CLI flags across all backends and avoids CEF 126 solid black windows, so this
+    /// always returns `false`.
     public static func shouldApplyAntiFlicker(
         forBackend backend: GraphicsBackendKind,
         antiFlickerEnabled: Bool,
         dxvkIsolated: Bool
     ) -> Bool {
-        if backend == .accelvk || backend == .dxvk || dxvkIsolated {
-            return false
-        }
-        return antiFlickerEnabled
+        return false
     }
 
     public static func desktopScalingFactor(forDPI dpi: Int) -> String {

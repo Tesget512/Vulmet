@@ -207,18 +207,20 @@ public enum WineFontManager {
     public static let systemUIFontKeys: [String] = ["System", "Fixedsys"]
     public static let cjkSansKeys: [String] = [
         "Microsoft YaHei", "Microsoft YaHei UI", "\u{5FAE}\u{8F6F}\u{96C5}\u{9ED1}",
-        "Microsoft JhengHei", "Microsoft JhengHei UI",
+        "Microsoft JhengHei", "Microsoft JhengHei UI", "\u{5FAE}\u{8EDF}\u{6B63}\u{9ED1}\u{9AD4}",
         "SimHei", "\u{9ED1}\u{4F53}",
     ]
     public static let cjkSongtiKeys: [String] = [
         "SimSun", "NSimSun", "\u{5B8B}\u{4F53}", "\u{65B0}\u{5B8B}\u{4F53}",
-        "MingLiU", "PMingLiU",
+        "MingLiU", "\u{7D30}\u{660E}\u{9AD4}",
+        "PMingLiU", "\u{65B0}\u{7D30}\u{660E}\u{9AD4}",
     ]
     public static let cjkKaitiKeys: [String] = ["KaiTi", "\u{6977}\u{4F53}", "KaiTi_GB2312"]
     public static let cjkFangsongKeys: [String] = ["FangSong", "\u{4EFF}\u{5B8B}", "FangSong_GB2312"]
     public static let jpSerifKeys: [String] = [
         "MS Mincho", "MS PMincho", "Yu Mincho",
         "\u{FF2D}\u{FF33} \u{660E}\u{671D}", "\u{FF2D}\u{FF33} \u{FF30}\u{660E}\u{671D}",
+        "\u{6E38}\u{660E}\u{671D}",
     ]
     public static let jpGothicKeys: [String] = [
         "MS Gothic", "MS PGothic", "MS UI Gothic",
@@ -226,6 +228,11 @@ public enum WineFontManager {
         "\u{FF2D}\u{FF33} \u{30B4}\u{30B7}\u{30C3}\u{30AF}",
         "\u{FF2D}\u{FF33} \u{FF30}\u{30B4}\u{30B7}\u{30C3}\u{30AF}",
         "\u{30E1}\u{30A4}\u{30EA}\u{30AA}",
+        "\u{6E38}\u{30B4}\u{30B7}\u{30C3}\u{30AF}",
+    ]
+    public static let notoCJKKeys: [String] = [
+        "Noto Sans JP", "Noto Sans CJK JP",
+        "Noto Sans SC", "Noto Sans CJK SC",
     ]
     public static let krFontKeys: [String] = [
         "Gulim", "GulimChe", "Dotum", "DotumChe", "Batang", "BatangChe", "Malgun Gothic",
@@ -255,6 +262,29 @@ public enum WineFontManager {
 
     public static var galgameCNReplacementKeys: [String] {
         jpGothicKeys + jpSerifKeys + cjkSongtiKeys
+    }
+
+    /// Unified `Software\Wine\Fonts\Replacements` family list applied whenever the
+    /// Pan-CJK font library is active (`noto` or `galgame-cn`) so DirectWrite resolves
+    /// common Chinese, Japanese, and Noto families to one consistent typeface without
+    /// mixed-size glyph splitting across Wine fallback fonts.
+    public static var panCJKReplacementKeys: [String] {
+        let raw = cjkSansKeys
+            + cjkSongtiKeys
+            + cjkFangsongKeys
+            + cjkKaitiKeys
+            + jpGothicKeys
+            + jpSerifKeys
+            + notoCJKKeys
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(raw.count)
+        for key in raw {
+            if seen.insert(key.lowercased()).inserted {
+                result.append(key)
+            }
+        }
+        return result
     }
 
     public static let fontLinkTargets: [String] = [
@@ -1045,12 +1075,16 @@ public enum WineFontManager {
         }
         try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
 
-        // Update user.reg (Galgame-CN Replacements)
+        // Update user.reg (Unified Pan-CJK DirectWrite/GDI Replacements)
         let userRegURL = root.appendingPathComponent("user.reg")
         var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        userText = WineRegistryEditor.removeSection(in: userText, section: wineReplacementsSection)
-        if normalizedMode == "galgame-cn" {
-            let replacementUpdates = galgameCNReplacementKeys.map { name in
+        while true {
+            let stripped = WineRegistryEditor.removeSection(in: userText, section: wineReplacementsSection)
+            if stripped == userText { break }
+            userText = stripped
+        }
+        if panCJKActive {
+            let replacementUpdates = panCJKReplacementKeys.map { name in
                 (
                     key: "\"\(WineRegistryEditor.escapeRegString(name))\"",
                     value: "\"\(WineRegistryEditor.escapeRegString(defaultPanCJKFamily))\""

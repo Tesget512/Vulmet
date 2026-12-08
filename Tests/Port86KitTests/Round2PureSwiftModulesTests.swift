@@ -472,8 +472,9 @@ final class Round2PureSwiftModulesTests: XCTestCase {
             dxvkIsolated: false,
             backend: .d3dmetal
         )
-        XCTAssertTrue(d3dMetalFallbackArgs.contains("-cef-disable-gpu"))
-        XCTAssertTrue(d3dMetalFallbackArgs.contains("-cef-disable-gpu-compositing"))
+        XCTAssertFalse(d3dMetalFallbackArgs.contains("-cef-disable-gpu"))
+        XCTAssertFalse(d3dMetalFallbackArgs.contains("-cef-disable-gpu-compositing"))
+        XCTAssertEqual(d3dMetalFallbackArgs, ["-language", "schinese"])
     }
 
     // MARK: - 5. CrossOverBottleManager Tests

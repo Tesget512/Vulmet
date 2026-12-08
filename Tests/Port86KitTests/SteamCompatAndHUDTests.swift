@@ -36,7 +36,7 @@ final class SteamCompatAndHUDTests: XCTestCase {
         XCTAssertEqual(gameArgs, ["-dx12"])
     }
 
-    func testShouldApplyAntiFlickerAndSteamArgsOmitDisableGPUUnderAccelVKAndDXVK() {
+    func testShouldApplyAntiFlickerAndSteamArgsOmitDisableGPUAcrossAllBackends() {
         XCTAssertFalse(
             SteamCompat.shouldApplyAntiFlicker(forBackend: .accelvk, antiFlickerEnabled: true, dxvkIsolated: false)
         )
@@ -46,10 +46,10 @@ final class SteamCompatAndHUDTests: XCTestCase {
         XCTAssertFalse(
             SteamCompat.shouldApplyAntiFlicker(forBackend: .d3dmetal, antiFlickerEnabled: true, dxvkIsolated: true)
         )
-        XCTAssertTrue(
+        XCTAssertFalse(
             SteamCompat.shouldApplyAntiFlicker(forBackend: .d3dmetal, antiFlickerEnabled: true, dxvkIsolated: false)
         )
-        XCTAssertTrue(
+        XCTAssertFalse(
             SteamCompat.shouldApplyAntiFlicker(forBackend: .wine, antiFlickerEnabled: true, dxvkIsolated: false)
         )
         XCTAssertFalse(
@@ -99,8 +99,9 @@ final class SteamCompatAndHUDTests: XCTestCase {
             dxvkIsolated: false,
             backend: .d3dmetal
         )
-        XCTAssertTrue(d3dMetalArgs.contains("-cef-disable-gpu"))
-        XCTAssertTrue(d3dMetalArgs.contains("-cef-disable-gpu-compositing"))
+        XCTAssertFalse(d3dMetalArgs.contains("-cef-disable-gpu"))
+        XCTAssertFalse(d3dMetalArgs.contains("-cef-disable-gpu-compositing"))
+        XCTAssertEqual(d3dMetalArgs, [])
     }
 
     func testHostsInspectorDetectsSteam302LoopbackEntries() {
