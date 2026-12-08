@@ -146,6 +146,7 @@ struct InstallExecutableSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let initialURL: URL?
+    var preferredPrefixPath: String? = nil
 
     @State private var exeURLString: String = ""
     @State private var mode: LaunchTargetMode = .customWine
@@ -210,7 +211,11 @@ struct InstallExecutableSheet: View {
             if wineRoot.isEmpty {
                 wineRoot = service.preferredWineRoot
             }
-            if let firstPrefix = service.prefixes.first {
+            if let preferredPrefixPath,
+               service.prefixes.contains(where: { $0.path == preferredPrefixPath }) {
+                selectedPrefixPath = preferredPrefixPath
+                createNewPrefix = false
+            } else if let firstPrefix = service.prefixes.first {
                 selectedPrefixPath = firstPrefix.path
                 createNewPrefix = false
             } else {

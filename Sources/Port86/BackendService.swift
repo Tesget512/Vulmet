@@ -104,6 +104,10 @@ final class BackendService: ObservableObject {
 
     @Published var resolvedRuntimePath: String = ""
     @Published var pendingIncomingURLs: [URL] = []
+    @Published var pendingIncomingFileRequest: IncomingFileRequest?
+    @Published var pendingIncomingFolderURL: URL?
+    @Published var pendingRunCommandRequest: RunCommandRequest?
+    @Published var pendingInstallRequest: InstallExecutableRequest?
     @Published var requestedContainerID: ContainerID?
     @Published var lastClonePerformance: ClonePerformance?
     @Published var defaultWineEngineRoot: String?
@@ -573,17 +577,51 @@ final class BackendService: ObservableObject {
 
 
     func handleIncomingURLs(_ urls: [URL]) {
-        let valid = urls.filter { url in
-            let ext = url.pathExtension.lowercased()
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                return true
-            }
-            return ext == "exe" || ext == "msi"
-        }
+        let valid = urls.filter { WineCommandInvocation.isSupportedIncomingURL($0) }
         if !valid.isEmpty {
             pendingIncomingURLs.append(contentsOf: valid)
+            presentNextIncomingURLIfIdle()
         }
+    }
+
+    func presentNextIncomingURLIfIdle() {
+        guard pendingIncomingFileRequest == nil,
+              pendingIncomingFolderURL == nil,
+              pendingInstallRequest == nil,
+              let next = pendingIncomingURLs.first else {
+            return
+        }
+        pendingIncomingURLs.removeFirst()
+        routeIncomingURL(next, preselectedPrefixPath: nil)
+    }
+
+    func routeIncomingURL(_ url: URL, preselectedPrefixPath: String? = nil) {
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            pendingIncomingFolderURL = url
+            return
+        }
+        if let kind = WindowsExecutableKind.classify(path: url.path) {
+            pendingIncomingFileRequest = IncomingFileRequest(
+                fileURL: url,
+                kind: kind,
+                preselectedPrefixPath: preselectedPrefixPath
+            )
+        }
+    }
+
+    func presentRunCommand(initialFileURL: URL? = nil, preselectedPrefixPath: String? = nil) {
+        pendingRunCommandRequest = RunCommandRequest(
+            initialFileURL: initialFileURL,
+            preselectedPrefixPath: preselectedPrefixPath
+        )
+    }
+
+    func presentInstallExecutable(initialURL: URL? = nil, preselectedPrefixPath: String? = nil) {
+        pendingInstallRequest = InstallExecutableRequest(
+            initialURL: initialURL,
+            preselectedPrefixPath: preselectedPrefixPath
+        )
     }
 
 

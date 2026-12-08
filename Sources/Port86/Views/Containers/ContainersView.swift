@@ -1,5 +1,6 @@
 import Port86Kit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContainersView: View {
     @ObservedObject var service: BackendService
@@ -11,6 +12,7 @@ struct ContainersView: View {
     @State private var showCreatePrefix = false
     @State private var showClonePrefix = false
     @State private var showDeletePrefix = false
+    @State private var dropTargetedPrefixPath: String?
 
     init(service: BackendService, store: LibraryStore) {
         self.service = service
@@ -184,6 +186,7 @@ struct ContainersView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(service.prefixes) { prefix in
+                        let isDropTarget = dropTargetedPrefixPath == prefix.path
                         HStack(spacing: 9) {
                             Image(systemName: prefix.initialized ? "shippingbox.fill" : "shippingbox")
                                 .foregroundStyle(prefix.initialized ? Color.accentColor : Color.secondary)
@@ -200,6 +203,31 @@ struct ContainersView: View {
                             Spacer(minLength: 0)
                         }
                         .padding(.vertical, 2)
+                        .padding(.horizontal, isDropTarget ? 4 : 0)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(isDropTarget ? Color.accentColor.opacity(0.16) : Color.clear)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(isDropTarget ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                        )
+                        .onDrop(
+                            of: [.fileURL],
+                            isTargeted: Binding(
+                                get: { dropTargetedPrefixPath == prefix.path },
+                                set: { targeted in
+                                    if targeted {
+                                        dropTargetedPrefixPath = prefix.path
+                                    } else if dropTargetedPrefixPath == prefix.path {
+                                        dropTargetedPrefixPath = nil
+                                    }
+                                }
+                            ),
+                            perform: { providers in
+                                handleContainerFileDrop(providers: providers, prefixPath: prefix.path)
+                            }
+                        )
                         .tag(ContainerSelection.wine(prefix.path))
                     }
                 }
@@ -327,5 +355,31 @@ struct ContainersView: View {
         case nil:
             break
         }
+    }
+
+    private func handleContainerFileDrop(providers: [NSItemProvider], prefixPath: String) -> Bool {
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let url: URL?
+                    if let u = item as? URL {
+                        url = u
+                    } else if let data = item as? Data {
+                        url = URL(dataRepresentation: data, relativeTo: nil)
+                    } else if let nsurl = item as? NSURL {
+                        url = nsurl as URL
+                    } else {
+                        url = nil
+                    }
+                    guard let url, WindowsExecutableKind.classify(path: url.path) != nil else { return }
+                    DispatchQueue.main.async {
+                        selection = .wine(prefixPath)
+                        service.routeIncomingURL(url, preselectedPrefixPath: prefixPath)
+                    }
+                }
+                return true
+            }
+        }
+        return false
     }
 }

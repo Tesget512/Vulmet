@@ -96,14 +96,14 @@ struct LibraryView: View {
             }
         }
         .onAppear {
-            consumePendingURLs()
+            service.presentNextIncomingURLIfIdle()
             syncSelection(with: currentItems)
         }
         .task(id: itemHealthRefreshKey) {
             await service.refreshItemHealth(items: store.items)
         }
         .onChange(of: service.pendingIncomingURLs) { _, _ in
-            consumePendingURLs()
+            service.presentNextIncomingURLIfIdle()
         }
         .onChange(of: currentItemIDs) { _, newIDs in
             syncSelection(with: newIDs)
@@ -309,6 +309,12 @@ struct LibraryView: View {
             .help(l10n.t("刷新游戏库", "Refresh Library"))
 
             Menu {
+                Button {
+                    service.presentRunCommand(preselectedPrefixPath: nil)
+                } label: {
+                    Label(l10n.t("运行命令…", "Run Command…"), systemImage: "play.rectangle")
+                }
+                Divider()
                 Button(l10n.t("安装 .exe / .msi", "Install .exe / .msi")) {
                     installerPresentation = URLWrapper(url: nil)
                 }
@@ -401,22 +407,8 @@ struct LibraryView: View {
         .background(Color.red.opacity(0.10))
     }
 
-    private func consumePendingURLs() {
-        guard let url = service.pendingIncomingURLs.first else { return }
-        service.pendingIncomingURLs.removeFirst()
-        routeIncomingURL(url)
-    }
-
     private func routeIncomingURL(_ url: URL) {
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-            folderPresentation = URLWrapper(url: url)
-            return
-        }
-        let ext = url.pathExtension.lowercased()
-        if ext == "exe" || ext == "msi" {
-            installerPresentation = URLWrapper(url: url)
-        }
+        service.routeIncomingURL(url, preselectedPrefixPath: nil)
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {

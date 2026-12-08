@@ -293,6 +293,7 @@ private struct WineOverviewCard: View {
     let onLaunchTool: (String) -> Void
     let onRequestClone: () -> Void
     @EnvironmentObject private var l10n: L10n
+    @State private var isDropTargeted = false
 
     private var engineLabel: String? {
         guard let enginePath = prefix.wineRoot, !enginePath.isEmpty else { return nil }
@@ -361,6 +362,13 @@ private struct WineOverviewCard: View {
 
             ContainerFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                 Button {
+                    service.presentRunCommand(preselectedPrefixPath: prefix.path)
+                } label: {
+                    Label(l10n.t("运行命令…", "Run Command…"), systemImage: "play.rectangle")
+                }
+                .accessibilityLabel(l10n.t("运行命令…", "Run Command…"))
+
+                Button {
                     service.revealInFinder(path: prefix.path + "/drive_c")
                 } label: {
                     Label(l10n.t("打开 C 盘", "Open C: Drive"), systemImage: "folder")
@@ -396,6 +404,50 @@ private struct WineOverviewCard: View {
                 .accessibilityLabel("Kill Wineserver")
             }
             .controlSize(.small)
+        }
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.08))
+                    )
+                    .overlay {
+                        Label(
+                            l10n.t("松开以在「\(prefix.name)」中运行或安装", "Drop to Run or Install in \(prefix.name)"),
+                            systemImage: "arrow.down.doc.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.regularMaterial, in: Capsule())
+                    }
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            for provider in providers {
+                if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                        let url: URL?
+                        if let u = item as? URL {
+                            url = u
+                        } else if let data = item as? Data {
+                            url = URL(dataRepresentation: data, relativeTo: nil)
+                        } else if let nsurl = item as? NSURL {
+                            url = nsurl as URL
+                        } else {
+                            url = nil
+                        }
+                        guard let url, WindowsExecutableKind.classify(path: url.path) != nil else { return }
+                        DispatchQueue.main.async {
+                            service.routeIncomingURL(url, preselectedPrefixPath: prefix.path)
+                        }
+                    }
+                    return true
+                }
+            }
+            return false
         }
     }
 }

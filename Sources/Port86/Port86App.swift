@@ -292,9 +292,9 @@ private struct MainWindowView: View {
         .frame(minWidth: 980, minHeight: 660)
         .task {
             OpenURLRouter.shared.handler = { urls in
-                selectedRoute = .library
                 service.handleIncomingURLs(urls)
             }
+            service.presentNextIncomingURLIfIdle()
             let extra = Array(Set(libraryStore.items.compactMap {
                 $0.runnerMode == .customWine && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
             }))
@@ -313,6 +313,47 @@ private struct MainWindowView: View {
             case .settings, .cache, .doctor: .settings
             }
             service.requestedTab = nil
+        }
+        .sheet(item: $service.pendingRunCommandRequest) { req in
+            RunCommandSheet(service: service, store: libraryStore, request: req)
+                .environmentObject(l10n)
+        }
+        .sheet(item: $service.pendingIncomingFileRequest, onDismiss: {
+            service.presentNextIncomingURLIfIdle()
+        }) { req in
+            IncomingFileActionSheet(service: service, store: libraryStore, request: req)
+                .environmentObject(l10n)
+        }
+        .sheet(item: $service.pendingInstallRequest, onDismiss: {
+            service.presentNextIncomingURLIfIdle()
+        }) { req in
+            InstallExecutableSheet(
+                service: service,
+                store: libraryStore,
+                initialURL: req.initialURL,
+                preferredPrefixPath: req.preselectedPrefixPath
+            )
+            .environmentObject(l10n)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { service.pendingIncomingFolderURL != nil },
+                set: { presented in
+                    if !presented {
+                        service.pendingIncomingFolderURL = nil
+                    }
+                }
+            ),
+            onDismiss: {
+                service.presentNextIncomingURLIfIdle()
+            }
+        ) {
+            ImportFolderSheet(
+                service: service,
+                store: libraryStore,
+                initialFolder: service.pendingIncomingFolderURL
+            )
+            .environmentObject(l10n)
         }
     }
 

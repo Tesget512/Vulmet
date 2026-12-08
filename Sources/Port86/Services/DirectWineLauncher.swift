@@ -440,15 +440,12 @@ extension BackendService {
                 )
             }
 
-            var wineArgs: [String] = []
-            if item.virtualDesktopEnabled {
-                let res = item.virtualDesktopResolution.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !res.isEmpty {
-                    wineArgs += ["explorer", "/desktop=Port86,\(res)"]
-                }
-            }
-            wineArgs.append(exe)
-            wineArgs.append(contentsOf: appArgs)
+            let wineArgs = WineCommandInvocation.buildWineArguments(
+                exePath: exe,
+                appArguments: appArgs,
+                virtualDesktopEnabled: item.virtualDesktopEnabled,
+                virtualDesktopResolution: item.virtualDesktopResolution
+            )
 
             let autoProxyNote: String
             if proxyDiscovery.overrides.isEmpty {

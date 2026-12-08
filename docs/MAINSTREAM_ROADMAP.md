@@ -1,0 +1,17 @@
+# Port86 Mainstream Daily Features Roadmap (M1-M6)
+
+Base commit: `5d426ab` on branch `codex/fix-crash-steam-electron-fonts-hud`
+
+## Milestones
+
+- [x] **M1**: 容器「运行命令 / 临时运行…」+ 拖放 `.exe`/`.msi`/`.bat` + Finder 打开方式优化（对齐 CrossOver / Whisky `FileOpenView`）
+- [ ] **M2**: 容器实时进程管理器（对齐 Whisky `RunningProcessesView`）
+- [ ] **M3**: 游戏库主流日常体验升级（收藏置顶、排序、游玩时长、Steam 封面 / 自定义封面、快速打开存档目录）
+- [ ] **M4**: 可视化启动调优（`WineSyncMode`、虚拟桌面预设、帧率上限）与完整启动命令预览
+- [ ] **M5**: 容器安全重命名、外置盘 Prefix 导入挂载与 `.tar.gz` 归档备份/恢复
+- [ ] **M6**: macOS 菜单栏常驻快捷控制 + 应用内 GitHub Releases 更新检查
+
+## Progress Log
+
+- Baseline verified: `swift test` 204 executed (2 skipped, 0 failures), GPU `recoveryCount=0`, CrossOver untouched.
+- M1 completed: Added `RunCommandRouting.swift`, `RunCommandSheet.swift`, `IncomingFileActionSheet.swift`, container row & overview card drag-and-drop, `.bat`/`.cmd` Finder document registration, and `RunCommandRoutingTests` (210 tests, 0 failures, 0 warnings).

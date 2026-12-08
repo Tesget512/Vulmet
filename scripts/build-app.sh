@@ -253,6 +253,20 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
                 <string>msi</string>
             </array>
         </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Windows Batch Script</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.microsoft.windows-batch-script</string>
+            </array>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>bat</string>
+                <string>cmd</string>
+            </array>
+        </dict>
     </array>
     <key>UTImportedTypeDeclarations</key>
     <array>
@@ -284,6 +298,23 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
                 <key>public.filename-extension</key>
                 <array>
                     <string>msi</string>
+                </array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>com.microsoft.windows-batch-script</string>
+            <key>UTTypeDescription</key><string>Windows Batch Script</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.plain-text</string>
+                <string>public.script</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>bat</string>
+                    <string>cmd</string>
                 </array>
             </dict>
         </dict>
