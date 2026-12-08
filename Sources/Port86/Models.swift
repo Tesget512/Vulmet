@@ -132,6 +132,7 @@ struct BottleOptions: Codable, Equatable {
     var metalfx: Bool = false
     var metalfxSpatial: Bool = false
     var metalfxSpatialFactor: Double = 2.0
+    var syncMode: WineSyncMode = .auto
     var msync: Bool = false
     var esync: Bool = false
     var dxrEnabled: Bool = LibraryItemDefaultOptions.standard.dxrRaytracing
@@ -154,6 +155,7 @@ struct BottleOptions: Codable, Equatable {
         case metalfx
         case metalfxSpatial = "metalfx_spatial"
         case metalfxSpatialFactor = "metalfx_spatial_factor"
+        case syncMode = "sync_mode"
         case msync
         case esync
         case dxrEnabled = "dxr_enabled"
@@ -172,6 +174,7 @@ struct BottleOptions: Codable, Equatable {
         metalfx = try c.decodeIfPresent(Bool.self, forKey: .metalfx) ?? false
         metalfxSpatial = try c.decodeIfPresent(Bool.self, forKey: .metalfxSpatial) ?? false
         metalfxSpatialFactor = try c.decodeIfPresent(Double.self, forKey: .metalfxSpatialFactor) ?? 2.0
+        syncMode = try c.decodeIfPresent(WineSyncMode.self, forKey: .syncMode) ?? .auto
         msync = try c.decodeIfPresent(Bool.self, forKey: .msync) ?? false
         esync = try c.decodeIfPresent(Bool.self, forKey: .esync) ?? false
         dxrEnabled = try c.decodeIfPresent(Bool.self, forKey: .dxrEnabled)

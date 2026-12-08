@@ -388,6 +388,7 @@ extension BackendService {
                 userEnv: item.customEnv,
                 baseEnv: baseEnv,
                 hudEnabled: hudActive,
+                syncMode: item.options.syncMode,
                 msync: item.options.msync,
                 esync: item.options.esync,
                 dxvkDisableMetalArgBuffers: item.dxvkDisableMetalArgBuffers,

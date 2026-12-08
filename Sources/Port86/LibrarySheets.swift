@@ -1267,11 +1267,16 @@ struct EditLibraryItemSheet: View {
     @State private var newDllMode: String = "n,b"
     @State private var selectedTab: LibraryItemConfigTab = .general
     @State private var showDebugOptions = false
+    @State private var virtualDesktopPreset: VirtualDesktopPreset = .hd720
+    @State private var copiedCommandPreview = false
 
     init(service: BackendService, store: LibraryStore, item: LibraryItem) {
         self.service = service
         self.store = store
         _draft = State(initialValue: item)
+        _virtualDesktopPreset = State(
+            initialValue: VirtualDesktopPreset.matching(resolution: item.virtualDesktopResolution)
+        )
     }
 
     var body: some View {
@@ -1467,31 +1472,75 @@ struct EditLibraryItemSheet: View {
                     }
 
                     Section(l10n.t("虚拟桌面与同步", "Virtual Desktop & Sync")) {
+                        Picker(l10n.t("Wine 同步模式", "Wine Sync Mode"), selection: $draft.options.syncMode) {
+                            ForEach(WineSyncMode.allCases) { mode in
+                                Text(l10n.t(mode.labelZH, mode.labelEN)).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: draft.options.syncMode) { _, mode in
+                            switch mode {
+                            case .auto:
+                                break
+                            case .msync:
+                                draft.options.msync = true
+                                draft.options.esync = false
+                            case .esync:
+                                draft.options.msync = false
+                                draft.options.esync = true
+                            case .none:
+                                draft.options.msync = false
+                                draft.options.esync = false
+                            }
+                        }
+
+                        Text(l10n.t(draft.options.syncMode.descriptionZH, draft.options.syncMode.descriptionEN))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
                         Toggle(
                             l10n.t("在独立虚拟桌面窗口内运行 (explorer /desktop)", "Run inside Wine Virtual Desktop"),
                             isOn: $draft.virtualDesktopEnabled
                         )
                         if draft.virtualDesktopEnabled {
-                            LabeledContent(l10n.t("分辨率", "Resolution")) {
-                                HStack(spacing: 6) {
+                            Picker(l10n.t("分辨率预设", "Resolution Preset"), selection: $virtualDesktopPreset) {
+                                ForEach(VirtualDesktopPreset.allCases) { preset in
+                                    Text(l10n.t(preset.labelZH, preset.labelEN)).tag(preset)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .onChange(of: virtualDesktopPreset) { _, nextPreset in
+                                if nextPreset != .custom {
+                                    draft.virtualDesktopResolution = nextPreset.rawValue
+                                }
+                            }
+
+                            if virtualDesktopPreset == .custom {
+                                LabeledContent(l10n.t("自定义分辨率", "Custom Resolution")) {
                                     TextField("1280x720", text: $draft.virtualDesktopResolution)
                                         .font(.caption.monospaced())
-                                        .frame(width: 110)
-                                    ForEach(["1280x720", "1600x900", "1920x1080"], id: \.self) { res in
-                                        Button(res) { draft.virtualDesktopResolution = res }
-                                            .controlSize(.mini)
-                                    }
+                                        .frame(width: 140)
                                 }
                             }
                         }
+
+                        Picker(l10n.t("帧率上限 (DXVK_FRAME_RATE)", "Frame Rate Cap (DXVK_FRAME_RATE)"), selection: $draft.dxvkFrameRate) {
+                            ForEach(FrameRateCapPreset.allCases) { preset in
+                                Text(preset.label(isChinese: l10n.language == .zhHans)).tag(preset.rawValue)
+                            }
+                            if FrameRateCapPreset(rawValue: draft.dxvkFrameRate) == nil {
+                                Text("\(draft.dxvkFrameRate) FPS").tag(draft.dxvkFrameRate)
+                            }
+                        }
+                        .pickerStyle(.menu)
+
                         TextField(
                             l10n.t("启动前命令", "Pre-launch Command"),
                             text: $draft.preLaunchCommand,
                             prompt: Text(l10n.t("可选 shell 预处理命令", "Optional shell hook"))
                         )
                         .font(.caption.monospaced())
-                        Toggle("WINEMSYNC=1", isOn: $draft.options.msync)
-                        Toggle("WINEESYNC=1", isOn: $draft.options.esync)
                         Toggle(l10n.t("禁用着色器缓存", "Disable Shader Cache"), isOn: $draft.noCache)
                     }
                 }
@@ -1624,6 +1673,54 @@ struct EditLibraryItemSheet: View {
                             .controlSize(.small)
                         }
                     }
+
+                    Section(l10n.t("预览最终生效命令与环境变量", "Effective Launch Command & Environment Preview")) {
+                        let preview = buildEffectiveCommandPreview()
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(l10n.t(
+                                    "只读实时预览（反映当前未保存的调优与环境变量，方便终端排错）",
+                                    "Read-only live preview reflecting current settings for easy troubleshooting."
+                                ))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(preview.copyableShellPreview, forType: .string)
+                                    copiedCommandPreview = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                        copiedCommandPreview = false
+                                    }
+                                } label: {
+                                    Label(
+                                        copiedCommandPreview
+                                            ? l10n.t("已复制", "Copied")
+                                            : l10n.t("一键复制", "Copy Command"),
+                                        systemImage: copiedCommandPreview ? "checkmark" : "doc.on.doc"
+                                    )
+                                }
+                                .controlSize(.small)
+                            }
+
+                            ScrollView([.vertical, .horizontal]) {
+                                Text(preview.copyableShellPreview)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(8)
+                            }
+                            .frame(minHeight: 110, maxHeight: 170)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color(nsColor: .textBackgroundColor))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(Color.primary.opacity(0.10), lineWidth: 1)
+                            )
+                        }
+                    }
                 }
             }
             .formStyle(.grouped)
@@ -1692,6 +1789,77 @@ struct EditLibraryItemSheet: View {
 
     private var isSteamEntry: Bool {
         draft.isSteamProduct || SteamCompat.isSteamExecutable(draft.exePath)
+    }
+
+    private func buildEffectiveCommandPreview() -> EffectiveLaunchCommandPreview {
+        let exe = draft.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let splitArgs = service.splitShellArgs(draft.arguments)
+        let rawCwd = draft.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let workDir = WineLaunchEnvironment.resolveLaunchWorkingDirectory(
+            workingDir: rawCwd.isEmpty ? nil : rawCwd,
+            exePath: exe,
+            prefixPath: draft.winePrefix
+        )
+        let isElectron = ChromiumCompatibility.isElectronOrChromiumApp(
+            exePath: exe,
+            mode: draft.chromiumCompatMode,
+            prefixPath: draft.winePrefix
+        )
+        let resolution = service.backendResolution(for: draft)
+        let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? draft.graphicsBackend
+        let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
+        let effectiveHUD = service.hudManager.effectiveMode(for: draft.hudOverride) != .off
+
+        let baseEngine = service.resolveWineEngine(forRoot: draft.wineRoot)
+        let wineBin = baseEngine?.runner ?? "/path/to/wine"
+        let wineRoot = baseEngine?.wineRoot ?? draft.wineRoot
+        let accelVKDir = service.installedLayerPath(for: .accelvk)
+        let vkd3dCache = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/Port86/vkd3d-proton", isDirectory: true).path
+        let d3dMetalRT = service.resolvedRuntimePath
+
+        let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: backendKind,
+            wineRoot: wineRoot.isEmpty ? "/path/to/wine" : wineRoot,
+            frameworksDir: baseEngine?.frameworksDir,
+            prefixPath: draft.winePrefix,
+            accelVKDir: accelVKDir,
+            vkd3dCacheDir: backendKind == .accelvk ? vkd3dCache : nil,
+            d3dMetalRuntimeDir: d3dMetalRT.isEmpty ? nil : d3dMetalRT,
+            locale: draft.locale,
+            userDLLOverrides: draft.dllOverrides,
+            userEnv: draft.customEnv,
+            baseEnv: [:],
+            hudEnabled: effectiveHUD,
+            syncMode: draft.options.syncMode,
+            msync: draft.options.msync,
+            esync: draft.options.esync,
+            dxvkDisableMetalArgBuffers: draft.dxvkDisableMetalArgBuffers,
+            dxvkHud: draft.dxvkHud,
+            dxvkFrameRate: draft.dxvkFrameRate,
+            dxmtHud: draft.dxmtHud,
+            isElectronOrChromium: isElectron,
+            workingDir: workDir
+        ))
+
+        let appArgs = ChromiumCompatibility.mergeLaunchArguments(
+            mode: draft.chromiumCompatMode,
+            existingArgs: splitArgs
+        )
+        let wineArgs = WineCommandInvocation.buildWineArguments(
+            exePath: exe.isEmpty ? "<executable.exe>" : exe,
+            appArguments: appArgs,
+            virtualDesktopEnabled: draft.virtualDesktopEnabled,
+            virtualDesktopResolution: draft.virtualDesktopResolution
+        )
+        return LaunchCommandPreviewBuilder.build(
+            executablePath: wineBin,
+            arguments: wineArgs,
+            environment: env,
+            userEnvKeys: Set(draft.customEnv.keys),
+            workingDirectory: workDir,
+            preLaunchCommand: draft.preLaunchCommand
+        )
     }
 
     private var isManagedSteamClient: Bool {
