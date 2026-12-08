@@ -129,6 +129,13 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
         ["reg", "delete", key, "/v", valueName, "/f"]
     }
 
+    public static func gamepadPlan(mode: GamepadInputMode) -> WineRegistryCommandPlan {
+        WineRegistryCommandPlan(
+            wineInvocations: GamepadConfig.regAddCommands(for: mode),
+            flushWithWineserver: true
+        )
+    }
+
     public static func winverPlan(version: String) throws -> (spec: WinverSpec, plan: WineRegistryCommandPlan) {
         let ver = version.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let spec = WineRegistryEditor.winverSpecs[ver] else {

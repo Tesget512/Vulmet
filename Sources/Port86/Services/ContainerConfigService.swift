@@ -56,6 +56,65 @@ extension BackendService {
         }
     }
 
+    nonisolated static func readPrefixGamepadModeSync(prefixPath: String) -> GamepadInputMode {
+        let sysRegURL = URL(fileURLWithPath: prefixPath, isDirectory: true).appendingPathComponent("system.reg")
+        guard let text = try? String(contentsOf: sysRegURL, encoding: .utf8) else {
+            return .auto
+        }
+        return GamepadConfig.parseMode(fromSystemReg: text)
+    }
+
+    func applyGamepadMode(
+        prefixPath: String?,
+        wineRoot: String?,
+        mode: GamepadInputMode
+    ) async -> Bool {
+        lastError = nil
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: nil) else {
+            lastError = "A Wine container is required."
+            return false
+        }
+        let engine = resolveWineEngine(forRoot: wineRoot ?? "")
+        let supportDir = port86SupportDir
+        let operationID = operations.start(
+            kind: .containerConfig,
+            title: "设置手柄输入栈",
+            phase: "写入 WineBus 注册表…",
+            detail: mode.labelZH,
+            cancellable: false
+        )
+        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let engineConfig = Self.resolveRegistryEngineConfigSync(
+                    engine: engine,
+                    targetRoot: targetRoot,
+                    isCrossOver: false,
+                    supportDir: supportDir
+                )
+                try WineRegistryEditor.applyGamepadMode(
+                    prefixPath: targetRoot,
+                    mode: mode,
+                    wineBinaryPath: engineConfig?.wineBinaryPath,
+                    wineserverPath: engineConfig?.wineserverPath,
+                    frameworksDir: engineConfig?.frameworksDir
+                )
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success:
+            appendConsole("[prefix] Gamepad WineBus mode set to \(mode.rawValue) for \(targetRoot)")
+            completeOperationWithAutoDismiss(id: operationID)
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
+        }
+    }
+
     func applyRetinaMode(prefixPath: String?, wineRoot: String?, crossoverBottle: String?, enabled: Bool) async -> Bool {
         lastError = nil
         guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {

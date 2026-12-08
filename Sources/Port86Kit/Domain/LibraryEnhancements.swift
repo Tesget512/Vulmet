@@ -147,6 +147,38 @@ public enum PlayTimeFormatter {
     }
 }
 
+public enum LastRunFormatter {
+    private static let zhRelativeFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.unitsStyle = .short
+        return f
+    }()
+
+    private static let enRelativeFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "en_US")
+        f.unitsStyle = .short
+        return f
+    }()
+
+    public static func format(
+        _ date: Date?,
+        now: Date = Date(),
+        isChinese: Bool
+    ) -> String {
+        guard let date else {
+            return isChinese ? "从未运行" : "Never"
+        }
+        let delta = abs(now.timeIntervalSince(date))
+        if delta < 60 {
+            return isChinese ? "刚刚" : "Just now"
+        }
+        let formatter = isChinese ? zhRelativeFormatter : enRelativeFormatter
+        return formatter.localizedString(for: date, relativeTo: now)
+    }
+}
+
 public enum ContainerSaveDirectoryKind: String, CaseIterable, Identifiable, Sendable {
     case documents
     case appDataRoaming

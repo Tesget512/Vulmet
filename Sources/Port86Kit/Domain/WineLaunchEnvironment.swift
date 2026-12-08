@@ -25,6 +25,8 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
     public let appLocalProxyOverrides: [String: String]
     public let workingDir: String?
     public let engineCapabilities: WineEngineCapabilities?
+    public let gamepadMode: GamepadInputMode?
+    public let sdlGameControllerConfig: String
 
     public init(
         backend: GraphicsBackendKind,
@@ -50,7 +52,9 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         deferAccelVKBaseOverridesToRegistry: Bool? = nil,
         appLocalProxyOverrides: [String: String] = [:],
         workingDir: String? = nil,
-        engineCapabilities: WineEngineCapabilities? = nil
+        engineCapabilities: WineEngineCapabilities? = nil,
+        gamepadMode: GamepadInputMode? = nil,
+        sdlGameControllerConfig: String = ""
     ) {
         self.backend = backend
         self.wineRoot = wineRoot
@@ -76,6 +80,8 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         self.appLocalProxyOverrides = appLocalProxyOverrides
         self.workingDir = workingDir
         self.engineCapabilities = engineCapabilities
+        self.gamepadMode = gamepadMode
+        self.sdlGameControllerConfig = sdlGameControllerConfig
     }
 }
 
@@ -904,6 +910,12 @@ public enum WineLaunchEnvironment {
         if input.isElectronOrChromium {
             env["ELECTRON_NO_ATTACH_CONSOLE"] = "1"
         }
+
+        GamepadConfig.applyEnvironment(
+            mode: input.gamepadMode,
+            sdlGameControllerConfig: input.sdlGameControllerConfig,
+            to: &env
+        )
 
         // Clean backend-specific variables from inherited env first.
         env.removeValue(forKey: "VK_ICD_FILENAMES")

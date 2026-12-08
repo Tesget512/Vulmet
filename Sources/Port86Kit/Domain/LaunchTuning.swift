@@ -197,6 +197,9 @@ public enum LaunchCommandPreviewBuilder {
         "DYLD_FALLBACK_LIBRARY_PATH",
         "ELECTRON_NO_ATTACH_CONSOLE",
         "STEAM_FORCE_DESKTOPUI_SCALING",
+        "SDL_GAMECONTROLLERCONFIG",
+        "SDL_JOYSTICK_HIDAPI",
+        "SDL_GAMECONTROLLER_USE_BUTTON_LABELS",
         "NO_PROXY",
         "no_proxy",
     ]

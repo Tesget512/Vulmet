@@ -400,6 +400,22 @@ extension BackendService {
                 workingDir: workDir
             )
 
+            var gamepadOverrideNote: String? = nil
+            if let overrideMode = item.gamepadMode {
+                do {
+                    try WineRegistryEditor.applyGamepadMode(
+                        prefixPath: item.winePrefix,
+                        mode: overrideMode,
+                        wineBinaryPath: baseEngine.runner,
+                        wineserverPath: baseWineserverPath,
+                        frameworksDir: baseEngine.frameworksDir
+                    )
+                    gamepadOverrideNote = "[Port86 Input] Applied per-game WineBus gamepad mode=\(overrideMode.rawValue)"
+                } catch {
+                    gamepadOverrideNote = "[Port86 Input] Note: could not write WineBus gamepad mode (\(error.localizedDescription))"
+                }
+            }
+
             let builtLaunch = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
                 backend: backendKind,
                 wineRoot: launchWineRoot,
@@ -423,7 +439,9 @@ extension BackendService {
                 isElectronOrChromium: isElectronApp,
                 appLocalProxyOverrides: proxyDiscovery.overrides,
                 workingDir: workDir,
-                engineCapabilities: baseEngine.resolvedCapabilities
+                engineCapabilities: baseEngine.resolvedCapabilities,
+                gamepadMode: item.gamepadMode,
+                sdlGameControllerConfig: item.sdlGameControllerConfig
             ))
             var env = builtLaunch.env
             let engineAdaptation = builtLaunch.adaptation
@@ -499,6 +517,7 @@ extension BackendService {
                 autoProxyNote,
                 engineAdaptation.msyncDowngradeLogMessage ?? "",
                 engineAdaptation.d3dMetalAdvisoryEN.map { "[Port86 Engine] Note: \($0)" } ?? "",
+                gamepadOverrideNote ?? "",
                 steamInhibitClearedNote ?? "",
                 steamGPUAccelNote ?? "",
                 steamScaleNote ?? "",

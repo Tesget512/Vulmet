@@ -16,14 +16,15 @@ struct WineAdvancedConfigCard: View {
     let onAddDriveMapping: () -> Void
     @EnvironmentObject private var l10n: L10n
     @State private var hasSteamExecutable = false
+    @State private var selectedGamepadMode: GamepadInputMode = .auto
 
     var body: some View {
         ContainerSectionCard {
             ContainerDisclosureSection(
                 title: l10n.t("高级容器配置", "Advanced Container Settings"),
                 subtitle: l10n.t(
-                    "盘符映射 (dosdevices)、DLL 手动覆写与 Steam /etc/hosts 302 诊断",
-                    "Drive mappings (dosdevices), manual DLL overrides, and Steam /etc/hosts 302 diagnostics"
+                    "盘符映射 (dosdevices)、手柄输入栈、DLL 手动覆写与 Steam /etc/hosts 302 诊断",
+                    "Drive mappings (dosdevices), gamepad input stack, manual DLL overrides, and Steam /etc/hosts 302 diagnostics"
                 ),
                 systemImage: "slider.horizontal.3",
                 isExpanded: $isExpanded
@@ -92,6 +93,38 @@ struct WineAdvancedConfigCard: View {
                             .controlSize(.small)
                             .disabled(service.isBusy || availableDriveLetters.isEmpty)
                         }
+                    }
+
+                    Divider()
+
+                    // 1.5 Gamepad & Input Stack (WineBus)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(l10n.t("手柄与输入栈 (WineBus)", "Gamepad & Input Stack (WineBus)"))
+                            .font(.subheadline.weight(.semibold))
+                        HStack(spacing: 8) {
+                            Picker("", selection: $selectedGamepadMode) {
+                                ForEach(GamepadInputMode.allCases) { mode in
+                                    Text(l10n.t(mode.labelZH, mode.labelEN)).tag(mode)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            Button(l10n.t("应用到容器", "Apply to Container")) {
+                                Task {
+                                    _ = await service.applyGamepadMode(
+                                        prefixPath: prefix.path,
+                                        wineRoot: prefix.wineRoot,
+                                        mode: selectedGamepadMode
+                                    )
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(service.isBusy)
+                        }
+                        Text(l10n.t(selectedGamepadMode.descriptionZH, selectedGamepadMode.descriptionEN))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Divider()
@@ -184,12 +217,17 @@ struct WineAdvancedConfigCard: View {
             let steamPath = URL(fileURLWithPath: prefix.path)
                 .appendingPathComponent("drive_c/Program Files (x86)/Steam/steam.exe")
                 .path
-            let exists = await Task.detached(priority: .utility) {
-                FileManager.default.fileExists(atPath: steamPath)
+            let prefixPath = prefix.path
+            let (exists, detectedGamepad) = await Task.detached(priority: .utility) {
+                (
+                    FileManager.default.fileExists(atPath: steamPath),
+                    BackendService.readPrefixGamepadModeSync(prefixPath: prefixPath)
+                )
             }.value
             if hasSteamExecutable != exists {
                 hasSteamExecutable = exists
             }
+            selectedGamepadMode = detectedGamepad
         }
     }
 }

@@ -429,23 +429,8 @@ struct LibraryItemCard: View {
     }
 
     private func relativeLastRun(_ date: Date) -> String {
-        let formatter = l10n.language == .zhHans ? Self.zhRelativeFormatter : Self.enRelativeFormatter
-        return l10n.t("最近运行 ", "Last run ") + formatter.localizedString(for: date, relativeTo: Date())
+        l10n.t("最近运行 ", "Last run ") + LastRunFormatter.format(date, isChinese: l10n.language == .zhHans)
     }
-
-    private static let zhRelativeFormatter: RelativeDateTimeFormatter = {
-        let f = RelativeDateTimeFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.unitsStyle = .short
-        return f
-    }()
-
-    private static let enRelativeFormatter: RelativeDateTimeFormatter = {
-        let f = RelativeDateTimeFormatter()
-        f.locale = Locale(identifier: "en_US")
-        f.unitsStyle = .short
-        return f
-    }()
 }
 
 struct LibraryItemListRow: View {

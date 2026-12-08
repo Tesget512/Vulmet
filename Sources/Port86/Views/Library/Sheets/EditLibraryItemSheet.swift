@@ -26,6 +26,7 @@ struct EditLibraryItemSheet: View {
     @State private var showDebugOptions = false
     @State private var virtualDesktopPreset: VirtualDesktopPreset = .hd720
     @State private var copiedCommandPreview = false
+    @State private var appliedPresetBanner: String?
 
     init(service: BackendService, store: LibraryStore, item: LibraryItem) {
         self.service = service
@@ -49,6 +50,24 @@ struct EditLibraryItemSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
+                Menu {
+                    ForEach(GameLaunchPresetKind.allCases) { preset in
+                        Button {
+                            applyPreset(preset)
+                        } label: {
+                            VStack(alignment: .leading) {
+                                Text(l10n.t(preset.titleZH, preset.titleEN))
+                                Text(l10n.t(preset.summaryZH, preset.summaryEN))
+                            }
+                        }
+                    }
+                } label: {
+                    Label(l10n.t("套用场景预设", "Apply Preset"), systemImage: "wand.and.stars")
+                }
+                .menuStyle(.borderlessButton)
+                .controlSize(.small)
+                .help(l10n.t("仅填充表单字段，点击「保存」后才落盘", "Fills form fields only; changes are saved when you click Save"))
+
                 Picker("", selection: $selectedTab) {
                     Text(l10n.t("通用", "General")).tag(LibraryItemConfigTab.general)
                     Text(l10n.t("运行器与图形", "Runner & Graphics")).tag(LibraryItemConfigTab.runner)
@@ -56,11 +75,33 @@ struct EditLibraryItemSheet: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 310)
+                .frame(width: 260)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
             Divider()
+
+            if let appliedPresetBanner {
+                HStack(spacing: 6) {
+                    Image(systemName: "wand.and.stars")
+                        .foregroundStyle(Color.accentColor)
+                    Text(appliedPresetBanner)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button {
+                        self.appliedPresetBanner = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(Color.accentColor.opacity(0.08))
+                Divider()
+            }
 
             Form {
                 if selectedTab == .general {
@@ -255,6 +296,28 @@ struct EditLibraryItemSheet: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+
+                        Picker(l10n.t("手柄输入模式", "Gamepad Input Mode"), selection: $draft.gamepadMode) {
+                            Text(l10n.t("跟随容器默认", "Inherit Container Setting")).tag(GamepadInputMode?.none)
+                            ForEach(GamepadInputMode.allCases) { mode in
+                                Text(l10n.t(mode.labelZH, mode.labelEN)).tag(Optional(mode))
+                            }
+                        }
+                        .pickerStyle(.menu)
+
+                        if let mode = draft.gamepadMode {
+                            Text(l10n.t(mode.descriptionZH, mode.descriptionEN))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        TextField(
+                            "SDL_GAMECONTROLLERCONFIG",
+                            text: $draft.sdlGameControllerConfig,
+                            prompt: Text(l10n.t("可选自定义 SDL 手柄映射字符串", "Optional custom SDL controller mapping"))
+                        )
+                        .font(.caption.monospaced())
 
                         Toggle(
                             l10n.t("在独立虚拟桌面窗口内运行 (explorer /desktop)", "Run inside Wine Virtual Desktop"),
@@ -552,6 +615,55 @@ struct EditLibraryItemSheet: View {
         isManagedSteamClient || (!draft.isSteamGame && SteamCompat.isSteamExecutable(draft.exePath))
     }
 
+    private func applyPreset(_ kind: GameLaunchPresetKind) {
+        let engineCaps = service.resolveWineEngine(forRoot: draft.wineRoot)?.resolvedCapabilities
+        let hasAMDRDNA = service.recommendedDefaultBackend(isElectron: false) == .accelvk
+        let accelVKInstalled = service.isLayerInstalled(.accelvk)
+        let patch = GameLaunchPresets.buildPatch(
+            for: kind,
+            context: GameLaunchPresetContext(
+                hasAMDRDNA: hasAMDRDNA,
+                accelVKInstalled: accelVKInstalled,
+                engineSupportsMsync: engineCaps?.supportsMsync ?? true
+            )
+        )
+        if let locale = patch.locale {
+            draft.locale = locale
+        }
+        if let backend = patch.graphicsBackend,
+           let mapped = GraphicsBackend(rawValue: backend.rawValue) {
+            draft.graphicsBackend = mapped
+        }
+        if let syncMode = patch.syncMode {
+            draft.options.syncMode = syncMode
+        }
+        if let msync = patch.msync {
+            draft.options.msync = msync
+        }
+        if let esync = patch.esync {
+            draft.options.esync = esync
+        }
+        if let noCache = patch.noCache {
+            draft.noCache = noCache
+        }
+        if let compat = patch.chromiumCompatMode {
+            draft.chromiumCompatMode = compat
+        }
+        for (dll, mode) in patch.mergedDLLOverrides {
+            draft.dllOverrides[dll] = mode
+        }
+        if !patch.appendArguments.isEmpty {
+            draft.arguments = GameLaunchPresets.mergeArguments(existing: draft.arguments, append: patch.appendArguments)
+        }
+        for (key, value) in patch.mergedEnv {
+            draft.customEnv[key] = value
+        }
+        appliedPresetBanner = l10n.t(
+            "已填充「\(kind.titleZH)」预设，请检查后点击「保存」生效。",
+            "Filled \"\(kind.titleEN)\" preset. Click Save to apply."
+        )
+    }
+
     private func buildEffectiveCommandPreview() -> EffectiveLaunchCommandPreview {
         let exe = draft.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
         let splitArgs = service.splitShellArgs(draft.arguments)
@@ -601,7 +713,9 @@ struct EditLibraryItemSheet: View {
             dxmtHud: draft.dxmtHud,
             isElectronOrChromium: isElectron,
             workingDir: workDir,
-            engineCapabilities: baseEngine?.resolvedCapabilities
+            engineCapabilities: baseEngine?.resolvedCapabilities,
+            gamepadMode: draft.gamepadMode,
+            sdlGameControllerConfig: draft.sdlGameControllerConfig
         ))
 
         let appArgs = ChromiumCompatibility.mergeLaunchArguments(

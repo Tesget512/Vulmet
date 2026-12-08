@@ -749,6 +749,44 @@ public enum WineRegistryEditor {
         return applied
     }
 
+    public static func applyGamepadMode(
+        prefixPath: String,
+        mode: GamepadInputMode,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws {
+        let root = try validatePrefixRoot(prefixPath)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.gamepadPlan(mode: mode)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return
+            }
+        }
+
+        let spec = GamepadConfig.registrySpec(for: mode)
+        let sysRegURL = root.appendingPathComponent("system.reg")
+        var sysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        let section = GamepadRegistrySpec.wineBusSystemRegSection
+        sysText = applySectionMutations(
+            in: sysText,
+            section: section,
+            updates: [
+                ("\"Enable SDL\"", String(format: "dword:%08x", spec.enableSDL)),
+                ("\"DisableHidraw\"", String(format: "dword:%08x", spec.disableHidraw)),
+                ("\"Map Controllers\"", String(format: "dword:%08x", spec.mapControllers)),
+            ]
+        )
+        try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
+    }
+
     public static func parseWinver(userReg: String, systemReg: String) -> String {
         if let raw = readRegValue(in: userReg, section: "[Software\\\\Wine]", key: "\"Version\"") {
             let cleaned = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).lowercased()

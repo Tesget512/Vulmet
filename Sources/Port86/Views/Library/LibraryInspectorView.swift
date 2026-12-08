@@ -13,6 +13,9 @@ struct LibraryInspectorView: View {
     let onRequestUninstall: (LibraryItem) -> Void
 
     @EnvironmentObject private var l10n: L10n
+    @State private var showSaveBackupsSheet = false
+    @State private var autoBackupWhenOpeningSheet = false
+    @State private var showPEDependencySheet = false
 
     init(
         service: BackendService,
@@ -46,6 +49,18 @@ struct LibraryInspectorView: View {
                 .padding(16)
             }
             .scrollContentBackground(.hidden)
+            .sheet(isPresented: $showSaveBackupsSheet) {
+                SaveBackupsSheet(
+                    service: service,
+                    item: item,
+                    autoBackupOnAppear: autoBackupWhenOpeningSheet
+                )
+                .environmentObject(l10n)
+            }
+            .sheet(isPresented: $showPEDependencySheet) {
+                PEDependencySheet(service: service, item: item)
+                    .environmentObject(l10n)
+            }
         } else {
             ContentUnavailableView(
                 l10n.t("未选择项目", "No Selection"),
@@ -279,6 +294,13 @@ struct LibraryInspectorView: View {
                 value: engineLabel(for: item)
             )
 
+            if let gamepadMode = item.gamepadMode {
+                inspectorRow(
+                    label: l10n.t("手柄模式", "Gamepad"),
+                    value: l10n.t(gamepadMode.labelZH, gamepadMode.labelEN)
+                )
+            }
+
             inspectorRow(
                 label: l10n.t("区域设置", "Locale"),
                 value: item.locale.isEmpty ? "zh_CN.UTF-8" : item.locale,
@@ -328,6 +350,19 @@ struct LibraryInspectorView: View {
                             )
                         }
                     }
+                    Divider()
+                    Button {
+                        autoBackupWhenOpeningSheet = true
+                        showSaveBackupsSheet = true
+                    } label: {
+                        Label(l10n.t("备份当前存档…", "Backup Current Saves…"), systemImage: "archivebox.fill")
+                    }
+                    Button {
+                        autoBackupWhenOpeningSheet = false
+                        showSaveBackupsSheet = true
+                    } label: {
+                        Label(l10n.t("管理 / 还原存档备份…", "Manage / Restore Save Backups…"), systemImage: "clock.arrow.circlepath")
+                    }
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "externaldrive.badge.checkmark")
@@ -354,7 +389,57 @@ struct LibraryInspectorView: View {
                 .menuStyle(.button)
                 .buttonStyle(.plain)
                 .menuIndicator(.hidden)
+
+                inspectorActionRow(
+                    title: l10n.t("管理 / 还原存档备份…", "Manage / Restore Save Backups…"),
+                    systemImage: "archivebox"
+                ) {
+                    autoBackupWhenOpeningSheet = false
+                    showSaveBackupsSheet = true
+                }
             }
+
+            inspectorActionRow(
+                title: l10n.t("诊断 DLL 依赖…", "Diagnose DLL Dependencies…"),
+                systemImage: "stethoscope"
+            ) {
+                showPEDependencySheet = true
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    if let url = CommunityCompatLinks.protonDBURL(
+                        title: item.title,
+                        steamAppID: item.isSteamGame ? item.resolvedSteamAppID : nil
+                    ) {
+                        NSWorkspace.shared.open(url)
+                    }
+                } label: {
+                    Label("ProtonDB", systemImage: "globe")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(l10n.t("在 ProtonDB 查询社区兼容性报告", "Search community compatibility reports on ProtonDB"))
+
+                Button {
+                    if let url = CommunityCompatLinks.pcGamingWikiURL(
+                        title: item.title,
+                        steamAppID: item.isSteamGame ? item.resolvedSteamAppID : nil
+                    ) {
+                        NSWorkspace.shared.open(url)
+                    }
+                } label: {
+                    Label("PCGamingWiki", systemImage: "book.pages")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(l10n.t("在 PCGamingWiki 查询存档位置与修复方案", "Look up save paths and fixes on PCGamingWiki"))
+            }
+            .padding(.vertical, 2)
 
             if store.items.contains(where: { $0.id == item.id }) {
                 inspectorActionRow(
@@ -484,26 +569,8 @@ struct LibraryInspectorView: View {
     }
 
     private func formattedLastRun(_ date: Date?) -> String {
-        guard let date else {
-            return l10n.t("从未运行", "Never")
-        }
-        let formatter = l10n.language == .zhHans ? Self.zhRelativeFormatter : Self.enRelativeFormatter
-        return formatter.localizedString(for: date, relativeTo: Date())
+        LastRunFormatter.format(date, isChinese: l10n.language == .zhHans)
     }
-
-    private static let zhRelativeFormatter: RelativeDateTimeFormatter = {
-        let f = RelativeDateTimeFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.unitsStyle = .short
-        return f
-    }()
-
-    private static let enRelativeFormatter: RelativeDateTimeFormatter = {
-        let f = RelativeDateTimeFormatter()
-        f.locale = Locale(identifier: "en_US")
-        f.unitsStyle = .short
-        return f
-    }()
 
     private func containerName(for item: LibraryItem) -> String {
         switch item.runnerMode {

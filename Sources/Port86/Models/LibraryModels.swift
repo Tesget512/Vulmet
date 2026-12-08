@@ -140,6 +140,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var dllOverrides: [String: String] = [:]
     var virtualDesktopEnabled: Bool = false
     var virtualDesktopResolution: String = "1280x720"
+    var gamepadMode: GamepadInputMode? = nil
+    var sdlGameControllerConfig: String = ""
     var customEnv: [String: String] = [:]
     var options: BottleOptions = BottleOptions()
     var noCache: Bool = false
@@ -163,6 +165,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         case runnerMode, selectedBottle, wineRoot, winePrefix, graphicsBackend
         case chromiumCompatMode, hudOverride, steamAntiFlicker, steamUIScaleOverride
         case locale, useChineseLocale, dllOverrides, virtualDesktopEnabled, virtualDesktopResolution
+        case gamepadMode, sdlGameControllerConfig
         case customEnv, options, noCache, profile
         case dxvkHud, dxvkFrameRate, dxvkDisableMetalArgBuffers, dxmtHud, preLaunchCommand
         case linkedSourceFolder, createdAt, lastLaunchedAt
@@ -194,6 +197,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         dllOverrides: [String: String] = [:],
         virtualDesktopEnabled: Bool = false,
         virtualDesktopResolution: String = "1280x720",
+        gamepadMode: GamepadInputMode? = nil,
+        sdlGameControllerConfig: String = "",
         customEnv: [String: String] = [:],
         options: BottleOptions = BottleOptions(),
         noCache: Bool = false,
@@ -235,6 +240,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         self.dllOverrides = dllOverrides
         self.virtualDesktopEnabled = virtualDesktopEnabled
         self.virtualDesktopResolution = virtualDesktopResolution
+        self.gamepadMode = gamepadMode
+        self.sdlGameControllerConfig = sdlGameControllerConfig
         self.customEnv = customEnv
         self.options = options
         self.noCache = noCache
@@ -284,6 +291,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         dllOverrides = try c.decodeIfPresent([String: String].self, forKey: .dllOverrides) ?? [:]
         virtualDesktopEnabled = try c.decodeIfPresent(Bool.self, forKey: .virtualDesktopEnabled) ?? false
         virtualDesktopResolution = try c.decodeIfPresent(String.self, forKey: .virtualDesktopResolution) ?? "1280x720"
+        gamepadMode = try c.decodeIfPresent(GamepadInputMode.self, forKey: .gamepadMode)
+        sdlGameControllerConfig = try c.decodeIfPresent(String.self, forKey: .sdlGameControllerConfig) ?? ""
         customEnv = try c.decodeIfPresent([String: String].self, forKey: .customEnv) ?? [:]
         options = try c.decodeIfPresent(BottleOptions.self, forKey: .options) ?? BottleOptions()
         noCache = try c.decodeIfPresent(Bool.self, forKey: .noCache) ?? false
@@ -328,6 +337,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         try c.encode(dllOverrides, forKey: .dllOverrides)
         try c.encode(virtualDesktopEnabled, forKey: .virtualDesktopEnabled)
         try c.encode(virtualDesktopResolution, forKey: .virtualDesktopResolution)
+        try c.encodeIfPresent(gamepadMode, forKey: .gamepadMode)
+        try c.encode(sdlGameControllerConfig, forKey: .sdlGameControllerConfig)
         try c.encode(customEnv, forKey: .customEnv)
         try c.encode(options, forKey: .options)
         try c.encode(noCache, forKey: .noCache)
