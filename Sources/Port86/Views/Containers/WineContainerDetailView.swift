@@ -8,6 +8,7 @@ struct WineContainerDetailView: View {
     let store: LibraryStore
     let prefix: PrefixSummary
     let onRequestClone: () -> Void
+    let onRequestRename: () -> Void
     let onRequestDelete: () -> Void
 
     @EnvironmentObject private var l10n: L10n
@@ -35,12 +36,14 @@ struct WineContainerDetailView: View {
         store: LibraryStore,
         prefix: PrefixSummary,
         onRequestClone: @escaping () -> Void,
+        onRequestRename: @escaping () -> Void,
         onRequestDelete: @escaping () -> Void
     ) {
         self.service = service
         self.store = store
         self.prefix = prefix
         self.onRequestClone = onRequestClone
+        self.onRequestRename = onRequestRename
         self.onRequestDelete = onRequestDelete
         _selectedWinver = State(initialValue: prefix.resolvedWinver)
         _selectedDPI = State(initialValue: prefix.dpi)
@@ -59,7 +62,8 @@ struct WineContainerDetailView: View {
                     service: service,
                     prefix: prefix,
                     onLaunchTool: { launchTool($0) },
-                    onRequestClone: onRequestClone
+                    onRequestClone: onRequestClone,
+                    onRequestRename: onRequestRename
                 )
 
                 WineGraphicsDisplayCard(
@@ -118,6 +122,7 @@ struct WineContainerDetailView: View {
 
                     WineDangerZoneCard(
                         isBusy: service.isBusy,
+                        isExternal: service.isExternalPrefix(prefix.path),
                         onRequestDelete: onRequestDelete
                     )
                 }
@@ -292,6 +297,7 @@ private struct WineOverviewCard: View {
     let prefix: PrefixSummary
     let onLaunchTool: (String) -> Void
     let onRequestClone: () -> Void
+    let onRequestRename: () -> Void
     @EnvironmentObject private var l10n: L10n
     @State private var isDropTargeted = false
     @State private var showRunningProcesses = false
@@ -321,6 +327,9 @@ private struct WineOverviewCard: View {
                         Text(prefix.name)
                             .font(.title3.weight(.semibold))
                             .lineLimit(1)
+                        if service.isExternalPrefix(prefix.path) {
+                            BadgeChip(text: l10n.t("外置挂载", "External"), tint: .blue)
+                        }
                         if let engineLabel {
                             BadgeChip(text: engineLabel, tint: .secondary)
                         }
@@ -398,6 +407,21 @@ private struct WineOverviewCard: View {
                 }
 
                 Button {
+                    onRequestRename()
+                } label: {
+                    Label(l10n.t("重命名", "Rename"), systemImage: "pencil")
+                }
+                .disabled(service.isBusy)
+
+                Button {
+                    promptExportArchive()
+                } label: {
+                    Label(l10n.t("导出备份", "Export Backup"), systemImage: "archivebox")
+                }
+                .disabled(service.isBusy)
+                .help(l10n.t("打包为 .tar.gz 归档（自动跳过外部软链与大缓存）", "Export container to a .tar.gz backup"))
+
+                Button {
                     showRunningProcesses = true
                 } label: {
                     Label(l10n.t("运行中进程", "Running Processes"), systemImage: "list.bullet.rectangle")
@@ -464,6 +488,24 @@ private struct WineOverviewCard: View {
                 }
             }
             return false
+        }
+    }
+
+    private func promptExportArchive() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.gzip]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "\(prefix.name)-backup.tar.gz"
+        panel.message = l10n.t(
+            "选择容器 .tar.gz 备份保存位置（自动跳过 dosdevices 软链与大缓存）",
+            "Choose destination for the container .tar.gz backup"
+        )
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        let srcPath = prefix.path
+        Task {
+            if let exported = await service.exportPrefixArchive(prefixPath: srcPath, destinationURL: dest) {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: exported.archivePath)])
+            }
         }
     }
 }
@@ -1551,31 +1593,44 @@ private struct WineAdvancedConfigCard: View {
 
 private struct WineDangerZoneCard: View {
     let isBusy: Bool
+    let isExternal: Bool
     let onRequestDelete: () -> Void
     @EnvironmentObject private var l10n: L10n
 
     var body: some View {
         ContainerSectionCard(
-            title: l10n.t("危险操作", "Danger Zone"),
-            subtitle: l10n.t(
-                "删除容器将永久移除该 Wine 前缀目录及内部配置，操作前需二次确认。",
-                "Deleting a container permanently removes its Wine prefix directory and configuration after confirmation."
-            ),
-            systemImage: "exclamationmark.triangle.fill",
-            isDestructive: true
+            title: isExternal
+                ? l10n.t("外置容器挂载管理", "External Container Mount")
+                : l10n.t("危险操作", "Danger Zone"),
+            subtitle: isExternal
+                ? l10n.t(
+                    "此容器位于外置路径，解除挂载仅从 Port86 移除托管记录，绝不会删除原盘目录。",
+                    "This container lives at an external path. Unmounting removes it from Port86 without deleting your files."
+                )
+                : l10n.t(
+                    "删除容器将永久移除该 Wine 前缀目录及内部配置，操作前需二次确认。",
+                    "Deleting a container permanently removes its Wine prefix directory and configuration after confirmation."
+                ),
+            systemImage: isExternal ? "externaldrive.badge.minus" : "exclamationmark.triangle.fill",
+            isDestructive: !isExternal
         ) {
             HStack {
                 Spacer()
                 Button(role: .destructive) {
                     onRequestDelete()
                 } label: {
-                    Label(l10n.t("删除容器", "Delete Container"), systemImage: "trash")
+                    Label(
+                        isExternal
+                            ? l10n.t("解除外置挂载", "Unmount External Prefix")
+                            : l10n.t("删除容器", "Delete Container"),
+                        systemImage: isExternal ? "eject.fill" : "trash"
+                    )
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.red)
+                .tint(isExternal ? .orange : .red)
                 .controlSize(.small)
                 .disabled(isBusy)
-                .accessibilityLabel(l10n.t("删除容器", "Delete Container"))
+                .accessibilityLabel(isExternal ? l10n.t("解除外置挂载", "Unmount External Prefix") : l10n.t("删除容器", "Delete Container"))
             }
         }
     }

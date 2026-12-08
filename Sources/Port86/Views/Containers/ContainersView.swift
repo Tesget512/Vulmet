@@ -1,3 +1,4 @@
+import AppKit
 import Port86Kit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -12,6 +13,8 @@ struct ContainersView: View {
     @State private var showCreatePrefix = false
     @State private var showClonePrefix = false
     @State private var showDeletePrefix = false
+    @State private var showRenamePrefix = false
+    @State private var showImportArchive = false
     @State private var dropTargetedPrefixPath: String?
 
     init(service: BackendService, store: LibraryStore) {
@@ -129,6 +132,20 @@ struct ContainersView: View {
                 .environmentObject(l10n)
             }
         }
+        .sheet(isPresented: $showRenamePrefix) {
+            if let prefix = selectedPrefix {
+                RenamePrefixSheet(
+                    service: service,
+                    store: store,
+                    prefix: prefix
+                )
+                .environmentObject(l10n)
+            }
+        }
+        .sheet(isPresented: $showImportArchive) {
+            ImportPrefixArchiveSheet(service: service)
+                .environmentObject(l10n)
+        }
     }
 
     private var headerBar: some View {
@@ -164,6 +181,24 @@ struct ContainersView: View {
             .disabled(service.isRefreshing)
             .help(l10n.t("刷新容器", "Refresh Containers"))
 
+            Menu {
+                Button {
+                    promptMountExternalPrefix()
+                } label: {
+                    Label(l10n.t("挂载外置容器目录…", "Mount External Prefix…"), systemImage: "externaldrive.badge.plus")
+                }
+                Button {
+                    showImportArchive = true
+                } label: {
+                    Label(l10n.t("从 .tar.gz 备份恢复…", "Restore from .tar.gz Backup…"), systemImage: "archivebox")
+                }
+            } label: {
+                Label(l10n.t("导入 / 恢复", "Import / Restore"), systemImage: "square.and.arrow.down")
+            }
+            .controlSize(.small)
+            .disabled(service.isBusy)
+            .help(l10n.t("挂载外置盘容器或从 .tar.gz 归档恢复", "Mount an external prefix or restore from a .tar.gz archive"))
+
             Button {
                 showCreatePrefix = true
             } label: {
@@ -187,15 +222,18 @@ struct ContainersView: View {
                 } else {
                     ForEach(service.prefixes) { prefix in
                         let isDropTarget = dropTargetedPrefixPath == prefix.path
+                        let isExternal = service.isExternalPrefix(prefix.path)
                         HStack(spacing: 9) {
-                            Image(systemName: prefix.initialized ? "shippingbox.fill" : "shippingbox")
+                            Image(systemName: isExternal ? "externaldrive.fill" : (prefix.initialized ? "shippingbox.fill" : "shippingbox"))
                                 .foregroundStyle(prefix.initialized ? Color.accentColor : Color.secondary)
                                 .frame(width: 18)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(prefix.name)
                                     .font(.subheadline.weight(.medium))
                                     .lineLimit(1)
-                                Text("\(prefix.resolvedWinver.rawValue) · DPI \(prefix.dpi)")
+                                Text(isExternal
+                                     ? l10n.t("外置挂载 · \(prefix.resolvedWinver.rawValue)", "External · \(prefix.resolvedWinver.rawValue)")
+                                     : "\(prefix.resolvedWinver.rawValue) · DPI \(prefix.dpi)")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -274,6 +312,7 @@ struct ContainersView: View {
                 store: store,
                 prefix: prefix,
                 onRequestClone: { showClonePrefix = true },
+                onRequestRename: { showRenamePrefix = true },
                 onRequestDelete: { showDeletePrefix = true }
             )
         } else if let bottle = selectedBottle {
@@ -354,6 +393,22 @@ struct ContainersView: View {
             }
         case nil:
             break
+        }
+    }
+
+    private func promptMountExternalPrefix() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = l10n.t("挂载容器", "Mount")
+        panel.message = l10n.t(
+            "选择外置盘或外部路径下已有的合法 Wine Prefix 目录（包含 drive_c 或 system.reg）",
+            "Choose an existing Wine Prefix folder (containing drive_c or system.reg) to mount without copying"
+        )
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            _ = await service.mountExternalPrefix(at: url)
         }
     }
 

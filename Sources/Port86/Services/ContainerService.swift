@@ -60,8 +60,14 @@ extension BackendService {
     }
 
     func refreshPrefixes(extraPrefixes: [String] = []) async {
-        let nonEmptyExtra = extraPrefixes.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let supportDir = port86SupportDir
+        let registryURL = ExternalPrefixRegistry.defaultRegistryURL(supportDir: supportDir)
+        let mountedExternal = ExternalPrefixRegistry.load(from: registryURL)
+        let nonEmptyExtra = Array(Set(
+            (extraPrefixes + mountedExternal)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        ))
         let prefixesRoot = defaultPrefixesRoot
         let (native, hasLocalOnDisk) = await Task.detached(priority: .utility) {
             let scanned = Self.scanPrefixesNative(supportDir: supportDir, extraPrefixes: nonEmptyExtra)
@@ -74,6 +80,200 @@ extension BackendService {
         prefixesState = .ready(native.prefixes)
         if selectedPrefixPath.isEmpty || !native.prefixes.contains(where: { $0.path == selectedPrefixPath }) {
             selectedPrefixPath = native.prefixes.first?.path ?? ""
+        }
+    }
+
+    var externalPrefixesRegistryURL: URL {
+        ExternalPrefixRegistry.defaultRegistryURL(supportDir: port86SupportDir)
+    }
+
+    func isExternalPrefix(_ prefixPath: String) -> Bool {
+        ExternalPrefixRegistry.isExternalPrefix(
+            prefixPath,
+            managedPrefixesRoot: defaultPrefixesRoot.path
+        )
+    }
+
+    func renamePrefix(from oldPath: String, toNewName newName: String, store: LibraryStore) async -> Bool {
+        lastError = nil
+
+        let opID = operations.start(
+            kind: .containerConfig,
+            title: "重命名容器 → \(newName)",
+            phase: "停止容器后台进程…",
+            cancellable: false
+        )
+        await launchPrefixTool(prefixPath: oldPath, wineRoot: nil, crossoverBottle: nil, tool: "kill")
+
+        let registryURL = externalPrefixesRegistryURL
+        let result: Result<String, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let newPath = try ExternalPrefixRegistry.renamePrefix(
+                    at: oldPath,
+                    toNewName: newName,
+                    registryURL: registryURL
+                )
+                return .success(newPath)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success(let newPath):
+            let updatedCount = store.renamePrefixPath(from: oldPath, to: newPath)
+            await refreshPrefixes()
+            selectedPrefixPath = newPath
+            operations.update(
+                id: opID,
+                phase: "重命名完成",
+                detail: updatedCount > 0 ? "已同步更新 \(updatedCount) 个关联程序" : nil,
+                progress: 1.0
+            )
+            completeOperationWithAutoDismiss(id: opID)
+            return true
+        case .failure(let error):
+            lastError = error.localizedDescription
+            operations.fail(id: opID, error: error.localizedDescription)
+            return false
+        }
+    }
+
+    func mountExternalPrefix(at url: URL) async -> Bool {
+        lastError = nil
+
+        let registryURL = externalPrefixesRegistryURL
+        let managedRoot = defaultPrefixesRoot.path
+        let targetPath = url.path
+        let result: Result<String, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let validated = try ExternalPrefixRegistry.validateExternalPrefix(
+                    at: targetPath,
+                    managedPrefixesRoot: managedRoot
+                )
+                _ = try ExternalPrefixRegistry.mount(
+                    path: validated.path,
+                    registryURL: registryURL,
+                    managedPrefixesRoot: managedRoot
+                )
+                return .success(validated.path)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success(let mountedPath):
+            await refreshPrefixes()
+            selectedPrefixPath = mountedPath
+            return true
+        case .failure(let error):
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    func unmountExternalPrefix(path: String) async -> Bool {
+        lastError = nil
+
+        let registryURL = externalPrefixesRegistryURL
+        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                _ = try ExternalPrefixRegistry.unmount(path: path, registryURL: registryURL)
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success:
+            await refreshPrefixes()
+            return true
+        case .failure(let error):
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    func exportPrefixArchive(prefixPath: String, destinationURL: URL) async -> PrefixArchiveExportResult? {
+        lastError = nil
+
+        let name = URL(fileURLWithPath: prefixPath).lastPathComponent
+        let opID = operations.start(
+            kind: .containerConfig,
+            title: "导出容器备份：\(name)",
+            phase: "正在停止容器并打包 .tar.gz…",
+            cancellable: false
+        )
+        await launchPrefixTool(prefixPath: prefixPath, wineRoot: nil, crossoverBottle: nil, tool: "kill")
+
+        let result: Result<PrefixArchiveExportResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try PrefixArchiveManager.exportPrefix(
+                    prefixPath: prefixPath,
+                    destinationArchiveURL: destinationURL
+                ))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success(let exported):
+            operations.update(
+                id: opID,
+                phase: "备份导出完成",
+                detail: "\(formatByteCount(exported.archiveBytes)) · \(exported.elapsedMs) ms",
+                progress: 1.0
+            )
+            completeOperationWithAutoDismiss(id: opID)
+            return exported
+        case .failure(let error):
+            lastError = error.localizedDescription
+            operations.fail(id: opID, error: error.localizedDescription)
+            return nil
+        }
+    }
+
+    func importPrefixArchive(archiveURL: URL, newName: String) async -> PrefixArchiveImportResult? {
+        lastError = nil
+
+        let opID = operations.start(
+            kind: .containerConfig,
+            title: "从归档恢复容器：\(newName)",
+            phase: "校验归档安全性并解包重建 dosdevices…",
+            cancellable: false
+        )
+        let destParent = defaultPrefixesRoot
+        let result: Result<PrefixArchiveImportResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try PrefixArchiveManager.importPrefix(
+                    archiveURL: archiveURL,
+                    destinationName: newName,
+                    destinationParent: destParent
+                ))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success(let imported):
+            await refreshPrefixes()
+            selectedPrefixPath = imported.restoredPrefixPath
+            operations.update(
+                id: opID,
+                phase: "容器恢复完成",
+                detail: "\(imported.entryCount) 个条目 · \(imported.elapsedMs) ms",
+                progress: 1.0
+            )
+            completeOperationWithAutoDismiss(id: opID)
+            return imported
+        case .failure(let error):
+            lastError = error.localizedDescription
+            operations.fail(id: opID, error: error.localizedDescription)
+            return nil
         }
     }
 
@@ -1426,6 +1626,10 @@ extension BackendService {
     }
 
     func deletePrefixDirectory(path: String) async -> Bool {
+        if isExternalPrefix(path) {
+            lastError = "外置挂载容器受保护，请使用「解除外置挂载」，Port86 不会删除您的外置盘目录。"
+            return false
+        }
         let allowedRoot = defaultPrefixesRoot.standardizedFileURL.resolvingSymlinksInPath()
         let rawTarget = URL(fileURLWithPath: path).standardizedFileURL
         let validation: Result<URL, Error> = await Task.detached(priority: .userInitiated) {

@@ -1,4 +1,7 @@
+import AppKit
+import Port86Kit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct CreatePrefixSheet: View {
     @ObservedObject var service: BackendService
@@ -198,13 +201,27 @@ struct DeletePrefixConfirmSheet: View {
         store.items(forPrefixPath: prefix.path)
     }
 
+    private var isExternal: Bool {
+        service.isExternalPrefix(prefix.path)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(l10n.t("删除 Wine 容器？", "Delete Wine Container?"))
+            Text(isExternal
+                 ? l10n.t("解除外置容器挂载？", "Unmount External Container?")
+                 : l10n.t("删除 Wine 容器？", "Delete Wine Container?"))
                 .font(.headline)
             Text(prefix.path)
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
+            if isExternal {
+                Text(l10n.t(
+                    "仅解除 Port86 托管关联，绝不会删除或修改您外置盘上的原目录与文件。",
+                    "Only removes this container from Port86's list. Your files on disk will NEVER be deleted."
+                ))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
             if !linkedItems.isEmpty {
                 Toggle(
                     l10n.t(
@@ -218,18 +235,20 @@ struct DeletePrefixConfirmSheet: View {
                 Spacer()
                 Button(l10n.t("取消", "Cancel")) { dismiss() }
                     .disabled(isDeleting)
-                Button(l10n.t("删除", "Delete"), role: .destructive) {
+                Button(isExternal ? l10n.t("解除挂载", "Unmount") : l10n.t("删除", "Delete"), role: .destructive) {
                     isDeleting = true
                     Task {
                         for item in linkedItems where service.isItemRunning(item.id) {
                             await service.forceStopLibraryItem(item, killWineserver: false)
                         }
-                        let deleted = await service.deletePrefixDirectory(path: prefix.path)
-                        if deleted && removeLinkedItems {
+                        let ok = isExternal
+                            ? await service.unmountExternalPrefix(path: prefix.path)
+                            : await service.deletePrefixDirectory(path: prefix.path)
+                        if ok && removeLinkedItems {
                             store.deleteItems(forPrefixPath: prefix.path)
                         }
                         isDeleting = false
-                        if deleted { dismiss() }
+                        if ok { dismiss() }
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -238,5 +257,160 @@ struct DeletePrefixConfirmSheet: View {
         }
         .padding(18)
         .frame(width: 480)
+    }
+}
+
+struct RenamePrefixSheet: View {
+    @ObservedObject var service: BackendService
+    @ObservedObject var store: LibraryStore
+    let prefix: PrefixSummary
+    @EnvironmentObject var l10n: L10n
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var newName = ""
+    @State private var isRenaming = false
+
+    private var linkedCount: Int {
+        store.items(forPrefixPath: prefix.path).count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(l10n.t("重命名 Wine 容器", "Rename Wine Container"))
+                .font(.headline)
+            Text(prefix.path)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+            TextField(l10n.t("新容器名称", "New Container Name"), text: $newName)
+                .textFieldStyle(.roundedBorder)
+                .disabled(isRenaming)
+            if linkedCount > 0 {
+                Text(l10n.t(
+                    "重命名后将自动同步更新 \(linkedCount) 个关联游戏库条目的容器路径，绝不失联。",
+                    "Will automatically update \(linkedCount) linked library item(s) to the new path."
+                ))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button(l10n.t("取消", "Cancel")) { dismiss() }
+                    .disabled(isRenaming)
+                Button(l10n.t("确认重命名", "Rename")) {
+                    isRenaming = true
+                    Task {
+                        let ok = await service.renamePrefix(
+                            from: prefix.path,
+                            toNewName: newName,
+                            store: store
+                        )
+                        isRenaming = false
+                        if ok { dismiss() }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    isRenaming
+                        || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || newName.trimmingCharacters(in: .whitespacesAndNewlines) == prefix.name
+                )
+            }
+        }
+        .padding(18)
+        .frame(width: 440)
+        .onAppear {
+            newName = prefix.name
+        }
+    }
+}
+
+struct ImportPrefixArchiveSheet: View {
+    @ObservedObject var service: BackendService
+    @EnvironmentObject var l10n: L10n
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var archivePath = ""
+    @State private var destinationName = ""
+    @State private var isImporting = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(
+                l10n.t("从 .tar.gz 归档恢复容器", "Restore Container from .tar.gz Archive"),
+                systemImage: "archivebox.fill"
+            )
+            .font(.headline)
+
+            HStack(spacing: 8) {
+                TextField("/path/to/container-backup.tar.gz", text: $archivePath)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption.monospaced())
+                    .disabled(isImporting)
+                Button(l10n.t("选择备份…", "Browse…")) {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = true
+                    panel.canChooseDirectories = false
+                    panel.allowsMultipleSelection = false
+                    panel.allowedContentTypes = [.gzip, UTType(filenameExtension: "tgz") ?? .data]
+                    if panel.runModal() == .OK, let url = panel.url {
+                        archivePath = url.path
+                        var stem = url.deletingPathExtension().lastPathComponent
+                        if stem.lowercased().hasSuffix(".tar") {
+                            stem = String(stem.dropLast(4))
+                        }
+                        if destinationName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            destinationName = stem.isEmpty ? "RestoredPrefix" : stem
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .disabled(isImporting)
+            }
+
+            TextField(l10n.t("恢复后的容器名称", "Restored Container Name"), text: $destinationName)
+                .textFieldStyle(.roundedBorder)
+                .disabled(isImporting)
+
+            Text(l10n.t(
+                "恢复前会自动拦截路径穿越 (..) 与越界软链，并在完成后重建安全的 dosdevices/c: 与 z:。",
+                "Validates archive entries against path traversal (..) and escaping symlinks, then rebuilds dosdevices/c: and z:."
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            HStack {
+                if isImporting {
+                    ProgressView().controlSize(.small)
+                    Text(l10n.t("正在校验并恢复…", "Validating & restoring…"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(l10n.t("取消", "Cancel")) { dismiss() }
+                    .disabled(isImporting)
+                Button(l10n.t("开始恢复", "Restore")) {
+                    isImporting = true
+                    let url = URL(fileURLWithPath: archivePath.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let name = destinationName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task {
+                        let restored = await service.importPrefixArchive(archiveURL: url, newName: name)
+                        isImporting = false
+                        if restored != nil {
+                            dismiss()
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    isImporting
+                        || archivePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || destinationName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+        }
+        .padding(18)
+        .frame(width: 520)
     }
 }
