@@ -438,7 +438,7 @@ private struct MainWindowView: View {
         switch route {
         case .library:
             let extraSteam = (service.steamStatus?.installed == true
-                && !libraryStore.items.contains(where: { $0.isSteamProduct })) ? 1 : 0
+                && !libraryStore.items.contains(where: { $0.isManagedSteamClient })) ? 1 : 0
             let count = libraryStore.items.count + extraSteam
             return l10n.t("共 \(count) 项", "\(count) items")
         case .containers:

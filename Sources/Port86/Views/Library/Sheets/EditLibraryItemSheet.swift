@@ -183,7 +183,7 @@ struct EditLibraryItemSheet: View {
                             }
                         }
 
-                        if isSteamEntry {
+                        if isSteamClientEntry {
                             Picker(
                                 l10n.t("Steam UI 缩放倍率", "Steam UI Scaling"),
                                 selection: $draft.steamUIScaleOverride
@@ -546,6 +546,10 @@ struct EditLibraryItemSheet: View {
 
     private var isSteamEntry: Bool {
         draft.isSteamProduct || SteamCompat.isSteamExecutable(draft.exePath)
+    }
+
+    private var isSteamClientEntry: Bool {
+        isManagedSteamClient || (!draft.isSteamGame && SteamCompat.isSteamExecutable(draft.exePath))
     }
 
     private func buildEffectiveCommandPreview() -> EffectiveLaunchCommandPreview {

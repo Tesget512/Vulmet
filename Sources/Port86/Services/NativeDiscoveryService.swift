@@ -736,6 +736,7 @@ extension BackendService {
         let fm = FileManager.default
         let steamApps = steamRoot.appendingPathComponent("steamapps", isDirectory: true)
         var apps: [SteamGame] = []
+        var skipped: [SteamSkippedGame] = []
         if let files = try? fm.contentsOfDirectory(at: steamApps, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
             for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             where file.lastPathComponent.hasPrefix("appmanifest_") && file.pathExtension == "acf" {
@@ -745,6 +746,14 @@ extension BackendService {
                 let installdir = extractVDFValue(key: "installdir", from: text) ?? ""
                 let stateStr = extractVDFValue(key: "StateFlags", from: text) ?? "4"
                 guard !appid.isEmpty, !name.isEmpty else { continue }
+                if SteamLibraryMerger.isNonGameTool(appID: appid, name: name, installDir: installdir) {
+                    skipped.append(SteamSkippedGame(
+                        appid: appid,
+                        reason: "non-game-tool",
+                        manifestPath: file.path
+                    ))
+                    continue
+                }
                 let installPath = steamApps.appendingPathComponent("common/\(installdir)").path
                 let flags = Int(stateStr) ?? 4
                 apps.append(SteamGame(
@@ -764,7 +773,7 @@ extension BackendService {
             ok: true,
             apps: apps,
             libraries: [lib],
-            skipped: []
+            skipped: skipped
         )
     }
 

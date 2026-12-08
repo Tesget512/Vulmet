@@ -54,6 +54,27 @@ final class LibraryStore: ObservableObject {
                     dirty = true
                 }
             }
+            let beforeCount = decoded.count
+            var removedToolAppIDs: [String] = []
+            decoded.removeAll { item in
+                guard item.isSteamGame else { return false }
+                let isTool = SteamLibraryMerger.isNonGameTool(
+                    appID: item.resolvedSteamAppID,
+                    name: item.title,
+                    installDir: ""
+                )
+                if isTool {
+                    removedToolAppIDs.append(item.resolvedSteamAppID)
+                }
+                return isTool
+            }
+            if decoded.count != beforeCount {
+                dirty = true
+                for appID in removedToolAppIDs where !appID.isEmpty {
+                    let staleCover = SteamArtworkResolver.cachedCoverURL(appID: appID, coversDirectory: coversDir)
+                    try? fm.removeItem(at: staleCover)
+                }
+            }
             items = decoded
             if dirty {
                 save()
@@ -171,6 +192,39 @@ final class LibraryStore: ObservableObject {
             items[idx].isFavorite.toggle()
             save()
         }
+    }
+
+    func updateIconPath(id: UUID, iconPath: String) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        guard items[idx].iconPath != iconPath else { return }
+        items[idx].iconPath = iconPath
+        AppIconCache.shared.invalidate(path: iconPath)
+        coverRevision &+= 1
+        save()
+    }
+
+    @discardableResult
+    func pruneAutoSyncedSteamNonGameTools() -> Int {
+        let fm = FileManager.default
+        var removedIDs: [UUID] = []
+        var removedAppIDs: [String] = []
+        for item in items where item.isSteamGame {
+            if SteamLibraryMerger.isNonGameTool(
+                appID: item.resolvedSteamAppID,
+                name: item.title,
+                installDir: ""
+            ) {
+                removedIDs.append(item.id)
+                removedAppIDs.append(item.resolvedSteamAppID)
+            }
+        }
+        guard !removedIDs.isEmpty else { return 0 }
+        deleteItems(ids: Set(removedIDs))
+        for appID in removedAppIDs where !appID.isEmpty {
+            let staleCover = SteamArtworkResolver.cachedCoverURL(appID: appID, coversDirectory: coversDir)
+            try? fm.removeItem(at: staleCover)
+        }
+        return removedIDs.count
     }
 
     func addPlayTime(id: UUID, startedAt: Date, endedAt: Date = Date()) {

@@ -21,6 +21,32 @@ public enum ProductID {
     public static func manual(path: String) -> String {
         "manual:\(path)"
     }
+
+    /// Strict classification: returns `true` only for the Steam Client launcher itself,
+    /// never for synced Steam games whose `exePath` points to `steam.exe`.
+    public static func isManagedSteamClient(
+        provider: ProductProvider,
+        productKind: ProductKind,
+        productID: String
+    ) -> Bool {
+        provider == .steam && (productKind == .launcher || productID == steamClient)
+    }
+
+    /// Strict classification: returns `true` for a synced Steam game (not the Steam client launcher).
+    public static func isSyncedSteamGame(
+        provider: ProductProvider,
+        productKind: ProductKind,
+        productID: String,
+        steamAppID: String
+    ) -> Bool {
+        guard provider == .steam,
+              productKind == .game,
+              productID != steamClient else {
+            return false
+        }
+        let trimmed = steamAppID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed.allSatisfy(\.isNumber)
+    }
 }
 
 public struct ContainerID: RawRepresentable, Codable, Hashable, Identifiable, Sendable {

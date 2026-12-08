@@ -108,7 +108,7 @@ struct Port86MenuBarView: View {
 
     private func launchEntry(_ entry: MenuBarItemEntry) {
         guard let item = store.items.first(where: { $0.id == entry.id }) else { return }
-        if item.isSteamProduct {
+        if item.isManagedSteamClient {
             Task {
                 _ = await service.launchManagedSteam(language: l10n.language.steamLanguage)
             }

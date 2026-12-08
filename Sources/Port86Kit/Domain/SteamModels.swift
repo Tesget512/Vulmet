@@ -71,6 +71,12 @@ public struct SteamSkippedGame: Codable, Equatable, Sendable {
     public let reason: String
     public let manifestPath: String
 
+    public init(appid: String, reason: String, manifestPath: String) {
+        self.appid = appid
+        self.reason = reason
+        self.manifestPath = manifestPath
+    }
+
     enum CodingKeys: String, CodingKey {
         case appid
         case reason

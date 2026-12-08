@@ -77,7 +77,11 @@ struct LibraryInspectorView: View {
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 6) {
-                        Text(item.isSteamProduct ? "Steam" : item.category.title(l10n))
+                        Text(
+                            item.isManagedSteamClient
+                                ? l10n.t("Steam 客户端", "Steam Client")
+                                : (item.isSteamGame ? l10n.t("Steam 游戏", "Steam Game") : item.category.title(l10n))
+                        )
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if isRunning {
@@ -198,14 +202,23 @@ struct LibraryInspectorView: View {
                 )
             }
 
-            if item.hudOverride != .inherit || item.isSteamProduct || SteamCompat.isSteamExecutable(item.exePath) {
+            if item.isSteamGame, !item.resolvedSteamAppID.isEmpty {
+                inspectorRow(
+                    label: "Steam AppID",
+                    value: item.resolvedSteamAppID,
+                    monospaced: true
+                )
+            }
+
+            let isSteamClientItem = item.isManagedSteamClient || (!item.isSteamGame && SteamCompat.isSteamExecutable(item.exePath))
+            if item.hudOverride != .inherit || item.isSteamGame || isSteamClientItem {
                 inspectorRow(
                     label: l10n.t("性能浮层", "HUD"),
                     value: item.hudOverride.title(l10n)
                 )
             }
 
-            if item.isSteamProduct || SteamCompat.isSteamExecutable(item.exePath) {
+            if isSteamClientItem {
                 inspectorRow(
                     label: l10n.t("Steam 缩放", "Steam Scale"),
                     value: item.steamUIScaleOverride?.title(l10n) ?? l10n.t(
@@ -304,15 +317,17 @@ struct LibraryInspectorView: View {
                             .font(.caption2)
                             .foregroundStyle(Color.secondary.opacity(0.6))
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(Color.primary.opacity(0.04))
                     )
-                    .contentShape(Rectangle())
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
                 .menuIndicator(.hidden)
             }
 
@@ -357,7 +372,8 @@ struct LibraryInspectorView: View {
                 promptAndExportAppShortcut(for: item, service: service, l10n: l10n)
             }
 
-            if item.isSteamProduct || SteamCompat.isSteamExecutable(item.exePath) {
+            let isSteamClientItem = item.isManagedSteamClient || (!item.isSteamGame && SteamCompat.isSteamExecutable(item.exePath))
+            if isSteamClientItem {
                 inspectorActionRow(
                     title: l10n.t("重启 Steam（应用网络/hosts）", "Restart Steam (Apply Network/hosts)"),
                     systemImage: "arrow.triangle.2.circlepath"
@@ -366,7 +382,7 @@ struct LibraryInspectorView: View {
                 }
             }
 
-            if item.isSteamProduct {
+            if item.isManagedSteamClient {
                 inspectorActionRow(
                     title: l10n.t("同步 Steam 游戏", "Sync Steam Games"),
                     systemImage: "arrow.triangle.2.circlepath"

@@ -280,6 +280,16 @@ public enum ContainerSaveDirectoryLocator {
     }
 }
 
+public struct LocalSteamArtwork: Equatable, Sendable {
+    public let coverPath: String?
+    public let iconPath: String?
+
+    public init(coverPath: String?, iconPath: String?) {
+        self.coverPath = coverPath
+        self.iconPath = iconPath
+    }
+}
+
 public enum SteamArtworkResolver {
     private static let lock = NSLock()
     private static var inFlightAppIDs: Set<String> = []
@@ -324,13 +334,247 @@ public enum SteamArtworkResolver {
         coversDirectory.appendingPathComponent("steam-\(appID).jpg")
     }
 
+    public static func cachedIconURL(appID: String, iconsDirectory: URL) -> URL {
+        iconsDirectory.appendingPathComponent("steam-icon-\(appID).png")
+    }
+
     public static func candidateCoverURLs(for appID: String) -> [URL] {
         guard isValidAppID(appID) else { return [] }
         return [
             "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/\(appID)/header.jpg",
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/\(appID)/library_600x900.jpg",
             "https://cdn.cloudflare.steamstatic.com/steam/apps/\(appID)/header.jpg",
             "https://steamcdn-a.akamaihd.net/steam/apps/\(appID)/header.jpg",
         ].compactMap(URL.init(string:))
+    }
+
+    /// Resolves local cover art and square icon from `<steamRoot>/appcache/librarycache/`,
+    /// supporting both legacy flat files (`<appid>_library_600x900.jpg`, `<appid>_header.jpg`,
+    /// `<appid>_icon.jpg`) and 2024–2026 nested subdirectories (`<appid>/library_600x900*.jpg`,
+    /// `<appid>/<hash>/library_header.jpg`, `<appid>/<hash>.jpg`).
+    public static func resolveLocalLibraryCacheArtwork(
+        appID: String,
+        steamRoot: URL,
+        fileManager: FileManager = .default
+    ) -> LocalSteamArtwork {
+        guard isValidAppID(appID) else {
+            return LocalSteamArtwork(coverPath: nil, iconPath: nil)
+        }
+        let cacheRoot = steamRoot
+            .appendingPathComponent("appcache", isDirectory: true)
+            .appendingPathComponent("librarycache", isDirectory: true)
+        var isDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: cacheRoot.path, isDirectory: &isDir), isDir.boolValue else {
+            return LocalSteamArtwork(coverPath: nil, iconPath: nil)
+        }
+
+        var candidateFiles: [URL] = []
+
+        // 1) Legacy flat naming directly under librarycache/: `<appid>_*.jpg|png`
+        let flatPrefix = "\(appID)_"
+        if let topEntries = try? fileManager.contentsOfDirectory(
+            at: cacheRoot,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for entry in topEntries where entry.lastPathComponent.hasPrefix(flatPrefix) {
+                if isSupportedArtworkImage(entry) {
+                    candidateFiles.append(entry)
+                }
+            }
+        }
+
+        // 2) 2024–2026 nested subdirectory layout: librarycache/<appid>/* and librarycache/<appid>/<hash>/*
+        let appDir = cacheRoot.appendingPathComponent(appID, isDirectory: true)
+        var isAppDir: ObjCBool = false
+        if fileManager.fileExists(atPath: appDir.path, isDirectory: &isAppDir), isAppDir.boolValue,
+           let level1 = try? fileManager.contentsOfDirectory(
+               at: appDir,
+               includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
+               options: [.skipsHiddenFiles]
+           ) {
+            for entry in level1 {
+                let vals = try? entry.resourceValues(forKeys: [.isDirectoryKey])
+                if vals?.isDirectory == true {
+                    if let level2 = try? fileManager.contentsOfDirectory(
+                        at: entry,
+                        includingPropertiesForKeys: [.isRegularFileKey],
+                        options: [.skipsHiddenFiles]
+                    ) {
+                        for nested in level2 where isSupportedArtworkImage(nested) {
+                            candidateFiles.append(nested)
+                        }
+                    }
+                } else if isSupportedArtworkImage(entry) {
+                    candidateFiles.append(entry)
+                }
+            }
+        }
+
+        let sortedFiles = candidateFiles.sorted { $0.path < $1.path }
+        let bestCover = sortedFiles
+            .compactMap { url -> (url: URL, rank: Int)? in
+                guard let rank = coverCandidateRank(for: url, appID: appID) else { return nil }
+                return (url, rank)
+            }
+            .min { lhs, rhs in
+                if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+                return lhs.url.path < rhs.url.path
+            }?.url.path
+
+        let bestIcon = sortedFiles
+            .compactMap { url -> (url: URL, rank: Int)? in
+                guard let rank = iconCandidateRank(for: url, appID: appID) else { return nil }
+                return (url, rank)
+            }
+            .min { lhs, rhs in
+                if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+                return lhs.url.path < rhs.url.path
+            }?.url.path
+
+        return LocalSteamArtwork(coverPath: bestCover, iconPath: bestIcon)
+    }
+
+    /// Resolves the installed game directory `<steamRoot>/steamapps/common/<installdir>`
+    /// by reading `appmanifest_<appID>.acf`.
+    public static func resolveGameInstallDirectory(
+        appID: String,
+        steamRoot: URL,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        guard isValidAppID(appID) else { return nil }
+        let steamApps = steamRoot.appendingPathComponent("steamapps", isDirectory: true)
+        let manifest = steamApps.appendingPathComponent("appmanifest_\(appID).acf")
+        guard let text = try? String(contentsOf: manifest, encoding: .utf8),
+              let installDir = extractACFValue(key: "installdir", from: text),
+              !installDir.isEmpty else {
+            return nil
+        }
+        let dir = steamApps
+            .appendingPathComponent("common", isDirectory: true)
+            .appendingPathComponent(installDir, isDirectory: true)
+        var isDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        return dir
+    }
+
+    /// Resolves and caches a Steam game's icon into `destinationURL` (`.png` or original extension):
+    /// 1) Local `<steamRoot>/appcache/librarycache/` icon (`<appid>_icon.*`, `<appid>/icon.*`, `<appid>/<hash>.jpg`)
+    /// 2) High-resolution PE icon extracted from the game's primary `.exe` in `steamapps/common/<installdir>`
+    /// Note: When a crisp PE icon is available from the game's `.exe`, we prefer it over tiny 32px thumbnails
+    /// only if local icon is absent or tiny (< 4 KB); otherwise local librarycache icon is used directly.
+    public static func resolveAndCacheGameIcon(
+        appID: String,
+        steamRoot: URL,
+        destinationURL: URL,
+        fileManager: FileManager = .default
+    ) -> String? {
+        guard isValidAppID(appID) else { return nil }
+        try? fileManager.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let local = resolveLocalLibraryCacheArtwork(appID: appID, steamRoot: steamRoot, fileManager: fileManager)
+
+        // Try extracting a crisp PE icon from the game's main executable first if local icon is missing or tiny (e.g. 32x32).
+        let localIconSize: Int = {
+            guard let p = local.iconPath,
+                  let attrs = try? fileManager.attributesOfItem(atPath: p),
+                  let n = attrs[.size] as? NSNumber else { return 0 }
+            return n.intValue
+        }()
+
+        if localIconSize < 4096,
+           let installDir = resolveGameInstallDirectory(appID: appID, steamRoot: steamRoot, fileManager: fileManager),
+           let scanned = try? WindowsAppDiscovery.scanFolderExecutables(folderURL: installDir, maxDepth: 4),
+           let bestExe = scanned.recommended ?? scanned.candidates.first {
+            if PEIconExtractor.extractIconPNG(from: URL(fileURLWithPath: bestExe.path), to: destinationURL),
+               fileManager.fileExists(atPath: destinationURL.path) {
+                return destinationURL.path
+            }
+        }
+
+        if let localIconPath = local.iconPath,
+           let data = try? Data(contentsOf: URL(fileURLWithPath: localIconPath)),
+           isPlausibleImageData(data) {
+            let ext = URL(fileURLWithPath: localIconPath).pathExtension.lowercased()
+            let finalURL = ext.isEmpty ? destinationURL : destinationURL.deletingPathExtension().appendingPathExtension(ext)
+            do {
+                try data.write(to: finalURL, options: .atomic)
+                return finalURL.path
+            } catch {
+                return localIconPath
+            }
+        }
+
+        // Final fallback: extract PE icon even if localIconSize check was skipped.
+        if let installDir = resolveGameInstallDirectory(appID: appID, steamRoot: steamRoot, fileManager: fileManager),
+           let scanned = try? WindowsAppDiscovery.scanFolderExecutables(folderURL: installDir, maxDepth: 4),
+           let bestExe = scanned.recommended ?? scanned.candidates.first {
+            if PEIconExtractor.extractIconPNG(from: URL(fileURLWithPath: bestExe.path), to: destinationURL),
+               fileManager.fileExists(atPath: destinationURL.path) {
+                return destinationURL.path
+            }
+        }
+
+        return nil
+    }
+
+    private static func isSupportedArtworkImage(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp"
+    }
+
+    private static func coverCandidateRank(for url: URL, appID: String) -> Int? {
+        let name = url.lastPathComponent.lowercased()
+        if name.contains("_blur") || name.contains("blur.") {
+            return nil
+        }
+        let normalized = name.hasPrefix("\(appID)_")
+            ? String(name.dropFirst(appID.count + 1))
+            : name
+        if normalized.hasPrefix("logo") || normalized.hasPrefix("icon") {
+            return nil
+        }
+        if normalized.hasPrefix("library_header_schinese.") { return 10 }
+        if normalized.hasPrefix("library_header.") { return 11 }
+        if normalized.hasPrefix("library_header_") { return 12 }
+        if normalized.hasPrefix("header_schinese.") { return 13 }
+        if normalized.hasPrefix("header.") { return 14 }
+        if normalized.hasPrefix("header_") { return 15 }
+        if normalized.hasPrefix("library_600x900_schinese.") { return 20 }
+        if normalized.hasPrefix("library_600x900.") { return 21 }
+        if normalized.hasPrefix("library_600x900_") { return 22 }
+        if normalized.hasPrefix("library_capsule") { return 25 }
+        if normalized.hasPrefix("library_hero.") || normalized.hasPrefix("library_hero_") { return 30 }
+        return nil
+    }
+
+    private static func iconCandidateRank(for url: URL, appID: String) -> Int? {
+        let name = url.lastPathComponent.lowercased()
+        let normalized = name.hasPrefix("\(appID)_")
+            ? String(name.dropFirst(appID.count + 1))
+            : name
+        if normalized.hasPrefix("icon.") { return 10 }
+        let stem = (normalized as NSString).deletingPathExtension
+        if stem.count == 40 && stem.allSatisfy(\.isHexDigit) {
+            return 20
+        }
+        return nil
+    }
+
+    private static func extractACFValue(key: String, from text: String) -> String? {
+        let pattern = "\"\(NSRegularExpression.escapedPattern(for: key))\"\\s+\"([^\"]+)\""
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: range),
+              match.numberOfRanges >= 2,
+              let valRange = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[valRange])
     }
 
     public static func isPlausibleImageData(_ data: Data) -> Bool {
@@ -348,11 +592,15 @@ public enum SteamArtworkResolver {
         return false
     }
 
-    /// Downloads and caches the official Steam header cover art off the main thread.
-    /// Returns the local cached file path if available or newly downloaded.
+    /// Resolves and caches Steam cover art off the main thread:
+    /// 1) Existing cached file in `coversDirectory`
+    /// 2) Local `<steamRoot>/appcache/librarycache/` (legacy flat & 2024–2026 nested layouts)
+    /// 3) Official Steam CDN (`header.jpg` / `library_600x900.jpg`), honoring optional HTTP proxy.
     public static func fetchAndCacheCover(
         appID: String,
         coversDirectory: URL,
+        steamRoot: URL? = nil,
+        proxyURL: URL? = nil,
         forceRefresh: Bool = false
     ) async -> String? {
         guard isValidAppID(appID) else { return nil }
@@ -360,6 +608,22 @@ public enum SteamArtworkResolver {
         let fm = FileManager.default
         if !forceRefresh, fm.fileExists(atPath: destURL.path) {
             return destURL.path
+        }
+
+        if let steamRoot {
+            let local = resolveLocalLibraryCacheArtwork(appID: appID, steamRoot: steamRoot, fileManager: fm)
+            if let localCoverPath = local.coverPath,
+               let data = try? Data(contentsOf: URL(fileURLWithPath: localCoverPath)),
+               isPlausibleImageData(data) {
+                do {
+                    try fm.createDirectory(at: coversDirectory, withIntermediateDirectories: true)
+                    try data.write(to: destURL, options: .atomic)
+                    lock.withLock { _ = failedAppIDs.remove(appID) }
+                    return destURL.path
+                } catch {
+                    return localCoverPath
+                }
+            }
         }
 
         let shouldStart: Bool = lock.withLock {
@@ -382,6 +646,16 @@ public enum SteamArtworkResolver {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 8
         config.timeoutIntervalForResource = 12
+        if let proxyURL, let host = proxyURL.host, let port = proxyURL.port {
+            config.connectionProxyDictionary = [
+                "HTTPEnable": 1,
+                "HTTPProxy": host,
+                "HTTPPort": port,
+                "HTTPSEnable": 1,
+                "HTTPSProxy": host,
+                "HTTPSPort": port,
+            ]
+        }
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 

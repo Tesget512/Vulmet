@@ -175,7 +175,8 @@ extension BackendService {
     func launchDirectWineItem(
         _ item: LibraryItem,
         store: LibraryStore? = nil,
-        effectiveBackend: GraphicsBackend
+        effectiveBackend: GraphicsBackend,
+        steamIPCHandoff: Bool = false
     ) {
         let exe = item.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !exe.isEmpty else {
@@ -242,6 +243,7 @@ extension BackendService {
         let preCmd = item.preLaunchCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         let splitArgs = splitShellArgs(item.arguments)
         let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
+        let steamGameAppID: String? = item.isSteamGame ? item.resolvedSteamAppID : nil
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
@@ -325,7 +327,30 @@ extension BackendService {
             var prefixRetina = fallbackRetina
             var prefixDPI = fallbackDPI
             let isSteamExe = SteamCompat.isSteamExecutable(exe)
-            if isSteamExe {
+            let baselineNonSteamPIDs: Set<Int32>
+            let steamGameInstallDirName: String?
+            if let steamGameAppID {
+                let existingProcs = ContainerProcessMonitor.runningProcesses(forPrefix: item.winePrefix)
+                baselineNonSteamPIDs = Set(
+                    existingProcs
+                        .filter { !$0.isSteamProcess && !$0.isWineService }
+                        .map(\.pid)
+                )
+                if let steamRoot = SteamIsolationManager.findSteamRoot(in: item.winePrefix),
+                   let installDir = SteamArtworkResolver.resolveGameInstallDirectory(
+                       appID: steamGameAppID,
+                       steamRoot: steamRoot
+                   ) {
+                    steamGameInstallDirName = installDir.lastPathComponent
+                } else {
+                    steamGameInstallDirName = nil
+                }
+            } else {
+                baselineNonSteamPIDs = []
+                steamGameInstallDirName = nil
+            }
+
+            if isSteamExe && !steamIPCHandoff {
                 if let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: item.winePrefix) {
                     prefixRetina = liveDisplay.retinaMode
                     prefixDPI = liveDisplay.dpi
@@ -412,7 +437,7 @@ extension BackendService {
                 antiFlickerEnabled: steamAntiFlickerOn,
                 dxvkIsolated: steamDXVKIsolated
             )
-            if isSteamExe {
+            if isSteamExe && !steamIPCHandoff {
                 let scaled = SteamCompat.resolveSteamScalingEnvironment(
                     exePath: exe,
                     existingArgs: appArgs,
@@ -431,7 +456,7 @@ extension BackendService {
                 let highDPIOff = appArgs.contains(where: { $0.lowercased() == "-disablehighdpi" })
                 steamScaleNote = "[Port86 Steam] UI scale mode=\(steamUIScaleMode.rawValue) retina=\(prefixRetina) dpi=\(prefixDPI) factor=\(scaled.resolvedFactor ?? "unset") disableHighDPI=\(highDPIOff) STEAM_FORCE_DESKTOPUI_SCALING=\(env["STEAM_FORCE_DESKTOPUI_SCALING"] ?? "<unset>")"
             }
-            if effectiveSteamAntiFlicker {
+            if effectiveSteamAntiFlicker && !steamIPCHandoff {
                 appArgs = SteamCompat.mergeSteamLaunchArguments(
                     exePath: exe,
                     existingArgs: appArgs,
@@ -472,6 +497,7 @@ extension BackendService {
                 steamInhibitClearedNote ?? "",
                 steamGPUAccelNote ?? "",
                 steamScaleNote ?? "",
+                steamIPCHandoff ? "[Port86 Steam] Steam already running in prefix; forwarding -applaunch \(steamGameAppID ?? "") via IPC" : "",
                 isElectronApp ? "[Port86 Direct] Electron/Chromium mode: stdout -> /dev/null, stderr -> regular log file, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
             ].filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
 
@@ -581,6 +607,69 @@ extension BackendService {
                         }
                         self.flushSessionLogDecoder(itemID: itemID)
                         self.appendSessionLog(itemID: itemID, text: "\n[Process exited with code \(code)]\n")
+                        self.sessionProcesses.removeValue(forKey: itemID)
+
+                        if code == 0, let steamGameAppID {
+                            let prefixPath = item.winePrefix
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                let procs = await Task.detached(priority: .utility) {
+                                    ContainerProcessMonitor.runningProcesses(forPrefix: prefixPath)
+                                }.value
+                                let steamStillAlive = procs.contains(where: { $0.isSteamProcess })
+                                let gameAlreadyRunning = procs.contains(where: {
+                                    !$0.isSteamProcess && !$0.isWineService && !baselineNonSteamPIDs.contains($0.pid)
+                                })
+                                if steamStillAlive || gameAlreadyRunning {
+                                    self.appendSessionLog(
+                                        itemID: itemID,
+                                        text: "[Port86 Steam] Launch handed off to Steam for AppID \(steamGameAppID); tracking game process...\n"
+                                    )
+                                    SteamGameSessionTracker.shared.startTracking(
+                                        itemID: itemID,
+                                        appID: steamGameAppID,
+                                        prefixPath: prefixPath,
+                                        installDirName: steamGameInstallDirName,
+                                        baselineNonSteamPIDs: baselineNonSteamPIDs,
+                                        onLog: { [weak self] msg in
+                                            self?.appendSessionLog(itemID: itemID, text: msg)
+                                        },
+                                        onDetectedGameProcess: { [weak self] gamePID, exeName in
+                                            self?.hudManager.updateSessionTarget(
+                                                id: itemID,
+                                                pid: gamePID,
+                                                prefixPath: prefixPath,
+                                                executableName: exeName
+                                            )
+                                        },
+                                        onFinished: { [weak self] finalCode in
+                                            guard let self else { return }
+                                            let endedAt = Date()
+                                            if var s = self.appSessions[itemID] {
+                                                s.isRunning = false
+                                                s.exitCode = finalCode
+                                                s.endedAt = endedAt
+                                                self.appSessions[itemID] = s
+                                            }
+                                            store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
+                                            self.hudManager.sessionEnded(id: itemID)
+                                        }
+                                    )
+                                    return
+                                }
+                                let endedAt = Date()
+                                if var s = self.appSessions[itemID] {
+                                    s.isRunning = false
+                                    s.exitCode = code
+                                    s.endedAt = endedAt
+                                    self.appSessions[itemID] = s
+                                }
+                                store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
+                                self.hudManager.sessionEnded(id: itemID)
+                            }
+                            return
+                        }
+
                         if code != 0 {
                             let combinedLog = [
                                 self.appSessions[itemID]?.log ?? "",
@@ -589,7 +678,6 @@ extension BackendService {
                             let detected = MissingRuntimeDetector.detectOnAbnormalExit(log: combinedLog, exitCode: code)
                             self.mergeDetectedMissingRuntimes(detected)
                         }
-                        self.sessionProcesses.removeValue(forKey: itemID)
                         let endedAt = Date()
                         if var s = self.appSessions[itemID] {
                             s.isRunning = false
@@ -665,7 +753,7 @@ extension BackendService {
         if steamExists {
             let stdTargetPrefix = URL(fileURLWithPath: targetPrefix, isDirectory: true).standardizedFileURL.path
             let item = store.items.first(where: {
-                SteamCompat.isSteamExecutable($0.exePath)
+                $0.isManagedSteamClient
                     && URL(fileURLWithPath: $0.winePrefix, isDirectory: true).standardizedFileURL.path == stdTargetPrefix
             })
                 ?? applySteamClientConfig(to: LibraryItem(

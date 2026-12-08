@@ -699,6 +699,156 @@ extension BackendService {
         return lastError == nil
     }
 
+    /// Unified launcher for synced Steam game cards. Applies the game's own backend, Wine engine,
+    /// locale, HUD, and environment settings while handling both cold-start Steam and already-running
+    /// Steam IPC (`-applaunch <appid>`).
+    @discardableResult
+    func launchSyncedSteamGame(
+        _ gameItem: LibraryItem,
+        store: LibraryStore?,
+        language: SteamLanguage = .simplifiedChinese
+    ) async -> Bool {
+        guard !isItemRunning(gameItem.id) else { return true }
+        let appID = gameItem.resolvedSteamAppID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SteamArtworkResolver.isValidAppID(appID) else {
+            lastError = "未找到有效的 Steam AppID：\(gameItem.title)"
+            return false
+        }
+
+        lastError = nil
+        let prefixPath = gameItem.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? managedSteamPrefixURL.path
+            : gameItem.winePrefix
+        let prefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL
+        let config = loadSteamClientConfig()
+        let disableGPUAccel = gameItem.steamAntiFlicker && (config?.steamAntiFlicker ?? globalSteamAntiFlicker)
+
+        let prep = await Task.detached(priority: .userInitiated) { () -> (
+            steamRoot: URL?,
+            steamRunning: Bool,
+            dxvkIsolated: Bool,
+            clearedInhibit: Bool,
+            liveDisplay: SteamPrefixDisplaySettings?
+        ) in
+            let root = SteamIsolationManager.findSteamRoot(in: prefixURL.path)
+            let procs = ContainerProcessMonitor.runningProcesses(forPrefix: prefixURL.path)
+            let steamRunning = procs.contains(where: { $0.windowsExecutableName.lowercased() == "steam.exe" })
+            var clearedInhibit = false
+            if !steamRunning, let root {
+                clearedInhibit = (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: root)) ?? false
+                _ = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(
+                    prefixPath: prefixURL.path,
+                    disableGPUAccel: disableGPUAccel
+                )
+            }
+            let isolated = SteamIsolationManager.isDXVKIsolated(prefixPath: prefixURL.path)
+            let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: prefixURL.path)
+            return (root, steamRunning, isolated, clearedInhibit, liveDisplay)
+        }.value
+
+        guard let steamRoot = prep.steamRoot else {
+            lastError = "Steam 尚未安装在容器 \(prefixURL.path) 中，请先点击「安装 Steam」。"
+            return false
+        }
+        if prep.clearedInhibit {
+            let note = "[Port86 Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing."
+            appendConsole(note)
+            appendLiveLog(note + "\n")
+        }
+
+        let itemWineRoot = gameItem.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cfgWineRoot = config?.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effectiveWineRoot = !itemWineRoot.isEmpty
+            ? itemWineRoot
+            : (!cfgWineRoot.isEmpty ? cfgWineRoot : preferredWineRoot)
+        guard !effectiveWineRoot.isEmpty else {
+            lastError = "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
+            return false
+        }
+
+        let resolution = backendResolution(for: gameItem)
+        let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? gameItem.graphicsBackend
+        let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
+        let steamExe = steamRoot.appendingPathComponent("steam.exe").path
+
+        // Extract any user-supplied extra arguments while avoiding duplicated -silent / -applaunch <appid>.
+        let rawTokens = splitShellArgs(gameItem.arguments)
+        var extraUserArgs: [String] = []
+        var idx = 0
+        while idx < rawTokens.count {
+            let tok = rawTokens[idx]
+            let lower = tok.lowercased()
+            if lower == "-silent" {
+                idx += 1
+                continue
+            }
+            if lower == "-applaunch" {
+                idx += 1
+                if idx < rawTokens.count && rawTokens[idx] == appID {
+                    idx += 1
+                }
+                continue
+            }
+            extraUserArgs.append(tok)
+            idx += 1
+        }
+
+        var mergedEnv = gameItem.customEnv
+        if mergedEnv["PORT86_PROVIDER"] == nil {
+            mergedEnv["PORT86_PROVIDER"] = ProductProvider.steam.rawValue
+        }
+        mergedEnv["PORT86_STEAM_APPID"] = appID
+        if !prep.dxvkIsolated && backendKind != .accelvk && backendKind != .dxvk && mergedEnv["PORT86_CEF_MODE"] == nil {
+            mergedEnv["PORT86_CEF_MODE"] = steamMode.rawValue
+        }
+
+        let finalArgs: [String]
+        let effectiveVirtualDesktop: Bool
+        if prep.steamRunning {
+            // Steam is already alive in this prefix: send crisp IPC launch without wrapping in explorer /desktop.
+            finalArgs = ["-applaunch", appID] + extraUserArgs
+            effectiveVirtualDesktop = false
+        } else {
+            let userHasLanguage = extraUserArgs.contains { $0.lowercased() == "-language" }
+            let baseArgs = SteamIsolationManager.buildSteamLaunchArguments(
+                mode: steamMode,
+                language: userHasLanguage ? nil : language,
+                appID: appID,
+                antiFlickerEnabled: disableGPUAccel,
+                retinaEnabled: false,
+                prefixDPI: 96,
+                dxvkIsolated: prep.dxvkIsolated,
+                backend: backendKind
+            )
+            finalArgs = baseArgs + extraUserArgs
+            effectiveVirtualDesktop = gameItem.virtualDesktopEnabled
+        }
+
+        var launchItem = gameItem
+        launchItem.exePath = steamExe
+        launchItem.workingDir = steamRoot.path
+        launchItem.winePrefix = prefixURL.path
+        launchItem.wineRoot = effectiveWineRoot
+        launchItem.graphicsBackend = effectiveBackend
+        launchItem.arguments = Self.joinShellArgs(finalArgs)
+        launchItem.customEnv = mergedEnv
+        launchItem.steamAntiFlicker = disableGPUAccel
+        launchItem.steamUIScaleOverride = gameItem.steamUIScaleOverride ?? config?.uiScaleMode
+        launchItem.virtualDesktopEnabled = effectiveVirtualDesktop
+        if launchItem.locale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let cfgLocale = config?.locale.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            launchItem.locale = cfgLocale.isEmpty ? "zh_CN.UTF-8" : cfgLocale
+        }
+
+        launchDirectWineItem(
+            launchItem,
+            store: store,
+            effectiveBackend: effectiveBackend,
+            steamIPCHandoff: prep.steamRunning
+        )
+        return lastError == nil
+    }
+
     @discardableResult
     func syncSteamLibrary(into store: LibraryStore) async -> Int {
         isSteamBusy = true
@@ -709,6 +859,7 @@ extension BackendService {
             phase: "扫描 appmanifest",
             cancellable: false
         )
+        let pruned = store.pruneAutoSyncedSteamNonGameTools()
         let managedPrefix = managedSteamPrefixURL
         let fallbackSteamRoot = steamStatus?.steamRoot
         let scan = await Task.detached(priority: .utility) {
@@ -735,7 +886,9 @@ extension BackendService {
             }
         )
         var added = 0
-        for game in scan.apps where !existing.contains(ProductID.steamGame(game.appid)) {
+        for game in scan.apps where game.installed
+            && !SteamLibraryMerger.isNonGameTool(game)
+            && !existing.contains(ProductID.steamGame(game.appid)) {
             var gameEnv: [String: String] = [
                 "PORT86_STEAM_APPID": game.appid,
             ]
@@ -761,10 +914,19 @@ extension BackendService {
             ))
             added += 1
         }
+        let proxyURL = (await resolvePreferredProxyAsync()).flatMap { URL(string: $0.url) }
+        await SteamArtworkService.backfillMissingArtwork(
+            in: store,
+            managedSteamPrefixPath: managedSteamPrefixURL.path,
+            preferredProxyURL: proxyURL
+        )
+        let detailText = pruned > 0
+            ? "新增 \(added) 个游戏，已清理 \(pruned) 个非游戏工具项"
+            : "新增 \(added) 个游戏"
         operations.update(
             id: operationID,
             phase: "完成",
-            detail: "新增 \(added) 个游戏",
+            detail: detailText,
             progress: 1
         )
         completeOperationWithAutoDismiss(id: operationID)

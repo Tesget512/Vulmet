@@ -35,4 +35,54 @@ final class ProductModelTests: XCTestCase {
         XCTAssertTrue(record.ready)
         XCTAssertEqual(record.backend, .d3dmetal)
     }
+
+    func testStrictlyDistinguishesSteamClientFromSyncedSteamGames() {
+        XCTAssertTrue(
+            ProductID.isManagedSteamClient(
+                provider: .steam,
+                productKind: .launcher,
+                productID: ProductID.steamClient
+            )
+        )
+        XCTAssertFalse(
+            ProductID.isSyncedSteamGame(
+                provider: .steam,
+                productKind: .launcher,
+                productID: ProductID.steamClient,
+                steamAppID: ""
+            )
+        )
+
+        XCTAssertFalse(
+            ProductID.isManagedSteamClient(
+                provider: .steam,
+                productKind: .game,
+                productID: ProductID.steamGame("231350")
+            )
+        )
+        XCTAssertTrue(
+            ProductID.isSyncedSteamGame(
+                provider: .steam,
+                productKind: .game,
+                productID: ProductID.steamGame("231350"),
+                steamAppID: "231350"
+            )
+        )
+
+        XCTAssertFalse(
+            ProductID.isManagedSteamClient(
+                provider: .manual,
+                productKind: .game,
+                productID: ProductID.manual(path: "/tmp/Game.exe")
+            )
+        )
+        XCTAssertFalse(
+            ProductID.isSyncedSteamGame(
+                provider: .manual,
+                productKind: .game,
+                productID: ProductID.manual(path: "/tmp/Game.exe"),
+                steamAppID: "231350"
+            )
+        )
+    }
 }

@@ -82,10 +82,10 @@ struct LibraryView: View {
         return LibrarySorter.sort(matching, by: sortOrder)
     }
 
-    private var steamCoverPrefetchKey: String {
+    private var steamArtworkBackfillKey: String {
         store.items
-            .filter { $0.customCoverPath.isEmpty && !$0.resolvedSteamAppID.isEmpty }
-            .map(\.resolvedSteamAppID)
+            .filter { $0.isSteamGame && ($0.customCoverPath.isEmpty || $0.iconPath.isEmpty) }
+            .map { "\($0.resolvedSteamAppID)|\($0.customCoverPath.isEmpty)|\($0.iconPath.isEmpty)" }
             .sorted()
             .joined(separator: ",")
     }
@@ -117,26 +117,14 @@ struct LibraryView: View {
         .task(id: itemHealthRefreshKey) {
             await service.refreshItemHealth(items: store.items)
         }
-        .task(id: steamCoverPrefetchKey) {
-            let appIDs = Array(Set(
-                store.items
-                    .filter { $0.customCoverPath.isEmpty && !$0.resolvedSteamAppID.isEmpty }
-                    .map(\.resolvedSteamAppID)
-            )).sorted()
-            guard !appIDs.isEmpty else { return }
-            let coversDir = store.coversDir
-            for appID in appIDs {
-                if Task.isCancelled { break }
-                let dest = SteamArtworkResolver.cachedCoverURL(appID: appID, coversDirectory: coversDir)
-                if FileManager.default.fileExists(atPath: dest.path) { continue }
-                if let downloaded = await SteamArtworkResolver.fetchAndCacheCover(
-                    appID: appID,
-                    coversDirectory: coversDir
-                ) {
-                    AppIconCache.shared.invalidate(path: downloaded)
-                    store.coverRevision &+= 1
-                }
-            }
+        .task(id: steamArtworkBackfillKey) {
+            guard !steamArtworkBackfillKey.isEmpty else { return }
+            let proxyURL = (await service.resolvePreferredProxyAsync()).flatMap { URL(string: $0.url) }
+            await SteamArtworkService.backfillMissingArtwork(
+                in: store,
+                managedSteamPrefixPath: service.managedSteamPrefixURL.path,
+                preferredProxyURL: proxyURL
+            )
         }
         .onChange(of: service.pendingIncomingURLs) { _, _ in
             service.presentNextIncomingURLIfIdle()
@@ -430,12 +418,12 @@ struct LibraryView: View {
 
     private func launchItem(_ item: LibraryItem) {
         selectedItemID = item.id
-        if item.isSteamProduct {
+        if item.isManagedSteamClient {
             Task {
                 _ = await service.launchManagedSteam(language: l10n.language.steamLanguage)
             }
         } else {
-            service.launchLibraryItem(item, store: store)
+            service.launchLibraryItem(item, store: store, steamLanguage: l10n.language.steamLanguage)
         }
     }
 

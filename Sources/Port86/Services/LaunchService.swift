@@ -143,8 +143,18 @@ extension BackendService {
         return out
     }
 
-    func launchLibraryItem(_ item: LibraryItem, store: LibraryStore) {
+    func launchLibraryItem(
+        _ item: LibraryItem,
+        store: LibraryStore,
+        steamLanguage: SteamLanguage = .simplifiedChinese
+    ) {
         guard !isItemRunning(item.id) else { return }
+        if item.isSteamGame {
+            Task {
+                _ = await launchSyncedSteamGame(item, store: store, language: steamLanguage)
+            }
+            return
+        }
         let resolution = backendResolution(for: item)
         let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? item.graphicsBackend
 
@@ -447,6 +457,7 @@ extension BackendService {
     func forceStopLibraryItem(_ item: LibraryItem?, killWineserver: Bool = false) async {
         let targetID = item?.id
         if let targetID, let proc = sessionProcesses[targetID] {
+            await SteamGameSessionTracker.shared.stopTracking(itemID: targetID, terminateProcesses: true)
             let pid = proc.processIdentifier
             if pid > 0 {
                 _ = await runExecutableDirect(path: "/usr/bin/pkill", arguments: ["-TERM", "-P", "\(pid)"])
@@ -455,7 +466,12 @@ extension BackendService {
             sessionLogStore.finishSession(id: targetID)
             sessionProcesses.removeValue(forKey: targetID)
             hudManager.sessionEnded(id: targetID)
+        } else if let targetID, SteamGameSessionTracker.shared.isTracking(itemID: targetID) {
+            await SteamGameSessionTracker.shared.stopTracking(itemID: targetID, terminateProcesses: true)
+            sessionLogStore.finishSession(id: targetID)
+            hudManager.sessionEnded(id: targetID)
         } else if item == nil {
+            await SteamGameSessionTracker.shared.stopAll(terminateProcesses: true)
             for (sid, proc) in sessionProcesses {
                 let pid = proc.processIdentifier
                 if pid > 0 {

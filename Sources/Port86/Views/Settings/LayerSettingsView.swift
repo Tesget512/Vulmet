@@ -66,8 +66,8 @@ struct LayerSettingsView: View {
                     Section {
                         DisclosureGroup(
                             l10n.t(
-                                "传统 / 实验性 Metal 转译层（不推荐）",
-                                "Legacy / Experimental Metal Layers (Not Recommended)"
+                                "更多 Metal 转译层",
+                                "Additional Metal Layers"
                             ),
                             isExpanded: $showLegacyLayers
                         ) {
@@ -75,8 +75,8 @@ struct LayerSettingsView: View {
                                 kind: .dxvk,
                                 title: "DXVK-macOS",
                                 subtitle: l10n.t(
-                                    "传统 DX10/11 → Vulkan → MoltenVK（已由 AccelVK + 原版 DXVK 取代）",
-                                    "Legacy DX10/11 → Vulkan → MoltenVK (superseded by AccelVK + Upstream DXVK)"
+                                    "DX10/11 → Vulkan → MoltenVK 转译层",
+                                    "DX10/11 → Vulkan → MoltenVK translation layer"
                                 ),
                                 releases: service.dxvkReleases
                             )
@@ -85,8 +85,8 @@ struct LayerSettingsView: View {
                                 kind: .dxmt,
                                 title: "DXMT",
                                 subtitle: l10n.t(
-                                    "实验性 DX10/11 → 原生 Metal（仅供旧测试参考）",
-                                    "Experimental DX10/11 → Native Metal (legacy reference only)"
+                                    "DX10/11 → 原生 Metal 转译层",
+                                    "DX10/11 → Native Metal translation layer"
                                 ),
                                 releases: service.dxmtReleases
                             )

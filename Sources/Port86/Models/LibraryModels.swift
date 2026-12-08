@@ -374,7 +374,20 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     }
 
     var isManagedSteamClient: Bool {
-        provider == .steam && (productKind == .launcher || productID == ProductID.steamClient)
+        ProductID.isManagedSteamClient(
+            provider: provider,
+            productKind: productKind,
+            productID: resolvedProductID
+        )
+    }
+
+    var isSteamGame: Bool {
+        ProductID.isSyncedSteamGame(
+            provider: provider,
+            productKind: productKind,
+            productID: resolvedProductID,
+            steamAppID: resolvedSteamAppID
+        )
     }
 }
 

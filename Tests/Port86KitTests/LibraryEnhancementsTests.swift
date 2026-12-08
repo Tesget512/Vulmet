@@ -142,9 +142,118 @@ final class LibraryEnhancementsTests: XCTestCase {
         XCTAssertEqual(SteamArtworkResolver.extractSteamAppID(arguments: "-silent -applaunch 413150"), "413150")
         XCTAssertNil(SteamArtworkResolver.extractSteamAppID(productID: "steam:client"))
 
-        XCTAssertEqual(SteamArtworkResolver.candidateCoverURLs(for: "367520").count, 3)
+        let urls = SteamArtworkResolver.candidateCoverURLs(for: "367520").map(\.absoluteString)
+        XCTAssertGreaterThanOrEqual(urls.count, 4)
+        XCTAssertTrue(urls.contains(where: { $0.contains("header.jpg") }))
+        XCTAssertTrue(urls.contains(where: { $0.contains("library_600x900.jpg") }))
         XCTAssertTrue(SteamArtworkResolver.isPlausibleImageData(Data([0xFF, 0xD8, 0xFF, 0xE0] + [UInt8](repeating: 0, count: 20))))
         XCTAssertTrue(SteamArtworkResolver.isPlausibleImageData(Data([0x89, 0x50, 0x4E, 0x47] + [UInt8](repeating: 0, count: 20))))
         XCTAssertFalse(SteamArtworkResolver.isPlausibleImageData(Data("<html>404 Not Found</html>".utf8)))
+    }
+
+    func testSteamArtworkResolverSupportsLegacyFlatAndNestedLibraryCacheLayouts() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("port86-steam-art-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let cacheRoot = root.appendingPathComponent("appcache/librarycache", isDirectory: true)
+        let coversDir = root.appendingPathComponent("Port86Covers", isDirectory: true)
+        let iconsDir = root.appendingPathComponent("Port86Icons", isDirectory: true)
+        try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
+
+        let fakeJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0] + [UInt8](repeating: 0xAB, count: 64))
+        let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] + [UInt8](repeating: 0xCD, count: 64))
+
+        // 1) Legacy flat naming: <appid>_library_600x900.jpg, <appid>_header.jpg, <appid>_icon.jpg
+        let legacyHeader = cacheRoot.appendingPathComponent("100100_header.jpg")
+        let legacyPortrait = cacheRoot.appendingPathComponent("100100_library_600x900.jpg")
+        let legacyIcon = cacheRoot.appendingPathComponent("100100_icon.jpg")
+        try fakeJPEG.write(to: legacyHeader)
+        try fakeJPEG.write(to: legacyPortrait)
+        try fakeJPEG.write(to: legacyIcon)
+
+        let legacyArt = SteamArtworkResolver.resolveLocalLibraryCacheArtwork(appID: "100100", steamRoot: root)
+        XCTAssertEqual(
+            legacyArt.coverPath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path },
+            legacyHeader.resolvingSymlinksInPath().path
+        )
+        XCTAssertEqual(
+            legacyArt.iconPath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path },
+            legacyIcon.resolvingSymlinksInPath().path
+        )
+
+        // 2) 2024-2026 nested subdirectory layout: <appid>/<hash>/library_header.jpg + <appid>/<40-hex>.jpg
+        let nestedAppDir = cacheRoot.appendingPathComponent("231350", isDirectory: true)
+        let nestedHeaderHashDir = nestedAppDir.appendingPathComponent("e499441ece83883376ae5e8c1e6934f3c06e7c32", isDirectory: true)
+        let nestedPortraitHashDir = nestedAppDir.appendingPathComponent("616a08740fb7b5e950b2f506cfdce3a3786b2e19", isDirectory: true)
+        try fm.createDirectory(at: nestedHeaderHashDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: nestedPortraitHashDir, withIntermediateDirectories: true)
+
+        let nestedHeader = nestedHeaderHashDir.appendingPathComponent("library_header.jpg")
+        let nestedPortrait = nestedPortraitHashDir.appendingPathComponent("library_600x900.jpg")
+        let nestedHashIcon = nestedAppDir.appendingPathComponent("d3977ec7e73b44c208da4e2a010156d9efd30f0b.jpg")
+        let nestedBlur = nestedAppDir.appendingPathComponent("library_hero_blur.jpg")
+        try fakeJPEG.write(to: nestedHeader)
+        try fakeJPEG.write(to: nestedPortrait)
+        try fakePNG.write(to: nestedHashIcon)
+        try fakeJPEG.write(to: nestedBlur)
+
+        let nestedArt = SteamArtworkResolver.resolveLocalLibraryCacheArtwork(appID: "231350", steamRoot: root)
+        XCTAssertEqual(
+            nestedArt.coverPath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path },
+            nestedHeader.resolvingSymlinksInPath().path
+        )
+        XCTAssertEqual(
+            nestedArt.iconPath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path },
+            nestedHashIcon.resolvingSymlinksInPath().path
+        )
+
+        // 3) fetchAndCacheCover caches local librarycache image into coversDir without network
+        let cachedCover = await SteamArtworkResolver.fetchAndCacheCover(
+            appID: "231350",
+            coversDirectory: coversDir,
+            steamRoot: root,
+            forceRefresh: true
+        )
+        XCTAssertEqual(cachedCover, SteamArtworkResolver.cachedCoverURL(appID: "231350", coversDirectory: coversDir).path)
+        XCTAssertTrue(fm.fileExists(atPath: try XCTUnwrap(cachedCover)))
+
+        // 4) resolveAndCacheGameIcon caches local hash icon into iconsDir
+        let iconDest = SteamArtworkResolver.cachedIconURL(appID: "231350", iconsDirectory: iconsDir)
+        let cachedIcon = SteamArtworkResolver.resolveAndCacheGameIcon(
+            appID: "231350",
+            steamRoot: root,
+            destinationURL: iconDest
+        )
+        XCTAssertNotNil(cachedIcon)
+        XCTAssertTrue(fm.fileExists(atPath: try XCTUnwrap(cachedIcon)))
+    }
+
+    func testLayerSettingsViewContainsNoDeprecatedOrDiscouragingWording() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let layerSettingsURL = repoRoot
+            .appendingPathComponent("Sources/Port86/Views/Settings/LayerSettingsView.swift")
+        let content = try String(contentsOf: layerSettingsURL, encoding: .utf8)
+        let banned = [
+            "不推荐",
+            "已弃用",
+            "取代",
+            "仅供旧测试",
+            "Not Recommended",
+            "Deprecated",
+            "superseded",
+            "legacy reference",
+        ]
+        for token in banned {
+            XCTAssertFalse(
+                content.localizedCaseInsensitiveContains(token),
+                "LayerSettingsView.swift must not contain discouraging wording: \(token)"
+            )
+        }
+        XCTAssertTrue(content.contains("更多 Metal 转译层"))
+        XCTAssertTrue(content.contains("Additional Metal Layers"))
     }
 }

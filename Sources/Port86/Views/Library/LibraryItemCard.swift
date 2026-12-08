@@ -30,22 +30,23 @@ struct LibraryCoverBanner: View {
     }
 
     var body: some View {
-        Group {
-            if let image = loadedImage {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fill)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: height)
-                    .clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
-                    )
+        Color.primary.opacity(0.05)
+            .overlay {
+                if let image = loadedImage {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fill)
+                }
             }
-        }
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
         .task(id: coverPath) {
             guard !coverPath.isEmpty else {
                 loadedImage = nil
@@ -75,7 +76,7 @@ struct LibraryItemIcon: View {
     }
 
     private var iconTint: Color {
-        item.isSteamProduct ? .blue : (item.category == .game ? .indigo : .teal)
+        item.isManagedSteamClient ? .blue : (item.category == .game ? .indigo : .teal)
     }
 
     var body: some View {
@@ -292,8 +293,12 @@ struct LibraryItemCard: View {
                 BadgeChip(text: issue.badgeText(l10n), tint: .red)
             } else if backendResolution.warning != nil {
                 BadgeChip(text: l10n.t("后端需调整", "Backend Check"), tint: .orange)
-            } else if item.isSteamProduct {
+            } else if item.isManagedSteamClient {
                 Text(l10n.t("Steam 客户端", "Steam Client"))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            } else if item.isSteamGame {
+                Text(l10n.t("Steam 游戏", "Steam Game"))
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             } else if let last = item.lastLaunchedAt {
@@ -369,7 +374,7 @@ struct LibraryItemCard: View {
         Button(l10n.t("导出 .app 快捷方式…", "Export .app Shortcut…")) {
             promptAndExportAppShortcut(for: item, service: service, l10n: l10n)
         }
-        if item.isSteamProduct {
+        if item.isManagedSteamClient {
             Divider()
             Button(l10n.t("同步 Steam 游戏", "Sync Steam Games")) {
                 Task { _ = await service.syncSteamLibrary(into: store) }
@@ -590,7 +595,7 @@ struct LibraryItemListRow: View {
                     Button(l10n.t("导出 .app 快捷方式…", "Export .app Shortcut…")) {
                         promptAndExportAppShortcut(for: item, service: service, l10n: l10n)
                     }
-                    if item.isSteamProduct {
+                    if item.isManagedSteamClient {
                         Divider()
                         Button(l10n.t("同步 Steam 游戏", "Sync Steam Games")) {
                             Task { _ = await service.syncSteamLibrary(into: store) }
