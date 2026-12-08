@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import Port86Kit
 
-// MARK: - Pure Swift Native Discovery, Prefix & Steam Services (Zero gptk-x86 Dependency)
+// MARK: - Pure Swift Native Discovery, Prefix & Steam Services
 
 struct NativeWineEngineMeta: Codable {
     let id: String?

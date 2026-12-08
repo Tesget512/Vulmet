@@ -35,7 +35,7 @@ public struct DesktopAppShortcutInput: Equatable, Sendable {
 }
 
 /// Generates self-contained macOS `.app` launcher scripts that invoke the resolved Wine binary
-/// directly with the configured graphics layer & prefix environment (zero `gptk-x86` dependency).
+/// directly with the configured graphics layer & prefix environment.
 public enum DesktopAppShortcutBuilder {
     public static let exportedEnvKeys: Set<String> = [
         "WINEPREFIX",
