@@ -228,6 +228,26 @@ extension BackendService {
         return try await fetchOnce(proxy: nil)
     }
 
+    func checkForAppUpdates() async {
+        let current = AppUpdateChecker.currentAppVersion()
+        appUpdateStatus = .checking
+        do {
+            let proxy = await resolvePreferredProxyAsync()
+            let data = try await fetchDataWithProxyFallback(
+                url: AppUpdateChecker.apiURL,
+                preferredProxy: proxy
+            )
+            let releases = try AppUpdateChecker.parseReleasesJSON(data)
+            appUpdateStatus = AppUpdateChecker.evaluate(currentVersion: current, releases: releases)
+        } catch {
+            appUpdateStatus = .failed(
+                currentVersion: current,
+                message: error.localizedDescription,
+                releasesPageURL: AppUpdateChecker.releasesPageURL
+            )
+        }
+    }
+
     func fetchManagedLayerReleases(kind: ManagedLayerKind) async {
         isFetchingLayerReleases = true
         defer { isFetchingLayerReleases = false }

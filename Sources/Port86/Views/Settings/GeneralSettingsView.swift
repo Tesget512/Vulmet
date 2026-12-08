@@ -1,3 +1,4 @@
+import AppKit
 import Port86Kit
 import SwiftUI
 
@@ -6,6 +7,7 @@ struct GeneralSettingsView: View {
     let store: LibraryStore
     let onSelectSection: (SettingsSection) -> Void
     @EnvironmentObject private var l10n: L10n
+    @AppStorage("port86MenuBarEnabled") private var menuBarEnabled = true
 
     private var supportPath: String {
         Port86Paths.supportDirectory().path
@@ -59,6 +61,21 @@ struct GeneralSettingsView: View {
                         .labelsHidden()
                         .pickerStyle(.segmented)
                         .frame(width: 220)
+                    }
+
+                    Divider()
+
+                    ContainerLabeledRow(
+                        l10n.t("菜单栏常驻快捷控制", "Menu Bar Quick Controls"),
+                        subtitle: l10n.t(
+                            "在 macOS 顶部菜单栏显示 Port86 图标，一键启动最近 5 个游戏、停止运行中程序或切换性能浮层。",
+                            "Show a lightweight Port86 icon in the macOS menu bar to launch recent games, stop running apps, or switch HUD mode."
+                        )
+                    ) {
+                        Toggle("", isOn: $menuBarEnabled)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                     }
                 }
 
@@ -215,12 +232,136 @@ struct GeneralSettingsView: View {
                         }
                     }
                 }
+
+                ContainerSectionCard(
+                    title: l10n.t("软件更新", "Software Updates"),
+                    systemImage: "arrow.down.circle"
+                ) {
+                    AppUpdateSectionContent(service: service)
+                }
             }
             .frame(maxWidth: 820, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(20)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct AppUpdateSectionContent: View {
+    @ObservedObject var service: BackendService
+    @EnvironmentObject private var l10n: L10n
+
+    private var currentVersion: String {
+        AppUpdateChecker.currentAppVersion()
+    }
+
+    private var isChecking: Bool {
+        if case .checking = service.appUpdateStatus { return true }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ContainerLabeledRow(
+                l10n.t("当前版本", "Current Version"),
+                subtitle: l10n.t(
+                    "仅在点击检查时请求 GitHub Releases (\(AppUpdateChecker.repository))，支持自动代理回退。",
+                    "Queries GitHub Releases (\(AppUpdateChecker.repository)) on demand with automatic proxy fallback."
+                )
+            ) {
+                HStack(spacing: 8) {
+                    Text(currentVersion)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    Button {
+                        Task { await service.checkForAppUpdates() }
+                    } label: {
+                        if isChecking {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label(l10n.t("检查更新", "Check for Updates"), systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(isChecking)
+                }
+            }
+
+            switch service.appUpdateStatus {
+            case .idle:
+                EmptyView()
+            case .checking:
+                Text(l10n.t("正在检查 GitHub Releases…", "Checking GitHub Releases…"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            case let .upToDate(_, latest, releaseURL):
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(l10n.t("已是最新版本（\(latest)）。", "You are up to date (\(latest))."))
+                        .font(.caption)
+                    Spacer()
+                    if let releaseURL {
+                        Button(l10n.t("查看发布页", "View Release")) {
+                            NSWorkspace.shared.open(releaseURL)
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            case let .updateAvailable(_, latest, releaseURL, downloadURL, _):
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text(l10n.t("发现新版本 \(latest)", "Update available: \(latest)"))
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    if let downloadURL {
+                        Button(l10n.t("下载更新", "Download")) {
+                            NSWorkspace.shared.open(downloadURL)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Button(l10n.t("发布说明", "Release Notes")) {
+                        NSWorkspace.shared.open(releaseURL)
+                    }
+                    .controlSize(.small)
+                }
+            case let .noReleasesYet(_, releasesPageURL):
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.secondary)
+                    Text(l10n.t("仓库暂未发布正式 Release。", "No published GitHub releases found yet."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(l10n.t("打开发布页", "Open Releases")) {
+                        NSWorkspace.shared.open(releasesPageURL)
+                    }
+                    .controlSize(.small)
+                }
+            case let .failed(_, message, releasesPageURL):
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(l10n.t("检查失败：\(message)", "Update check failed: \(message)"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button(l10n.t("打开发布页", "Open Releases")) {
+                        NSWorkspace.shared.open(releasesPageURL)
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
     }
 }
 

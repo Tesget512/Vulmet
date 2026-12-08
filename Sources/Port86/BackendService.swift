@@ -108,6 +108,7 @@ final class BackendService: ObservableObject {
     @Published var pendingIncomingFolderURL: URL?
     @Published var pendingRunCommandRequest: RunCommandRequest?
     @Published var pendingInstallRequest: InstallExecutableRequest?
+    @Published var appUpdateStatus: AppUpdateStatus = .idle
     @Published var requestedContainerID: ContainerID?
     @Published var lastClonePerformance: ClonePerformance?
     @Published var defaultWineEngineRoot: String?

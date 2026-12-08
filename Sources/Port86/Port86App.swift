@@ -204,9 +204,10 @@ struct Port86App: App {
     @StateObject private var libraryStore = LibraryStore()
     @StateObject private var l10n = L10n()
     @State private var selectedRoute: AppRoute? = .library
+    @AppStorage("port86MenuBarEnabled") private var menuBarEnabled = true
 
     var body: some Scene {
-        WindowGroup("Port86") {
+        WindowGroup("Port86", id: "main") {
             MainWindowView(
                 service: service,
                 libraryStore: libraryStore,
@@ -263,6 +264,17 @@ struct Port86App: App {
                 .keyboardShortcut("o", modifiers: [.command, .shift, .option])
             }
         }
+
+        MenuBarExtra("Port86", systemImage: "gamecontroller.fill", isInserted: $menuBarEnabled) {
+            Port86MenuBarView(
+                service: service,
+                store: libraryStore,
+                hudManager: service.hudManager,
+                sessionStatus: service.sessionLogStore.status
+            )
+            .environmentObject(l10n)
+        }
+        .menuBarExtraStyle(.menu)
     }
 }
 
