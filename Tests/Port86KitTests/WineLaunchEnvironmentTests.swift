@@ -422,4 +422,19 @@ final class WineLaunchEnvironmentTests: XCTestCase {
             XCTAssertTrue(forcedEnvOverrides.contains(dll), "Expected explicit env override \(dll) in \(forcedEnvOverrides)")
         }
     }
+
+    func testNormalizeDLLOverrideKeyAndMergeFourTierPrecedence() {
+        XCTAssertEqual(WineLaunchEnvironment.normalizeDLLOverrideKey(" *WinHTTP.DLL "), "winhttp")
+        XCTAssertEqual(WineLaunchEnvironment.normalizeDLLOverrideKey("version.dll"), "version")
+        XCTAssertEqual(WineLaunchEnvironment.normalizeDLLOverrideKey("*d3d11"), "d3d11")
+        XCTAssertEqual(WineLaunchEnvironment.normalizeDLLOverrideKey("  "), "")
+
+        let merged = WineLaunchEnvironment.mergeDLLOverrides(
+            defaults: [("d3d11", "b"), ("dxgi", "b")],
+            userMap: ["version.dll": "b"],
+            existingEnvValue: "*winhttp=b;custom=n",
+            autoProxyOverrides: ["winhttp": "n,b", "version": "n,b", "d3d11": "n,b", "dwmapi": "n,b"]
+        )
+        XCTAssertEqual(merged, "*winhttp=b;custom=n;version.dll=b;d3d11=b;dxgi=b;dwmapi=n,b")
+    }
 }

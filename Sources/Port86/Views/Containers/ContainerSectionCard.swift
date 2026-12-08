@@ -59,11 +59,7 @@ struct ContainerSectionCard<HeaderAccessory: View, Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(isDestructive ? Color.red.opacity(0.035) : Color.clear)
-                )
+                .fill(isDestructive ? Color.red.opacity(0.045) : Color(nsColor: .controlBackgroundColor))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -136,20 +132,20 @@ struct ContainerDisclosureSection<Content: View>: View {
     let subtitle: String?
     let systemImage: String?
     @Binding var isExpanded: Bool
-    private let content: Content
+    private let content: () -> Content
 
     init(
         title: String,
         subtitle: String? = nil,
         systemImage: String? = nil,
         isExpanded: Binding<Bool>,
-        @ViewBuilder content: () -> Content
+        @ViewBuilder content: @escaping () -> Content
     ) {
         self.title = title
         self.subtitle = subtitle
         self.systemImage = systemImage
         self._isExpanded = isExpanded
-        self.content = content()
+        self.content = content
     }
 
     var body: some View {
@@ -188,7 +184,7 @@ struct ContainerDisclosureSection<Content: View>: View {
             .accessibilityAddTraits(.isButton)
 
             if isExpanded {
-                content
+                content()
             }
         }
     }
@@ -199,57 +195,68 @@ struct ContainerFlowLayout: Layout {
     var horizontalSpacing: CGFloat = 8
     var verticalSpacing: CGFloat = 8
 
+    struct Cache {
+        var itemSizes: [FlowItemSize] = []
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache(itemSizes: measure(subviews))
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.itemSizes = measure(subviews)
+    }
+
+    private func measure(_ subviews: Subviews) -> [FlowItemSize] {
+        subviews.map { subview in
+            let size = subview.sizeThatFits(.unspecified)
+            return FlowItemSize(width: Double(size.width), height: Double(size.height))
+        }
+    }
+
     func sizeThatFits(
         proposal: ProposedViewSize,
         subviews: Subviews,
-        cache: inout ()
+        cache: inout Cache
     ) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var currentX: CGFloat = 0
-        var currentY: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var measuredWidth: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > 0 && currentX + size.width > maxWidth {
-                currentX = 0
-                currentY += rowHeight + verticalSpacing
-                rowHeight = 0
-            }
-            measuredWidth = max(measuredWidth, currentX + size.width)
-            currentX += size.width + horizontalSpacing
-            rowHeight = max(rowHeight, size.height)
+        if cache.itemSizes.count != subviews.count {
+            cache.itemSizes = measure(subviews)
         }
-
-        let totalHeight = subviews.isEmpty ? 0 : currentY + rowHeight
-        let finalWidth = proposal.width ?? measuredWidth
-        return CGSize(width: finalWidth, height: totalHeight)
+        let result = ContainerFlowLayoutPlanner.layout(
+            itemSizes: cache.itemSizes,
+            maxWidth: proposal.width.map(Double.init),
+            horizontalSpacing: Double(horizontalSpacing),
+            verticalSpacing: Double(verticalSpacing)
+        )
+        return CGSize(width: result.totalWidth, height: result.totalHeight)
     }
 
     func placeSubviews(
         in bounds: CGRect,
         proposal: ProposedViewSize,
         subviews: Subviews,
-        cache: inout ()
+        cache: inout Cache
     ) {
-        var currentX = bounds.minX
-        var currentY = bounds.minY
-        var rowHeight: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
-                currentX = bounds.minX
-                currentY += rowHeight + verticalSpacing
-                rowHeight = 0
-            }
+        if cache.itemSizes.count != subviews.count {
+            cache.itemSizes = measure(subviews)
+        }
+        let result = ContainerFlowLayoutPlanner.layout(
+            itemSizes: cache.itemSizes,
+            maxWidth: Double(bounds.width),
+            horizontalSpacing: Double(horizontalSpacing),
+            verticalSpacing: Double(verticalSpacing)
+        )
+        for (subview, placement) in zip(subviews, result.placements) {
             subview.place(
-                at: CGPoint(x: currentX, y: currentY),
-                proposal: ProposedViewSize(width: size.width, height: size.height)
+                at: CGPoint(
+                    x: bounds.minX + CGFloat(placement.x),
+                    y: bounds.minY + CGFloat(placement.y)
+                ),
+                proposal: ProposedViewSize(
+                    width: CGFloat(placement.width),
+                    height: CGFloat(placement.height)
+                )
             )
-            currentX += size.width + horizontalSpacing
-            rowHeight = max(rowHeight, size.height)
         }
     }
 }

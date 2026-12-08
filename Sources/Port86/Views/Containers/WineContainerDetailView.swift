@@ -5,20 +5,20 @@ import UniformTypeIdentifiers
 
 struct WineContainerDetailView: View {
     @ObservedObject var service: BackendService
-    @ObservedObject var store: LibraryStore
+    let store: LibraryStore
     let prefix: PrefixSummary
     let onRequestClone: () -> Void
     let onRequestDelete: () -> Void
 
     @EnvironmentObject private var l10n: L10n
 
-    @State private var selectedWinver: PrefixWinverOption = .win10
-    @State private var selectedDPI = 96
+    @State private var selectedWinver: PrefixWinverOption
+    @State private var selectedDPI: Int
     @State private var retinaPendingPrefixPath: String?
     @State private var retinaPendingValue: Bool?
     @State private var isApplyingRetina = false
-    @State private var selectedFontMode: FontPolicyMode = .noto
-    @State private var selectedFontSmooth: FontSmoothMode = .rgb
+    @State private var selectedFontMode: FontPolicyMode
+    @State private var selectedFontSmooth: FontSmoothMode
     @State private var selectedFontScriptID = "sc"
     @State private var selectedWinetricksCategory: WinetricksCategory = .cpp
     @State private var selectedRuntimeVerbs: Set<String> = []
@@ -27,17 +27,34 @@ struct WineContainerDetailView: View {
     @State private var installedFontsExpanded = false
     @State private var advancedExpanded = false
     @State private var dllOverrides = ""
-    @State private var newDriveLetter = "D"
+    @State private var newDriveLetter: String
+    @State private var belowFoldStage = 0
 
-    private var linkedItems: [LibraryItem] {
-        store.items.filter {
-            $0.runnerMode == .customWine && $0.winePrefix == prefix.path
-        }
+    init(
+        service: BackendService,
+        store: LibraryStore,
+        prefix: PrefixSummary,
+        onRequestClone: @escaping () -> Void,
+        onRequestDelete: @escaping () -> Void
+    ) {
+        self.service = service
+        self.store = store
+        self.prefix = prefix
+        self.onRequestClone = onRequestClone
+        self.onRequestDelete = onRequestDelete
+        _selectedWinver = State(initialValue: prefix.resolvedWinver)
+        _selectedDPI = State(initialValue: prefix.dpi)
+        let resolvedFontMode: FontPolicyMode = prefix.resolvedFontMode == .windowsNative
+            ? .reset
+            : prefix.resolvedFontMode
+        _selectedFontMode = State(initialValue: resolvedFontMode)
+        _selectedFontSmooth = State(initialValue: prefix.resolvedFontSmooth)
+        _newDriveLetter = State(initialValue: Self.availableDriveLetters(for: prefix).first ?? "D")
     }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            LazyVStack(alignment: .leading, spacing: 14) {
                 WineOverviewCard(
                     service: service,
                     prefix: prefix,
@@ -57,54 +74,67 @@ struct WineContainerDetailView: View {
                     }
                 )
 
-                WineRuntimesCard(
-                    service: service,
-                    prefix: prefix,
-                    selectedCategory: $selectedWinetricksCategory,
-                    selectedRuntimeVerbs: $selectedRuntimeVerbs,
-                    selectedVerbs: $selectedVerbs,
-                    manualVerbsExpanded: $manualVerbsExpanded
-                )
+                if belowFoldStage >= 1 {
+                    WineRuntimesCard(
+                        service: service,
+                        prefix: prefix,
+                        selectedCategory: $selectedWinetricksCategory,
+                        selectedRuntimeVerbs: $selectedRuntimeVerbs,
+                        selectedVerbs: $selectedVerbs,
+                        manualVerbsExpanded: $manualVerbsExpanded
+                    )
+                }
 
-                WineFontsCard(
-                    service: service,
-                    prefix: prefix,
-                    selectedDPI: selectedDPI,
-                    selectedFontMode: $selectedFontMode,
-                    selectedFontSmooth: $selectedFontSmooth,
-                    selectedFontScriptID: $selectedFontScriptID,
-                    installedFontsExpanded: $installedFontsExpanded,
-                    onImportCustomFonts: { importCustomFontFiles() },
-                    onImportWindowsFonts: { importWindowsFonts() }
-                )
+                if belowFoldStage >= 2 {
+                    WineFontsCard(
+                        service: service,
+                        prefixFontsStore: service.prefixFontsStore,
+                        prefix: prefix,
+                        selectedDPI: selectedDPI,
+                        selectedFontMode: $selectedFontMode,
+                        selectedFontSmooth: $selectedFontSmooth,
+                        selectedFontScriptID: $selectedFontScriptID,
+                        installedFontsExpanded: $installedFontsExpanded,
+                        onImportCustomFonts: { importCustomFontFiles() },
+                        onImportWindowsFonts: { importWindowsFonts() }
+                    )
 
-                ContainerLinkedAppsCard(
-                    service: service,
-                    store: store,
-                    items: linkedItems
-                )
+                    WineLinkedAppsSection(
+                        service: service,
+                        store: store,
+                        prefixPath: prefix.path
+                    )
 
-                WineAdvancedConfigCard(
-                    service: service,
-                    store: store,
-                    prefix: prefix,
-                    isExpanded: $advancedExpanded,
-                    dllOverrides: $dllOverrides,
-                    newDriveLetter: $newDriveLetter,
-                    availableDriveLetters: availableDriveLetters(for: prefix),
-                    onAddDriveMapping: { addDriveMapping() }
-                )
+                    WineAdvancedConfigCard(
+                        service: service,
+                        store: store,
+                        prefix: prefix,
+                        isExpanded: $advancedExpanded,
+                        dllOverrides: $dllOverrides,
+                        newDriveLetter: $newDriveLetter,
+                        availableDriveLetters: Self.availableDriveLetters(for: prefix),
+                        onAddDriveMapping: { addDriveMapping() }
+                    )
 
-                WineDangerZoneCard(
-                    isBusy: service.isBusy,
-                    onRequestDelete: onRequestDelete
-                )
+                    WineDangerZoneCard(
+                        isBusy: service.isBusy,
+                        onRequestDelete: onRequestDelete
+                    )
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(20)
         }
-        .onAppear {
-            syncConfiguration(from: prefix, resetTransient: true)
+        .task {
+            guard belowFoldStage < 2 else { return }
+            await Task.yield()
+            if belowFoldStage < 1 {
+                belowFoldStage = 1
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            if !Task.isCancelled && belowFoldStage < 2 {
+                belowFoldStage = 2
+            }
         }
         .onChange(of: prefix) { oldPrefix, newPrefix in
             syncConfiguration(
@@ -132,7 +162,7 @@ struct WineContainerDetailView: View {
         if selectedFontSmooth != resolvedSmooth {
             selectedFontSmooth = resolvedSmooth
         }
-        let available = availableDriveLetters(for: summary)
+        let available = Self.availableDriveLetters(for: summary)
         if !available.contains(newDriveLetter) {
             let nextLetter = available.first ?? "D"
             if newDriveLetter != nextLetter {
@@ -186,7 +216,7 @@ struct WineContainerDetailView: View {
         }
     }
 
-    private func availableDriveLetters(for summary: PrefixSummary) -> [String] {
+    private static func availableDriveLetters(for summary: PrefixSummary) -> [String] {
         let used = Set(summary.drives.map { $0.letter.uppercased() })
         return (68...89)
             .compactMap { UnicodeScalar($0).map(String.init) }
@@ -630,76 +660,20 @@ private struct WineRuntimesCard: View {
                 spacing: 8
             ) {
                 ForEach(WinetricksCatalog.items(in: selectedCategory)) { item in
-                    let installed = installedSet.contains(item.verb.lowercased())
-                    let checked = selectedRuntimeVerbs.contains(item.verb)
-                    let isNative = NativeRuntimeInstaller.supportsNativeInstall(verb: item.verb)
-                    Button {
-                        if checked {
-                            selectedRuntimeVerbs.remove(item.verb)
-                        } else {
-                            selectedRuntimeVerbs.insert(item.verb)
-                        }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 5) {
-                                Image(systemName: checked ? "checkmark.square.fill" : "square")
-                                    .font(.caption)
-                                    .foregroundStyle(checked ? Color.accentColor : Color.secondary)
-                                Text(item.title)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                if isNative {
-                                    BadgeChip(
-                                        text: l10n.t("原生直装", "Native"),
-                                        tint: .accentColor
-                                    )
-                                }
-                                Spacer(minLength: 0)
-                                if installed {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(.green)
-                                        .help(l10n.t("已安装", "Installed"))
-                                }
-                            }
-                            HStack(spacing: 6) {
-                                Text(l10n.t(item.zhSummary, item.enSummary))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                Spacer(minLength: 4)
-                                Text(item.verb)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.tertiary)
-                                    .fixedSize(horizontal: true, vertical: false)
+                    WinetricksComponentTile(
+                        item: item,
+                        installed: installedSet.contains(item.verb.lowercased()),
+                        checked: selectedRuntimeVerbs.contains(item.verb),
+                        isNative: NativeRuntimeInstaller.supportsNativeInstall(verb: item.verb),
+                        isDisabled: service.isBusy,
+                        onToggle: {
+                            if selectedRuntimeVerbs.contains(item.verb) {
+                                selectedRuntimeVerbs.remove(item.verb)
+                            } else {
+                                selectedRuntimeVerbs.insert(item.verb)
                             }
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 7)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(
-                                    checked
-                                        ? Color.accentColor.opacity(0.09)
-                                        : (installed ? Color.green.opacity(0.05) : Color.primary.opacity(0.03))
-                                )
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(
-                                    checked
-                                        ? Color.accentColor
-                                        : (installed ? Color.green.opacity(0.35) : Color.primary.opacity(0.10)),
-                                    lineWidth: checked ? 1.5 : 1
-                                )
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(service.isBusy)
+                    )
                 }
             }
 
@@ -838,8 +812,100 @@ private struct WineRuntimesCard: View {
 
 // MARK: - Level 1: Multilingual Fonts
 
+private struct WinetricksComponentTile: View {
+    let item: WinetricksVerbItem
+    let installed: Bool
+    let checked: Bool
+    let isNative: Bool
+    let isDisabled: Bool
+    let onToggle: () -> Void
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        Button(action: onToggle) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: checked ? "checkmark.square.fill" : "square")
+                        .font(.caption)
+                        .foregroundStyle(checked ? Color.accentColor : Color.secondary)
+                    Text(item.title)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if isNative {
+                        BadgeChip(text: l10n.t("原生直装", "Native"), tint: .accentColor)
+                    }
+                    Spacer(minLength: 0)
+                    if installed {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                            .help(l10n.t("已安装", "Installed"))
+                    }
+                }
+                HStack(spacing: 6) {
+                    Text(l10n.t(item.zhSummary, item.enSummary))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Text(item.verb)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(tileFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(tileStroke, lineWidth: checked ? 1.5 : 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+    }
+
+    private var tileFill: Color {
+        if checked { return Color.accentColor.opacity(0.09) }
+        if installed { return Color.green.opacity(0.05) }
+        return Color.primary.opacity(0.03)
+    }
+
+    private var tileStroke: Color {
+        if checked { return Color.accentColor }
+        if installed { return Color.green.opacity(0.35) }
+        return Color.primary.opacity(0.10)
+    }
+}
+
+private struct WineLinkedAppsSection: View {
+    @ObservedObject var service: BackendService
+    @ObservedObject var store: LibraryStore
+    let prefixPath: String
+
+    private var linkedItems: [LibraryItem] {
+        store.items.filter {
+            $0.runnerMode == .customWine && $0.winePrefix == prefixPath
+        }
+    }
+
+    var body: some View {
+        ContainerLinkedAppsCard(
+            service: service,
+            store: store,
+            items: linkedItems
+        )
+    }
+}
+
 private struct WineFontsCard: View {
     @ObservedObject var service: BackendService
+    @ObservedObject var prefixFontsStore: PrefixFontsStore
     let prefix: PrefixSummary
     let selectedDPI: Int
     @Binding var selectedFontMode: FontPolicyMode
@@ -852,7 +918,7 @@ private struct WineFontsCard: View {
     @State private var hasPanCJKFont: Bool? = nil
 
     private var fontPresenceCheckKey: String {
-        "\(prefix.path)|\(prefix.cjkFontsFiles.joined(separator: ","))|\(prefix.customFonts.joined(separator: ","))|\(service.selectedPrefixFonts.count)"
+        "\(prefix.path)|\(prefix.cjkFontsFiles.joined(separator: ","))|\(prefix.customFonts.joined(separator: ","))|\(prefixFontsStore.items.count)"
     }
 
     var body: some View {
@@ -867,7 +933,7 @@ private struct WineFontsCard: View {
         let presentation = fontStatusPresentation(for: inventory)
         let activeScript = FontCatalog.scriptPacks.first(where: { $0.id == selectedFontScriptID })
             ?? FontCatalog.scriptPacks.first
-        let allInstalledFonts = Array(Set(prefix.cjkFontsFiles + prefix.customFonts)).sorted()
+        let allInstalledFonts = inventory.sortedAllInstalledFonts
 
         ContainerSectionCard(
             title: l10n.t("多语种字库（简中 / 繁中 / 日文 / 韩文）", "Multi-Language Fonts (SC / TC / JP / KR)"),
@@ -978,41 +1044,33 @@ private struct WineFontsCard: View {
                     ],
                     spacing: 8
                 ) {
-                    fontPresetTile(
-                        mode: .noto,
-                        title: l10n.t("全能标准 CJK（推荐）", "Standard CJK (Recommended)"),
-                        badge: l10n.t("黑体 / 宋体 / 等宽", "Sans / Serif / Mono"),
-                        subtitle: l10n.t(
-                            "思源黑体 + 思源宋体 + 等宽 CJK 分类精准映射，全面覆盖简/繁/日/韩。",
-                            "Categorized Source Han Sans + Serif + Mono CJK covering SC / TC / JP / KR."
-                        )
+                    FontPresetTileView(
+                        isSelected: selectedFontMode == .noto,
+                        title: l10n.t(FontPolicyMode.noto.presetTitleZh, FontPolicyMode.noto.presetTitleEn),
+                        badge: l10n.t(FontPolicyMode.noto.presetBadgeZh, FontPolicyMode.noto.presetBadgeEn),
+                        subtitle: l10n.t(FontPolicyMode.noto.presetSubtitleZh, FontPolicyMode.noto.presetSubtitleEn),
+                        onSelect: { selectedFontMode = .noto }
                     )
-                    fontPresetTile(
-                        mode: .lxgw,
-                        title: l10n.t("霞鹜新晰黑（轻量单字库）", "LXGW Neo XiHei (Lightweight)"),
-                        badge: l10n.t("单文件 9 MB", "Single 9 MB"),
-                        subtitle: l10n.t(
-                            "保留轻量级 LXGWNeoXiHeiPlus.ttf 单文件映射，占用极低。",
-                            "Lightweight single-file LXGWNeoXiHeiPlus.ttf mapping with minimal footprint."
-                        )
+                    FontPresetTileView(
+                        isSelected: selectedFontMode == .lxgw,
+                        title: l10n.t(FontPolicyMode.lxgw.presetTitleZh, FontPolicyMode.lxgw.presetTitleEn),
+                        badge: l10n.t(FontPolicyMode.lxgw.presetBadgeZh, FontPolicyMode.lxgw.presetBadgeEn),
+                        subtitle: l10n.t(FontPolicyMode.lxgw.presetSubtitleZh, FontPolicyMode.lxgw.presetSubtitleEn),
+                        onSelect: { selectedFontMode = .lxgw }
                     )
-                    fontPresetTile(
-                        mode: .galgameCN,
-                        title: l10n.t("Galgame-CN 强覆写", "Galgame-CN Forced Override"),
-                        badge: l10n.t("同骨架日→中", "JP -> Source Han"),
-                        subtitle: l10n.t(
-                            "将全部常见日文字体强映射至思源黑体底座，消除视觉小说大小字差与缺字。",
-                            "Forces all common Japanese families to Source Han Sans CN with matching metrics."
-                        )
+                    FontPresetTileView(
+                        isSelected: selectedFontMode == .galgameCN,
+                        title: l10n.t(FontPolicyMode.galgameCN.presetTitleZh, FontPolicyMode.galgameCN.presetTitleEn),
+                        badge: l10n.t(FontPolicyMode.galgameCN.presetBadgeZh, FontPolicyMode.galgameCN.presetBadgeEn),
+                        subtitle: l10n.t(FontPolicyMode.galgameCN.presetSubtitleZh, FontPolicyMode.galgameCN.presetSubtitleEn),
+                        onSelect: { selectedFontMode = .galgameCN }
                     )
-                    fontPresetTile(
-                        mode: .reset,
-                        title: l10n.t("Windows 原生字体", "Windows Native Fonts"),
-                        badge: l10n.t("清除全部覆写", "Clear Overrides"),
-                        subtitle: l10n.t(
-                            "一键完整清除全部 Wine Replacements、FontSubstitutes 与 SystemLink。",
-                            "Removes all managed Replacements, FontSubstitutes, and SystemLink entries."
-                        )
+                    FontPresetTileView(
+                        isSelected: selectedFontMode == .reset || selectedFontMode == .windowsNative,
+                        title: l10n.t(FontPolicyMode.reset.presetTitleZh, FontPolicyMode.reset.presetTitleEn),
+                        badge: l10n.t(FontPolicyMode.reset.presetBadgeZh, FontPolicyMode.reset.presetBadgeEn),
+                        subtitle: l10n.t(FontPolicyMode.reset.presetSubtitleZh, FontPolicyMode.reset.presetSubtitleEn),
+                        onSelect: { selectedFontMode = .reset }
                     )
                 }
             }
@@ -1113,30 +1171,90 @@ private struct WineFontsCard: View {
     }
 
     private var applyPresetButtonTitle: String {
-        switch selectedFontMode {
-        case .noto:
-            return l10n.t("应用全能标准 CJK", "Apply Standard CJK")
-        case .lxgw:
-            return l10n.t("应用霞鹜新晰黑", "Apply LXGW Single Font")
-        case .galgameCN:
-            return l10n.t("应用 Galgame-CN 强覆写", "Apply Galgame-CN Override")
-        case .reset, .windowsNative:
-            return l10n.t("恢复 Windows 原生字体", "Reset to Windows Native")
-        }
+        l10n.t(selectedFontMode.applyButtonTitleZh, selectedFontMode.applyButtonTitleEn)
     }
 
-    @ViewBuilder
-    private func fontPresetTile(
-        mode: FontPolicyMode,
-        title: String,
-        badge: String,
-        subtitle: String
-    ) -> some View {
-        let isSelected = selectedFontMode == mode
-            || (mode == .reset && selectedFontMode == .windowsNative)
-        Button {
-            selectedFontMode = mode
-        } label: {
+    private func fontStatusPresentation(
+        for inventory: ContainerFontInventory
+    ) -> (statusText: String, badgeText: String, badgeTint: Color, dotColor: Color, hint: String) {
+        if inventory.usesGalgameCNOverride {
+            return (
+                l10n.t("已启用 Galgame-CN 统一黑体", "Galgame-CN Unified Sans Enabled"),
+                l10n.t(FontPolicyMode.galgameCN.shortZh, FontPolicyMode.galgameCN.shortEn),
+                .accentColor,
+                .green,
+                l10n.t(
+                    FontPolicyMode.galgameCN.presetSubtitleZh,
+                    FontPolicyMode.galgameCN.presetSubtitleEn
+                )
+            )
+        }
+        if inventory.usesStandardMultiStyleCJK {
+            let roles = inventory.installedRoles
+            var roleTags: [String] = []
+            if roles.contains(.sans) { roleTags.append(l10n.t("黑体", "Sans")) }
+            if roles.contains(.serif) { roleTags.append(l10n.t("宋体", "Serif")) }
+            if roles.contains(.mono) { roleTags.append(l10n.t("等宽/韩文", "Mono/KR")) }
+            let roleSummary = roleTags.isEmpty
+                ? l10n.t("多风格分类映射", "Categorized CJK")
+                : roleTags.joined(separator: " · ")
+            return (
+                l10n.t("已启用全能标准 CJK 字库（\(roleSummary)）", "All-Round Standard CJK Enabled (\(roleSummary))"),
+                l10n.t("全能标准 CJK", "Standard CJK"),
+                .green,
+                .green,
+                l10n.t(
+                    FontPolicyMode.noto.presetSubtitleZh,
+                    FontPolicyMode.noto.presetSubtitleEn
+                )
+            )
+        }
+        if inventory.usesLXGWSingleCJK {
+            return (
+                l10n.t("已启用霞鹜新晰黑（轻量单字库）", "LXGW Neo XiHei Plus (Lightweight Single Font) Enabled"),
+                l10n.t("霞鹜新晰黑", "LXGW Single"),
+                .green,
+                .green,
+                l10n.t(
+                    FontPolicyMode.lxgw.presetSubtitleZh,
+                    FontPolicyMode.lxgw.presetSubtitleEn
+                )
+            )
+        }
+        if inventory.usesWindowsNativeFonts {
+            return (
+                l10n.t("Windows 原生字体模式", "Windows Native Font Mode"),
+                l10n.t("原生字体", "Native"),
+                .secondary,
+                .secondary,
+                l10n.t(
+                    FontPolicyMode.reset.presetSubtitleZh,
+                    FontPolicyMode.reset.presetSubtitleEn
+                )
+            )
+        }
+        return (
+            l10n.t("字体状态待确认", "Font status needs review"),
+            prefix.fontMode,
+            .orange,
+            .orange,
+            l10n.t(
+                "建议应用开源字库或汉化视觉小说强覆写（Galgame-CN）以补全字库注册与映射。",
+                "Apply Open-Source CJK or Galgame-CN Forced Override to complete font registration and mappings."
+            )
+        )
+    }
+}
+
+private struct FontPresetTileView: View {
+    let isSelected: Bool
+    let title: String
+    let badge: String
+    let subtitle: String
+    let onSelect: () -> Void
+
+    var body: some View {
+        Button(action: onSelect) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .center, spacing: 6) {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
@@ -1158,8 +1276,8 @@ private struct WineFontsCard: View {
             .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
             .padding(9)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor))
+                isSelected ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1168,84 +1286,13 @@ private struct WineFontsCard: View {
         }
         .buttonStyle(.plain)
     }
-
-    private func fontStatusPresentation(
-        for inventory: ContainerFontInventory
-    ) -> (statusText: String, badgeText: String, badgeTint: Color, dotColor: Color, hint: String) {
-        if inventory.usesGalgameCNOverride {
-            return (
-                l10n.t("已启用汉化视觉小说强覆写（Galgame-CN）", "Galgame-CN Forced Font Override Enabled"),
-                "Galgame-CN",
-                .accentColor,
-                .green,
-                l10n.t(
-                    "已将全部常见日文字体强映射至同骨架思源黑体（Source Han Sans CN）静态 TTF，并启用 ,128 → ,134 映射与首顺位 SystemLink。",
-                    "Forces all common Japanese families to Source Han Sans CN static TTF with ,128 -> ,134 substitutes and first-priority SystemLink."
-                )
-            )
-        }
-        if inventory.usesStandardMultiStyleCJK {
-            let roles = inventory.installedRoles
-            var roleTags: [String] = []
-            if roles.contains(.sans) { roleTags.append(l10n.t("黑体", "Sans")) }
-            if roles.contains(.serif) { roleTags.append(l10n.t("宋体", "Serif")) }
-            if roles.contains(.mono) { roleTags.append(l10n.t("等宽/韩文", "Mono/KR")) }
-            let roleSummary = roleTags.isEmpty
-                ? l10n.t("多风格分类映射", "Categorized CJK")
-                : roleTags.joined(separator: " · ")
-            return (
-                l10n.t("已启用全能标准 CJK 字库（\(roleSummary)）", "All-Round Standard CJK Enabled (\(roleSummary))"),
-                l10n.t("全能标准 CJK", "Standard CJK"),
-                .green,
-                .green,
-                l10n.t(
-                    "按黑体（思源黑体）/ 宋体（思源宋体）/ 等宽与韩文（霞鹜文楷等宽）分类精准写入 Wine Replacements 与 SystemLink，覆盖简/繁/日/韩。",
-                    "Mapped Sans (Source Han Sans CN), Serif (Source Han Serif CN), and Mono/KR (LXGW WenKai Mono) across Wine Replacements and SystemLink."
-                )
-            )
-        }
-        if inventory.usesLXGWSingleCJK {
-            return (
-                l10n.t("已启用霞鹜新晰黑（轻量单字库）", "LXGW Neo XiHei Plus (Lightweight Single Font) Enabled"),
-                l10n.t("霞鹜新晰黑", "LXGW Single"),
-                .green,
-                .green,
-                l10n.t(
-                    "使用轻量级 LXGWNeoXiHeiPlus.ttf 单文件承载 CJK 映射与 FontLink；如需区分宋体/等宽或补全韩文字形，可切换至「全能标准 CJK」。",
-                    "Uses lightweight single-file LXGWNeoXiHeiPlus.ttf for CJK mappings; switch to Standard CJK for categorized Serif/Mono/KR coverage."
-                )
-            )
-        }
-        if inventory.usesWindowsNativeFonts {
-            return (
-                l10n.t("Windows 原生字体模式", "Windows Native Font Mode"),
-                l10n.t("原生字体", "Native"),
-                .secondary,
-                .secondary,
-                l10n.t(
-                    "已清空强制字体替换与映射；如需兼容原生日语汉化视觉小说，可一键应用 Galgame-CN 强覆写模式。",
-                    "Forced substitutions and replacements are cleared; apply Galgame-CN Forced Override for Chinese-translated Japanese visual novels."
-                )
-            )
-        }
-        return (
-            l10n.t("字体状态待确认", "Font status needs review"),
-            prefix.fontMode,
-            .orange,
-            .orange,
-            l10n.t(
-                "建议应用开源字库或汉化视觉小说强覆写（Galgame-CN）以补全字库注册与映射。",
-                "Apply Open-Source CJK or Galgame-CN Forced Override to complete font registration and mappings."
-            )
-        )
-    }
 }
 
 // MARK: - Collapsed Advanced Container Settings (Low-Frequency Expert Items Only)
 
 private struct WineAdvancedConfigCard: View {
     @ObservedObject var service: BackendService
-    @ObservedObject var store: LibraryStore
+    let store: LibraryStore
     let prefix: PrefixSummary
     @Binding var isExpanded: Bool
     @Binding var dllOverrides: String
@@ -1253,13 +1300,7 @@ private struct WineAdvancedConfigCard: View {
     let availableDriveLetters: [String]
     let onAddDriveMapping: () -> Void
     @EnvironmentObject private var l10n: L10n
-
-    private var hasSteamExecutable: Bool {
-        let steamPath = URL(fileURLWithPath: prefix.path)
-            .appendingPathComponent("drive_c/Program Files (x86)/Steam/steam.exe")
-            .path
-        return FileManager.default.fileExists(atPath: steamPath)
-    }
+    @State private var hasSteamExecutable = false
 
     var body: some View {
         ContainerSectionCard {
@@ -1421,6 +1462,18 @@ private struct WineAdvancedConfigCard: View {
                         }
                     }
                 }
+            }
+        }
+        .task(id: isExpanded ? prefix.path : "") {
+            guard isExpanded else { return }
+            let steamPath = URL(fileURLWithPath: prefix.path)
+                .appendingPathComponent("drive_c/Program Files (x86)/Steam/steam.exe")
+                .path
+            let exists = await Task.detached(priority: .utility) {
+                FileManager.default.fileExists(atPath: steamPath)
+            }.value
+            if hasSteamExecutable != exists {
+                hasSteamExecutable = exists
             }
         }
     }

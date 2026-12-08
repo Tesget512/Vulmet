@@ -3,6 +3,18 @@ import Combine
 import Foundation
 import Port86Kit
 
+/// Scoped observable store for the active container's font inventory so background font scans
+/// do not trigger whole-app `BackendService` SwiftUI invalidation storms during page switches.
+@MainActor
+final class PrefixFontsStore: ObservableObject {
+    @Published private(set) var items: [PrefixFontItem] = []
+
+    func update(_ next: [PrefixFontItem]) {
+        guard items != next else { return }
+        items = next
+    }
+}
+
 @MainActor
 final class BackendService: ObservableObject {
     nonisolated static let steamClientItemID = UUID(uuidString: "57E4A100-0000-4000-8000-000000000001")!
@@ -23,7 +35,12 @@ final class BackendService: ObservableObject {
     @Published var prefixes: [PrefixSummary] = []
     @Published var prefixesState: ResourceState<[PrefixSummary]> = .loading
     @Published var selectedPrefixPath: String = ""
-    @Published var selectedPrefixFonts: [PrefixFontItem] = []
+    let prefixFontsStore = PrefixFontsStore()
+
+    var selectedPrefixFonts: [PrefixFontItem] {
+        get { prefixFontsStore.items }
+        set { prefixFontsStore.update(newValue) }
+    }
 
     @Published var gcenxReleases: [GcenxRelease] = []
     @Published var isFetchingReleases: Bool = false

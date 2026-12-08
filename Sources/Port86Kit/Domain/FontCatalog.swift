@@ -11,18 +11,47 @@ public struct ManagedCJKFontWeight: Hashable, Codable, Sendable {
     public let filename: String
     public let archiveEntryName: String?
     public let registryDisplayName: String
+    public let subfamilyName: String
     public let isPrimary: Bool
+
+    /// Filename used when packaged as a zero-duplication TrueType Collection (`.ttc`)
+    /// exposing genuine Windows CJK family aliases inside a Wine prefix.
+    public var ttcFilename: String {
+        let stem = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
+        return "\(stem).ttc"
+    }
 
     public init(
         filename: String,
         archiveEntryName: String? = nil,
         registryDisplayName: String,
+        subfamilyName: String = "Regular",
         isPrimary: Bool = false
     ) {
         self.filename = filename
         self.archiveEntryName = archiveEntryName
         self.registryDisplayName = registryDisplayName
+        self.subfamilyName = subfamilyName
         self.isPrimary = isPrimary
+    }
+}
+
+public struct FontFamilyAlias: Hashable, Codable, Sendable {
+    public let englishName: String
+    public let localizedName: String?
+    public let localizedLangID: UInt16
+    public let postScriptBase: String
+
+    public init(
+        englishName: String,
+        localizedName: String? = nil,
+        localizedLangID: UInt16 = 0x0409,
+        postScriptBase: String
+    ) {
+        self.englishName = englishName
+        self.localizedName = localizedName
+        self.localizedLangID = localizedLangID
+        self.postScriptBase = postScriptBase
     }
 }
 
@@ -147,18 +176,21 @@ public enum FontCatalog {
                 filename: "SourceHanSansCN-Regular.ttf",
                 archiveEntryName: "SourceHanSansCN-Regular.ttf",
                 registryDisplayName: "Source Han Sans CN (TrueType)",
+                subfamilyName: "Regular",
                 isPrimary: true
             ),
             ManagedCJKFontWeight(
                 filename: "SourceHanSansCN-Medium.ttf",
                 archiveEntryName: "SourceHanSansCN-Medium.ttf",
                 registryDisplayName: "Source Han Sans CN Medium (TrueType)",
+                subfamilyName: "Medium",
                 isPrimary: false
             ),
             ManagedCJKFontWeight(
                 filename: "SourceHanSansCN-Bold.ttf",
                 archiveEntryName: "SourceHanSansCN-Bold.ttf",
                 registryDisplayName: "Source Han Sans CN Bold (TrueType)",
+                subfamilyName: "Bold",
                 isPrimary: false
             ),
         ]
@@ -179,12 +211,14 @@ public enum FontCatalog {
                 filename: "SourceHanSerifCN-Regular.ttf",
                 archiveEntryName: "SourceHanSerifCN-Regular.ttf",
                 registryDisplayName: "Source Han Serif CN (TrueType)",
+                subfamilyName: "Regular",
                 isPrimary: true
             ),
             ManagedCJKFontWeight(
                 filename: "SourceHanSerifCN-Bold.ttf",
                 archiveEntryName: "SourceHanSerifCN-Bold.ttf",
                 registryDisplayName: "Source Han Serif CN Bold (TrueType)",
+                subfamilyName: "Bold",
                 isPrimary: false
             ),
         ]
@@ -234,25 +268,91 @@ public enum FontCatalog {
 
     public static func managedWeight(forFilename filename: String) -> ManagedCJKFontWeight? {
         let low = URL(fileURLWithPath: filename).lastPathComponent.lowercased()
-        return allManagedCJKWeights.first { $0.filename.lowercased() == low }
+        return allManagedCJKWeights.first {
+            $0.filename.lowercased() == low || $0.ttcFilename.lowercased() == low
+        }
     }
 
     public static let managedCJKFilenames: Set<String> = Set(
         managedCJKAssets.flatMap { $0.allFilenames.map { $0.lowercased() } }
     )
 
+    /// Includes both raw static `.ttf` filenames and generated zero-duplication `.ttc` alias collections.
+    public static let managedCJKInstalledFilenames: Set<String> = Set(
+        allManagedCJKWeights.flatMap { [$0.filename.lowercased(), $0.ttcFilename.lowercased()] }
+    )
+
+    /// Native SFNT family aliases embedded into zero-duplication `.ttc` collections so
+    /// Chromium/Electron's sandboxed DirectWrite proxy (`DWriteFontCollectionProxy`) and
+    /// Blink `FontCache::CreateTypeface` match requested Windows CJK families by their
+    /// genuine `name` table instead of rejecting `Software\Wine\Fonts\Replacements` entries.
+    public static let standardSansAliases: [FontFamilyAlias] = [
+        FontFamilyAlias(englishName: "SimHei", localizedName: "\u{9ED1}\u{4F53}", localizedLangID: 0x0804, postScriptBase: "Port86SimHei"),
+        FontFamilyAlias(englishName: "Microsoft YaHei", localizedName: "\u{5FAE}\u{8F6F}\u{96C5}\u{9ED1}", localizedLangID: 0x0804, postScriptBase: "Port86MSYH"),
+        FontFamilyAlias(englishName: "Microsoft YaHei UI", localizedName: "\u{5FAE}\u{8F6F}\u{96C5}\u{9ED1} UI", localizedLangID: 0x0804, postScriptBase: "Port86MSYHUI"),
+        FontFamilyAlias(englishName: "Microsoft JhengHei", localizedName: "\u{5FAE}\u{8EDF}\u{6B63}\u{9ED1}\u{9AD4}", localizedLangID: 0x0404, postScriptBase: "Port86MSJH"),
+        FontFamilyAlias(englishName: "Microsoft JhengHei UI", localizedName: "\u{5FAE}\u{8EDF}\u{6B63}\u{9ED1}\u{9AD4} UI", localizedLangID: 0x0404, postScriptBase: "Port86MSJHUI"),
+        FontFamilyAlias(englishName: "Meiryo", localizedName: "\u{30E1}\u{30A4}\u{30EA}\u{30AA}", localizedLangID: 0x0411, postScriptBase: "Port86Meiryo"),
+        FontFamilyAlias(englishName: "Meiryo UI", localizedName: nil, localizedLangID: 0x0411, postScriptBase: "Port86MeiryoUI"),
+        FontFamilyAlias(englishName: "Yu Gothic", localizedName: "\u{6E38}\u{30B4}\u{30B7}\u{30C3}\u{30AF}", localizedLangID: 0x0411, postScriptBase: "Port86YuGothic"),
+        FontFamilyAlias(englishName: "Yu Gothic UI", localizedName: nil, localizedLangID: 0x0411, postScriptBase: "Port86YuGothicUI"),
+        FontFamilyAlias(englishName: "MS PGothic", localizedName: "\u{FF2D}\u{FF33} \u{FF30}\u{30B4}\u{30B7}\u{30C3}\u{30AF}", localizedLangID: 0x0411, postScriptBase: "Port86MSPGothic"),
+        FontFamilyAlias(englishName: "MS UI Gothic", localizedName: nil, localizedLangID: 0x0411, postScriptBase: "Port86MSUIGothic"),
+    ]
+
+    public static let standardSerifAliases: [FontFamilyAlias] = [
+        FontFamilyAlias(englishName: "SimSun", localizedName: "\u{5B8B}\u{4F53}", localizedLangID: 0x0804, postScriptBase: "Port86SimSun"),
+        FontFamilyAlias(englishName: "NSimSun", localizedName: "\u{65B0}\u{5B8B}\u{4F53}", localizedLangID: 0x0804, postScriptBase: "Port86NSimSun"),
+        FontFamilyAlias(englishName: "FangSong", localizedName: "\u{4EFF}\u{5B8B}", localizedLangID: 0x0804, postScriptBase: "Port86FangSong"),
+        FontFamilyAlias(englishName: "FangSong_GB2312", localizedName: nil, localizedLangID: 0x0804, postScriptBase: "Port86FangSongGB"),
+        FontFamilyAlias(englishName: "KaiTi", localizedName: "\u{6977}\u{4F53}", localizedLangID: 0x0804, postScriptBase: "Port86KaiTi"),
+        FontFamilyAlias(englishName: "KaiTi_GB2312", localizedName: nil, localizedLangID: 0x0804, postScriptBase: "Port86KaiTiGB"),
+        FontFamilyAlias(englishName: "MingLiU", localizedName: "\u{7D30}\u{660E}\u{9AD4}", localizedLangID: 0x0404, postScriptBase: "Port86MingLiU"),
+        FontFamilyAlias(englishName: "PMingLiU", localizedName: "\u{65B0}\u{7D30}\u{660E}\u{9AD4}", localizedLangID: 0x0404, postScriptBase: "Port86PMingLiU"),
+        FontFamilyAlias(englishName: "MS Mincho", localizedName: "\u{FF2D}\u{FF33} \u{660E}\u{671D}", localizedLangID: 0x0411, postScriptBase: "Port86MSMincho"),
+        FontFamilyAlias(englishName: "MS PMincho", localizedName: "\u{FF2D}\u{FF33} \u{FF30}\u{660E}\u{671D}", localizedLangID: 0x0411, postScriptBase: "Port86MSPMincho"),
+        FontFamilyAlias(englishName: "Yu Mincho", localizedName: "\u{6E38}\u{660E}\u{671D}", localizedLangID: 0x0411, postScriptBase: "Port86YuMincho"),
+    ]
+
+    public static let standardMonoAndKRAliases: [FontFamilyAlias] = [
+        FontFamilyAlias(englishName: "MS Gothic", localizedName: "\u{FF2D}\u{FF33} \u{30B4}\u{30B7}\u{30C3}\u{30AF}", localizedLangID: 0x0411, postScriptBase: "Port86MSGothic"),
+        FontFamilyAlias(englishName: "Consolas", localizedName: nil, localizedLangID: 0x0409, postScriptBase: "Port86Consolas"),
+        FontFamilyAlias(englishName: "Malgun Gothic", localizedName: "\u{B9D1}\u{C740} \u{ACE0}\u{B515}", localizedLangID: 0x0412, postScriptBase: "Port86MalgunGothic"),
+        FontFamilyAlias(englishName: "Gulim", localizedName: "\u{AD74}\u{B9BC}", localizedLangID: 0x0412, postScriptBase: "Port86Gulim"),
+        FontFamilyAlias(englishName: "GulimChe", localizedName: nil, localizedLangID: 0x0412, postScriptBase: "Port86GulimChe"),
+        FontFamilyAlias(englishName: "Dotum", localizedName: "\u{B3CB}\u{C6C0}", localizedLangID: 0x0412, postScriptBase: "Port86Dotum"),
+        FontFamilyAlias(englishName: "DotumChe", localizedName: nil, localizedLangID: 0x0412, postScriptBase: "Port86DotumChe"),
+        FontFamilyAlias(englishName: "Batang", localizedName: "\u{BC14}\u{D0D5}", localizedLangID: 0x0412, postScriptBase: "Port86Batang"),
+        FontFamilyAlias(englishName: "BatangChe", localizedName: nil, localizedLangID: 0x0412, postScriptBase: "Port86BatangChe"),
+    ]
+
+    /// Unified sans-only alias set for `galgame-cn`: routes all Sans, Serif, and Japanese Gothic
+    /// families onto the multi-weight Source Han Sans CN skeleton so visual novels never mix styles.
+    public static var galgameCNSansAliases: [FontFamilyAlias] {
+        standardSansAliases + standardSerifAliases + [standardMonoAndKRAliases[0]]
+    }
+
+    /// Full CJK alias set for lightweight single-font `lxgw` mode.
+    public static var lxgwSingleAliases: [FontFamilyAlias] {
+        standardSansAliases + standardSerifAliases + standardMonoAndKRAliases
+    }
+
     /// Determines whether Wine's SFNT `OS/2` patch should normalize `xAvgCharWidth` to `upem / 2`.
     ///
-    /// Source Han Sans/Serif (`sourcehan*`) and monospace CJK fonts (`*mono*`) carry calibrated
-    /// horizontal metrics that must remain intact; forcing `xAvgCharWidth = upem / 2` squashes or
-    /// widens rendered glyphs under Wine GDI/DirectWrite. Only `LXGWNeoXiHeiPlus.ttf` genuinely
-    /// requires width normalization unless explicitly overridden by the caller.
+    /// Windows CJK fonts (`SimSun`, `NSimSun`, `MS Gothic`, `MS Mincho`) report `xAvgCharWidth = upem / 2`
+    /// together with `usWinAscent + usWinDescent == upem`. Source Han Sans/Serif ship with full-em
+    /// `xAvgCharWidth` (~2025/2048) AND inflated `usWinAscent + usWinDescent` (~2943/2048), causing
+    /// Wine GDI `CreateFontW(+H, H/2)` to squish glyphs to 0.72x width (or stretch to 1.44x if only
+    /// `xAvgCharWidth` is patched without aligning `usWinAscent`/`usWinDescent`). Normalizing both
+    /// together restores exact 1:1 aspect ratio for every managed CJK font.
     public static func shouldNormalizeAvgCharWidth(forFilename filename: String) -> Bool {
         let low = URL(fileURLWithPath: filename).lastPathComponent.lowercased()
-        if low.hasPrefix("sourcehan") || low.contains("mono") {
+        if low.contains("mono") {
             return false
         }
-        return low == lxgwSingleAsset.filename.lowercased()
+        return low.hasPrefix("sourcehan")
+            || low == lxgwSingleAsset.filename.lowercased()
+            || low == lxgwSingleAsset.weightEntries.first?.ttcFilename.lowercased()
     }
 
     public static let scriptPacks: [FontScriptPack] = [

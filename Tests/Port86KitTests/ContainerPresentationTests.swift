@@ -46,6 +46,19 @@ final class ContainerPresentationTests: XCTestCase {
             customFiles: ["Custom.ttf"]
         )
         XCTAssertFalse(missingFiles.usesOpenSourceCJK)
+
+        let ttcActive = ContainerFontInventory(
+            mode: "noto",
+            smooth: "rgb",
+            builtinFiles: [
+                "SourceHanSansCN-Regular.ttc",
+                "SourceHanSerifCN-Regular.ttc",
+                "LXGWWenKaiMono-Regular.ttc",
+            ],
+            customFiles: []
+        )
+        XCTAssertTrue(ttcActive.usesStandardMultiStyleCJK)
+        XCTAssertEqual(ttcActive.installedRoles, Set([.sans, .serif, .mono]))
     }
 
     func testResetFontInventoryReportsWindowsNativeMode() {

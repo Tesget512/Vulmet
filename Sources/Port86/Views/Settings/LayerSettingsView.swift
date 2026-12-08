@@ -5,13 +5,30 @@ import UniformTypeIdentifiers
 
 struct LayerSettingsView: View {
     @ObservedObject var service: BackendService
-    @ObservedObject var store: LibraryStore
+    let store: LibraryStore
     @EnvironmentObject var l10n: L10n
     @State private var pendingRemoveKind: String?
     @State private var showLegacyLayers = false
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button {
+                    Task {
+                        await service.refreshLayers()
+                    }
+                } label: {
+                    Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .help(l10n.t("刷新图形转译层", "Refresh Graphics Layers"))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            Divider()
+
+            Group {
             switch service.layersState {
             case .loading where service.graphicsLayers.isEmpty:
                 ProgressView(l10n.t("正在读取图形转译层…", "Loading graphics layers…"))
@@ -81,17 +98,6 @@ struct LayerSettingsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    Task {
-                        await service.refreshLayers()
-                    }
-                } label: {
-                    Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
-                }
-                .help(l10n.t("刷新图形转译层", "Refresh Graphics Layers"))
-            }
         }
         .confirmationDialog(
             l10n.t("移除图形转译层？", "Remove Graphics Layer?"),

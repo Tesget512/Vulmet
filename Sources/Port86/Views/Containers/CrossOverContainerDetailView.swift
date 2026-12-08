@@ -15,7 +15,7 @@ struct CrossOverContainerDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            LazyVStack(alignment: .leading, spacing: 14) {
                 overviewCard
                 ContainerLinkedAppsCard(
                     service: service,

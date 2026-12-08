@@ -15,7 +15,42 @@ struct EngineSettingsView: View {
     }
 
     var body: some View {
-        Form {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button {
+                    Task {
+                        await service.refreshBottles()
+                        await service.refreshDoctor()
+                    }
+                } label: {
+                    Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
+                }
+                .help(l10n.t("重新扫描本地与托管 Wine 引擎", "Rescan local and managed Wine engines"))
+
+                Button {
+                    importLocalEngine()
+                } label: {
+                    Label(l10n.t("导入本地", "Import Local"), systemImage: "folder.badge.plus")
+                }
+                .disabled(service.isDownloadingEngine)
+                .help(l10n.t("导入本地 Wine .app 或压缩包", "Import local Wine .app or archive"))
+
+                Button {
+                    gcenxReleasesExpanded = true
+                    Task { await service.fetchGcenxReleases() }
+                } label: {
+                    Label(l10n.t("拉取 Gcenx 列表", "Fetch Gcenx Releases"), systemImage: "arrow.down.circle")
+                }
+                .disabled(service.isFetchingReleases)
+                .help(l10n.t("从 GitHub 获取 Gcenx macOS_Wine_builds 发行版", "Fetch Gcenx macOS_Wine_builds releases from GitHub"))
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            Divider()
+
+            Form {
             if service.isDownloadingEngine {
                 Section(l10n.t("下载与安装进度", "Download & Install Progress")) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -79,6 +114,7 @@ struct EngineSettingsView: View {
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
         .confirmationDialog(
             l10n.t("移除 Wine 引擎？", "Remove Wine Engine?"),
             isPresented: Binding(
@@ -102,36 +138,6 @@ struct EngineSettingsView: View {
                     "将删除 Port86 托管目录中的「\(engine.name)」，不会影响任何已创建的容器或游戏数据。",
                     "This will delete \"\(engine.name)\" from Port86's managed Engines folder. Existing containers and game files will not be affected."
                 ))
-            }
-        }
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    Task {
-                        await service.refreshBottles()
-                        await service.refreshDoctor()
-                    }
-                } label: {
-                    Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
-                }
-                .help(l10n.t("重新扫描本地与托管 Wine 引擎", "Rescan local and managed Wine engines"))
-
-                Button {
-                    importLocalEngine()
-                } label: {
-                    Label(l10n.t("导入本地", "Import Local"), systemImage: "folder.badge.plus")
-                }
-                .disabled(service.isDownloadingEngine)
-                .help(l10n.t("导入本地 Wine .app 或压缩包", "Import local Wine .app or archive"))
-
-                Button {
-                    gcenxReleasesExpanded = true
-                    Task { await service.fetchGcenxReleases() }
-                } label: {
-                    Label(l10n.t("拉取 Gcenx 列表", "Fetch Gcenx Releases"), systemImage: "arrow.down.circle")
-                }
-                .disabled(service.isFetchingReleases)
-                .help(l10n.t("从 GitHub 获取 Gcenx macOS_Wine_builds 发行版", "Fetch Gcenx macOS_Wine_builds releases from GitHub"))
             }
         }
     }

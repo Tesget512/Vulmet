@@ -355,27 +355,12 @@ extension BackendService {
                 }
             }
 
-            let resolveExistingDir: (String?) -> String? = { rawPath in
-                guard let rawPath, !rawPath.isEmpty else { return nil }
-                let fm = FileManager.default
-                let resolvedURL = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath()
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: resolvedURL.path, isDirectory: &isDir), isDir.boolValue {
-                    return resolvedURL.path
-                }
-                isDir = false
-                if fm.fileExists(atPath: rawPath, isDirectory: &isDir), isDir.boolValue {
-                    return rawPath
-                }
-                return nil
-            }
             let rawCwd = item.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedCwdPath = rawCwd.isEmpty
-                ? nil
-                : WineLaunchEnvironment.resolveWindowsPath(rawCwd, prefixPath: item.winePrefix)
-            let resolvedExePath = WineLaunchEnvironment.resolveWindowsPath(exe, prefixPath: item.winePrefix)
-            let fallbackExeDir = resolvedExePath.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path }
-            let workDir = resolveExistingDir(resolvedCwdPath) ?? resolveExistingDir(fallbackExeDir)
+            let workDir = WineLaunchEnvironment.resolveLaunchWorkingDirectory(
+                workingDir: rawCwd.isEmpty ? nil : rawCwd,
+                exePath: exe,
+                prefixPath: item.winePrefix
+            )
 
             let isElectronApp = ChromiumCompatibility.isElectronOrChromiumApp(
                 exePath: exe,
@@ -383,27 +368,11 @@ extension BackendService {
                 prefixPath: item.winePrefix
             )
 
-            let autoProxyOverrides = WineLaunchEnvironment.detectAppLocalProxyOverrides(
+            let proxyDiscovery = WineLaunchEnvironment.detectAppLocalProxyDetails(
                 exePath: exe,
                 prefixPath: item.winePrefix,
                 workingDir: workDir
             )
-            var explicitOverrideKeys = Set(item.dllOverrides.keys.map { $0.lowercased() })
-            if let envOverrides = item.customEnv["WINEDLLOVERRIDES"] {
-                for raw in envOverrides.split(separator: ";") {
-                    let lhs = raw.split(separator: "=", maxSplits: 1).first ?? ""
-                    for name in lhs.split(separator: ",") {
-                        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if !key.isEmpty {
-                            explicitOverrideKeys.insert(key)
-                        }
-                    }
-                }
-            }
-            var mergedUserDLLOverrides = item.dllOverrides
-            for (dll, mode) in autoProxyOverrides where !explicitOverrideKeys.contains(dll.lowercased()) {
-                mergedUserDLLOverrides[dll] = mode
-            }
 
             var env = WineLaunchEnvironment.build(WineDirectLaunchInput(
                 backend: backendKind,
@@ -414,7 +383,7 @@ extension BackendService {
                 vkd3dCacheDir: vkd3dCache.path,
                 d3dMetalRuntimeDir: d3dMetalRT.isEmpty ? nil : d3dMetalRT,
                 locale: item.locale,
-                userDLLOverrides: mergedUserDLLOverrides,
+                userDLLOverrides: item.dllOverrides,
                 userEnv: item.customEnv,
                 baseEnv: baseEnv,
                 hudEnabled: hudActive,
@@ -424,7 +393,9 @@ extension BackendService {
                 dxvkHud: item.dxvkHud,
                 dxvkFrameRate: item.dxvkFrameRate,
                 dxmtHud: item.dxmtHud,
-                isElectronOrChromium: isElectronApp
+                isElectronOrChromium: isElectronApp,
+                appLocalProxyOverrides: proxyDiscovery.overrides,
+                workingDir: workDir
             ))
 
             var appArgs = ChromiumCompatibility.mergeLaunchArguments(
@@ -480,16 +451,20 @@ extension BackendService {
             wineArgs.append(contentsOf: appArgs)
 
             let autoProxyNote: String
-            if autoProxyOverrides.isEmpty {
+            if proxyDiscovery.overrides.isEmpty {
                 autoProxyNote = ""
             } else {
-                let pairs = autoProxyOverrides.keys.sorted().map { "\($0)=\(autoProxyOverrides[$0] ?? "n,b")" }
-                autoProxyNote = "[Port86 Direct] App-local proxy DLL overrides: \(pairs.joined(separator: ";"))"
+                let pairs = proxyDiscovery.overrides.keys.sorted().map { "\($0)=\(proxyDiscovery.overrides[$0] ?? "n,b")" }
+                let hintSuffix = proxyDiscovery.modHints.isEmpty
+                    ? ""
+                    : " (mod loaders: \(proxyDiscovery.modHints.joined(separator: ", ")))"
+                autoProxyNote = "[Port86 Direct] App-local proxy DLL overrides: \(pairs.joined(separator: ";"))\(hintSuffix)"
             }
 
             let summaryLines = [
                 "[Port86 Direct] backend=\(backendKind.rawValue) wine=\(launchWineBin)",
                 "[Port86 Direct] WINEPREFIX=\(item.winePrefix)",
+                workDir.map { "[Port86 Direct] CWD=\($0)" } ?? "",
                 "[Port86 Direct] WINEDLLOVERRIDES=\(env["WINEDLLOVERRIDES"] ?? "")",
                 env["VK_ICD_FILENAMES"].map { "[Port86 Direct] VK_ICD_FILENAMES=\($0)" } ?? "",
                 "[Port86 Direct] DYLD_FALLBACK_LIBRARY_PATH=\(env["DYLD_FALLBACK_LIBRARY_PATH"] ?? "")",

@@ -36,6 +36,10 @@ public struct FontTTFPatchResult: Equatable, Sendable {
     public let oldAvgCharWidth: Int16
     public let newAvgCharWidth: Int16
     public let unitsPerEm: UInt16
+    public let oldWinAscent: UInt16
+    public let newWinAscent: UInt16
+    public let oldWinDescent: UInt16
+    public let newWinDescent: UInt16
 
     public init(
         patched: Bool,
@@ -44,7 +48,11 @@ public struct FontTTFPatchResult: Equatable, Sendable {
         newCodePageRange1: UInt32 = 0,
         oldAvgCharWidth: Int16 = 0,
         newAvgCharWidth: Int16 = 0,
-        unitsPerEm: UInt16 = 0
+        unitsPerEm: UInt16 = 0,
+        oldWinAscent: UInt16 = 0,
+        newWinAscent: UInt16 = 0,
+        oldWinDescent: UInt16 = 0,
+        newWinDescent: UInt16 = 0
     ) {
         self.patched = patched
         self.reason = reason
@@ -53,6 +61,10 @@ public struct FontTTFPatchResult: Equatable, Sendable {
         self.oldAvgCharWidth = oldAvgCharWidth
         self.newAvgCharWidth = newAvgCharWidth
         self.unitsPerEm = unitsPerEm
+        self.oldWinAscent = oldWinAscent
+        self.newWinAscent = newWinAscent
+        self.oldWinDescent = oldWinDescent
+        self.newWinDescent = newWinDescent
     }
 }
 
@@ -174,10 +186,14 @@ public enum WineFontManager {
     public static let defaultPanCJKFamily = FontCatalog.lxgwSingleAsset.familyName
     public static let defaultPanCJKDownloadURL = FontCatalog.lxgwSingleAsset.downloadURL
 
-    public static let managedCJKKeepFiles: [String] = FontCatalog.allManagedCJKWeights.map(\.filename)
+    public static let managedCJKKeepFiles: [String] = FontCatalog.allManagedCJKWeights.flatMap {
+        [$0.filename, $0.ttcFilename]
+    }
 
     public static let jisCodePageBit: UInt32 = 1 << 17
     public static let gb2312CodePageBit: UInt32 = 1 << 18
+    public static let wansungCodePageBit: UInt32 = 1 << 19
+    public static let big5CodePageBit: UInt32 = 1 << 20
 
     public static let corefontsBasenames: Set<String> = [
         "andalemo.ttf", "arial.ttf", "arialbd.ttf", "arialbi.ttf", "ariali.ttf", "ariblk.ttf",
@@ -571,6 +587,11 @@ public enum WineFontManager {
         data[offset + 1] = UInt8(bits & 0xFF)
     }
 
+    private static func writeUInt16BE(_ value: UInt16, into data: inout Data, at offset: Int) {
+        data[offset] = UInt8((value >> 8) & 0xFF)
+        data[offset + 1] = UInt8(value & 0xFF)
+    }
+
     private static func writeUInt32BE(_ value: UInt32, into data: inout Data, at offset: Int) {
         data[offset] = UInt8((value >> 24) & 0xFF)
         data[offset + 1] = UInt8((value >> 16) & 0xFF)
@@ -578,25 +599,57 @@ public enum WineFontManager {
         data[offset + 3] = UInt8(value & 0xFF)
     }
 
+    private static func appendUInt16BE(_ value: UInt16, to data: inout Data) {
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8(value & 0xFF))
+    }
+
+    private static func appendUInt32BE(_ value: UInt32, to data: inout Data) {
+        data.append(UInt8((value >> 24) & 0xFF))
+        data.append(UInt8((value >> 16) & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8(value & 0xFF))
+    }
+
     /// Patches a pan-CJK static TrueType font's `OS/2` table for Wine GDI matching:
-    /// 1. Sets JIS bit 17 (`0x00020000`) and GB2312 bit 18 (`0x00040000`) in `OS/2.ulCodePageRange1`.
-    /// 2. Optionally normalizes `OS/2.xAvgCharWidth` to `unitsPerEm / 2` when `xAvgCharWidth > 0.75 * unitsPerEm`
-    ///    (auto-detected via `FontCatalog.shouldNormalizeAvgCharWidth(forFilename:)`; strictly skipped for
-    ///    Source Han Sans/Serif and mono fonts so their calibrated horizontal metrics remain untouched).
-    /// 3. Recomputes `OS/2`, `head`, and whole-file `checkSumAdjustment` (`0xB1B0AFBA - wholeSum`).
+    /// 1. Sets JIS (bit 17), GB2312 (bit 18), Wansung (bit 19), and Big5 (bit 20) in `OS/2.ulCodePageRange1`.
+    /// 2. Normalizes `OS/2.xAvgCharWidth` to `unitsPerEm / 2` when `xAvgCharWidth > 0.75 * unitsPerEm`
+    ///    (matching Windows `SimSun`/`NSimSun`/`MS Gothic` half-width average character width).
+    /// 3. Normalizes inflated `OS/2.usWinAscent`/`usWinDescent` (and matching `hhea` ascender/descender)
+    ///    to the font's own ~1.0x em `sTypoAscender`/`-sTypoDescender` so positive `lfHeight` requests
+    ///    such as `CreateFontW(+26, 13, ...)` produce exact `ppem == lfHeight` and `scale_x == 1.0`.
+    /// 4. Recomputes `OS/2`, `hhea`, `head`, and whole-file `checkSumAdjustment` (`0xB1B0AFBA - wholeSum`).
     @discardableResult
     public static func patchPanCJKTTFForWine(
         at url: URL,
         normalizeAvgCharWidth: Bool? = nil
     ) throws -> FontTTFPatchResult {
-        var data = try Data(contentsOf: url)
+        let raw = try Data(contentsOf: url)
+        let (patchedData, result) = patchPanCJKTTFDataForWine(
+            raw,
+            filename: url.lastPathComponent,
+            normalizeAvgCharWidth: normalizeAvgCharWidth
+        )
+        if result.patched {
+            try patchedData.write(to: url, options: .atomic)
+        }
+        return result
+    }
+
+    /// Pure in-memory variant of `patchPanCJKTTFForWine(at:normalizeAvgCharWidth:)`.
+    public static func patchPanCJKTTFDataForWine(
+        _ rawData: Data,
+        filename: String,
+        normalizeAvgCharWidth: Bool? = nil
+    ) -> (data: Data, result: FontTTFPatchResult) {
+        var data = rawData
         guard data.count >= 12,
               data[0] == 0x00, data[1] == 0x01, data[2] == 0x00, data[3] == 0x00 else {
-            return FontTTFPatchResult(patched: false, reason: "not-single-ttf")
+            return (data, FontTTFPatchResult(patched: false, reason: "not-single-ttf"))
         }
         let numTables = Int(readUInt16BE(data, at: 4))
         guard 12 + numTables * 16 <= data.count else {
-            return FontTTFPatchResult(patched: false, reason: "truncated-table-directory")
+            return (data, FontTTFPatchResult(patched: false, reason: "truncated-table-directory"))
         }
 
         struct TableRec {
@@ -614,21 +667,25 @@ public enum WineFontManager {
         }
 
         guard let os2 = tables["OS/2"], let head = tables["head"] else {
-            return FontTTFPatchResult(patched: false, reason: "missing-os2-or-head")
+            return (data, FontTTFPatchResult(patched: false, reason: "missing-os2-or-head"))
         }
         guard os2.tableLength >= 86,
               head.tableLength >= 20,
               os2.tableOffset + os2.tableLength <= data.count,
               head.tableOffset + head.tableLength <= data.count else {
-            return FontTTFPatchResult(patched: false, reason: "short-os2-or-head")
+            return (data, FontTTFPatchResult(patched: false, reason: "short-os2-or-head"))
         }
 
         let upem = readUInt16BE(data, at: head.tableOffset + 18)
         let oldAvg = readInt16BE(data, at: os2.tableOffset + 2)
+        let typoAscender = readInt16BE(data, at: os2.tableOffset + 68)
+        let typoDescender = readInt16BE(data, at: os2.tableOffset + 70)
+        let oldWinAscent = readUInt16BE(data, at: os2.tableOffset + 74)
+        let oldWinDescent = readUInt16BE(data, at: os2.tableOffset + 76)
         let oldCP1 = readUInt32BE(data, at: os2.tableOffset + 78)
 
-        let newCP1 = oldCP1 | jisCodePageBit | gb2312CodePageBit
-        let shouldNormalize = normalizeAvgCharWidth ?? FontCatalog.shouldNormalizeAvgCharWidth(forFilename: url.lastPathComponent)
+        let newCP1 = oldCP1 | jisCodePageBit | gb2312CodePageBit | wansungCodePageBit | big5CodePageBit
+        let shouldNormalize = normalizeAvgCharWidth ?? FontCatalog.shouldNormalizeAvgCharWidth(forFilename: filename)
         let newAvg: Int16
         if shouldNormalize && upem > 0 && oldAvg > Int16(clamping: Int(upem) * 3 / 4) {
             newAvg = Int16(clamping: Int(upem) / 2)
@@ -636,19 +693,53 @@ public enum WineFontManager {
             newAvg = oldAvg
         }
 
-        if newCP1 == oldCP1 && newAvg == oldAvg {
-            return FontTTFPatchResult(
+        // Align inflated winAscent/winDescent (>1.15 * upem) to the font's ~1.0x em typographic box
+        // (e.g. Source Han 2376+590=2966 -> 1802+246=2048) so GDI positive lfHeight matches ppem 1:1.
+        let typoSpan = Int(typoAscender) - Int(typoDescender)
+        let oldWinSpan = Int(oldWinAscent) + Int(oldWinDescent)
+        let shouldNormalizeWinVertical = upem > 0
+            && typoAscender > 0
+            && typoDescender < 0
+            && oldWinSpan > (Int(upem) * 115) / 100
+            && typoSpan >= (Int(upem) * 95) / 100
+            && typoSpan <= (Int(upem) * 105) / 100
+
+        let newWinAscent: UInt16 = shouldNormalizeWinVertical ? UInt16(typoAscender) : oldWinAscent
+        let newWinDescent: UInt16 = shouldNormalizeWinVertical ? UInt16(-Int(typoDescender)) : oldWinDescent
+
+        if newCP1 == oldCP1
+            && newAvg == oldAvg
+            && newWinAscent == oldWinAscent
+            && newWinDescent == oldWinDescent {
+            return (data, FontTTFPatchResult(
                 patched: false,
                 oldCodePageRange1: oldCP1,
                 newCodePageRange1: newCP1,
                 oldAvgCharWidth: oldAvg,
                 newAvgCharWidth: newAvg,
-                unitsPerEm: upem
-            )
+                unitsPerEm: upem,
+                oldWinAscent: oldWinAscent,
+                newWinAscent: newWinAscent,
+                oldWinDescent: oldWinDescent,
+                newWinDescent: newWinDescent
+            ))
         }
 
         if newAvg != oldAvg {
             writeInt16BE(newAvg, into: &data, at: os2.tableOffset + 2)
+        }
+        if shouldNormalizeWinVertical {
+            writeUInt16BE(newWinAscent, into: &data, at: os2.tableOffset + 74)
+            writeUInt16BE(newWinDescent, into: &data, at: os2.tableOffset + 76)
+            if let hhea = tables["hhea"],
+               hhea.tableLength >= 10,
+               hhea.tableOffset + hhea.tableLength <= data.count {
+                writeInt16BE(typoAscender, into: &data, at: hhea.tableOffset + 4)
+                writeInt16BE(typoDescender, into: &data, at: hhea.tableOffset + 6)
+                writeInt16BE(0, into: &data, at: hhea.tableOffset + 8)
+                let newHheaChecksum = calcSFNTChecksum(Data(data[hhea.tableOffset..<(hhea.tableOffset + hhea.tableLength)]))
+                writeUInt32BE(newHheaChecksum, into: &data, at: hhea.recordOffset + 4)
+            }
         }
         writeUInt32BE(newCP1, into: &data, at: os2.tableOffset + 78)
 
@@ -664,15 +755,249 @@ public enum WineFontManager {
         let adjustment: UInt32 = 0xB1B0AFBA &- wholeChecksum
         writeUInt32BE(adjustment, into: &data, at: head.tableOffset + 8)
 
-        try data.write(to: url, options: .atomic)
-        return FontTTFPatchResult(
+        return (data, FontTTFPatchResult(
             patched: true,
             oldCodePageRange1: oldCP1,
             newCodePageRange1: newCP1,
             oldAvgCharWidth: oldAvg,
             newAvgCharWidth: newAvg,
-            unitsPerEm: upem
-        )
+            unitsPerEm: upem,
+            oldWinAscent: oldWinAscent,
+            newWinAscent: newWinAscent,
+            oldWinDescent: oldWinDescent,
+            newWinDescent: newWinDescent
+        ))
+    }
+
+    /// Builds an OpenType SFNT `name` table for a Windows CJK family alias face.
+    /// Follows standard RIBBI (Regular/Bold/Italic/Bold Italic) vs Typographic (ID 16/17)
+    /// conventions so both GDI and DirectWrite group multi-weight faces (`Regular`, `Medium`, `Bold`)
+    /// cleanly under the aliased family name.
+    public static func buildAliasNameTable(
+        alias: FontFamilyAlias,
+        subfamily: String
+    ) -> Data {
+        let ribbiSubfamilies: Set<String> = ["Regular", "Bold", "Italic", "Bold Italic"]
+        let isRIBBI = ribbiSubfamilies.contains(subfamily)
+        let legacyFamilyEn = isRIBBI ? alias.englishName : "\(alias.englishName) \(subfamily)"
+        let legacySub = isRIBBI ? subfamily : "Regular"
+        let fullEn = subfamily == "Regular" ? alias.englishName : "\(alias.englishName) \(subfamily)"
+        let psSuffix = subfamily.replacingOccurrences(of: " ", with: "")
+        let postScript = "\(alias.postScriptBase)-\(psSuffix)"
+
+        struct NameRec {
+            let platformID: UInt16
+            let encodingID: UInt16
+            let languageID: UInt16
+            let nameID: UInt16
+            let payload: Data
+        }
+
+        func utf16BE(_ text: String) -> Data {
+            var out = Data()
+            out.reserveCapacity(text.utf16.count * 2)
+            for unit in text.utf16 {
+                out.append(UInt8((unit >> 8) & 0xFF))
+                out.append(UInt8(unit & 0xFF))
+            }
+            return out
+        }
+
+        var records: [NameRec] = []
+        let enEntries: [(UInt16, String)] = [
+            (1, legacyFamilyEn),
+            (2, legacySub),
+            (3, "Port86:\(postScript)"),
+            (4, fullEn),
+            (5, "Version 2.005"),
+            (6, postScript),
+            (16, alias.englishName),
+            (17, subfamily),
+        ]
+        for (nid, text) in enEntries {
+            if text.allSatisfy(\.isASCII), let ascii = text.data(using: .ascii) {
+                records.append(NameRec(platformID: 1, encodingID: 0, languageID: 0, nameID: nid, payload: ascii))
+            }
+            records.append(NameRec(platformID: 3, encodingID: 1, languageID: 0x0409, nameID: nid, payload: utf16BE(text)))
+        }
+
+        if let localized = alias.localizedName, localized != alias.englishName {
+            let legacyFamilyLoc = isRIBBI ? localized : "\(localized) \(subfamily)"
+            let fullLoc = subfamily == "Regular" ? localized : "\(localized) \(subfamily)"
+            let locEntries: [(UInt16, String)] = [
+                (1, legacyFamilyLoc),
+                (2, legacySub),
+                (4, fullLoc),
+                (16, localized),
+                (17, subfamily),
+            ]
+            for (nid, text) in locEntries {
+                records.append(NameRec(
+                    platformID: 3,
+                    encodingID: 1,
+                    languageID: alias.localizedLangID,
+                    nameID: nid,
+                    payload: utf16BE(text)
+                ))
+            }
+        }
+
+        records.sort { lhs, rhs in
+            if lhs.platformID != rhs.platformID { return lhs.platformID < rhs.platformID }
+            if lhs.encodingID != rhs.encodingID { return lhs.encodingID < rhs.encodingID }
+            if lhs.languageID != rhs.languageID { return lhs.languageID < rhs.languageID }
+            return lhs.nameID < rhs.nameID
+        }
+
+        var stringBlob = Data()
+        var recordBlob = Data()
+        recordBlob.reserveCapacity(records.count * 12)
+        for rec in records {
+            let offset = UInt16(stringBlob.count)
+            let length = UInt16(rec.payload.count)
+            stringBlob.append(rec.payload)
+            appendUInt16BE(rec.platformID, to: &recordBlob)
+            appendUInt16BE(rec.encodingID, to: &recordBlob)
+            appendUInt16BE(rec.languageID, to: &recordBlob)
+            appendUInt16BE(rec.nameID, to: &recordBlob)
+            appendUInt16BE(length, to: &recordBlob)
+            appendUInt16BE(offset, to: &recordBlob)
+        }
+
+        var table = Data()
+        table.reserveCapacity(6 + recordBlob.count + stringBlob.count)
+        appendUInt16BE(0, to: &table) // format 0
+        appendUInt16BE(UInt16(records.count), to: &table)
+        appendUInt16BE(UInt16(6 + recordBlob.count), to: &table)
+        table.append(recordBlob)
+        table.append(stringBlob)
+        return table
+    }
+
+    /// Packages a patched static TrueType font (`.ttf`) into a zero-duplication TrueType Collection
+    /// (`.ttc`) where Face 0 keeps the original font's `name` table and Faces 1...N expose genuine
+    /// Windows CJK family aliases while sharing all glyph/outline/metric tables by offset.
+    ///
+    /// Returns `nil` when `aliases` is empty or the input binary is not a static TTF containing a `name` table.
+    public static func buildAliasedTTCData(
+        fromPatchedTTF raw: Data,
+        aliases: [FontFamilyAlias],
+        subfamily: String
+    ) -> Data? {
+        guard !aliases.isEmpty,
+              raw.count >= 12,
+              raw[0] == 0x00, raw[1] == 0x01, raw[2] == 0x00, raw[3] == 0x00 else {
+            return nil
+        }
+        let numTables = Int(readUInt16BE(raw, at: 4))
+        guard numTables > 0, 12 + numTables * 16 <= raw.count else {
+            return nil
+        }
+
+        var tables: [String: Data] = [:]
+        tables.reserveCapacity(numTables)
+        for i in 0..<numTables {
+            let recOff = 12 + i * 16
+            let tag = String(decoding: raw[recOff..<(recOff + 4)], as: UTF8.self)
+            let toff = Int(readUInt32BE(raw, at: recOff + 8))
+            let tlen = Int(readUInt32BE(raw, at: recOff + 12))
+            guard toff >= 0, tlen >= 0, toff + tlen <= raw.count else {
+                return nil
+            }
+            tables[tag] = Data(raw[toff..<(toff + tlen)])
+        }
+
+        guard let originalNameTable = tables["name"],
+              var headTable = tables["head"],
+              headTable.count >= 12 else {
+            return nil
+        }
+
+        // Per OpenType TTC spec, head.checkSumAdjustment is zeroed for shared TTC faces.
+        writeUInt32BE(0, into: &headTable, at: 8)
+        tables["head"] = headTable
+
+        var faceNameTables: [Data] = [originalNameTable]
+        faceNameTables.reserveCapacity(1 + aliases.count)
+        for alias in aliases {
+            faceNameTables.append(buildAliasNameTable(alias: alias, subfamily: subfamily))
+        }
+
+        let numFonts = faceNameTables.count
+        let allTags = tables.keys.sorted()
+        let sharedTags = allTags.filter { $0 != "name" }
+        let nt = allTags.count
+
+        var maxPow2 = 1
+        var entrySelector: UInt16 = 0
+        while maxPow2 * 2 <= nt {
+            maxPow2 *= 2
+            entrySelector += 1
+        }
+        let searchRange = UInt16(maxPow2 * 16)
+        let rangeShift = UInt16(nt * 16) - searchRange
+
+        let ttcHeaderSize = 12 + 4 * numFonts
+        let dirSize = 12 + 16 * nt
+        let dataStart = ttcHeaderSize + numFonts * dirSize
+
+        struct TableLoc {
+            let offset: UInt32
+            let length: UInt32
+            let checksum: UInt32
+        }
+
+        var blob = Data()
+        blob.reserveCapacity(raw.count + aliases.count * 2048)
+        var sharedLocs: [String: TableLoc] = [:]
+        sharedLocs.reserveCapacity(sharedTags.count)
+        for tag in sharedTags {
+            guard let tdata = tables[tag] else { continue }
+            let off = UInt32(dataStart + blob.count)
+            let csum = calcSFNTChecksum(tdata)
+            sharedLocs[tag] = TableLoc(offset: off, length: UInt32(tdata.count), checksum: csum)
+            blob.append(tdata)
+            let pad = (4 - (tdata.count & 3)) & 3
+            if pad > 0 { blob.append(contentsOf: repeatElement(UInt8(0), count: pad)) }
+        }
+
+        var nameLocs: [TableLoc] = []
+        nameLocs.reserveCapacity(numFonts)
+        for ndata in faceNameTables {
+            let off = UInt32(dataStart + blob.count)
+            let csum = calcSFNTChecksum(ndata)
+            nameLocs.append(TableLoc(offset: off, length: UInt32(ndata.count), checksum: csum))
+            blob.append(ndata)
+            let pad = (4 - (ndata.count & 3)) & 3
+            if pad > 0 { blob.append(contentsOf: repeatElement(UInt8(0), count: pad)) }
+        }
+
+        var out = Data()
+        out.reserveCapacity(dataStart + blob.count)
+        out.append(contentsOf: [0x74, 0x74, 0x63, 0x66]) // "ttcf"
+        appendUInt16BE(1, to: &out) // majorVersion
+        appendUInt16BE(0, to: &out) // minorVersion
+        appendUInt32BE(UInt32(numFonts), to: &out)
+        for fi in 0..<numFonts {
+            appendUInt32BE(UInt32(ttcHeaderSize + fi * dirSize), to: &out)
+        }
+
+        for fi in 0..<numFonts {
+            appendUInt32BE(0x00010000, to: &out)
+            appendUInt16BE(UInt16(nt), to: &out)
+            appendUInt16BE(searchRange, to: &out)
+            appendUInt16BE(entrySelector, to: &out)
+            appendUInt16BE(rangeShift, to: &out)
+            for tag in allTags {
+                let loc = (tag == "name") ? nameLocs[fi] : sharedLocs[tag]!
+                out.append(contentsOf: tag.utf8)
+                appendUInt32BE(loc.checksum, to: &out)
+                appendUInt32BE(loc.offset, to: &out)
+                appendUInt32BE(loc.length, to: &out)
+            }
+        }
+        out.append(blob)
+        return out
     }
 
     /// Verifies that the SFNT `OS/2` table checksum, `head` table checksum (with adjustment zeroed),
@@ -798,7 +1123,7 @@ public enum WineFontManager {
             if values?.isDirectory == true { continue }
             let low = entry.lastPathComponent.lowercased()
             if corefontsBasenames.contains(low) { continue }
-            if FontCatalog.managedCJKFilenames.contains(low)
+            if FontCatalog.managedCJKInstalledFilenames.contains(low)
                 || FontCatalog.supportedExtensions.contains(entry.pathExtension.lowercased()) {
                 if FontCatalog.validateFontFile(at: entry).isValid {
                     return true
@@ -850,7 +1175,7 @@ public enum WineFontManager {
             guard FontCatalog.supportedExtensions.contains(ext) else { continue }
             let filename = entry.lastPathComponent
             let low = filename.lowercased()
-            let isBuiltin = FontCatalog.managedCJKFilenames.contains(low)
+            let isBuiltin = FontCatalog.managedCJKInstalledFilenames.contains(low)
                 || low.contains("lxgw")
                 || low.contains("notosanscjk")
                 || low.contains("sourcehan")
@@ -1115,24 +1440,27 @@ public enum WineFontManager {
 
         var ttfPatched = false
         var installedAssets: [CJKFontRole: ManagedCJKFontAsset] = [:]
-        var installedWeights: [CJKFontRole: [ManagedCJKFontWeight]] = [:]
+        var installedWeights: [CJKFontRole: [(weight: ManagedCJKFontWeight, installedFilename: String)]] = [:]
+        var installedPrimaryFilenames: [CJKFontRole: String] = [:]
         var degradedRoles: [String] = []
 
         func installManagedAsset(
             _ asset: ManagedCJKFontAsset,
             source: URL?,
-            additionalSources: [URL] = []
+            additionalSources: [URL] = [],
+            aliases: [FontFamilyAlias] = []
         ) throws -> Bool {
             var explicitByFilename: [String: URL] = [:]
             for extra in additionalSources {
                 explicitByFilename[extra.lastPathComponent.lowercased()] = extra
             }
 
-            var roleInstalledWeights: [ManagedCJKFontWeight] = []
+            var roleInstalledWeights: [(weight: ManagedCJKFontWeight, installedFilename: String)] = []
             var primaryPresent = false
 
             for weight in asset.weightEntries {
-                let dest = fontsDir.appendingPathComponent(weight.filename)
+                let destTTF = fontsDir.appendingPathComponent(weight.filename)
+                let destTTC = fontsDir.appendingPathComponent(weight.ttcFilename)
                 let resolvedSource: URL?
                 if weight.isPrimary {
                     resolvedSource = source ?? explicitByFilename[weight.filename.lowercased()]
@@ -1152,36 +1480,65 @@ public enum WineFontManager {
                     resolvedSource = nil
                 }
 
-                var present: Bool
                 if let src = resolvedSource, fm.fileExists(atPath: src.path) {
                     guard FontCatalog.validateStaticTrueTypeFile(at: src).isValid else {
                         throw WineFontError.invalidFontFilename(src.lastPathComponent)
                     }
-                    let destIsSymlink = (try? fm.destinationOfSymbolicLink(atPath: dest.path)) != nil
-                    let sameFile = !destIsSymlink
-                        && src.resolvingSymlinksInPath().standardizedFileURL == dest.resolvingSymlinksInPath().standardizedFileURL
-                    if !sameFile {
-                        if fm.fileExists(atPath: dest.path) || destIsSymlink {
-                            try fm.removeItem(at: dest)
-                        }
-                        try fm.copyItem(at: src, to: dest)
-                    }
-                    present = true
-                } else if weight.isPrimary {
-                    present = fm.fileExists(atPath: dest.path)
-                } else {
-                    present = fm.fileExists(atPath: dest.path)
-                        && FontCatalog.validateStaticTrueTypeFile(at: dest).isValid
-                }
-
-                if present {
-                    let patchRes = try patchPanCJKTTFForWine(at: dest)
+                    let rawData = try Data(contentsOf: src)
+                    let (patchedTTF, patchRes) = patchPanCJKTTFDataForWine(rawData, filename: weight.filename)
                     if patchRes.patched {
                         ttfPatched = true
                     }
-                    roleInstalledWeights.append(weight)
+
+                    if !aliases.isEmpty,
+                       let ttcData = buildAliasedTTCData(
+                           fromPatchedTTF: patchedTTF,
+                           aliases: aliases,
+                           subfamily: weight.subfamilyName
+                       ) {
+                        if fm.fileExists(atPath: destTTF.path) || (try? fm.destinationOfSymbolicLink(atPath: destTTF.path)) != nil {
+                            try? fm.removeItem(at: destTTF)
+                        }
+                        if fm.fileExists(atPath: destTTC.path) || (try? fm.destinationOfSymbolicLink(atPath: destTTC.path)) != nil {
+                            try? fm.removeItem(at: destTTC)
+                        }
+                        try ttcData.write(to: destTTC, options: .atomic)
+                        roleInstalledWeights.append((weight, weight.ttcFilename))
+                        if weight.isPrimary {
+                            primaryPresent = true
+                            installedPrimaryFilenames[asset.role] = weight.ttcFilename
+                        }
+                    } else {
+                        if fm.fileExists(atPath: destTTC.path) || (try? fm.destinationOfSymbolicLink(atPath: destTTC.path)) != nil {
+                            try? fm.removeItem(at: destTTC)
+                        }
+                        let destIsSymlink = (try? fm.destinationOfSymbolicLink(atPath: destTTF.path)) != nil
+                        if destIsSymlink {
+                            try? fm.removeItem(at: destTTF)
+                        }
+                        try patchedTTF.write(to: destTTF, options: .atomic)
+                        roleInstalledWeights.append((weight, weight.filename))
+                        if weight.isPrimary {
+                            primaryPresent = true
+                            installedPrimaryFilenames[asset.role] = weight.filename
+                        }
+                    }
+                } else if fm.fileExists(atPath: destTTC.path) && FontCatalog.validateFontFile(at: destTTC).isValid {
+                    roleInstalledWeights.append((weight, weight.ttcFilename))
                     if weight.isPrimary {
                         primaryPresent = true
+                        installedPrimaryFilenames[asset.role] = weight.ttcFilename
+                    }
+                } else if fm.fileExists(atPath: destTTF.path)
+                            && (weight.isPrimary || FontCatalog.validateStaticTrueTypeFile(at: destTTF).isValid) {
+                    let patchRes = try patchPanCJKTTFForWine(at: destTTF)
+                    if patchRes.patched {
+                        ttfPatched = true
+                    }
+                    roleInstalledWeights.append((weight, weight.filename))
+                    if weight.isPrimary {
+                        primaryPresent = true
+                        installedPrimaryFilenames[asset.role] = weight.filename
                     }
                 }
             }
@@ -1193,50 +1550,93 @@ public enum WineFontManager {
             return primaryPresent
         }
 
+        func removeManagedFiles(for roles: [CJKFontRole], removeRawTTF: Bool) {
+            for role in roles {
+                let asset = FontCatalog.managedAsset(for: role)
+                for weight in asset.weightEntries {
+                    let ttcURL = fontsDir.appendingPathComponent(weight.ttcFilename)
+                    if fm.fileExists(atPath: ttcURL.path) || (try? fm.destinationOfSymbolicLink(atPath: ttcURL.path)) != nil {
+                        try? fm.removeItem(at: ttcURL)
+                    }
+                    if removeRawTTF {
+                        let ttfURL = fontsDir.appendingPathComponent(weight.filename)
+                        if fm.fileExists(atPath: ttfURL.path) || (try? fm.destinationOfSymbolicLink(atPath: ttfURL.path)) != nil {
+                            try? fm.removeItem(at: ttfURL)
+                        }
+                    }
+                }
+            }
+        }
+
         if isStandardMultiStyle {
+            removeManagedFiles(for: [.lxgwSingle], removeRawTTF: true)
             let sansSource = fontSources?.sans ?? panCJKFontSource
             let serifSource = fontSources?.serif
             let monoSource = fontSources?.mono
 
-            _ = try installManagedAsset(
-                FontCatalog.sansAsset,
-                source: sansSource,
-                additionalSources: fontSources?.additionalWeights[.sans] ?? []
-            )
             let serifOK = try installManagedAsset(
                 FontCatalog.serifAsset,
                 source: serifSource,
-                additionalSources: fontSources?.additionalWeights[.serif] ?? []
+                additionalSources: fontSources?.additionalWeights[.serif] ?? [],
+                aliases: FontCatalog.standardSerifAliases
             )
             if !serifOK { degradedRoles.append(CJKFontRole.serif.rawValue) }
             let monoOK = try installManagedAsset(
                 FontCatalog.monoAsset,
                 source: monoSource,
-                additionalSources: fontSources?.additionalWeights[.mono] ?? []
+                additionalSources: fontSources?.additionalWeights[.mono] ?? [],
+                aliases: FontCatalog.standardMonoAndKRAliases
             )
             if !monoOK { degradedRoles.append(CJKFontRole.mono.rawValue) }
+
+            var sansAliases = FontCatalog.standardSansAliases
+            if !serifOK { sansAliases += FontCatalog.standardSerifAliases }
+            if !monoOK { sansAliases += FontCatalog.standardMonoAndKRAliases }
+            _ = try installManagedAsset(
+                FontCatalog.sansAsset,
+                source: sansSource,
+                additionalSources: fontSources?.additionalWeights[.sans] ?? [],
+                aliases: sansAliases
+            )
         } else if isLXGWSingle {
+            removeManagedFiles(for: [.sans, .serif, .mono], removeRawTTF: true)
             let lxgwSource = fontSources?.lxgwSingle ?? panCJKFontSource
             _ = try installManagedAsset(
                 FontCatalog.lxgwSingleAsset,
                 source: lxgwSource,
-                additionalSources: fontSources?.additionalWeights[.lxgwSingle] ?? []
+                additionalSources: fontSources?.additionalWeights[.lxgwSingle] ?? [],
+                aliases: FontCatalog.lxgwSingleAliases
             )
         } else if isGalgameCN {
+            removeManagedFiles(for: [.serif, .lxgwSingle], removeRawTTF: true)
             let sansSource = fontSources?.sans ?? panCJKFontSource
             let monoSource = fontSources?.mono
+            var monoOK = false
+            if let monoSource {
+                let krOnlyAliases = Array(FontCatalog.standardMonoAndKRAliases.dropFirst())
+                monoOK = try installManagedAsset(
+                    FontCatalog.monoAsset,
+                    source: monoSource,
+                    additionalSources: fontSources?.additionalWeights[.mono] ?? [],
+                    aliases: krOnlyAliases
+                )
+            } else {
+                removeManagedFiles(for: [.mono], removeRawTTF: true)
+            }
+            var galgameSansAliases = FontCatalog.galgameCNSansAliases
+            if !monoOK {
+                galgameSansAliases += Array(FontCatalog.standardMonoAndKRAliases.dropFirst())
+            }
             _ = try installManagedAsset(
                 FontCatalog.sansAsset,
                 source: sansSource,
-                additionalSources: fontSources?.additionalWeights[.sans] ?? []
+                additionalSources: fontSources?.additionalWeights[.sans] ?? [],
+                aliases: galgameSansAliases
             )
-            if let monoSource {
-                _ = try installManagedAsset(
-                    FontCatalog.monoAsset,
-                    source: monoSource,
-                    additionalSources: fontSources?.additionalWeights[.mono] ?? []
-                )
-            }
+        } else {
+            // reset / windows-native: remove generated .ttc alias collections so native or
+            // manually imported Windows fonts are never shadowed by Port86 CJK aliases.
+            removeManagedFiles(for: [.sans, .serif, .mono, .lxgwSingle], removeRawTTF: false)
         }
 
         let primaryAsset: ManagedCJKFontAsset = isLXGWSingle ? FontCatalog.lxgwSingleAsset : FontCatalog.sansAsset
@@ -1253,23 +1653,25 @@ public enum WineFontManager {
             effectiveSansFamily = FontCatalog.lxgwSingleAsset.familyName
             effectiveSerifFamily = FontCatalog.lxgwSingleAsset.familyName
             effectiveMonoFamily = FontCatalog.lxgwSingleAsset.familyName
-            sansFilename = FontCatalog.lxgwSingleAsset.filename
-            serifFilename = FontCatalog.lxgwSingleAsset.filename
-            monoFilename = FontCatalog.lxgwSingleAsset.filename
+            let f = installedPrimaryFilenames[.lxgwSingle] ?? FontCatalog.lxgwSingleAsset.filename
+            sansFilename = f
+            serifFilename = f
+            monoFilename = f
         } else if isGalgameCN {
             effectiveSansFamily = FontCatalog.sansAsset.familyName
             effectiveSerifFamily = FontCatalog.sansAsset.familyName
             effectiveMonoFamily = FontCatalog.sansAsset.familyName
-            sansFilename = FontCatalog.sansAsset.filename
-            serifFilename = FontCatalog.sansAsset.filename
-            monoFilename = installedAssets[.mono]?.filename ?? FontCatalog.sansAsset.filename
+            let sf = installedPrimaryFilenames[.sans] ?? FontCatalog.sansAsset.filename
+            sansFilename = sf
+            serifFilename = sf
+            monoFilename = installedPrimaryFilenames[.mono] ?? sf
         } else {
             effectiveSansFamily = FontCatalog.sansAsset.familyName
             effectiveSerifFamily = installedAssets[.serif]?.familyName ?? effectiveSansFamily
             effectiveMonoFamily = installedAssets[.mono]?.familyName ?? effectiveSansFamily
-            sansFilename = FontCatalog.sansAsset.filename
-            serifFilename = installedAssets[.serif]?.filename ?? sansFilename
-            monoFilename = installedAssets[.mono]?.filename ?? sansFilename
+            sansFilename = installedPrimaryFilenames[.sans] ?? FontCatalog.sansAsset.filename
+            serifFilename = installedPrimaryFilenames[.serif] ?? sansFilename
+            monoFilename = installedPrimaryFilenames[.mono] ?? sansFilename
         }
 
         // Update system.reg
@@ -1289,12 +1691,16 @@ public enum WineFontManager {
         ]
         if panCJKActive && panCJKInstalled {
             for asset in FontCatalog.managedCJKAssets {
-                if let weights = installedWeights[asset.role] {
-                    for weight in weights {
+                if let entries = installedWeights[asset.role] {
+                    for entry in entries {
                         fontRegUpdates.append((
-                            key: "\"\(WineRegistryEditor.escapeRegString(weight.registryDisplayName))\"",
-                            value: "\"\(WineRegistryEditor.escapeRegString(weight.filename))\""
+                            key: "\"\(WineRegistryEditor.escapeRegString(entry.weight.registryDisplayName))\"",
+                            value: "\"\(WineRegistryEditor.escapeRegString(entry.installedFilename))\""
                         ))
+                    }
+                } else {
+                    for weight in asset.weightEntries {
+                        fontRegRemovals.insert("\"\(WineRegistryEditor.escapeRegString(weight.registryDisplayName))\"")
                     }
                 }
             }
@@ -1450,7 +1856,7 @@ public enum WineFontManager {
         }
 
         let installedFileList = FontCatalog.managedCJKAssets.flatMap { asset in
-            (installedWeights[asset.role] ?? []).map(\.filename)
+            (installedWeights[asset.role] ?? []).map(\.installedFilename)
         }
         var metaFields: [String: Any] = [
             "font_mode": normalizedMode,

@@ -1,6 +1,160 @@
 import AppKit
+import os.signpost
 import Port86Kit
+import QuartzCore
 import SwiftUI
+
+final class DeckContainerNSView: NSView {
+    override var isFlipped: Bool { true }
+
+    override func layout() {
+        super.layout()
+        for subview in subviews where !subview.isHidden {
+            if subview.frame != bounds {
+                subview.frame = bounds
+            }
+        }
+    }
+}
+
+/// AppKit-backed lazy route deck that mounts each visited route once inside an isolated
+/// `NSHostingView` (`sizingOptions = []`) and switches via `NSView.isHidden`.
+/// Eliminates SwiftUI tree teardown/rebuild, cross-tab Environment invalidation,
+/// AutoLayout constraint churn, and hidden-tab AX/focus/hit-testing leakage.
+struct AppKitRouteDeck<Route: Hashable, Content: View>: NSViewRepresentable {
+    let activeRoute: Route
+    let l10n: L10n
+    let makeContent: (Route) -> Content
+
+    final class Coordinator {
+        var hostingViews: [Route: NSHostingView<AnyView>] = [:]
+        var currentActiveRoute: Route?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> DeckContainerNSView {
+        let container = DeckContainerNSView(frame: .zero)
+        mountIfNeeded(route: activeRoute, in: container, coordinator: context.coordinator)
+        updateVisibility(activeRoute: activeRoute, in: container, coordinator: context.coordinator)
+        return container
+    }
+
+    func updateNSView(_ container: DeckContainerNSView, context: Context) {
+        let coordinator = context.coordinator
+        guard coordinator.currentActiveRoute != activeRoute
+            || coordinator.hostingViews[activeRoute] == nil else {
+            return
+        }
+        mountIfNeeded(route: activeRoute, in: container, coordinator: coordinator)
+        updateVisibility(activeRoute: activeRoute, in: container, coordinator: coordinator)
+    }
+
+    private func mountIfNeeded(
+        route: Route,
+        in container: DeckContainerNSView,
+        coordinator: Coordinator
+    ) {
+        guard coordinator.hostingViews[route] == nil else { return }
+        let rootView = AnyView(makeContent(route).environmentObject(l10n))
+        let host = NSHostingView(rootView: rootView)
+        host.sizingOptions = []
+        host.translatesAutoresizingMaskIntoConstraints = true
+        host.autoresizingMask = [.width, .height]
+        host.frame = container.bounds
+        container.addSubview(host)
+        coordinator.hostingViews[route] = host
+    }
+
+    private func updateVisibility(
+        activeRoute: Route,
+        in container: DeckContainerNSView,
+        coordinator: Coordinator
+    ) {
+        coordinator.currentActiveRoute = activeRoute
+        for (route, host) in coordinator.hostingViews {
+            let shouldHide = (route != activeRoute)
+            if !shouldHide && host.frame != container.bounds {
+                host.frame = container.bounds
+            }
+            if host.isHidden != shouldHide {
+                host.isHidden = shouldHide
+            }
+        }
+    }
+}
+
+@MainActor
+private enum RouteSwitchPerfLogger {
+    private static let log = OSLog(subsystem: "com.tesget512.port86", category: "PageSwitch")
+    private static let logTarget: String? = {
+        guard let raw = ProcessInfo.processInfo.environment["PORT86_PERF_LOG"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              raw != "0",
+              raw.lowercased() != "false" else {
+            return nil
+        }
+        return raw
+    }()
+
+    static func trackSwitch(from oldRoute: AppRoute, to newRoute: AppRoute, isColdMount: Bool) {
+        let signpostID = OSSignpostID(log: log)
+        os_signpost(
+            .begin,
+            log: log,
+            name: "RouteSwitch",
+            signpostID: signpostID,
+            "from=%{public}s to=%{public}s cold=%{public}d",
+            oldRoute.rawValue,
+            newRoute.rawValue,
+            isColdMount ? 1 : 0
+        )
+        let startedAt = CFAbsoluteTimeGetCurrent()
+
+        // Measure right after the next main-runloop display cycle commits without waiting
+        // on AppKit's implicit ~350 ms sidebar selection fade animation.
+        DispatchQueue.main.async {
+            DispatchQueue.main.async {
+                let elapsedMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
+                os_signpost(
+                    .end,
+                    log: log,
+                    name: "RouteSwitch",
+                    signpostID: signpostID,
+                    "elapsed_ms=%.2f",
+                    elapsedMs
+                )
+                guard let target = logTarget else { return }
+                let line = String(
+                    format: "[Port86Perf] route_switch from=%@ to=%@ cold=%@ elapsed_ms=%.2f\n",
+                    oldRoute.rawValue,
+                    newRoute.rawValue,
+                    isColdMount ? "true" : "false",
+                    elapsedMs
+                )
+                if target == "1" || target.lowercased() == "true" || target.lowercased() == "stderr" {
+                    fputs(line, stderr)
+                    fflush(stderr)
+                } else {
+                    let url = URL(fileURLWithPath: target)
+                    if let data = line.data(using: .utf8) {
+                        if FileManager.default.fileExists(atPath: url.path),
+                           let handle = try? FileHandle(forWritingTo: url) {
+                            handle.seekToEndOfFile()
+                            handle.write(data)
+                            try? handle.close()
+                        } else {
+                            try? data.write(to: url, options: .atomic)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 @MainActor
 final class OpenURLRouter {
@@ -118,6 +272,9 @@ private struct MainWindowView: View {
     @Binding var selectedRoute: AppRoute?
     @EnvironmentObject private var l10n: L10n
 
+    @State private var routeMountState = RouteMountState<AppRoute>(initialRoute: .library)
+    @State private var settingsSection: SettingsSection = .general
+
     private var activeRoute: AppRoute {
         selectedRoute ?? .library
     }
@@ -128,6 +285,8 @@ private struct MainWindowView: View {
                 .navigationSplitViewColumnWidth(min: 184, ideal: 204, max: 240)
         } detail: {
             detailArea
+                .navigationTitle(routeTitle(activeRoute))
+                .navigationSubtitle(routeSubtitle(activeRoute))
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 980, minHeight: 660)
@@ -140,6 +299,11 @@ private struct MainWindowView: View {
                 $0.runnerMode == .customWine && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
             }))
             await service.refreshAll(extraPrefixes: extra)
+        }
+        .onChange(of: activeRoute) { oldRoute, newRoute in
+            guard oldRoute != newRoute else { return }
+            let isColdMount = routeMountState.select(newRoute)
+            RouteSwitchPerfLogger.trackSwitch(from: oldRoute, to: newRoute, isColdMount: isColdMount)
         }
         .onChange(of: service.requestedTab) { _, nextTab in
             guard let nextTab else { return }
@@ -194,22 +358,16 @@ private struct MainWindowView: View {
                 onCancel: service.cancelOperation
             )
 
-            detailContent
+            DetailRouteDeckView(
+                service: service,
+                libraryStore: libraryStore,
+                activeRoute: activeRoute,
+                l10n: l10n,
+                settingsSection: $settingsSection
+            )
                 .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    @ViewBuilder
-    private var detailContent: some View {
-        switch activeRoute {
-        case .library:
-            LibraryView(service: service, store: libraryStore)
-        case .containers:
-            ContainersView(service: service, store: libraryStore)
-        case .settings:
-            SettingsView(service: service, store: libraryStore)
-        }
     }
 
     private func routeTitle(_ route: AppRoute) -> String {
@@ -220,6 +378,60 @@ private struct MainWindowView: View {
             l10n.t("容器", "Containers")
         case .settings:
             l10n.t("设置", "Settings")
+        }
+    }
+
+    private func routeSubtitle(_ route: AppRoute) -> String {
+        switch route {
+        case .library:
+            let extraSteam = (service.steamStatus?.installed == true
+                && !libraryStore.items.contains(where: { $0.isSteamProduct })) ? 1 : 0
+            let count = libraryStore.items.count + extraSteam
+            return l10n.t("共 \(count) 项", "\(count) items")
+        case .containers:
+            return l10n.t(
+                "\(service.prefixes.count) 个 Wine 容器",
+                "\(service.prefixes.count) Wine container(s)"
+            )
+        case .settings:
+            return settingsSectionTitle(settingsSection)
+        }
+    }
+
+    private func settingsSectionTitle(_ section: SettingsSection) -> String {
+        switch section {
+        case .general: l10n.t("通用", "General")
+        case .engines: l10n.t("Wine 引擎", "Wine Engines")
+        case .layers: l10n.t("图形转译层", "Graphics Layers")
+        case .cache: l10n.t("着色器缓存", "Shader Cache")
+        case .diagnostics: l10n.t("硬件诊断", "Diagnostics")
+        }
+    }
+}
+
+/// Lazily mounts visited top-level routes once and keeps them alive across sidebar switches
+/// so switching back never tears down or rebuilds AppKit-backed view hierarchies.
+private struct DetailRouteDeckView: View {
+    let service: BackendService
+    let libraryStore: LibraryStore
+    let activeRoute: AppRoute
+    let l10n: L10n
+    @Binding var settingsSection: SettingsSection
+
+    var body: some View {
+        AppKitRouteDeck(activeRoute: activeRoute, l10n: l10n) { route in
+            switch route {
+            case .library:
+                AnyView(LibraryView(service: service, store: libraryStore))
+            case .containers:
+                AnyView(ContainersView(service: service, store: libraryStore))
+            case .settings:
+                AnyView(SettingsView(
+                    service: service,
+                    store: libraryStore,
+                    section: $settingsSection
+                ))
+            }
         }
     }
 }

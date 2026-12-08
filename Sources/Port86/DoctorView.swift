@@ -7,7 +7,32 @@ struct DoctorView: View {
     @EnvironmentObject var l10n: L10n
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(service.rawDoctorJSON, forType: .string)
+                } label: {
+                    Label(l10n.t("复制 JSON", "Copy JSON"), systemImage: "doc.on.doc")
+                }
+                .disabled(service.rawDoctorJSON.isEmpty)
+                .help(l10n.t("复制诊断 JSON", "Copy Diagnostics JSON"))
+
+                Button {
+                    Task { await service.refreshDoctor() }
+                } label: {
+                    Label(l10n.t("重新探测", "Re-run Probe"), systemImage: "arrow.clockwise")
+                }
+                .disabled(service.isBusy)
+                .help(l10n.t("重新探测硬件与依赖", "Re-run Hardware Probe"))
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            Divider()
+
+            Group {
             switch service.doctorState {
             case .loading:
                 ProgressView(l10n.t("正在执行硬件探测…", "Running hardware probe…"))
@@ -52,25 +77,6 @@ struct DoctorView: View {
                 }
             }
         }
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(service.rawDoctorJSON, forType: .string)
-                } label: {
-                    Label(l10n.t("复制 JSON", "Copy JSON"), systemImage: "doc.on.doc")
-                }
-                .disabled(service.rawDoctorJSON.isEmpty)
-                .help(l10n.t("复制诊断 JSON", "Copy Diagnostics JSON"))
-
-                Button {
-                    Task { await service.refreshDoctor() }
-                } label: {
-                    Label(l10n.t("重新探测", "Re-run Probe"), systemImage: "arrow.clockwise")
-                }
-                .disabled(service.isBusy)
-                .help(l10n.t("重新探测硬件与依赖", "Re-run Hardware Probe"))
-            }
         }
     }
 

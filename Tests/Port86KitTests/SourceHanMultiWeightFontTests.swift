@@ -81,23 +81,30 @@ final class SourceHanMultiWeightFontTests: XCTestCase {
 
     func testShouldNormalizeAvgCharWidthPolicy() {
         for preserved in [
-            "SourceHanSansCN-Regular.ttf",
-            "SourceHanSansCN-Medium.ttf",
-            "SourceHanSansCN-Bold.ttf",
-            "SourceHanSerifCN-Regular.ttf",
-            "SourceHanSerifCN-Bold.ttf",
             "LXGWWenKaiMono-Regular.ttf",
             "JetBrainsMono-Regular.ttf",
         ] {
             XCTAssertFalse(
                 FontCatalog.shouldNormalizeAvgCharWidth(forFilename: preserved),
-                "\(preserved) must not have OS/2.xAvgCharWidth squashed"
+                "\(preserved) monospace font already carries calibrated half-width xAvgCharWidth"
             )
             XCTAssertFalse(WineFontManager.shouldNormalizeAvgCharWidth(forFilename: preserved))
         }
 
-        XCTAssertTrue(FontCatalog.shouldNormalizeAvgCharWidth(forFilename: "LXGWNeoXiHeiPlus.ttf"))
-        XCTAssertTrue(WineFontManager.shouldNormalizeAvgCharWidth(forFilename: "LXGWNeoXiHeiPlus.ttf"))
+        for normalized in [
+            "SourceHanSansCN-Regular.ttf",
+            "SourceHanSansCN-Medium.ttf",
+            "SourceHanSansCN-Bold.ttf",
+            "SourceHanSerifCN-Regular.ttf",
+            "SourceHanSerifCN-Bold.ttf",
+            "LXGWNeoXiHeiPlus.ttf",
+        ] {
+            XCTAssertTrue(
+                FontCatalog.shouldNormalizeAvgCharWidth(forFilename: normalized),
+                "\(normalized) must normalize full-em xAvgCharWidth to upem/2 alongside winAscent/winDescent"
+            )
+            XCTAssertTrue(WineFontManager.shouldNormalizeAvgCharWidth(forFilename: normalized))
+        }
     }
 
     func testCatalogTracksAllManagedMultiWeightFilenames() {
@@ -123,48 +130,49 @@ final class SourceHanMultiWeightFontTests: XCTestCase {
         )
     }
 
-    func testPatchPreservesAvgCharWidthOnSourceHanAndMonoWeights() throws {
-        let filenames = [
+    func testPatchNormalizesAvgCharWidthOnSourceHanAndPreservesMono() throws {
+        let sourceHanFilenames = [
             "SourceHanSansCN-Regular.ttf",
             "SourceHanSansCN-Medium.ttf",
             "SourceHanSansCN-Bold.ttf",
             "SourceHanSerifCN-Regular.ttf",
             "SourceHanSerifCN-Bold.ttf",
-            "LXGWWenKaiMono-Regular.ttf",
         ]
 
-        for filename in filenames {
+        for filename in sourceHanFilenames {
             let url = tempRoot.appendingPathComponent(filename)
             let raw = makeSyntheticTTF(unitsPerEm: 2048, xAvgCharWidth: 2025, ulCodePageRange1: 0x00000001)
             try raw.write(to: url)
             XCTAssertTrue(WineFontManager.verifySFNTChecksums(data: raw))
 
             let res = try WineFontManager.patchPanCJKTTFForWine(at: url)
-            XCTAssertTrue(res.patched, "\(filename) should patch missing JIS/GB2312 code page bits")
+            XCTAssertTrue(res.patched, "\(filename) should patch code page bits and xAvgCharWidth")
             XCTAssertEqual(res.unitsPerEm, 2048)
             XCTAssertEqual(res.oldAvgCharWidth, 2025)
-            XCTAssertEqual(res.newAvgCharWidth, 2025, "\(filename) must strictly preserve xAvgCharWidth")
+            XCTAssertEqual(res.newAvgCharWidth, 1024, "\(filename) must normalize full-em xAvgCharWidth to upem/2")
             XCTAssertNotEqual(res.newCodePageRange1 & WineFontManager.jisCodePageBit, 0)
             XCTAssertNotEqual(res.newCodePageRange1 & WineFontManager.gb2312CodePageBit, 0)
+            XCTAssertNotEqual(res.newCodePageRange1 & WineFontManager.wansungCodePageBit, 0)
+            XCTAssertNotEqual(res.newCodePageRange1 & WineFontManager.big5CodePageBit, 0)
 
             let patchedData = try Data(contentsOf: url)
-            XCTAssertEqual(readOS2AvgCharWidth(from: patchedData), 2025)
+            XCTAssertEqual(readOS2AvgCharWidth(from: patchedData), 1024)
             XCTAssertTrue(WineFontManager.verifySFNTChecksums(data: patchedData))
 
             // Second pass must be a no-op.
             let second = try WineFontManager.patchPanCJKTTFForWine(at: url)
             XCTAssertFalse(second.patched)
-            XCTAssertEqual(second.newAvgCharWidth, 2025)
+            XCTAssertEqual(second.newAvgCharWidth, 1024)
         }
 
-        // A native Source Han font that already has JIS + GB2312 bits (0x60060107) must not be rewritten.
-        let cleanURL = tempRoot.appendingPathComponent("SourceHanSansCN-Clean.ttf")
-        let cleanRaw = makeSyntheticTTF(unitsPerEm: 2048, xAvgCharWidth: 2025, ulCodePageRange1: 0x60060107)
+        // Mono fonts preserve their existing xAvgCharWidth when CJK codepage bits are already present.
+        let cleanURL = tempRoot.appendingPathComponent("LXGWWenKaiMono-Regular.ttf")
+        let cleanRaw = makeSyntheticTTF(unitsPerEm: 1000, xAvgCharWidth: 500, ulCodePageRange1: 0x601E0107)
         try cleanRaw.write(to: cleanURL)
         let cleanRes = try WineFontManager.patchPanCJKTTFForWine(at: cleanURL)
         XCTAssertFalse(cleanRes.patched)
-        XCTAssertEqual(cleanRes.oldAvgCharWidth, 2025)
-        XCTAssertEqual(cleanRes.newAvgCharWidth, 2025)
+        XCTAssertEqual(cleanRes.oldAvgCharWidth, 500)
+        XCTAssertEqual(cleanRes.newAvgCharWidth, 500)
         XCTAssertEqual(try Data(contentsOf: cleanURL), cleanRaw)
     }
 
@@ -211,11 +219,11 @@ final class SourceHanMultiWeightFontTests: XCTestCase {
         try makeSyntheticTTF(unitsPerEm: 2048, xAvgCharWidth: 2028, ulCodePageRange1: 0x00000001).write(to: serifBold)
         try makeSyntheticTTF(unitsPerEm: 2048, xAvgCharWidth: 1024, ulCodePageRange1: 0x00000001).write(to: monoRegular)
 
-        // Seed pre-existing corrupted (squashed xAvgCharWidth=1024) Source Han fonts in the prefix.
+        // Seed pre-existing unnormalized (full-em xAvgCharWidth=2025) Source Han fonts in the prefix.
         let corruptedSansDest = prefixFontsDir.appendingPathComponent("SourceHanSansCN-Regular.ttf")
         let corruptedSerifDest = prefixFontsDir.appendingPathComponent("SourceHanSerifCN-Regular.ttf")
-        try makeSyntheticTTF(unitsPerEm: 2048, xAvgCharWidth: 1024, ulCodePageRange1: 0x60060107).write(to: corruptedSansDest)
-        try makeSyntheticTTF(unitsPerEm: 2048, xAvgCharWidth: 1024, ulCodePageRange1: 0x60060107).write(to: corruptedSerifDest)
+        try makeSyntheticTTF(unitsPerEm: 2048, xAvgCharWidth: 2025, ulCodePageRange1: 0x60060107).write(to: corruptedSansDest)
+        try makeSyntheticTTF(unitsPerEm: 2048, xAvgCharWidth: 2025, ulCodePageRange1: 0x60060107).write(to: corruptedSerifDest)
 
         let sources = CJKFontSourceSet(
             sans: sansRegular,
@@ -255,20 +263,20 @@ final class SourceHanMultiWeightFontTests: XCTestCase {
             XCTAssertTrue(WineFontManager.verifySFNTChecksums(data: data), "SFNT checksums must validate for \(filename)")
         }
 
-        // Verify previously corrupted prefix TTFs were cleanly overwritten with native xAvgCharWidth.
-        XCTAssertEqual(readOS2AvgCharWidth(from: try Data(contentsOf: corruptedSansDest)), 2025)
-        XCTAssertEqual(readOS2AvgCharWidth(from: try Data(contentsOf: corruptedSerifDest)), 2028)
+        // Verify Source Han fonts in the prefix now have Windows-compatible half-width xAvgCharWidth.
+        XCTAssertEqual(readOS2AvgCharWidth(from: try Data(contentsOf: corruptedSansDest)), 1024)
+        XCTAssertEqual(readOS2AvgCharWidth(from: try Data(contentsOf: corruptedSerifDest)), 1024)
         XCTAssertEqual(
             readOS2AvgCharWidth(from: try Data(contentsOf: prefixFontsDir.appendingPathComponent("SourceHanSansCN-Medium.ttf"))),
-            2025
+            1024
         )
         XCTAssertEqual(
             readOS2AvgCharWidth(from: try Data(contentsOf: prefixFontsDir.appendingPathComponent("SourceHanSansCN-Bold.ttf"))),
-            2025
+            1024
         )
         XCTAssertEqual(
             readOS2AvgCharWidth(from: try Data(contentsOf: prefixFontsDir.appendingPathComponent("SourceHanSerifCN-Bold.ttf"))),
-            2028
+            1024
         )
 
         // Verify system.reg registers all 6 font weights.

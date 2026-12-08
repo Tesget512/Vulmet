@@ -39,7 +39,7 @@ extension BackendService {
         case "lxgw":
             opTitle = "应用霞鹜新晰黑（轻量单字库）"
         case "galgame-cn":
-            opTitle = "应用 Galgame-CN 强覆写字库"
+            opTitle = "应用 Galgame-CN 统一黑体"
         default:
             opTitle = "恢复 Windows 原生字体"
         }
@@ -221,7 +221,7 @@ extension BackendService {
             additionalWeights: resolvedAdditionalWeights
         )
 
-        operations.update(id: operationID, phase: "写入字体注册表与 OS/2 补丁…", progress: mapProgress(0.85))
+        operations.update(id: operationID, phase: "生成原生别名字库、修正比例度量与注册表…", progress: mapProgress(0.85))
         let effectiveWineRoot = wineRoot ?? preferredWineRoot
         let resolvedBottleName = crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let wineserverPath: String?

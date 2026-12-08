@@ -194,6 +194,7 @@ extension BackendService {
         let virtualDesktop = item.virtualDesktopEnabled ? item.virtualDesktopResolution : nil
         let itemLocale = item.locale
         let itemCustomEnv = item.customEnv
+        let itemDLLOverrides = item.dllOverrides
         let finalArgs = effectiveArgs
 
         sessionLogStore.startSession(
@@ -208,8 +209,32 @@ extension BackendService {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let prepared = await Task.detached(priority: .userInitiated) { () -> (command: CrossOverLaunchCommand, isExec: Bool, workDir: String?) in
+            let prepared = await Task.detached(priority: .userInitiated) { () -> (command: CrossOverLaunchCommand, isExec: Bool, workDir: String?, proxyDiscovery: AppLocalProxyDiscoveryResult) in
                 let hostEnv = Self.buildHostEnvironmentSync()
+                let resolvedPrefix = bottlePath ?? ""
+                let resolvedWorkDir = WineLaunchEnvironment.resolveLaunchWorkingDirectory(
+                    workingDir: rawCwd.isEmpty ? nil : rawCwd,
+                    exePath: exe,
+                    prefixPath: resolvedPrefix
+                )
+                let proxyDiscovery = WineLaunchEnvironment.detectAppLocalProxyDetails(
+                    exePath: exe,
+                    prefixPath: resolvedPrefix,
+                    workingDir: resolvedWorkDir
+                )
+                var effectiveCustomEnv = itemCustomEnv
+                if let resolvedWorkDir, effectiveCustomEnv["PWD"] == nil {
+                    effectiveCustomEnv["PWD"] = resolvedWorkDir
+                }
+                let mergedOverrides = WineLaunchEnvironment.mergeDLLOverrides(
+                    defaults: [],
+                    userMap: itemDLLOverrides,
+                    existingEnvValue: itemCustomEnv["WINEDLLOVERRIDES"],
+                    autoProxyOverrides: proxyDiscovery.overrides
+                )
+                if !mergedOverrides.isEmpty {
+                    effectiveCustomEnv["WINEDLLOVERRIDES"] = mergedOverrides
+                }
                 let cmd = CrossOverBottleManager.buildLaunchCommand(
                     bottleName: bottleName,
                     bottlePath: bottlePath,
@@ -219,20 +244,12 @@ extension BackendService {
                     virtualDesktopResolution: virtualDesktop,
                     locale: itemLocale,
                     hudEnabled: effectiveHUD,
-                    customEnv: itemCustomEnv,
+                    customEnv: effectiveCustomEnv,
                     baseEnv: hostEnv
                 )
                 let fm = FileManager.default
                 let isExec = fm.isExecutableFile(atPath: cmd.executable)
-                let resolvedWorkDir: String?
-                if !rawCwd.isEmpty, fm.fileExists(atPath: rawCwd) {
-                    resolvedWorkDir = rawCwd
-                } else if fm.fileExists(atPath: exe) {
-                    resolvedWorkDir = URL(fileURLWithPath: exe).deletingLastPathComponent().path
-                } else {
-                    resolvedWorkDir = nil
-                }
-                return (cmd, isExec, resolvedWorkDir)
+                return (cmd, isExec, resolvedWorkDir, proxyDiscovery)
             }.value
 
             guard prepared.isExec else {
@@ -246,6 +263,16 @@ extension BackendService {
             let workDir = prepared.workDir
             let header = "[Port86 CrossOver] \(command.executable) \(command.arguments.joined(separator: " "))\n"
             self.appendSessionLog(itemID: itemID, text: header)
+            if !prepared.proxyDiscovery.overrides.isEmpty {
+                let pairs = prepared.proxyDiscovery.overrides.keys.sorted().map { "\($0)=\(prepared.proxyDiscovery.overrides[$0] ?? "n,b")" }
+                let hintSuffix = prepared.proxyDiscovery.modHints.isEmpty
+                    ? ""
+                    : " (mod loaders: \(prepared.proxyDiscovery.modHints.joined(separator: ", ")))"
+                self.appendSessionLog(
+                    itemID: itemID,
+                    text: "[Port86 CrossOver] App-local proxy DLL overrides: \(pairs.joined(separator: ";"))\(hintSuffix)\n"
+                )
+            }
             self.appendLiveLog("\n=== [\(item.title)] ===\n\(header)")
 
             if preCmd.isEmpty {
@@ -501,14 +528,6 @@ extension BackendService {
             do {
                 let fm = FileManager.default
                 let rawCwd = item.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
-                let workDir: String?
-                if !rawCwd.isEmpty {
-                    workDir = rawCwd
-                } else if fm.fileExists(atPath: exe) {
-                    workDir = URL(fileURLWithPath: exe).deletingLastPathComponent().path
-                } else {
-                    workDir = nil
-                }
 
                 let shortcutInput: DesktopAppShortcutInput
                 switch item.runnerMode {
@@ -519,6 +538,17 @@ extension BackendService {
                     guard let baseEngine else {
                         throw NSError(domain: "Port86Export", code: 3, userInfo: [NSLocalizedDescriptionKey: "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"])
                     }
+
+                    let workDir = WineLaunchEnvironment.resolveLaunchWorkingDirectory(
+                        workingDir: rawCwd.isEmpty ? nil : rawCwd,
+                        exePath: exe,
+                        prefixPath: item.winePrefix
+                    )
+                    let proxyDiscovery = WineLaunchEnvironment.detectAppLocalProxyDetails(
+                        exePath: exe,
+                        prefixPath: item.winePrefix,
+                        workingDir: workDir
+                    )
 
                     var launchWineRoot = baseEngine.wineRoot
                     var launchFWDir = baseEngine.frameworksDir
@@ -563,8 +593,11 @@ extension BackendService {
                         dxmtHud: item.dxmtHud,
                         isElectronOrChromium: ChromiumCompatibility.isElectronOrChromiumApp(
                             exePath: exe,
-                            mode: item.chromiumCompatMode
-                        )
+                            mode: item.chromiumCompatMode,
+                            prefixPath: item.winePrefix
+                        ),
+                        appLocalProxyOverrides: proxyDiscovery.overrides,
+                        workingDir: workDir
                     ))
                     let exportedEnv = DesktopAppShortcutBuilder.selectExportedEnvironment(
                         from: fullEnv,
@@ -589,6 +622,16 @@ extension BackendService {
                     let bottlePath = resolvedBottlePath
                         ?? fm.homeDirectoryForCurrentUser
                             .appendingPathComponent("Library/Application Support/CrossOver/Bottles/\(bottleName)", isDirectory: true).path
+                    let workDir = WineLaunchEnvironment.resolveLaunchWorkingDirectory(
+                        workingDir: rawCwd.isEmpty ? nil : rawCwd,
+                        exePath: exe,
+                        prefixPath: bottlePath
+                    )
+                    let proxyDiscovery = WineLaunchEnvironment.detectAppLocalProxyDetails(
+                        exePath: exe,
+                        prefixPath: bottlePath,
+                        workingDir: workDir
+                    )
                     let cxRoot = bottleInfo?.cxRoot ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
                     let cxWine = URL(fileURLWithPath: cxRoot).appendingPathComponent("bin/wine").path
                     var env: [String: String] = [
@@ -602,8 +645,17 @@ extension BackendService {
                     if effectiveHUD {
                         env["MTL_HUD_ENABLED"] = "1"
                     }
-                    for (k, v) in item.customEnv where !k.isEmpty {
+                    for (k, v) in item.customEnv where k != "WINEDLLOVERRIDES" && !k.isEmpty {
                         env[k] = v
+                    }
+                    let mergedOverrides = WineLaunchEnvironment.mergeDLLOverrides(
+                        defaults: [],
+                        userMap: item.dllOverrides,
+                        existingEnvValue: item.customEnv["WINEDLLOVERRIDES"],
+                        autoProxyOverrides: proxyDiscovery.overrides
+                    )
+                    if !mergedOverrides.isEmpty {
+                        env["WINEDLLOVERRIDES"] = mergedOverrides
                     }
                     shortcutInput = DesktopAppShortcutInput(
                         title: item.title,

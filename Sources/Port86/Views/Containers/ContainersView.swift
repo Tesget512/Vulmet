@@ -3,13 +3,42 @@ import SwiftUI
 
 struct ContainersView: View {
     @ObservedObject var service: BackendService
-    @ObservedObject var store: LibraryStore
+    let store: LibraryStore
     @EnvironmentObject var l10n: L10n
 
     @State private var selection: ContainerSelection?
+    @State private var lastFontRefreshedPrefixPath: String?
     @State private var showCreatePrefix = false
     @State private var showClonePrefix = false
     @State private var showDeletePrefix = false
+
+    init(service: BackendService, store: LibraryStore) {
+        self.service = service
+        self.store = store
+        _selection = State(initialValue: Self.initialSelection(from: service))
+    }
+
+    private static func initialSelection(from service: BackendService) -> ContainerSelection? {
+        if let requested = service.requestedContainerID {
+            if requested.rawValue.hasPrefix("wine:") {
+                return .wine(String(requested.rawValue.dropFirst("wine:".count)))
+            }
+            if requested.rawValue.hasPrefix("crossover:") {
+                return .crossover(String(requested.rawValue.dropFirst("crossover:".count)))
+            }
+        }
+        if !service.selectedPrefixPath.isEmpty,
+           service.prefixes.contains(where: { $0.path == service.selectedPrefixPath }) {
+            return .wine(service.selectedPrefixPath)
+        }
+        if let prefix = service.prefixes.first {
+            return .wine(prefix.path)
+        }
+        if let bottle = service.bottlesResponse?.bottles.first {
+            return .crossover(bottle.bottle)
+        }
+        return nil
+    }
 
     private var selectedPrefix: PrefixSummary? {
         guard case let .wine(path) = selection else { return nil }
@@ -21,51 +50,37 @@ struct ContainersView: View {
         return service.bottlesResponse?.bottles.first(where: { $0.bottle == name })
     }
 
-    var body: some View {
-        HStack(spacing: 0) {
-            containerList
-                .frame(width: 228)
-            Divider()
-            detail
-                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+    private var activeWinePrefixPath: String? {
+        if case let .wine(path) = selection {
+            return path
         }
-        .navigationTitle(l10n.t("容器", "Containers"))
-        .navigationSubtitle(l10n.t(
-            "\(service.prefixes.count) 个 Wine 容器",
-            "\(service.prefixes.count) Wine container(s)"
-        ))
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if service.isBusy {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Button {
-                    Task { await service.refreshAll() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .rotationEffect(.degrees(service.isRefreshing ? 360 : 0))
-                        .animation(
-                            service.isRefreshing
-                                ? .linear(duration: 0.9).repeatForever(autoreverses: false)
-                                : .default,
-                            value: service.isRefreshing
-                        )
-                }
-                .disabled(service.isRefreshing)
-                .help(l10n.t("刷新容器", "Refresh Containers"))
+        return nil
+    }
 
-                Button {
-                    showCreatePrefix = true
-                } label: {
-                    Label(l10n.t("新建容器", "New Container"), systemImage: "plus")
-                }
-                .help(l10n.t("新建 Wine 容器", "New Wine Container"))
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+            Divider()
+            HStack(spacing: 0) {
+                containerList
+                    .frame(width: 228)
+                Divider()
+                detail
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .onAppear {
             applyRequestedContainer()
             ensureSelection()
+            syncSelectionToService(selection)
+        }
+        .task(id: activeWinePrefixPath) {
+            guard let path = activeWinePrefixPath,
+                  lastFontRefreshedPrefixPath != path else {
+                return
+            }
+            lastFontRefreshedPrefixPath = path
+            await service.refreshPrefixFonts(prefixPath: path)
         }
         .onChange(of: service.prefixes.map(\.path)) { _, _ in
             ensureSelection()
@@ -90,7 +105,7 @@ struct ContainersView: View {
         .onChange(of: service.requestedContainerID) { _, _ in applyRequestedContainer() }
         .onChange(of: selection) { oldSelection, nextSelection in
             guard oldSelection != nextSelection else { return }
-            handleSelectionChanged(to: nextSelection)
+            syncSelectionToService(nextSelection)
         }
         .sheet(isPresented: $showCreatePrefix) {
             CreatePrefixSheet(service: service)
@@ -112,6 +127,52 @@ struct ContainersView: View {
                 .environmentObject(l10n)
             }
         }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            Text(l10n.t(
+                "Wine 容器 \(service.prefixes.count) · CrossOver \(service.bottlesResponse?.bottles.count ?? 0)",
+                "Wine \(service.prefixes.count) · CrossOver \(service.bottlesResponse?.bottles.count ?? 0)"
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            Spacer(minLength: 8)
+
+            if service.isBusy {
+                ProgressView()
+                    .controlSize(.small)
+            }
+
+            Button {
+                lastFontRefreshedPrefixPath = nil
+                Task { await service.refreshAll() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .rotationEffect(.degrees(service.isRefreshing ? 360 : 0))
+                    .animation(
+                        service.isRefreshing
+                            ? .linear(duration: 0.9).repeatForever(autoreverses: false)
+                            : .default,
+                        value: service.isRefreshing
+                    )
+            }
+            .buttonStyle(.borderless)
+            .disabled(service.isRefreshing)
+            .help(l10n.t("刷新容器", "Refresh Containers"))
+
+            Button {
+                showCreatePrefix = true
+            } label: {
+                Label(l10n.t("新建容器", "New Container"), systemImage: "plus")
+            }
+            .controlSize(.small)
+            .help(l10n.t("新建 Wine 容器", "New Wine Container"))
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 38)
+        .background(.bar)
     }
 
     private var containerList: some View {
@@ -252,13 +313,12 @@ struct ContainersView: View {
         }
     }
 
-    private func handleSelectionChanged(to next: ContainerSelection?) {
+    private func syncSelectionToService(_ next: ContainerSelection?) {
         switch next {
         case let .wine(path):
             if service.selectedPrefixPath != path {
                 service.selectedPrefixPath = path
             }
-            Task { await service.refreshPrefixFonts(prefixPath: path) }
         case let .crossover(name):
             if let bottle = service.bottlesResponse?.bottles.first(where: { $0.bottle == name }),
                service.selectedBottleName != bottle.bottle {

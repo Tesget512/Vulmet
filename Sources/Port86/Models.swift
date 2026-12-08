@@ -1046,7 +1046,7 @@ enum FontPolicyMode: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .noto: return "全能标准 CJK（推荐）· 思源黑体 / 思源宋体 / 等宽 CJK"
         case .lxgw: return "霞鹜新晰黑（轻量单字库）· LXGWNeoXiHeiPlus.ttf"
-        case .galgameCN: return "Galgame-CN 强覆写（日文字体 → 思源黑体同骨架）"
+        case .galgameCN: return "Galgame-CN 统一黑体 · 日/中全家族统一思源黑体"
         case .windowsNative: return "Windows 原生字体（零覆写）"
         case .reset: return "Windows 原生字体（完整清除覆写）"
         }
@@ -1056,7 +1056,7 @@ enum FontPolicyMode: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .noto: return "All-Round Standard CJK (Recommended) · Sans / Serif / Mono"
         case .lxgw: return "LXGW Neo XiHei (Lightweight Single Font)"
-        case .galgameCN: return "Galgame-CN Forced Override (JP -> Source Han Sans)"
+        case .galgameCN: return "Galgame-CN Unified Sans (All CJK -> Source Han Sans)"
         case .windowsNative: return "Windows Native Fonts (No Overrides)"
         case .reset: return "Windows Native Fonts (Clear All Overrides)"
         }
@@ -1066,7 +1066,7 @@ enum FontPolicyMode: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .noto: return "全能标准 CJK"
         case .lxgw: return "霞鹜新晰黑"
-        case .galgameCN: return "Galgame-CN 强覆写"
+        case .galgameCN: return "Galgame-CN 统一黑体"
         case .windowsNative: return "Windows 原生"
         case .reset: return "Windows 原生"
         }
@@ -1076,9 +1076,89 @@ enum FontPolicyMode: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .noto: return "Standard CJK"
         case .lxgw: return "LXGW Single"
-        case .galgameCN: return "Galgame-CN Override"
+        case .galgameCN: return "Galgame-CN Sans"
         case .windowsNative: return "Win Native"
         case .reset: return "Win Native"
+        }
+    }
+
+    var presetTitleZh: String {
+        switch self {
+        case .noto: return "全能标准 CJK（推荐）"
+        case .lxgw: return "霞鹜新晰黑（轻量）"
+        case .galgameCN: return "Galgame-CN 统一黑体"
+        case .windowsNative, .reset: return "Windows 原生字体"
+        }
+    }
+
+    var presetTitleEn: String {
+        switch self {
+        case .noto: return "Standard CJK (Recommended)"
+        case .lxgw: return "LXGW Neo XiHei (Light)"
+        case .galgameCN: return "Galgame-CN Unified Sans"
+        case .windowsNative, .reset: return "Windows Native Fonts"
+        }
+    }
+
+    var presetBadgeZh: String {
+        switch self {
+        case .noto: return "黑体 / 宋体 / 等宽"
+        case .lxgw: return "单文件 9 MB"
+        case .galgameCN: return "日/中全黑体"
+        case .windowsNative, .reset: return "清除全部覆写"
+        }
+    }
+
+    var presetBadgeEn: String {
+        switch self {
+        case .noto: return "Sans / Serif / Mono"
+        case .lxgw: return "Single 9 MB"
+        case .galgameCN: return "All CJK -> Sans"
+        case .windowsNative, .reset: return "No Overrides"
+        }
+    }
+
+    var presetSubtitleZh: String {
+        switch self {
+        case .noto:
+            return "思源黑/宋体 + 霞鹜等宽，内置原生别名与比例修正，适配游戏与 Electron。"
+        case .lxgw:
+            return "单个 9 MB 字库承载全部 CJK 别名与比例修正，体积最小。"
+        case .galgameCN:
+            return "将日文与宋体/黑体统一为多字重思源黑体，消除视觉小说混杂与压扁。"
+        case .windowsNative, .reset:
+            return "清除全部别名集合、替换表与回退链，仅用容器原生或手动导入字体。"
+        }
+    }
+
+    var presetSubtitleEn: String {
+        switch self {
+        case .noto:
+            return "Source Han Sans/Serif + LXGW Mono with native CJK aliases and Windows-matched metrics."
+        case .lxgw:
+            return "Single 9 MB font with full CJK aliases and corrected aspect-ratio metrics."
+        case .galgameCN:
+            return "Unifies Japanese, Serif, and Sans families onto multi-weight Source Han Sans CN."
+        case .windowsNative, .reset:
+            return "Removes all managed alias collections, replacements, and fallback links."
+        }
+    }
+
+    var applyButtonTitleZh: String {
+        switch self {
+        case .noto: return "应用全能标准 CJK"
+        case .lxgw: return "应用霞鹜新晰黑"
+        case .galgameCN: return "应用 Galgame-CN 统一黑体"
+        case .windowsNative, .reset: return "恢复 Windows 原生字体"
+        }
+    }
+
+    var applyButtonTitleEn: String {
+        switch self {
+        case .noto: return "Apply Standard CJK"
+        case .lxgw: return "Apply LXGW Single Font"
+        case .galgameCN: return "Apply Galgame-CN Sans"
+        case .windowsNative, .reset: return "Reset to Windows Native"
         }
     }
 }
