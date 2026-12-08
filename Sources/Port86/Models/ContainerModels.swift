@@ -189,13 +189,22 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
     func pickerLabel(_ l10n: L10n) -> String {
         let tag: String
         switch engineFlavor {
-        case .winecx: tag = l10n.t("WineCX 推荐", "WineCX Recommended")
+        case .winecx:
+            if resolvedCapabilities.channel == .winecxPatched {
+                tag = "WineCX Rebased"
+            } else {
+                tag = l10n.t("WineCX 推荐", "WineCX Recommended")
+            }
         case .gcenx: tag = "Gcenx"
         case .crossoverReadOnly: tag = l10n.t("CrossOver 只读复用", "CrossOver Read-Only")
         case .custom: tag = l10n.t("自定义", "Custom")
         }
         let defaultMark = isDefault ? l10n.t(" · 默认", " · Default") : ""
-        return "\(name) (v\(version) · \(tag)\(defaultMark))"
+        let trimmedVersion = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        let verLabel = trimmedVersion.lowercased().hasPrefix("wine-") || trimmedVersion.lowercased().hasPrefix("v")
+            ? trimmedVersion
+            : "v\(trimmedVersion)"
+        return "\(name) (\(verLabel) · \(tag)\(defaultMark))"
     }
 
     enum CodingKeys: String, CodingKey {

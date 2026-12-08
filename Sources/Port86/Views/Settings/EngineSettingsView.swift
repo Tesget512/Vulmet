@@ -7,12 +7,18 @@ struct EngineSettingsView: View {
     @ObservedObject var service: BackendService
     @EnvironmentObject var l10n: L10n
 
+    @StateObject private var rebasedStore = WineCXRebasedCatalogStore()
     @State private var pendingRemoveEngine: WineEngineInfo?
+    @State private var rebasedReleasesExpanded = true
     @State private var gcenxReleasesExpanded = true
     @State private var gcenxChannelFilter: GcenxReleaseChannelFilter = .all
 
     private var hasInstalledGcenx: Bool {
         service.detectedWineEngines.contains { $0.engineFlavor == .gcenx }
+    }
+
+    private var hasInstalledRebased: Bool {
+        rebasedStore.hasInstalledRebasedEngine(in: service.detectedWineEngines)
     }
 
     private var filteredGcenxReleases: [GcenxRelease] {
@@ -35,6 +41,9 @@ struct EngineSettingsView: View {
                     Task {
                         await service.refreshBottles()
                         await service.refreshDoctor()
+                        if !rebasedStore.releases.isEmpty {
+                            await rebasedStore.fetchReleases(using: service)
+                        }
                     }
                 } label: {
                     Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
@@ -48,6 +57,19 @@ struct EngineSettingsView: View {
                 }
                 .disabled(service.isDownloadingEngine)
                 .help(l10n.t("导入本地 Wine .app 或压缩包", "Import local Wine .app or archive"))
+
+                Button {
+                    rebasedReleasesExpanded = true
+                    Task { await rebasedStore.fetchReleases(using: service) }
+                } label: {
+                    Label(l10n.t("拉取 Rebase 列表", "Fetch Rebased"), systemImage: "arrow.triangle.branch")
+                }
+                .disabled(rebasedStore.isFetching)
+                .accessibilityIdentifier("toolbar-fetch-winecx-rebased")
+                .help(l10n.t(
+                    "从 GitHub 获取 dappermint/winecx-gptk 上游 Rebase 发行版",
+                    "Fetch dappermint/winecx-gptk upstream rebased releases from GitHub"
+                ))
 
                 Button {
                     gcenxReleasesExpanded = true
@@ -116,11 +138,12 @@ struct EngineSettingsView: View {
                 }
             }
 
-            // Section 2: Online Engine Catalog (WineCX 26.3 & Gcenx as peer first-class entries)
+            // Section 2: Online Engine Catalog (WineCX 26.3, WineCX Rebased & Gcenx as peer entries)
             Section(l10n.t("在线引擎目录", "Online Engine Catalog")) {
                 ForEach(service.curatedWineCXReleases) { release in
                     wineCXCatalogRow(release)
                 }
+                wineCXRebasedCatalogRow
                 gcenxCatalogRow
             }
         }
@@ -322,7 +345,168 @@ struct EngineSettingsView: View {
         .padding(.vertical, 4)
     }
 
-    // MARK: - Section 2 Peer Entry B: Gcenx macOS_Wine_builds
+    // MARK: - Section 2 Peer Entry B: WineCX Upstream Rebased (dappermint/winecx-gptk)
+
+    private var wineCXRebasedCatalogRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "arrow.triangle.branch")
+                    .foregroundStyle(.teal)
+                    .padding(.top, 2)
+                ContainerFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
+                    Text(l10n.t(
+                        "WineCX 上游 Rebase (\(WineCXRebasedCatalog.repository))",
+                        "WineCX Upstream Rebase (\(WineCXRebasedCatalog.repository))"
+                    ))
+                    .font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: true, vertical: false)
+                    BadgeChip(text: "WineCX Rebased", tint: .teal)
+                        .fixedSize(horizontal: true, vertical: false)
+                    BadgeChip(text: "LGPL-2.1+", tint: .secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                    BadgeChip(text: l10n.t("可选", "Optional"), tint: .secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                    if hasInstalledRebased {
+                        BadgeChip(text: l10n.t("已安装", "Installed"), tint: .accentColor)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button {
+                    rebasedReleasesExpanded = true
+                    Task { await rebasedStore.fetchReleases(using: service) }
+                } label: {
+                    if rebasedStore.isFetching {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(l10n.t("拉取中…", "Fetching…"))
+                        }
+                    } else {
+                        Label(
+                            rebasedStore.releases.isEmpty
+                                ? l10n.t("拉取列表", "Fetch Releases")
+                                : l10n.t("刷新列表", "Refresh Releases"),
+                            systemImage: "arrow.clockwise.circle"
+                        )
+                    }
+                }
+                .controlSize(.small)
+                .disabled(rebasedStore.isFetching)
+                .accessibilityIdentifier("fetch-winecx-rebased-button")
+            }
+
+            Text(l10n.t(
+                "将 CrossOver 26.3 补丁集（msync + D3DMetal ABI）Rebase 至上游较新 Wine 11.x，原生 x86_64 可重定位构建，适用于 macOS 26+，可与 WineCX 26.3 并存并按需选用。",
+                "Rebases the CrossOver 26.3 patchset (msync + D3DMetal ABI) onto newer upstream Wine 11.x. Native x86_64 relocatable build for macOS 26+, coexists alongside WineCX 26.3 for on-demand selection."
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if let err = rebasedStore.lastError, !err.isEmpty {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if rebasedStore.releases.isEmpty {
+                Text(l10n.t(
+                    "点击「拉取列表」从 GitHub 获取 \(WineCXRebasedCatalog.repository) 发行版（含 Libraries.tar.gz，安装后仅加入已安装列表，不覆盖当前默认引擎）。",
+                    "Click \"Fetch Releases\" to load \(WineCXRebasedCatalog.repository) releases from GitHub (includes Libraries.tar.gz; installing preserves your current default engine)."
+                ))
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            } else {
+                DisclosureGroup(
+                    l10n.t(
+                        "可用发行版（\(rebasedStore.releases.count)）",
+                        "Available Releases (\(rebasedStore.releases.count))"
+                    ),
+                    isExpanded: $rebasedReleasesExpanded
+                ) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(rebasedStore.releases) { release in
+                                let installed = rebasedStore.isInstalled(release, in: service.detectedWineEngines)
+                                let relCaps = release.capabilities
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(release.tagName)
+                                            .font(.caption.weight(.semibold).monospaced())
+                                            .lineLimit(1)
+                                        if let hint = release.upstreamWineVersionHint, !hint.isEmpty {
+                                            BadgeChip(text: "Wine \(hint)", tint: .green)
+                                        }
+                                        if let published = release.publishedAt, published.count >= 10 {
+                                            Text(String(published.prefix(10)))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if release.prerelease {
+                                            BadgeChip(text: l10n.t("预览", "Pre"), tint: .orange)
+                                        }
+                                        if installed {
+                                            BadgeChip(text: l10n.t("已安装", "Installed"), tint: .accentColor)
+                                        }
+                                        Spacer()
+                                    }
+                                    if !relCaps.badgeLabels.isEmpty {
+                                        capabilityBadgesRow(relCaps.badgeLabels)
+                                    }
+                                    ForEach(release.assets) { asset in
+                                        HStack(spacing: 8) {
+                                            Text(asset.name)
+                                                .font(.caption2.monospaced())
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Text("· \(formatByteCount(asset.size))")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                            Spacer()
+                                            Button {
+                                                Task {
+                                                    _ = await rebasedStore.downloadAndInstall(
+                                                        release,
+                                                        asset: asset,
+                                                        backend: service,
+                                                        setAsDefault: false
+                                                    )
+                                                }
+                                            } label: {
+                                                if installed {
+                                                    Label(l10n.t("已安装", "Installed"), systemImage: "checkmark.circle.fill")
+                                                } else if rebasedStore.installingTag == release.tagName {
+                                                    Label(l10n.t("安装中…", "Installing…"), systemImage: "arrow.down.circle")
+                                                } else {
+                                                    Label(l10n.t("下载安装", "Install"), systemImage: "arrow.down.circle")
+                                                }
+                                            }
+                                            .controlSize(.mini)
+                                            .disabled(service.isDownloadingEngine || installed)
+                                            .accessibilityIdentifier("install-winecx-rebased-\(release.tagName)")
+                                        }
+                                        .padding(.leading, 8)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                                if release.id != rebasedStore.releases.last?.id {
+                                    Divider()
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                    .frame(maxHeight: 240)
+                }
+                .font(.caption.weight(.medium))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: - Section 2 Peer Entry C: Gcenx macOS_Wine_builds
 
     private var gcenxCatalogRow: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -482,15 +666,17 @@ struct EngineSettingsView: View {
 
     @ViewBuilder
     private func capabilityBadgesRow(_ badges: [String]) -> some View {
-        HStack(spacing: 5) {
+        ContainerFlowLayout(horizontalSpacing: 5, verticalSpacing: 4) {
             ForEach(badges, id: \.self) { label in
                 BadgeChip(text: label, tint: capabilityBadgeTint(label))
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
     }
 
     private func capabilityBadgeTint(_ label: String) -> Color {
         switch label {
+        case "WineCX Rebased": return .mint
         case "msync": return .teal
         case "D3DMetal": return .indigo
         case "Vulkan Portability": return .blue
@@ -523,13 +709,13 @@ struct EngineSettingsView: View {
         if ver.isEmpty || engine.name.localizedCaseInsensitiveContains(ver) {
             return engine.name
         }
-        return "\(engine.name) · v\(ver)"
+        return "\(engine.name) · \(formattedVersionTag(ver))"
     }
 
     private func engineCapabilitiesSummary(_ engine: WineEngineInfo) -> String {
         var parts: [String] = ["x86_64"]
         if !engine.version.isEmpty {
-            parts.append("v\(engine.version)")
+            parts.append(formattedVersionTag(engine.version))
         }
         if engine.hasWineserver {
             parts.append("wineserver")
@@ -544,6 +730,15 @@ struct EngineSettingsView: View {
             parts.append(lic)
         }
         return parts.joined(separator: " · ")
+    }
+
+    private func formattedVersionTag(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = trimmed.lowercased()
+        if low.hasPrefix("wine-") || low.hasPrefix("v") {
+            return trimmed
+        }
+        return "v\(trimmed)"
     }
 
     private func importLocalEngine() {

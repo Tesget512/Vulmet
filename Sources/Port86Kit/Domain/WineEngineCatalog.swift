@@ -98,6 +98,7 @@ public struct WineEngineCapabilities: Codable, Equatable, Sendable {
 
     public var badgeLabels: [String] {
         var badges: [String] = []
+        if channel == .winecxPatched { badges.append("WineCX Rebased") }
         if supportsMsync { badges.append("msync") }
         if supportsD3DMetalABI { badges.append("D3DMetal") }
         if supportsVulkanPortability { badges.append("Vulkan Portability") }
@@ -110,12 +111,14 @@ public struct WineEngineCapabilities: Codable, Equatable, Sendable {
         let channel: String?
         let supportsMsync: Bool?
         let supportsD3DMetalABI: Bool?
+        let supportsD3DMetal: Bool?
         let hasGStreamer: Bool?
 
         enum CodingKeys: String, CodingKey {
             case channel
             case supportsMsync = "supports_msync"
             case supportsD3DMetalABI = "supports_d3dmetal_abi"
+            case supportsD3DMetal = "supports_d3dmetal"
             case hasGStreamer = "has_gstreamer"
         }
     }
@@ -200,6 +203,8 @@ public struct WineEngineCapabilities: Codable, Equatable, Sendable {
         let isPatchedWineCX = haystack.contains("winecx-patched")
             || haystack.contains("winecx_patched")
             || haystack.contains("winecx-gptk")
+            || haystack.contains("winecx-rebased")
+            || haystack.contains("winecx rebased")
             || haystack.contains("patched-winecx")
             || haystack.contains("patched winecx")
             || ((haystack.contains("winecx") || haystack.contains("-cx26")) && haystack.contains("patched"))
@@ -257,9 +262,11 @@ public struct WineEngineCapabilities: Codable, Equatable, Sendable {
     }
 
     private static func readMetadataProbe(near wineRootURL: URL) -> EngineMetadataProbe? {
+        let parentURL = wineRootURL.deletingLastPathComponent()
         let candidates = [
             wineRootURL.appendingPathComponent("port86-engine.json"),
-            wineRootURL.deletingLastPathComponent().appendingPathComponent("port86-engine.json"),
+            parentURL.appendingPathComponent("port86-engine.json"),
+            parentURL.deletingLastPathComponent().appendingPathComponent("port86-engine.json"),
         ]
         let fm = FileManager.default
         for url in candidates where fm.fileExists(atPath: url.path) {
@@ -325,7 +332,9 @@ public struct WineEngineCapabilities: Codable, Equatable, Sendable {
                     needles: ["macdrv_create_metal_device", "D3DMetal", "winemetal"]
                 )
         }
-        let supportsD3DMetalABI = metaProbe?.supportsD3DMetalABI ?? (isCXFamily || hasD3DMetalBinaryMarker)
+        let supportsD3DMetalABI = metaProbe?.supportsD3DMetalABI
+            ?? metaProbe?.supportsD3DMetal
+            ?? (isCXFamily || hasD3DMetalBinaryMarker)
 
         let majorMinor = parseMajorMinor(from: parsedVer)
         let supportsNewWoW64: Bool
@@ -605,6 +614,7 @@ public enum WineEngineCatalog {
     public static let defaultCrossOverAppPath = "/Applications/CrossOver.app"
     public static let crossOverReadOnlySource = "crossover-readonly"
     public static let gcenxRepository = "Gcenx/macOS_Wine_builds"
+    public static let wineCXRebasedRepository = "dappermint/winecx-gptk"
 
     public static let curatedWineCX: [CuratedWineEngineRelease] = [
         CuratedWineEngineRelease(

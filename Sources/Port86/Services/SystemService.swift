@@ -677,7 +677,7 @@ extension BackendService {
         return false
     }
 
-    private func extractWineArchive(archiveURL: URL, to destDir: URL) async -> ProcessResult {
+    func extractWineArchive(archiveURL: URL, to destDir: URL) async -> ProcessResult {
         let low = archiveURL.lastPathComponent.lowercased()
         if low.hasSuffix(".tar.zst") || low.hasSuffix(".tzst") {
             let zstdCandidates = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"]
