@@ -16,6 +16,7 @@ struct LibraryView: View {
     @State private var searchText = ""
     @State private var filter: LibraryFilter = .all
     @AppStorage("libraryViewMode") private var viewModeRaw: String = LibraryViewMode.grid.rawValue
+    @AppStorage("librarySortOrder") private var sortOrderRaw: String = LibrarySortOrder.favoritesFirst.rawValue
     @State private var selectedItemID: UUID?
     @State private var showInspector = true
     @State private var showLiveLog = false
@@ -39,6 +40,11 @@ struct LibraryView: View {
         nonmutating set { viewModeRaw = newValue.rawValue }
     }
 
+    private var sortOrder: LibrarySortOrder {
+        get { LibrarySortOrder(rawValue: sortOrderRaw) ?? .favoritesFirst }
+        nonmutating set { sortOrderRaw = newValue.rawValue }
+    }
+
     private func selectedItem(in items: [LibraryItem]) -> LibraryItem? {
         if let id = selectedItemID, let match = items.first(where: { $0.id == id }) {
             return match
@@ -60,7 +66,7 @@ struct LibraryView: View {
     }
 
     private var filteredItems: [LibraryItem] {
-        allProducts.filter { item in
+        let matching = allProducts.filter { item in
             switch filter {
             case .all: break
             case .app: if item.category != .app { return false }
@@ -73,6 +79,15 @@ struct LibraryView: View {
                 || item.winePrefix.lowercased().contains(q)
                 || item.selectedBottle.lowercased().contains(q)
         }
+        return LibrarySorter.sort(matching, by: sortOrder)
+    }
+
+    private var steamCoverPrefetchKey: String {
+        store.items
+            .filter { $0.customCoverPath.isEmpty && !$0.resolvedSteamAppID.isEmpty }
+            .map(\.resolvedSteamAppID)
+            .sorted()
+            .joined(separator: ",")
     }
 
     private var steamInstalled: Bool { service.steamStatus?.installed == true }
@@ -101,6 +116,27 @@ struct LibraryView: View {
         }
         .task(id: itemHealthRefreshKey) {
             await service.refreshItemHealth(items: store.items)
+        }
+        .task(id: steamCoverPrefetchKey) {
+            let appIDs = Array(Set(
+                store.items
+                    .filter { $0.customCoverPath.isEmpty && !$0.resolvedSteamAppID.isEmpty }
+                    .map(\.resolvedSteamAppID)
+            )).sorted()
+            guard !appIDs.isEmpty else { return }
+            let coversDir = store.coversDir
+            for appID in appIDs {
+                if Task.isCancelled { break }
+                let dest = SteamArtworkResolver.cachedCoverURL(appID: appID, coversDirectory: coversDir)
+                if FileManager.default.fileExists(atPath: dest.path) { continue }
+                if let downloaded = await SteamArtworkResolver.fetchAndCacheCover(
+                    appID: appID,
+                    coversDirectory: coversDir
+                ) {
+                    AppIconCache.shared.invalidate(path: downloaded)
+                    store.coverRevision &+= 1
+                }
+            }
         }
         .onChange(of: service.pendingIncomingURLs) { _, _ in
             service.presentNextIncomingURLIfIdle()
@@ -265,6 +301,23 @@ struct LibraryView: View {
             )
 
             Spacer(minLength: 4)
+
+            Picker(
+                l10n.t("排序方式", "Sort By"),
+                selection: Binding(
+                    get: { sortOrder },
+                    set: { sortOrder = $0 }
+                )
+            ) {
+                ForEach(LibrarySortOrder.allCases) { order in
+                    Text(l10n.t(order.labelZH, order.labelEN)).tag(order)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .frame(width: 112)
+            .help(l10n.t("游戏库排序", "Sort Library"))
 
             Picker(
                 l10n.t("视图模式", "View Mode"),

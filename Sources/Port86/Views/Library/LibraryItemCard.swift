@@ -1,6 +1,67 @@
 import AppKit
 import Port86Kit
 import SwiftUI
+import UniformTypeIdentifiers
+
+@MainActor
+func promptAndSetCustomCover(for item: LibraryItem, store: LibraryStore, l10n: L10n) {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    panel.allowedContentTypes = [.image, .png, .jpeg, .webP]
+    panel.message = l10n.t(
+        "选择本地封面图（PNG / JPG / WebP）",
+        "Choose a local cover image (PNG / JPG / WebP)"
+    )
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    _ = store.setCustomCover(id: item.id, sourceImageURL: url)
+}
+
+struct LibraryCoverBanner: View {
+    let coverPath: String
+    let height: CGFloat
+    @State private var loadedImage: NSImage?
+
+    init(coverPath: String, height: CGFloat = 96) {
+        self.coverPath = coverPath
+        self.height = height
+        _loadedImage = State(initialValue: AppIconCache.shared.cachedImage(forPath: coverPath))
+    }
+
+    var body: some View {
+        Group {
+            if let image = loadedImage {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fill)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: height)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+                    )
+            }
+        }
+        .task(id: coverPath) {
+            guard !coverPath.isEmpty else {
+                loadedImage = nil
+                return
+            }
+            if let cached = AppIconCache.shared.cachedImage(forPath: coverPath) {
+                loadedImage = cached
+                return
+            }
+            let decoded = await AppIconCache.shared.loadImage(forPath: coverPath)
+            if !Task.isCancelled {
+                loadedImage = decoded
+            }
+        }
+    }
+}
 
 struct LibraryItemIcon: View {
     let item: LibraryItem
@@ -111,16 +172,43 @@ struct LibraryItemCard: View {
         service.backendResolution(for: item)
     }
 
+    private var coverPath: String? {
+        store.resolvedCoverPath(for: item)
+    }
+
+    private var isPersistedInStore: Bool {
+        store.items.contains(where: { $0.id == item.id })
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
+            if let coverPath {
+                LibraryCoverBanner(coverPath: coverPath, height: 92)
+            }
             HStack(alignment: .top, spacing: 12) {
                 LibraryItemIcon(item: item, size: 52)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(item.title)
-                        .font(.headline)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(item.exePath)
+                    HStack(spacing: 4) {
+                        Text(item.title)
+                            .font(.headline)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(item.exePath)
+                        Spacer(minLength: 2)
+                        if isPersistedInStore {
+                            Button {
+                                store.toggleFavorite(id: item.id)
+                            } label: {
+                                Image(systemName: item.isFavorite ? "star.fill" : "star")
+                                    .font(.caption)
+                                    .foregroundStyle(item.isFavorite ? Color.yellow : Color.secondary.opacity(isHovering ? 0.8 : 0.4))
+                                    .frame(width: 20, height: 20)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(item.isFavorite ? l10n.t("取消收藏置顶", "Remove Favorite") : l10n.t("收藏置顶 ★", "Favorite ★"))
+                        }
+                    }
 
                     Text("\(containerLabel) · \(item.graphicsBackend.title(l10n))")
                         .font(.caption)
@@ -217,6 +305,13 @@ struct LibraryItemCard: View {
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
+
+            if item.totalPlayTimeSeconds >= 1 {
+                Text("· \(PlayTimeFormatter.format(seconds: item.totalPlayTimeSeconds, isChinese: l10n.language == .zhHans))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
     }
 
@@ -230,6 +325,16 @@ struct LibraryItemCard: View {
             Button(l10n.t("启动", "Launch"), action: onLaunch)
         }
         Divider()
+        if isPersistedInStore {
+            Button {
+                store.toggleFavorite(id: item.id)
+            } label: {
+                Label(
+                    item.isFavorite ? l10n.t("取消收藏", "Unfavorite") : l10n.t("收藏置顶 ★", "Favorite ★"),
+                    systemImage: item.isFavorite ? "star.slash" : "star.fill"
+                )
+            }
+        }
         Button(l10n.t("编辑配置…", "Edit Settings…"), action: onEdit)
         Button(l10n.t("查看运行日志", "View Logs"), action: onShowLog)
         Button(l10n.t("打开所属容器", "Open Container")) {
@@ -238,6 +343,28 @@ struct LibraryItemCard: View {
         }
         Button(l10n.t("在访达中显示", "Reveal in Finder")) {
             service.revealItemDirectory(item)
+        }
+        let saveDirs = service.saveDirectories(for: item)
+        if !saveDirs.isEmpty {
+            Menu(l10n.t("打开存档 / 配置目录", "Open Save / Config Folder")) {
+                ForEach(saveDirs) { dir in
+                    Button(l10n.t(dir.kind.labelZH, dir.kind.labelEN)) {
+                        service.openSaveDirectory(dir, for: item)
+                    }
+                }
+            }
+        }
+        if isPersistedInStore {
+            Menu(l10n.t("封面图", "Cover Art")) {
+                Button(l10n.t("选择自定义封面…", "Choose Custom Cover…")) {
+                    promptAndSetCustomCover(for: item, store: store, l10n: l10n)
+                }
+                if !item.customCoverPath.isEmpty {
+                    Button(l10n.t("恢复默认 / Steam 封面", "Clear Custom Cover")) {
+                        store.clearCustomCover(id: item.id)
+                    }
+                }
+            }
         }
         Button(l10n.t("导出 .app 快捷方式…", "Export .app Shortcut…")) {
             promptAndExportAppShortcut(for: item, service: service, l10n: l10n)
@@ -366,12 +493,21 @@ struct LibraryItemListRow: View {
         service.backendResolution(for: item)
     }
 
+    private var isPersistedInStore: Bool {
+        store.items.contains(where: { $0.id == item.id })
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             LibraryItemIcon(item: item, size: 36)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
+                    if item.isFavorite {
+                        Image(systemName: "star.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.yellow)
+                    }
                     Text(item.title)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
@@ -382,14 +518,30 @@ struct LibraryItemListRow: View {
                         BadgeChip(text: issue.badgeText(l10n), tint: .red)
                     }
                 }
-                Text("\(containerLabel) · \(item.graphicsBackend.title(l10n))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text("\(containerLabel) · \(item.graphicsBackend.title(l10n))")
+                    if item.totalPlayTimeSeconds >= 1 {
+                        Text("· \(PlayTimeFormatter.format(seconds: item.totalPlayTimeSeconds, isChinese: l10n.language == .zhHans))")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 8) {
+                if isPersistedInStore {
+                    Button {
+                        store.toggleFavorite(id: item.id)
+                    } label: {
+                        Image(systemName: item.isFavorite ? "star.fill" : "star")
+                            .font(.caption)
+                            .foregroundStyle(item.isFavorite ? Color.yellow : Color.secondary.opacity(0.6))
+                    }
+                    .buttonStyle(.plain)
+                    .help(item.isFavorite ? l10n.t("取消收藏置顶", "Remove Favorite") : l10n.t("收藏置顶 ★", "Favorite ★"))
+                }
                 if isRunning {
                     Button(role: .destructive) {
                         Task { await service.forceStopLibraryItem(item) }
@@ -415,10 +567,25 @@ struct LibraryItemListRow: View {
                 }
 
                 Menu {
+                    if isPersistedInStore {
+                        Button(item.isFavorite ? l10n.t("取消收藏", "Unfavorite") : l10n.t("收藏置顶 ★", "Favorite ★")) {
+                            store.toggleFavorite(id: item.id)
+                        }
+                    }
                     Button(l10n.t("编辑配置…", "Edit Settings…"), action: onEdit)
                     Button(l10n.t("查看运行日志", "View Logs"), action: onShowLog)
                     Button(l10n.t("在访达中显示", "Reveal in Finder")) {
                         service.revealItemDirectory(item)
+                    }
+                    let saveDirs = service.saveDirectories(for: item)
+                    if !saveDirs.isEmpty {
+                        Menu(l10n.t("打开存档 / 配置目录", "Open Save / Config Folder")) {
+                            ForEach(saveDirs) { dir in
+                                Button(l10n.t(dir.kind.labelZH, dir.kind.labelEN)) {
+                                    service.openSaveDirectory(dir, for: item)
+                                }
+                            }
+                        }
                     }
                     Button(l10n.t("导出 .app 快捷方式…", "Export .app Shortcut…")) {
                         promptAndExportAppShortcut(for: item, service: service, l10n: l10n)
@@ -467,10 +634,25 @@ struct LibraryItemListRow: View {
             isHovering = hovering
         }
         .contextMenu {
+            if isPersistedInStore {
+                Button(item.isFavorite ? l10n.t("取消收藏", "Unfavorite") : l10n.t("收藏置顶 ★", "Favorite ★")) {
+                    store.toggleFavorite(id: item.id)
+                }
+            }
             Button(l10n.t("编辑配置…", "Edit Settings…"), action: onEdit)
             Button(l10n.t("查看运行日志", "View Logs"), action: onShowLog)
             Button(l10n.t("在访达中显示", "Reveal in Finder")) {
                 service.revealItemDirectory(item)
+            }
+            let saveDirs = service.saveDirectories(for: item)
+            if !saveDirs.isEmpty {
+                Menu(l10n.t("打开存档 / 配置目录", "Open Save / Config Folder")) {
+                    ForEach(saveDirs) { dir in
+                        Button(l10n.t(dir.kind.labelZH, dir.kind.labelEN)) {
+                            service.openSaveDirectory(dir, for: item)
+                        }
+                    }
+                }
             }
             Divider()
             Button(l10n.t("从库中移除", "Remove from Library")) {

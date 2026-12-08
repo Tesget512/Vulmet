@@ -198,6 +198,7 @@ extension BackendService {
         }
 
         let itemID = item.id
+        let sessionStartedAt = Date()
         lastError = nil
         detectedMissingVerbs = []
         detectedLocaleEmulatorHint = false
@@ -209,7 +210,7 @@ extension BackendService {
             id: itemID,
             title: item.title,
             isRunning: true,
-            startedAt: Date(),
+            startedAt: sessionStartedAt,
             endedAt: nil,
             exitCode: nil,
             log: "[Port86 Direct] Preparing \(effectiveBackend.rawValue) runtime...\n"
@@ -588,12 +589,14 @@ extension BackendService {
                             self.mergeDetectedMissingRuntimes(detected)
                         }
                         self.sessionProcesses.removeValue(forKey: itemID)
+                        let endedAt = Date()
                         if var s = self.appSessions[itemID] {
                             s.isRunning = false
                             s.exitCode = code
-                            s.endedAt = Date()
+                            s.endedAt = endedAt
                             self.appSessions[itemID] = s
                         }
+                        store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
                         self.hudManager.sessionEnded(id: itemID)
                     }
                 }

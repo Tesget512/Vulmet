@@ -756,7 +756,8 @@ extension BackendService {
                 wineRoot: wineRoot,
                 winePrefix: managedSteamPrefixURL.path,
                 graphicsBackend: defaultBackend,
-                customEnv: gameEnv
+                customEnv: gameEnv,
+                steamAppID: game.appid
             ))
             added += 1
         }

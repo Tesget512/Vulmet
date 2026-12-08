@@ -5,15 +5,18 @@ import Port86Kit
 final class LibraryStore: ObservableObject {
     @Published var items: [LibraryItem] = []
     @Published var loadRecoveryWarning: String? = nil
+    @Published var coverRevision: Int = 0
 
     let supportDir: URL
     let libraryURL: URL
     let iconsDir: URL
+    let coversDir: URL
 
     init() {
         self.supportDir = Port86Paths.supportDirectory()
         self.libraryURL = supportDir.appendingPathComponent("library.json")
         self.iconsDir = supportDir.appendingPathComponent("Icons", isDirectory: true)
+        self.coversDir = supportDir.appendingPathComponent("Covers", isDirectory: true)
         load()
     }
 
@@ -113,10 +116,14 @@ final class LibraryStore: ObservableObject {
     }
 
     func delete(id: UUID) {
-        if let item = items.first(where: { $0.id == id }),
-           !item.iconPath.isEmpty,
-           item.iconPath.hasPrefix(iconsDir.path) {
-            try? FileManager.default.removeItem(atPath: item.iconPath)
+        if let item = items.first(where: { $0.id == id }) {
+            if !item.iconPath.isEmpty, item.iconPath.hasPrefix(iconsDir.path) {
+                try? FileManager.default.removeItem(atPath: item.iconPath)
+            }
+            if !item.customCoverPath.isEmpty, item.customCoverPath.hasPrefix(coversDir.path) {
+                try? FileManager.default.removeItem(atPath: item.customCoverPath)
+                AppIconCache.shared.invalidate(path: item.customCoverPath)
+            }
         }
         items.removeAll { $0.id == id }
         save()
@@ -159,6 +166,108 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    func toggleFavorite(id: UUID) {
+        if let idx = items.firstIndex(where: { $0.id == id }) {
+            items[idx].isFavorite.toggle()
+            save()
+        }
+    }
+
+    func addPlayTime(id: UUID, startedAt: Date, endedAt: Date = Date()) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        let updated = PlayTimeFormatter.accumulate(
+            existingSeconds: items[idx].totalPlayTimeSeconds,
+            startedAt: startedAt,
+            endedAt: endedAt
+        )
+        guard updated > items[idx].totalPlayTimeSeconds else { return }
+        items[idx].totalPlayTimeSeconds = updated
+        save()
+    }
+
+    func resolvedCoverPath(for item: LibraryItem) -> String? {
+        let custom = item.customCoverPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            return custom
+        }
+        let appID = item.resolvedSteamAppID
+        if !appID.isEmpty {
+            let cached = SteamArtworkResolver.cachedCoverURL(appID: appID, coversDirectory: coversDir).path
+            if FileManager.default.fileExists(atPath: cached) {
+                return cached
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    func setCustomCover(id: UUID, sourceImageURL: URL) -> String? {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return nil }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: coversDir, withIntermediateDirectories: true)
+        let ext = sourceImageURL.pathExtension.isEmpty ? "png" : sourceImageURL.pathExtension.lowercased()
+        let destURL = coversDir.appendingPathComponent("custom-\(id.uuidString).\(ext)")
+        let oldPath = items[idx].customCoverPath
+        if !oldPath.isEmpty && oldPath.hasPrefix(coversDir.path) && oldPath != destURL.path {
+            try? fm.removeItem(atPath: oldPath)
+            AppIconCache.shared.invalidate(path: oldPath)
+        }
+        if fm.fileExists(atPath: destURL.path) {
+            try? fm.removeItem(at: destURL)
+        }
+        do {
+            try fm.copyItem(at: sourceImageURL, to: destURL)
+            AppIconCache.shared.invalidate(path: destURL.path)
+            items[idx].customCoverPath = destURL.path
+            save()
+            return destURL.path
+        } catch {
+            return nil
+        }
+    }
+
+    func clearCustomCover(id: UUID) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        let oldPath = items[idx].customCoverPath
+        if !oldPath.isEmpty {
+            if oldPath.hasPrefix(coversDir.path) {
+                try? FileManager.default.removeItem(atPath: oldPath)
+            }
+            AppIconCache.shared.invalidate(path: oldPath)
+            items[idx].customCoverPath = ""
+            save()
+        }
+    }
+
+    @discardableResult
+    func renamePrefixPath(from oldPath: String, to newPath: String) -> Int {
+        let oldStd = normalizedPath(oldPath)
+        let newStd = normalizedPath(newPath)
+        guard oldStd != newStd else { return 0 }
+        var updatedCount = 0
+        for idx in items.indices {
+            guard items[idx].runnerMode == .customWine,
+                  !items[idx].winePrefix.isEmpty,
+                  normalizedPath(items[idx].winePrefix) == oldStd else {
+                continue
+            }
+            items[idx].winePrefix = newPath
+            items[idx].containerID = ContainerID.wine(newPath).rawValue
+            if items[idx].exePath.hasPrefix(oldPath + "/") {
+                items[idx].exePath = newPath + String(items[idx].exePath.dropFirst(oldPath.count))
+            }
+            if items[idx].workingDir.hasPrefix(oldPath + "/") {
+                items[idx].workingDir = newPath + String(items[idx].workingDir.dropFirst(oldPath.count))
+            } else if items[idx].workingDir == oldPath {
+                items[idx].workingDir = newPath
+            }
+            updatedCount += 1
+        }
+        if updatedCount > 0 {
+            save()
+        }
+        return updatedCount
+    }
     @discardableResult
     func duplicate(id: UUID) -> LibraryItem? {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return nil }

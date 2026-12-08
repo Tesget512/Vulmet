@@ -62,8 +62,13 @@ struct LibraryInspectorView: View {
         let isRunning = sessionStatus.isItemRunning(item.id)
         let issue = service.itemHealthIssue(item)
         let resolution = service.backendResolution(for: item)
+        let coverPath = store.resolvedCoverPath(for: item)
+        let isPersisted = store.items.contains(where: { $0.id == item.id })
 
         return VStack(alignment: .leading, spacing: 14) {
+            if let coverPath {
+                LibraryCoverBanner(coverPath: coverPath, height: 118)
+            }
             HStack(alignment: .center, spacing: 12) {
                 LibraryItemIcon(item: item, size: 56)
                 VStack(alignment: .leading, spacing: 4) {
@@ -83,6 +88,17 @@ struct LibraryInspectorView: View {
                     }
                 }
                 Spacer(minLength: 0)
+                if isPersisted {
+                    Button {
+                        store.toggleFavorite(id: item.id)
+                    } label: {
+                        Image(systemName: item.isFavorite ? "star.fill" : "star")
+                            .font(.body)
+                            .foregroundStyle(item.isFavorite ? Color.yellow : Color.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(item.isFavorite ? l10n.t("取消收藏置顶", "Remove Favorite") : l10n.t("收藏置顶 ★", "Favorite ★"))
+                }
             }
 
             HStack(spacing: 8) {
@@ -142,6 +158,14 @@ struct LibraryInspectorView: View {
             inspectorRow(
                 label: l10n.t("最近运行", "Last Run"),
                 value: formattedLastRun(item.lastLaunchedAt)
+            )
+
+            inspectorRow(
+                label: l10n.t("累计游玩", "Playtime"),
+                value: PlayTimeFormatter.format(
+                    seconds: item.totalPlayTimeSeconds,
+                    isChinese: l10n.language == .zhHans
+                )
             )
 
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -251,6 +275,64 @@ struct LibraryInspectorView: View {
                 systemImage: "folder"
             ) {
                 service.revealItemDirectory(item)
+            }
+
+            let saveDirs = service.saveDirectories(for: item)
+            if !saveDirs.isEmpty {
+                Menu {
+                    ForEach(saveDirs) { dir in
+                        Button {
+                            service.openSaveDirectory(dir, for: item)
+                        } label: {
+                            Label(
+                                l10n.t(dir.kind.labelZH, dir.kind.labelEN),
+                                systemImage: dir.exists ? "folder.fill" : "folder"
+                            )
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "externaldrive.badge.checkmark")
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                            .frame(width: 16, alignment: .center)
+                        Text(l10n.t("打开存档 / 配置目录", "Open Save / Config Folder"))
+                            .font(.callout)
+                            .foregroundStyle(Color.primary)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary.opacity(0.6))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(0.04))
+                    )
+                    .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+            }
+
+            if store.items.contains(where: { $0.id == item.id }) {
+                inspectorActionRow(
+                    title: item.customCoverPath.isEmpty
+                        ? l10n.t("设置自定义封面图…", "Set Custom Cover…")
+                        : l10n.t("更换自定义封面图…", "Change Custom Cover…"),
+                    systemImage: "photo"
+                ) {
+                    promptAndSetCustomCover(for: item, store: store, l10n: l10n)
+                }
+                if !item.customCoverPath.isEmpty {
+                    inspectorActionRow(
+                        title: l10n.t("清除自定义封面", "Clear Custom Cover"),
+                        systemImage: "photo.badge.minus"
+                    ) {
+                        store.clearCustomCover(id: item.id)
+                    }
+                }
             }
 
             inspectorActionRow(

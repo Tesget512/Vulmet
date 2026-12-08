@@ -802,6 +802,10 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var linkedSourceFolder: String? = nil
     var createdAt: Date = Date()
     var lastLaunchedAt: Date? = nil
+    var isFavorite: Bool = false
+    var totalPlayTimeSeconds: Double = 0
+    var customCoverPath: String = ""
+    var steamAppID: String = ""
 
     enum CodingKeys: String, CodingKey {
         case id, title, category, exePath, workingDir, arguments, iconPath
@@ -812,6 +816,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         case customEnv, options, noCache, profile
         case dxvkHud, dxvkFrameRate, dxvkDisableMetalArgBuffers, dxmtHud, preLaunchCommand
         case linkedSourceFolder, createdAt, lastLaunchedAt
+        case isFavorite, totalPlayTimeSeconds, customCoverPath, steamAppID
     }
 
     init(
@@ -850,7 +855,11 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         preLaunchCommand: String = "",
         linkedSourceFolder: String? = nil,
         createdAt: Date = Date(),
-        lastLaunchedAt: Date? = nil
+        lastLaunchedAt: Date? = nil,
+        isFavorite: Bool = false,
+        totalPlayTimeSeconds: Double = 0,
+        customCoverPath: String = "",
+        steamAppID: String = ""
     ) {
         self.id = id
         self.title = title
@@ -888,6 +897,10 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         self.linkedSourceFolder = linkedSourceFolder
         self.createdAt = createdAt
         self.lastLaunchedAt = lastLaunchedAt
+        self.isFavorite = isFavorite
+        self.totalPlayTimeSeconds = totalPlayTimeSeconds
+        self.customCoverPath = customCoverPath
+        self.steamAppID = steamAppID
     }
 
     init(from decoder: Decoder) throws {
@@ -933,6 +946,10 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         linkedSourceFolder = try c.decodeIfPresent(String.self, forKey: .linkedSourceFolder)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         lastLaunchedAt = try c.decodeIfPresent(Date.self, forKey: .lastLaunchedAt)
+        isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+        totalPlayTimeSeconds = max(0, try c.decodeIfPresent(Double.self, forKey: .totalPlayTimeSeconds) ?? 0)
+        customCoverPath = try c.decodeIfPresent(String.self, forKey: .customCoverPath) ?? ""
+        steamAppID = try c.decodeIfPresent(String.self, forKey: .steamAppID) ?? ""
     }
 
     func encode(to encoder: Encoder) throws {
@@ -973,10 +990,23 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         try c.encodeIfPresent(linkedSourceFolder, forKey: .linkedSourceFolder)
         try c.encode(createdAt, forKey: .createdAt)
         try c.encodeIfPresent(lastLaunchedAt, forKey: .lastLaunchedAt)
+        try c.encode(isFavorite, forKey: .isFavorite)
+        try c.encode(totalPlayTimeSeconds, forKey: .totalPlayTimeSeconds)
+        try c.encode(customCoverPath, forKey: .customCoverPath)
+        try c.encode(steamAppID, forKey: .steamAppID)
     }
 
     var resolvedProductID: String {
         productID.isEmpty ? ProductID.manual(path: exePath) : productID
+    }
+
+    var resolvedSteamAppID: String {
+        SteamArtworkResolver.extractSteamAppID(
+            explicitSteamAppID: steamAppID,
+            productID: resolvedProductID,
+            customEnv: customEnv,
+            arguments: arguments
+        ) ?? ""
     }
 
     var resolvedContainerID: ContainerID {
@@ -996,6 +1026,14 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var isManagedSteamClient: Bool {
         provider == .steam && (productKind == .launcher || productID == ProductID.steamClient)
     }
+}
+
+extension LibraryItem: LibrarySortableItem {
+    var sortableTitle: String { title }
+    var sortableIsFavorite: Bool { isFavorite }
+    var sortableLastLaunchedAt: Date? { lastLaunchedAt }
+    var sortableTotalPlayTimeSeconds: Double { totalPlayTimeSeconds }
+    var sortableCreatedAt: Date { createdAt }
 }
 
 enum FontSmoothMode: String, Codable, CaseIterable, Identifiable {

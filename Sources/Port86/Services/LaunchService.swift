@@ -1004,4 +1004,26 @@ extension BackendService {
     func revealInFinder(path: String) {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
+
+    func containerRootPath(for item: LibraryItem) -> String {
+        switch item.runnerMode {
+        case .customWine:
+            return item.winePrefix
+        case .crossoverBottle:
+            return bottlesResponse?.bottles.first(where: { $0.bottle == item.selectedBottle })?.bottlePath ?? ""
+        }
+    }
+
+    func saveDirectories(for item: LibraryItem) -> [ContainerSaveDirectory] {
+        let root = containerRootPath(for: item)
+        guard !root.isEmpty else { return [] }
+        return ContainerSaveDirectoryLocator.listSaveDirectories(forContainerRoot: root)
+    }
+
+    func openSaveDirectory(_ directory: ContainerSaveDirectory, for item: LibraryItem) {
+        let root = containerRootPath(for: item)
+        guard !root.isEmpty else { return }
+        let bestPath = ContainerSaveDirectoryLocator.bestOpenablePath(for: directory, containerRoot: root)
+        NSWorkspace.shared.open(URL(fileURLWithPath: bestPath, isDirectory: true))
+    }
 }
