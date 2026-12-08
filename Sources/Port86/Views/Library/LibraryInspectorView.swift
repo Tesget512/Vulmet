@@ -5,6 +5,7 @@ import SwiftUI
 struct LibraryInspectorView: View {
     @ObservedObject var service: BackendService
     @ObservedObject var store: LibraryStore
+    @ObservedObject private var sessionStatus: SessionStatusStore
     let item: LibraryItem?
     let onEdit: (LibraryItem) -> Void
     let onShowLog: (LibraryItem) -> Void
@@ -12,6 +13,25 @@ struct LibraryInspectorView: View {
     let onRequestUninstall: (LibraryItem) -> Void
 
     @EnvironmentObject private var l10n: L10n
+
+    init(
+        service: BackendService,
+        store: LibraryStore,
+        item: LibraryItem?,
+        onEdit: @escaping (LibraryItem) -> Void,
+        onShowLog: @escaping (LibraryItem) -> Void,
+        onLaunch: @escaping (LibraryItem) -> Void,
+        onRequestUninstall: @escaping (LibraryItem) -> Void
+    ) {
+        self.service = service
+        self.store = store
+        self._sessionStatus = ObservedObject(wrappedValue: service.sessionLogStore.status)
+        self.item = item
+        self.onEdit = onEdit
+        self.onShowLog = onShowLog
+        self.onLaunch = onLaunch
+        self.onRequestUninstall = onRequestUninstall
+    }
 
     var body: some View {
         if let item {
@@ -39,7 +59,7 @@ struct LibraryInspectorView: View {
     }
 
     private func headerSection(_ item: LibraryItem) -> some View {
-        let isRunning = service.isItemRunning(item.id)
+        let isRunning = sessionStatus.isItemRunning(item.id)
         let issue = service.itemHealthIssue(item)
         let resolution = service.backendResolution(for: item)
 
@@ -100,15 +120,13 @@ struct LibraryInspectorView: View {
                     .buttonStyle(.borderedProminent)
                 }
 
-                if !item.isSteamProduct {
-                    Button {
-                        onEdit(item)
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                    .buttonStyle(.bordered)
-                    .help(l10n.t("编辑配置…", "Edit Settings…"))
+                Button {
+                    onEdit(item)
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
                 }
+                .buttonStyle(.bordered)
+                .help(l10n.t("编辑配置…", "Edit Settings…"))
             }
             .controlSize(.regular)
         }
@@ -156,7 +174,7 @@ struct LibraryInspectorView: View {
                 )
             }
 
-            if item.hudOverride != .inherit {
+            if item.hudOverride != .inherit || item.isSteamProduct || SteamCompat.isSteamExecutable(item.exePath) {
                 inspectorRow(
                     label: l10n.t("性能浮层", "HUD"),
                     value: item.hudOverride.title(l10n)
@@ -164,6 +182,13 @@ struct LibraryInspectorView: View {
             }
 
             if item.isSteamProduct || SteamCompat.isSteamExecutable(item.exePath) {
+                inspectorRow(
+                    label: l10n.t("Steam 缩放", "Steam Scale"),
+                    value: item.steamUIScaleOverride?.title(l10n) ?? l10n.t(
+                        "跟随全局 (\(service.globalSteamUIScale.localizedLabelZH))",
+                        "Follow Global (\(service.globalSteamUIScale.localizedLabelEN))"
+                    )
+                )
                 if service.steamHostsStatus.detected {
                     inspectorRow(
                         label: "hosts 302",
@@ -214,13 +239,11 @@ struct LibraryInspectorView: View {
                 .foregroundStyle(.secondary)
                 .padding(.bottom, 2)
 
-            if !item.isSteamProduct {
-                inspectorActionRow(
-                    title: l10n.t("编辑程序配置…", "Edit Configuration…"),
-                    systemImage: "slider.horizontal.3"
-                ) {
-                    onEdit(item)
-                }
+            inspectorActionRow(
+                title: l10n.t("编辑程序配置…", "Edit Configuration…"),
+                systemImage: "slider.horizontal.3"
+            ) {
+                onEdit(item)
             }
 
             inspectorActionRow(
@@ -341,11 +364,23 @@ struct LibraryInspectorView: View {
         guard let date else {
             return l10n.t("从未运行", "Never")
         }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = Locale(identifier: l10n.language == .zhHans ? "zh_CN" : "en_US")
-        formatter.unitsStyle = .short
+        let formatter = l10n.language == .zhHans ? Self.zhRelativeFormatter : Self.enRelativeFormatter
         return formatter.localizedString(for: date, relativeTo: Date())
     }
+
+    private static let zhRelativeFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.unitsStyle = .short
+        return f
+    }()
+
+    private static let enRelativeFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "en_US")
+        f.unitsStyle = .short
+        return f
+    }()
 
     private func containerName(for item: LibraryItem) -> String {
         switch item.runnerMode {

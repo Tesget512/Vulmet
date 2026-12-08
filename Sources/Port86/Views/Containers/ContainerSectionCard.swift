@@ -59,7 +59,7 @@ struct ContainerSectionCard<HeaderAccessory: View, Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(.regularMaterial)
+                .fill(Color(nsColor: .controlBackgroundColor))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(isDestructive ? Color.red.opacity(0.035) : Color.clear)
@@ -68,7 +68,7 @@ struct ContainerSectionCard<HeaderAccessory: View, Content: View>: View {
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(
-                    isDestructive ? Color.red.opacity(0.28) : Color.primary.opacity(0.09),
+                    isDestructive ? Color.red.opacity(0.28) : Color.primary.opacity(0.08),
                     lineWidth: 1
                 )
         )
@@ -287,19 +287,36 @@ struct ContainerLinkedAppsCard: View {
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 8)
-                            if service.isItemRunning(item.id) {
-                                Button(l10n.t("停止", "Stop"), role: .destructive) {
-                                    Task { await service.forceStopLibraryItem(item) }
-                                }
-                            } else {
-                                Button(l10n.t("启动", "Launch")) {
-                                    service.launchLibraryItem(item, store: store)
-                                }
-                            }
+                            ContainerLinkedAppActionButton(
+                                service: service,
+                                store: store,
+                                sessionStatus: service.sessionLogStore.status,
+                                item: item
+                            )
                         }
                         .controlSize(.small)
                     }
                 }
+            }
+        }
+    }
+}
+
+private struct ContainerLinkedAppActionButton: View {
+    let service: BackendService
+    let store: LibraryStore
+    @ObservedObject var sessionStatus: SessionStatusStore
+    let item: LibraryItem
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        if sessionStatus.isItemRunning(item.id) {
+            Button(l10n.t("停止", "Stop"), role: .destructive) {
+                Task { await service.forceStopLibraryItem(item) }
+            }
+        } else {
+            Button(l10n.t("启动", "Launch")) {
+                service.launchLibraryItem(item, store: store)
             }
         }
     }

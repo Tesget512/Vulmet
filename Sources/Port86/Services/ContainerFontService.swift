@@ -76,6 +76,7 @@ extension BackendService {
         }
 
         var resolvedURLs: [CJKFontRole: URL] = [:]
+        var resolvedAdditionalWeights: [CJKFontRole: [URL]] = [:]
         var primaryDownloadError: String? = nil
         let needsPanCJK = !requiredRoles.isEmpty
         let preferredProxy = needsPanCJK ? await resolvePreferredProxyAsync() : nil
@@ -90,21 +91,38 @@ extension BackendService {
                 let asset = item.asset
                 let baseProgress = 0.10 + Double(idx) * spanPerAsset
                 let cachedURL = WineFontManager.cachedFontURL(for: asset, supportDir: port86SupportDir)
+                let expectedCacheWeights: [(weight: ManagedCJKFontWeight, url: URL)] = asset.weightEntries.map { weight in
+                    (weight, WineFontManager.cachedFontURL(for: weight, supportDir: port86SupportDir))
+                }
                 let prefixFontURL = URL(fileURLWithPath: targetRoot, isDirectory: true)
                     .appendingPathComponent("drive_c/windows/Fonts/\(asset.filename)")
 
-                let existing = await Task.detached(priority: .userInitiated) { () -> URL? in
-                    if FontCatalog.validateStaticTrueTypeFile(at: prefixFontURL).isValid {
-                        return prefixFontURL
+                // Always check Cache/Fonts FIRST (never prefer prefixFontURL over Cache/Fonts) so
+                // re-applying fonts overwrites previously-corrupted prefix TTFs from clean cached files,
+                // and verify all configured multi-weight entries exist in the cache.
+                let cacheSnapshot = await Task.detached(priority: .userInitiated) { () -> (allValid: Bool, primaryURL: URL?, additionalURLs: [URL]) in
+                    var primaryURL: URL? = nil
+                    var additionalURLs: [URL] = []
+                    var allValid = true
+                    for entry in expectedCacheWeights {
+                        if FontCatalog.validateStaticTrueTypeFile(at: entry.url).isValid {
+                            if entry.weight.isPrimary {
+                                primaryURL = entry.url
+                            } else {
+                                additionalURLs.append(entry.url)
+                            }
+                        } else {
+                            allValid = false
+                        }
                     }
-                    if FontCatalog.validateStaticTrueTypeFile(at: cachedURL).isValid {
-                        return cachedURL
-                    }
-                    return nil
+                    return (allValid, primaryURL, additionalURLs)
                 }.value
 
-                if let existing {
-                    resolvedURLs[asset.role] = existing
+                if cacheSnapshot.allValid, let primary = cacheSnapshot.primaryURL {
+                    resolvedURLs[asset.role] = primary
+                    if !cacheSnapshot.additionalURLs.isEmpty {
+                        resolvedAdditionalWeights[asset.role] = cacheSnapshot.additionalURLs
+                    }
                     continue
                 }
 
@@ -122,11 +140,25 @@ extension BackendService {
                         progressSpan: mapProgress(baseProgress + spanPerAsset) - mapProgress(baseProgress),
                         operationID: operationID
                     )
-                    let valid = await Task.detached(priority: .userInitiated) {
-                        FontCatalog.validateStaticTrueTypeFile(at: cachedURL).isValid
+                    let postDownload = await Task.detached(priority: .userInitiated) { () -> (primaryURL: URL?, additionalURLs: [URL]) in
+                        var primaryURL: URL? = nil
+                        var additionalURLs: [URL] = []
+                        for entry in expectedCacheWeights {
+                            if FontCatalog.validateStaticTrueTypeFile(at: entry.url).isValid {
+                                if entry.weight.isPrimary {
+                                    primaryURL = entry.url
+                                } else {
+                                    additionalURLs.append(entry.url)
+                                }
+                            }
+                        }
+                        return (primaryURL, additionalURLs)
                     }.value
-                    if valid {
-                        resolvedURLs[asset.role] = cachedURL
+                    if let primary = postDownload.primaryURL {
+                        resolvedURLs[asset.role] = primary
+                        if !postDownload.additionalURLs.isEmpty {
+                            resolvedAdditionalWeights[asset.role] = postDownload.additionalURLs
+                        }
                     } else {
                         let reason = "\(asset.filename) 静态 TrueType (00 01 00 00) 魔数校验失败"
                         if item.required { primaryDownloadError = reason }
@@ -137,10 +169,26 @@ extension BackendService {
                         if ownsOperation { cancelledOperationIDs.remove(operationID) }
                         return false
                     }
-                    if item.required {
-                        primaryDownloadError = error.localizedDescription
+                    if let cachedPrimary = cacheSnapshot.primaryURL {
+                        resolvedURLs[asset.role] = cachedPrimary
+                        if !cacheSnapshot.additionalURLs.isEmpty {
+                            resolvedAdditionalWeights[asset.role] = cacheSnapshot.additionalURLs
+                        }
+                        appendConsole("[fonts] Warning: could not fetch full weights for \(asset.filename), using cached font(s): \(error.localizedDescription)")
+                    } else {
+                        let prefixValid = await Task.detached(priority: .userInitiated) {
+                            FontCatalog.validateStaticTrueTypeFile(at: prefixFontURL).isValid
+                        }.value
+                        if prefixValid {
+                            resolvedURLs[asset.role] = prefixFontURL
+                            appendConsole("[fonts] Warning: could not fetch \(asset.filename), reusing existing container font while offline: \(error.localizedDescription)")
+                        } else {
+                            if item.required {
+                                primaryDownloadError = error.localizedDescription
+                            }
+                            appendConsole("[fonts] Warning: could not fetch \(asset.filename) (\(item.required ? "required" : "optional fallback")): \(error.localizedDescription)")
+                        }
                     }
-                    appendConsole("[fonts] Warning: could not fetch \(asset.filename) (\(item.required ? "required" : "optional fallback")): \(error.localizedDescription)")
                 }
             }
         }
@@ -169,7 +217,8 @@ extension BackendService {
             sans: resolvedURLs[.sans],
             serif: resolvedURLs[.serif],
             mono: resolvedURLs[.mono],
-            lxgwSingle: resolvedURLs[.lxgwSingle]
+            lxgwSingle: resolvedURLs[.lxgwSingle],
+            additionalWeights: resolvedAdditionalWeights
         )
 
         operations.update(id: operationID, phase: "写入字体注册表与 OS/2 补丁…", progress: mapProgress(0.85))
@@ -258,8 +307,9 @@ extension BackendService {
         }
     }
 
-    /// Downloads a verified SIL OFL static `.ttf` asset (or extracts a single `.ttf` entry from a standard `.zip`
-    /// using `/usr/bin/unzip` — never `7z`) into `Cache/Fonts/` and verifies SFNT magic `00 01 00 00`.
+    /// Downloads a verified SIL OFL static `.ttf` asset (or extracts all configured weight `.ttf` entries
+    /// from a single standard `.zip` using `/usr/bin/unzip` — never `7z`) into `Cache/Fonts/` and verifies
+    /// SFNT magic `00 01 00 00` on every extracted font.
     private func ensureCachedStaticTTF(
         asset: ManagedCJKFontAsset,
         cachedURL: URL,
@@ -271,7 +321,11 @@ extension BackendService {
         let cacheDir = cachedURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
-        guard let entryName = asset.archiveEntryName else {
+        let archiveEntries: [(weight: ManagedCJKFontWeight, entryName: String)] = asset.weightEntries.compactMap { weight in
+            guard let entryName = weight.archiveEntryName, !entryName.isEmpty else { return nil }
+            return (weight, entryName)
+        }
+        guard !archiveEntries.isEmpty else {
             try await downloadFileWithProxyFallback(
                 url: asset.downloadURL,
                 to: cachedURL,
@@ -308,7 +362,7 @@ extension BackendService {
             try fm.createDirectory(at: tempExtractDir, withIntermediateDirectories: true)
             let proc = Self.runProcessWithTimeoutSync(
                 executable: "/usr/bin/unzip",
-                arguments: ["-o", "-j", tempZip.path, entryName, "-d", tempExtractDir.path],
+                arguments: ["-o", "-j", tempZip.path] + archiveEntries.map(\.entryName) + ["-d", tempExtractDir.path],
                 environment: ProcessInfo.processInfo.environment,
                 timeoutSeconds: 60.0
             )
@@ -319,25 +373,28 @@ extension BackendService {
                     userInfo: [NSLocalizedDescriptionKey: "解压 \(asset.filename) 失败（exit \(proc.exitCode)）"]
                 )
             }
-            let extracted = tempExtractDir.appendingPathComponent(URL(fileURLWithPath: entryName).lastPathComponent)
-            guard fm.fileExists(atPath: extracted.path) else {
-                throw NSError(
-                    domain: "Port86Fonts",
-                    code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: "压缩包中未找到 \(entryName)"]
-                )
+            for entry in archiveEntries {
+                let extracted = tempExtractDir.appendingPathComponent(URL(fileURLWithPath: entry.entryName).lastPathComponent)
+                guard fm.fileExists(atPath: extracted.path) else {
+                    throw NSError(
+                        domain: "Port86Fonts",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "压缩包中未找到 \(entry.entryName)"]
+                    )
+                }
+                if case .invalid(let reason) = FontCatalog.validateStaticTrueTypeFile(at: extracted) {
+                    throw NSError(
+                        domain: "Port86Fonts",
+                        code: 3,
+                        userInfo: [NSLocalizedDescriptionKey: reason]
+                    )
+                }
+                let destURL = cacheDir.appendingPathComponent(entry.weight.filename)
+                if fm.fileExists(atPath: destURL.path) {
+                    try fm.removeItem(at: destURL)
+                }
+                try fm.moveItem(at: extracted, to: destURL)
             }
-            if case .invalid(let reason) = FontCatalog.validateStaticTrueTypeFile(at: extracted) {
-                throw NSError(
-                    domain: "Port86Fonts",
-                    code: 3,
-                    userInfo: [NSLocalizedDescriptionKey: reason]
-                )
-            }
-            if fm.fileExists(atPath: cachedURL.path) {
-                try fm.removeItem(at: cachedURL)
-            }
-            try fm.moveItem(at: extracted, to: cachedURL)
         }.value
     }
 

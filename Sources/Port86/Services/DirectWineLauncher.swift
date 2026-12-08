@@ -227,8 +227,10 @@ extension BackendService {
         })
         let fallbackRetina = prefixSummary?.retinaMode ?? false
         let fallbackDPI = prefixSummary?.dpi ?? 96
-        let steamAntiFlickerOn = globalSteamAntiFlicker && item.steamAntiFlicker
-        let steamUIScaleMode = globalSteamUIScale
+        let steamAntiFlickerOn = item.isManagedSteamClient
+            ? item.steamAntiFlicker
+            : (globalSteamAntiFlicker && item.steamAntiFlicker)
+        let steamUIScaleMode = item.steamUIScaleOverride ?? globalSteamUIScale
         let supportDir = port86SupportDir
         let vkd3dDir = installedLayerPath(for: .vkd3dProton)
         let dxvkUpstreamDir = installedLayerPath(for: .dxvkUpstream)
@@ -326,6 +328,17 @@ extension BackendService {
                 if let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: item.winePrefix) {
                     prefixRetina = liveDisplay.retinaMode
                     prefixDPI = liveDisplay.dpi
+                }
+                if let targetDPI = SteamCompat.targetDPI(for: steamUIScaleMode),
+                   targetDPI != prefixDPI {
+                    try? WineRegistryEditor.applyDPI(
+                        prefixPath: item.winePrefix,
+                        dpi: targetDPI,
+                        wineBinaryPath: baseEngine.runner,
+                        wineserverPath: baseWineserverPath,
+                        frameworksDir: baseEngine.frameworksDir
+                    )
+                    prefixDPI = targetDPI
                 }
                 if let steamRoot = SteamIsolationManager.findSteamRoot(in: item.winePrefix),
                    (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: steamRoot)) == true {
@@ -427,28 +440,34 @@ extension BackendService {
                 dxvkIsolated: steamDXVKIsolated
             )
             if isSteamExe {
-                let resolvedScale = SteamCompat.resolveDesktopScalingFactor(
+                let scaled = SteamCompat.resolveSteamScalingEnvironment(
+                    exePath: exe,
+                    existingArgs: appArgs,
+                    existingEnv: env,
                     scaleMode: steamUIScaleMode,
                     retinaEnabled: prefixRetina,
                     prefixDPI: prefixDPI
                 )
-                let userForcedScale = appArgs.contains(where: {
-                    let low = $0.lowercased()
-                    return low == "-forcedesktopscaling" || low.hasPrefix("-forcedesktopscaling=")
-                })
-                if let resolvedScale, !userForcedScale, env["STEAM_FORCE_DESKTOPUI_SCALING"] == nil {
-                    env["STEAM_FORCE_DESKTOPUI_SCALING"] = resolvedScale
-                }
-                steamScaleNote = "[Port86 Steam] UI scale mode=\(steamUIScaleMode.rawValue) retina=\(prefixRetina) dpi=\(prefixDPI) factor=\(resolvedScale ?? "1.0(off)")"
+                env = scaled.env
+                appArgs = SteamCompat.applyWindowsHighDPIScalingArgs(
+                    exePath: exe,
+                    args: scaled.args,
+                    scaleMode: steamUIScaleMode,
+                    resolvedFactor: scaled.resolvedFactor
+                )
+                let highDPIOff = appArgs.contains(where: { $0.lowercased() == "-disablehighdpi" })
+                steamScaleNote = "[Port86 Steam] UI scale mode=\(steamUIScaleMode.rawValue) retina=\(prefixRetina) dpi=\(prefixDPI) factor=\(scaled.resolvedFactor ?? "unset") disableHighDPI=\(highDPIOff) STEAM_FORCE_DESKTOPUI_SCALING=\(env["STEAM_FORCE_DESKTOPUI_SCALING"] ?? "<unset>")"
             }
-            appArgs = SteamCompat.mergeSteamLaunchArguments(
-                exePath: exe,
-                existingArgs: appArgs,
-                antiFlickerEnabled: effectiveSteamAntiFlicker,
-                retinaEnabled: prefixRetina,
-                prefixDPI: prefixDPI,
-                uiScaleMode: steamUIScaleMode
-            )
+            if effectiveSteamAntiFlicker {
+                appArgs = SteamCompat.mergeSteamLaunchArguments(
+                    exePath: exe,
+                    existingArgs: appArgs,
+                    antiFlickerEnabled: true,
+                    retinaEnabled: prefixRetina,
+                    prefixDPI: prefixDPI,
+                    uiScaleMode: steamUIScaleMode
+                )
+            }
 
             var wineArgs: [String] = []
             if item.virtualDesktopEnabled {
@@ -673,7 +692,7 @@ extension BackendService {
                 SteamCompat.isSteamExecutable($0.exePath)
                     && URL(fileURLWithPath: $0.winePrefix, isDirectory: true).standardizedFileURL.path == stdTargetPrefix
             })
-                ?? LibraryItem(
+                ?? applySteamClientConfig(to: LibraryItem(
                     id: BackendService.steamClientItemID,
                     title: "Steam",
                     provider: .steam,
@@ -688,7 +707,7 @@ extension BackendService {
                     winePrefix: targetPrefix,
                     graphicsBackend: recommendedDefaultBackend(isElectron: false),
                     steamAntiFlicker: globalSteamAntiFlicker
-                )
+                ))
             launchLibraryItem(item, store: store)
             completeOperationWithAutoDismiss(id: opID)
         } else {

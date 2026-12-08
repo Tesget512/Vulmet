@@ -59,7 +59,6 @@ struct Port86App: App {
                 selectedRoute: $selectedRoute
             )
             .environmentObject(l10n)
-            .modifier(UnifiedWindowMaterialModifier())
         }
         .windowToolbarStyle(.unified)
         .defaultSize(width: 1180, height: 760)
@@ -156,9 +155,12 @@ private struct MainWindowView: View {
     private var sidebar: some View {
         List(selection: $selectedRoute) {
             ForEach(AppRoute.allCases) { route in
-                Label(routeTitle(route), systemImage: route.systemImage)
-                    .badge(route == .library && service.runningSessionCount > 0 ? service.runningSessionCount : 0)
-                    .tag(route)
+                SidebarRouteRow(
+                    route: route,
+                    title: routeTitle(route),
+                    sessionStatus: service.sessionLogStore.status
+                )
+                .tag(route)
             }
         }
         .listStyle(.sidebar)
@@ -222,12 +224,13 @@ private struct MainWindowView: View {
     }
 }
 
-private struct UnifiedWindowMaterialModifier: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 15.0, *) {
-            content.containerBackground(.thickMaterial, for: .window)
-        } else {
-            content.background(.thickMaterial)
-        }
+private struct SidebarRouteRow: View {
+    let route: AppRoute
+    let title: String
+    @ObservedObject var sessionStatus: SessionStatusStore
+
+    var body: some View {
+        Label(title, systemImage: route.systemImage)
+            .badge(route == .library && sessionStatus.runningSessionCount > 0 ? sessionStatus.runningSessionCount : 0)
     }
 }

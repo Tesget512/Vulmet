@@ -47,6 +47,134 @@ public enum SteamUIScaleMode: String, Codable, CaseIterable, Identifiable, Equat
     }
 }
 
+/// Persistent per-client configuration overrides for the managed Steam client entry.
+public struct SteamClientConfig: Codable, Equatable, Sendable {
+    public var graphicsBackend: String?
+    public var uiScaleMode: SteamUIScaleMode?
+    public var arguments: String
+    public var locale: String
+    public var hudOverride: HUDOverride
+    public var steamAntiFlicker: Bool
+    public var wineRoot: String
+    public var dllOverrides: [String: String]
+    public var customEnv: [String: String]
+    public var virtualDesktopEnabled: Bool
+    public var virtualDesktopResolution: String
+    public var preLaunchCommand: String
+    public var noCache: Bool
+    public var dxvkHud: String
+    public var dxvkFrameRate: Int
+    public var dxvkDisableMetalArgBuffers: Bool
+    public var dxmtHud: Bool
+
+    public enum CodingKeys: String, CodingKey {
+        case graphicsBackend
+        case uiScaleMode
+        case arguments
+        case locale
+        case hudOverride
+        case steamAntiFlicker
+        case wineRoot
+        case dllOverrides
+        case customEnv
+        case virtualDesktopEnabled
+        case virtualDesktopResolution
+        case preLaunchCommand
+        case noCache
+        case dxvkHud
+        case dxvkFrameRate
+        case dxvkDisableMetalArgBuffers
+        case dxmtHud
+    }
+
+    public init(
+        graphicsBackend: String? = nil,
+        uiScaleMode: SteamUIScaleMode? = nil,
+        arguments: String = "",
+        locale: String = "zh_CN.UTF-8",
+        hudOverride: HUDOverride = .inherit,
+        steamAntiFlicker: Bool = true,
+        wineRoot: String = "",
+        dllOverrides: [String: String] = [:],
+        customEnv: [String: String] = [:],
+        virtualDesktopEnabled: Bool = false,
+        virtualDesktopResolution: String = "1280x720",
+        preLaunchCommand: String = "",
+        noCache: Bool = false,
+        dxvkHud: String = "",
+        dxvkFrameRate: Int = 0,
+        dxvkDisableMetalArgBuffers: Bool = true,
+        dxmtHud: Bool = false
+    ) {
+        self.graphicsBackend = graphicsBackend
+        self.uiScaleMode = uiScaleMode
+        self.arguments = arguments
+        self.locale = locale
+        self.hudOverride = hudOverride
+        self.steamAntiFlicker = steamAntiFlicker
+        self.wineRoot = wineRoot
+        self.dllOverrides = dllOverrides
+        self.customEnv = customEnv
+        self.virtualDesktopEnabled = virtualDesktopEnabled
+        self.virtualDesktopResolution = virtualDesktopResolution
+        self.preLaunchCommand = preLaunchCommand
+        self.noCache = noCache
+        self.dxvkHud = dxvkHud
+        self.dxvkFrameRate = dxvkFrameRate
+        self.dxvkDisableMetalArgBuffers = dxvkDisableMetalArgBuffers
+        self.dxmtHud = dxmtHud
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        graphicsBackend = try c.decodeIfPresent(String.self, forKey: .graphicsBackend)
+        uiScaleMode = try c.decodeIfPresent(SteamUIScaleMode.self, forKey: .uiScaleMode)
+        arguments = try c.decodeIfPresent(String.self, forKey: .arguments) ?? ""
+        locale = try c.decodeIfPresent(String.self, forKey: .locale) ?? "zh_CN.UTF-8"
+        hudOverride = try c.decodeIfPresent(HUDOverride.self, forKey: .hudOverride) ?? .inherit
+        steamAntiFlicker = try c.decodeIfPresent(Bool.self, forKey: .steamAntiFlicker) ?? true
+        wineRoot = try c.decodeIfPresent(String.self, forKey: .wineRoot) ?? ""
+        dllOverrides = try c.decodeIfPresent([String: String].self, forKey: .dllOverrides) ?? [:]
+        customEnv = try c.decodeIfPresent([String: String].self, forKey: .customEnv) ?? [:]
+        virtualDesktopEnabled = try c.decodeIfPresent(Bool.self, forKey: .virtualDesktopEnabled) ?? false
+        virtualDesktopResolution = try c.decodeIfPresent(String.self, forKey: .virtualDesktopResolution) ?? "1280x720"
+        preLaunchCommand = try c.decodeIfPresent(String.self, forKey: .preLaunchCommand) ?? ""
+        noCache = try c.decodeIfPresent(Bool.self, forKey: .noCache) ?? false
+        dxvkHud = try c.decodeIfPresent(String.self, forKey: .dxvkHud) ?? ""
+        dxvkFrameRate = try c.decodeIfPresent(Int.self, forKey: .dxvkFrameRate) ?? 0
+        dxvkDisableMetalArgBuffers = try c.decodeIfPresent(Bool.self, forKey: .dxvkDisableMetalArgBuffers) ?? true
+        dxmtHud = try c.decodeIfPresent(Bool.self, forKey: .dxmtHud) ?? false
+    }
+}
+
+public enum SteamClientConfigStore {
+    public static let fileName = "steam-client-config.json"
+
+    public static func defaultURL(supportDir: URL) -> URL {
+        supportDir.appendingPathComponent(fileName)
+    }
+
+    public static func load(from url: URL) -> SteamClientConfig? {
+        guard let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(SteamClientConfig.self, from: data)
+    }
+
+    public static func save(_ config: SteamClientConfig, to url: URL) throws {
+        let parent = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(config)
+        try data.write(to: url, options: .atomic)
+    }
+
+    public static func reset(at url: URL) {
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
 public struct SteamPrefixDisplaySettings: Equatable, Sendable {
     public let retinaMode: Bool
     public let dpi: Int
@@ -157,6 +285,175 @@ public enum SteamCompat {
             }
             return nil
         }
+    }
+
+    /// Resolves the explicit Steam desktop UI scaling factor (passed to both
+    /// `STEAM_FORCE_DESKTOPUI_SCALING` and `-forcedesktopscaling`).
+    /// Unlike `resolveDesktopScalingFactor`, `.scale1_0` returns `"1.0"` so Steam
+    /// is forced to 1.0x even inside a Retina / 144-DPI Wine container.
+    public static func resolveExplicitScalingValue(
+        scaleMode: SteamUIScaleMode,
+        retinaEnabled: Bool,
+        prefixDPI: Int
+    ) -> String? {
+        switch scaleMode {
+        case .scale1_0:
+            return "1.0"
+        case .scale1_25:
+            return "1.25"
+        case .scale1_5:
+            return "1.5"
+        case .scale1_75:
+            return "1.75"
+        case .scale2_0:
+            return "2.0"
+        case .auto:
+            if prefixDPI > 96 {
+                return desktopScalingFactor(forDPI: prefixDPI)
+            }
+            if retinaEnabled {
+                return "2.0"
+            }
+            return nil
+        }
+    }
+
+    /// Resolves and injects BOTH `STEAM_FORCE_DESKTOPUI_SCALING` in environment AND
+    /// `-forcedesktopscaling <factor>` in arguments for `steam.exe` without duplicating flags.
+    /// Honors explicit user `-forcedesktopscaling` args or `STEAM_FORCE_DESKTOPUI_SCALING` env.
+    public static func resolveSteamScalingEnvironment(
+        exePath: String,
+        existingArgs: [String],
+        existingEnv: [String: String],
+        scaleMode: SteamUIScaleMode,
+        retinaEnabled: Bool,
+        prefixDPI: Int
+    ) -> (env: [String: String], args: [String], resolvedFactor: String?) {
+        guard isSteamExecutable(exePath) else {
+            return (env: existingEnv, args: existingArgs, resolvedFactor: nil)
+        }
+
+        var outEnv = existingEnv
+        var outArgs = existingArgs
+
+        let existingArgScale = extractForcedDesktopScalingArg(from: existingArgs)
+        let rawEnvScale = existingEnv["STEAM_FORCE_DESKTOPUI_SCALING"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingEnvScale = (rawEnvScale?.isEmpty == false) ? rawEnvScale : nil
+
+        if existingArgScale.present {
+            let resolved = existingArgScale.value
+                ?? existingEnvScale
+                ?? resolveExplicitScalingValue(
+                    scaleMode: scaleMode,
+                    retinaEnabled: retinaEnabled,
+                    prefixDPI: prefixDPI
+                )
+            if existingEnvScale == nil, let resolved {
+                outEnv["STEAM_FORCE_DESKTOPUI_SCALING"] = resolved
+            }
+            return (env: outEnv, args: outArgs, resolvedFactor: resolved)
+        }
+
+        let resolved = existingEnvScale
+            ?? resolveExplicitScalingValue(
+                scaleMode: scaleMode,
+                retinaEnabled: retinaEnabled,
+                prefixDPI: prefixDPI
+            )
+
+        guard let factor = resolved else {
+            return (env: outEnv, args: outArgs, resolvedFactor: nil)
+        }
+
+        outEnv["STEAM_FORCE_DESKTOPUI_SCALING"] = factor
+        insertForcedDesktopScaling(factor, into: &outArgs)
+        return (env: outEnv, args: outArgs, resolvedFactor: factor)
+    }
+
+    private static func extractForcedDesktopScalingArg(from args: [String]) -> (present: Bool, value: String?) {
+        for idx in args.indices {
+            let low = args[idx].lowercased()
+            if low == "-forcedesktopscaling" {
+                let nextIdx = args.index(after: idx)
+                if nextIdx < args.endIndex {
+                    let val = args[nextIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !val.isEmpty && !val.hasPrefix("-") {
+                        return (true, val)
+                    }
+                }
+                return (true, nil)
+            }
+            if low.hasPrefix("-forcedesktopscaling=") {
+                let val = String(args[idx].dropFirst("-forcedesktopscaling=".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return (true, val.isEmpty ? nil : val)
+            }
+        }
+        return (false, nil)
+    }
+
+    private static func insertForcedDesktopScaling(_ factor: String, into args: inout [String]) {
+        if let appLaunchIdx = args.firstIndex(where: { $0.lowercased() == "-applaunch" }) {
+            args.insert(contentsOf: ["-forcedesktopscaling", factor], at: appLaunchIdx)
+        } else {
+            args.append("-forcedesktopscaling")
+            args.append(factor)
+        }
+    }
+
+    /// Maps an explicit Steam UI scaling mode (> 1.0x) to the Windows `LogPixels` DPI value
+    /// read by Windows `steamwebhelper.exe` (CEF `--device-scale-factor`).
+    /// Returns `nil` for `.scale1_0` (handled via `-disablehighdpi`) and `.auto` (keeps existing prefix DPI).
+    public static func targetDPI(for scaleMode: SteamUIScaleMode) -> Int? {
+        switch scaleMode {
+        case .scale1_25: return 120
+        case .scale1_5: return 144
+        case .scale1_75: return 168
+        case .scale2_0: return 192
+        case .scale1_0, .auto: return nil
+        }
+    }
+
+    /// Returns `true` when Windows `steam.exe` should receive `-disablehighdpi` so
+    /// `steamclient64.dll` launches `steamwebhelper.exe` with `--force-device-scale-factor=1`
+    /// even inside a Retina / high-DPI Wine container.
+    public static func shouldDisableHighDPI(
+        scaleMode: SteamUIScaleMode,
+        resolvedFactor: String?
+    ) -> Bool {
+        if scaleMode == .scale1_0 {
+            return true
+        }
+        guard let raw = resolvedFactor?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let parsed = Double(raw) else {
+            return false
+        }
+        return parsed <= 1.0 + 0.001
+    }
+
+    /// Injects `-disablehighdpi` for Windows `steam.exe` when 1.0x scaling is requested,
+    /// keeping `-applaunch` tail arguments intact and avoiding duplicates.
+    public static func applyWindowsHighDPIScalingArgs(
+        exePath: String,
+        args: [String],
+        scaleMode: SteamUIScaleMode,
+        resolvedFactor: String?
+    ) -> [String] {
+        guard isSteamExecutable(exePath),
+              shouldDisableHighDPI(scaleMode: scaleMode, resolvedFactor: resolvedFactor) else {
+            return args
+        }
+        if args.contains(where: { $0.lowercased() == "-disablehighdpi" }) {
+            return args
+        }
+        var out = args
+        if let appLaunchIdx = out.firstIndex(where: { $0.lowercased() == "-applaunch" }) {
+            out.insert("-disablehighdpi", at: appLaunchIdx)
+        } else {
+            out.append("-disablehighdpi")
+        }
+        return out
     }
 
     /// Parses `RetinaMode` and `LogPixels` directly from a Wine prefix `user.reg` text.

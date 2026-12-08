@@ -7,6 +7,25 @@ public enum CJKFontRole: String, Codable, CaseIterable, Hashable, Sendable {
     case lxgwSingle
 }
 
+public struct ManagedCJKFontWeight: Hashable, Codable, Sendable {
+    public let filename: String
+    public let archiveEntryName: String?
+    public let registryDisplayName: String
+    public let isPrimary: Bool
+
+    public init(
+        filename: String,
+        archiveEntryName: String? = nil,
+        registryDisplayName: String,
+        isPrimary: Bool = false
+    ) {
+        self.filename = filename
+        self.archiveEntryName = archiveEntryName
+        self.registryDisplayName = registryDisplayName
+        self.isPrimary = isPrimary
+    }
+}
+
 public struct ManagedCJKFontAsset: Identifiable, Hashable, Codable, Sendable {
     public let role: CJKFontRole
     public let filename: String
@@ -17,6 +36,7 @@ public struct ManagedCJKFontAsset: Identifiable, Hashable, Codable, Sendable {
     public let license: String
     public let zhRoleTitle: String
     public let enRoleTitle: String
+    public let weightEntries: [ManagedCJKFontWeight]
 
     public var id: String { role.rawValue }
 
@@ -28,6 +48,14 @@ public struct ManagedCJKFontAsset: Identifiable, Hashable, Codable, Sendable {
         archiveEntryName != nil
     }
 
+    public var allFilenames: [String] {
+        weightEntries.map(\.filename)
+    }
+
+    public var companionWeights: [ManagedCJKFontWeight] {
+        weightEntries.filter { !$0.isPrimary }
+    }
+
     public init(
         role: CJKFontRole,
         filename: String,
@@ -37,7 +65,8 @@ public struct ManagedCJKFontAsset: Identifiable, Hashable, Codable, Sendable {
         expectedDownloadBytes: Int64,
         license: String,
         zhRoleTitle: String,
-        enRoleTitle: String
+        enRoleTitle: String,
+        weightEntries: [ManagedCJKFontWeight]? = nil
     ) {
         self.role = role
         self.filename = filename
@@ -48,6 +77,18 @@ public struct ManagedCJKFontAsset: Identifiable, Hashable, Codable, Sendable {
         self.license = license
         self.zhRoleTitle = zhRoleTitle
         self.enRoleTitle = enRoleTitle
+        if let weightEntries, !weightEntries.isEmpty {
+            self.weightEntries = weightEntries
+        } else {
+            self.weightEntries = [
+                ManagedCJKFontWeight(
+                    filename: filename,
+                    archiveEntryName: archiveEntryName,
+                    registryDisplayName: "\(familyName) (TrueType)",
+                    isPrimary: true
+                ),
+            ]
+        }
     }
 }
 
@@ -100,7 +141,27 @@ public enum FontCatalog {
         expectedDownloadBytes: 46_660_882,
         license: "SIL OFL 1.1",
         zhRoleTitle: "思源黑体 (Sans)",
-        enRoleTitle: "Source Han Sans CN (Sans)"
+        enRoleTitle: "Source Han Sans CN (Sans)",
+        weightEntries: [
+            ManagedCJKFontWeight(
+                filename: "SourceHanSansCN-Regular.ttf",
+                archiveEntryName: "SourceHanSansCN-Regular.ttf",
+                registryDisplayName: "Source Han Sans CN (TrueType)",
+                isPrimary: true
+            ),
+            ManagedCJKFontWeight(
+                filename: "SourceHanSansCN-Medium.ttf",
+                archiveEntryName: "SourceHanSansCN-Medium.ttf",
+                registryDisplayName: "Source Han Sans CN Medium (TrueType)",
+                isPrimary: false
+            ),
+            ManagedCJKFontWeight(
+                filename: "SourceHanSansCN-Bold.ttf",
+                archiveEntryName: "SourceHanSansCN-Bold.ttf",
+                registryDisplayName: "Source Han Sans CN Bold (TrueType)",
+                isPrimary: false
+            ),
+        ]
     )
 
     public static let serifAsset = ManagedCJKFontAsset(
@@ -112,7 +173,21 @@ public enum FontCatalog {
         expectedDownloadBytes: 63_328_813,
         license: "SIL OFL 1.1",
         zhRoleTitle: "思源宋体 (Serif)",
-        enRoleTitle: "Source Han Serif CN (Serif)"
+        enRoleTitle: "Source Han Serif CN (Serif)",
+        weightEntries: [
+            ManagedCJKFontWeight(
+                filename: "SourceHanSerifCN-Regular.ttf",
+                archiveEntryName: "SourceHanSerifCN-Regular.ttf",
+                registryDisplayName: "Source Han Serif CN (TrueType)",
+                isPrimary: true
+            ),
+            ManagedCJKFontWeight(
+                filename: "SourceHanSerifCN-Bold.ttf",
+                archiveEntryName: "SourceHanSerifCN-Bold.ttf",
+                registryDisplayName: "Source Han Serif CN Bold (TrueType)",
+                isPrimary: false
+            ),
+        ]
     )
 
     public static let monoAsset = ManagedCJKFontAsset(
@@ -155,9 +230,30 @@ public enum FontCatalog {
         }
     }
 
+    public static let allManagedCJKWeights: [ManagedCJKFontWeight] = managedCJKAssets.flatMap(\.weightEntries)
+
+    public static func managedWeight(forFilename filename: String) -> ManagedCJKFontWeight? {
+        let low = URL(fileURLWithPath: filename).lastPathComponent.lowercased()
+        return allManagedCJKWeights.first { $0.filename.lowercased() == low }
+    }
+
     public static let managedCJKFilenames: Set<String> = Set(
-        managedCJKAssets.map { $0.filename.lowercased() }
+        managedCJKAssets.flatMap { $0.allFilenames.map { $0.lowercased() } }
     )
+
+    /// Determines whether Wine's SFNT `OS/2` patch should normalize `xAvgCharWidth` to `upem / 2`.
+    ///
+    /// Source Han Sans/Serif (`sourcehan*`) and monospace CJK fonts (`*mono*`) carry calibrated
+    /// horizontal metrics that must remain intact; forcing `xAvgCharWidth = upem / 2` squashes or
+    /// widens rendered glyphs under Wine GDI/DirectWrite. Only `LXGWNeoXiHeiPlus.ttf` genuinely
+    /// requires width normalization unless explicitly overridden by the caller.
+    public static func shouldNormalizeAvgCharWidth(forFilename filename: String) -> Bool {
+        let low = URL(fileURLWithPath: filename).lastPathComponent.lowercased()
+        if low.hasPrefix("sourcehan") || low.contains("mono") {
+            return false
+        }
+        return low == lxgwSingleAsset.filename.lowercased()
+    }
 
     public static let scriptPacks: [FontScriptPack] = [
         FontScriptPack(

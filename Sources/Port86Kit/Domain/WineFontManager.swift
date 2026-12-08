@@ -80,17 +80,20 @@ public struct CJKFontSourceSet: Equatable, Sendable {
     public let serif: URL?
     public let mono: URL?
     public let lxgwSingle: URL?
+    public let additionalWeights: [CJKFontRole: [URL]]
 
     public init(
         sans: URL? = nil,
         serif: URL? = nil,
         mono: URL? = nil,
-        lxgwSingle: URL? = nil
+        lxgwSingle: URL? = nil,
+        additionalWeights: [CJKFontRole: [URL]] = [:]
     ) {
         self.sans = sans
         self.serif = serif
         self.mono = mono
         self.lxgwSingle = lxgwSingle
+        self.additionalWeights = additionalWeights
     }
 }
 
@@ -171,7 +174,7 @@ public enum WineFontManager {
     public static let defaultPanCJKFamily = FontCatalog.lxgwSingleAsset.familyName
     public static let defaultPanCJKDownloadURL = FontCatalog.lxgwSingleAsset.downloadURL
 
-    public static let managedCJKKeepFiles: [String] = FontCatalog.managedCJKAssets.map(\.filename)
+    public static let managedCJKKeepFiles: [String] = FontCatalog.allManagedCJKWeights.map(\.filename)
 
     public static let jisCodePageBit: UInt32 = 1 << 17
     public static let gb2312CodePageBit: UInt32 = 1 << 18
@@ -503,9 +506,21 @@ public enum WineFontManager {
     }
 
     public static func cachedFontURL(for asset: ManagedCJKFontAsset, supportDir: URL) -> URL {
+        cachedFontURL(forFilename: asset.filename, supportDir: supportDir)
+    }
+
+    public static func cachedFontURL(for weight: ManagedCJKFontWeight, supportDir: URL) -> URL {
+        cachedFontURL(forFilename: weight.filename, supportDir: supportDir)
+    }
+
+    public static func cachedFontURL(forFilename filename: String, supportDir: URL) -> URL {
         supportDir
             .appendingPathComponent("Cache/Fonts", isDirectory: true)
-            .appendingPathComponent(asset.filename)
+            .appendingPathComponent(filename)
+    }
+
+    public static func shouldNormalizeAvgCharWidth(forFilename filename: String) -> Bool {
+        FontCatalog.shouldNormalizeAvgCharWidth(forFilename: filename)
     }
 
     // MARK: - SFNT / TrueType OS/2 Patching
@@ -565,10 +580,15 @@ public enum WineFontManager {
 
     /// Patches a pan-CJK static TrueType font's `OS/2` table for Wine GDI matching:
     /// 1. Sets JIS bit 17 (`0x00020000`) and GB2312 bit 18 (`0x00040000`) in `OS/2.ulCodePageRange1`.
-    /// 2. Normalizes `OS/2.xAvgCharWidth` to `unitsPerEm / 2` when `xAvgCharWidth > 0.65 * unitsPerEm`.
+    /// 2. Optionally normalizes `OS/2.xAvgCharWidth` to `unitsPerEm / 2` when `xAvgCharWidth > 0.75 * unitsPerEm`
+    ///    (auto-detected via `FontCatalog.shouldNormalizeAvgCharWidth(forFilename:)`; strictly skipped for
+    ///    Source Han Sans/Serif and mono fonts so their calibrated horizontal metrics remain untouched).
     /// 3. Recomputes `OS/2`, `head`, and whole-file `checkSumAdjustment` (`0xB1B0AFBA - wholeSum`).
     @discardableResult
-    public static func patchPanCJKTTFForWine(at url: URL) throws -> FontTTFPatchResult {
+    public static func patchPanCJKTTFForWine(
+        at url: URL,
+        normalizeAvgCharWidth: Bool? = nil
+    ) throws -> FontTTFPatchResult {
         var data = try Data(contentsOf: url)
         guard data.count >= 12,
               data[0] == 0x00, data[1] == 0x01, data[2] == 0x00, data[3] == 0x00 else {
@@ -608,8 +628,9 @@ public enum WineFontManager {
         let oldCP1 = readUInt32BE(data, at: os2.tableOffset + 78)
 
         let newCP1 = oldCP1 | jisCodePageBit | gb2312CodePageBit
+        let shouldNormalize = normalizeAvgCharWidth ?? FontCatalog.shouldNormalizeAvgCharWidth(forFilename: url.lastPathComponent)
         let newAvg: Int16
-        if upem > 0 && Int(oldAvg) > Int(Double(upem) * 0.65) {
+        if shouldNormalize && upem > 0 && oldAvg > Int16(clamping: Int(upem) * 3 / 4) {
             newAvg = Int16(clamping: Int(upem) / 2)
         } else {
             newAvg = oldAvg
@@ -626,7 +647,9 @@ public enum WineFontManager {
             )
         }
 
-        writeInt16BE(newAvg, into: &data, at: os2.tableOffset + 2)
+        if newAvg != oldAvg {
+            writeInt16BE(newAvg, into: &data, at: os2.tableOffset + 2)
+        }
         writeUInt32BE(newCP1, into: &data, at: os2.tableOffset + 78)
 
         let newOS2Checksum = calcSFNTChecksum(Data(data[os2.tableOffset..<(os2.tableOffset + os2.tableLength)]))
@@ -869,10 +892,8 @@ public enum WineFontManager {
                 _ = try? patchPanCJKTTFForWine(at: dst)
             }
             let stem = src.deletingPathExtension().lastPathComponent
-            let matchedAsset = FontCatalog.managedCJKAssets.first {
-                $0.filename.lowercased() == filename.lowercased()
-            }
-            let regName = matchedAsset.map { "\($0.familyName) (TrueType)" } ?? "\(stem) (TrueType)"
+            let matchedWeight = FontCatalog.managedWeight(forFilename: filename)
+            let regName = matchedWeight?.registryDisplayName ?? "\(stem) (TrueType)"
             regUpdates.append((
                 key: "\"\(WineRegistryEditor.escapeRegString(regName))\"",
                 value: "\"\(WineRegistryEditor.escapeRegString(filename))\""
@@ -1094,31 +1115,82 @@ public enum WineFontManager {
 
         var ttfPatched = false
         var installedAssets: [CJKFontRole: ManagedCJKFontAsset] = [:]
+        var installedWeights: [CJKFontRole: [ManagedCJKFontWeight]] = [:]
         var degradedRoles: [String] = []
 
-        func installManagedAsset(_ asset: ManagedCJKFontAsset, source: URL?) throws -> Bool {
-            let dest = fontsDir.appendingPathComponent(asset.filename)
-            var present = fm.fileExists(atPath: dest.path)
-            if let src = source, fm.fileExists(atPath: src.path) {
-                guard FontCatalog.validateStaticTrueTypeFile(at: src).isValid else {
-                    throw WineFontError.invalidFontFilename(src.lastPathComponent)
-                }
-                if src.standardizedFileURL != dest.standardizedFileURL {
-                    if fm.fileExists(atPath: dest.path) || (try? fm.destinationOfSymbolicLink(atPath: dest.path)) != nil {
-                        try fm.removeItem(at: dest)
+        func installManagedAsset(
+            _ asset: ManagedCJKFontAsset,
+            source: URL?,
+            additionalSources: [URL] = []
+        ) throws -> Bool {
+            var explicitByFilename: [String: URL] = [:]
+            for extra in additionalSources {
+                explicitByFilename[extra.lastPathComponent.lowercased()] = extra
+            }
+
+            var roleInstalledWeights: [ManagedCJKFontWeight] = []
+            var primaryPresent = false
+
+            for weight in asset.weightEntries {
+                let dest = fontsDir.appendingPathComponent(weight.filename)
+                let resolvedSource: URL?
+                if weight.isPrimary {
+                    resolvedSource = source ?? explicitByFilename[weight.filename.lowercased()]
+                } else if let explicit = explicitByFilename[weight.filename.lowercased()] {
+                    resolvedSource = explicit
+                } else if let primarySource = source {
+                    let sibling = primarySource
+                        .deletingLastPathComponent()
+                        .appendingPathComponent(weight.filename)
+                    if fm.fileExists(atPath: sibling.path),
+                       FontCatalog.validateStaticTrueTypeFile(at: sibling).isValid {
+                        resolvedSource = sibling
+                    } else {
+                        resolvedSource = nil
                     }
-                    try fm.copyItem(at: src, to: dest)
+                } else {
+                    resolvedSource = nil
                 }
-                present = true
+
+                var present: Bool
+                if let src = resolvedSource, fm.fileExists(atPath: src.path) {
+                    guard FontCatalog.validateStaticTrueTypeFile(at: src).isValid else {
+                        throw WineFontError.invalidFontFilename(src.lastPathComponent)
+                    }
+                    let destIsSymlink = (try? fm.destinationOfSymbolicLink(atPath: dest.path)) != nil
+                    let sameFile = !destIsSymlink
+                        && src.resolvingSymlinksInPath().standardizedFileURL == dest.resolvingSymlinksInPath().standardizedFileURL
+                    if !sameFile {
+                        if fm.fileExists(atPath: dest.path) || destIsSymlink {
+                            try fm.removeItem(at: dest)
+                        }
+                        try fm.copyItem(at: src, to: dest)
+                    }
+                    present = true
+                } else if weight.isPrimary {
+                    present = fm.fileExists(atPath: dest.path)
+                } else {
+                    present = fm.fileExists(atPath: dest.path)
+                        && FontCatalog.validateStaticTrueTypeFile(at: dest).isValid
+                }
+
+                if present {
+                    let patchRes = try patchPanCJKTTFForWine(at: dest)
+                    if patchRes.patched {
+                        ttfPatched = true
+                    }
+                    roleInstalledWeights.append(weight)
+                    if weight.isPrimary {
+                        primaryPresent = true
+                    }
+                }
             }
-            if present {
-                let patchRes = try patchPanCJKTTFForWine(at: dest)
-                if patchRes.patched {
-                    ttfPatched = true
-                }
+
+            if primaryPresent {
                 installedAssets[asset.role] = asset
+                installedWeights[asset.role] = roleInstalledWeights
             }
-            return present
+            return primaryPresent
         }
 
         if isStandardMultiStyle {
@@ -1126,20 +1198,44 @@ public enum WineFontManager {
             let serifSource = fontSources?.serif
             let monoSource = fontSources?.mono
 
-            _ = try installManagedAsset(FontCatalog.sansAsset, source: sansSource)
-            let serifOK = try installManagedAsset(FontCatalog.serifAsset, source: serifSource)
+            _ = try installManagedAsset(
+                FontCatalog.sansAsset,
+                source: sansSource,
+                additionalSources: fontSources?.additionalWeights[.sans] ?? []
+            )
+            let serifOK = try installManagedAsset(
+                FontCatalog.serifAsset,
+                source: serifSource,
+                additionalSources: fontSources?.additionalWeights[.serif] ?? []
+            )
             if !serifOK { degradedRoles.append(CJKFontRole.serif.rawValue) }
-            let monoOK = try installManagedAsset(FontCatalog.monoAsset, source: monoSource)
+            let monoOK = try installManagedAsset(
+                FontCatalog.monoAsset,
+                source: monoSource,
+                additionalSources: fontSources?.additionalWeights[.mono] ?? []
+            )
             if !monoOK { degradedRoles.append(CJKFontRole.mono.rawValue) }
         } else if isLXGWSingle {
             let lxgwSource = fontSources?.lxgwSingle ?? panCJKFontSource
-            _ = try installManagedAsset(FontCatalog.lxgwSingleAsset, source: lxgwSource)
+            _ = try installManagedAsset(
+                FontCatalog.lxgwSingleAsset,
+                source: lxgwSource,
+                additionalSources: fontSources?.additionalWeights[.lxgwSingle] ?? []
+            )
         } else if isGalgameCN {
             let sansSource = fontSources?.sans ?? panCJKFontSource
             let monoSource = fontSources?.mono
-            _ = try installManagedAsset(FontCatalog.sansAsset, source: sansSource)
+            _ = try installManagedAsset(
+                FontCatalog.sansAsset,
+                source: sansSource,
+                additionalSources: fontSources?.additionalWeights[.sans] ?? []
+            )
             if let monoSource {
-                _ = try installManagedAsset(FontCatalog.monoAsset, source: monoSource)
+                _ = try installManagedAsset(
+                    FontCatalog.monoAsset,
+                    source: monoSource,
+                    additionalSources: fontSources?.additionalWeights[.mono] ?? []
+                )
             }
         }
 
@@ -1193,16 +1289,18 @@ public enum WineFontManager {
         ]
         if panCJKActive && panCJKInstalled {
             for asset in FontCatalog.managedCJKAssets {
-                if installedAssets[asset.role] != nil {
-                    fontRegUpdates.append((
-                        key: "\"\(WineRegistryEditor.escapeRegString("\(asset.familyName) (TrueType)"))\"",
-                        value: "\"\(WineRegistryEditor.escapeRegString(asset.filename))\""
-                    ))
+                if let weights = installedWeights[asset.role] {
+                    for weight in weights {
+                        fontRegUpdates.append((
+                            key: "\"\(WineRegistryEditor.escapeRegString(weight.registryDisplayName))\"",
+                            value: "\"\(WineRegistryEditor.escapeRegString(weight.filename))\""
+                        ))
+                    }
                 }
             }
         } else if !panCJKActive {
-            for asset in FontCatalog.managedCJKAssets {
-                fontRegRemovals.insert("\"\(WineRegistryEditor.escapeRegString("\(asset.familyName) (TrueType)"))\"")
+            for weight in FontCatalog.allManagedCJKWeights {
+                fontRegRemovals.insert("\"\(WineRegistryEditor.escapeRegString(weight.registryDisplayName))\"")
             }
             fontRegRemovals.insert("\"LXGW Neo Xi Hei Plus (TrueType)\"")
         }
@@ -1351,9 +1449,9 @@ public enum WineFontManager {
             try WineRegistryEditor.applyDPI(prefixPath: root.path, dpi: dpi)
         }
 
-        let installedFileList = FontCatalog.managedCJKAssets
-            .filter { installedAssets[$0.role] != nil }
-            .map(\.filename)
+        let installedFileList = FontCatalog.managedCJKAssets.flatMap { asset in
+            (installedWeights[asset.role] ?? []).map(\.filename)
+        }
         var metaFields: [String: Any] = [
             "font_mode": normalizedMode,
             "cjk_fonts_files": panCJKInstalled ? installedFileList : [],

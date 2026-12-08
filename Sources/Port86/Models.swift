@@ -785,6 +785,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var chromiumCompatMode: ChromiumCompatMode = .off
     var hudOverride: HUDOverride = .inherit
     var steamAntiFlicker: Bool = true
+    var steamUIScaleOverride: SteamUIScaleMode? = nil
     var locale: String = "zh_CN.UTF-8"
     var dllOverrides: [String: String] = [:]
     var virtualDesktopEnabled: Bool = false
@@ -806,7 +807,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         case id, title, category, exePath, workingDir, arguments, iconPath
         case provider, productID, productKind, containerID
         case runnerMode, selectedBottle, wineRoot, winePrefix, graphicsBackend
-        case chromiumCompatMode, hudOverride, steamAntiFlicker
+        case chromiumCompatMode, hudOverride, steamAntiFlicker, steamUIScaleOverride
         case locale, useChineseLocale, dllOverrides, virtualDesktopEnabled, virtualDesktopResolution
         case customEnv, options, noCache, profile
         case dxvkHud, dxvkFrameRate, dxvkDisableMetalArgBuffers, dxmtHud, preLaunchCommand
@@ -833,6 +834,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         chromiumCompatMode: ChromiumCompatMode = .off,
         hudOverride: HUDOverride = .inherit,
         steamAntiFlicker: Bool = true,
+        steamUIScaleOverride: SteamUIScaleMode? = nil,
         locale: String = "zh_CN.UTF-8",
         dllOverrides: [String: String] = [:],
         virtualDesktopEnabled: Bool = false,
@@ -869,6 +871,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         self.chromiumCompatMode = chromiumCompatMode
         self.hudOverride = hudOverride
         self.steamAntiFlicker = steamAntiFlicker
+        self.steamUIScaleOverride = steamUIScaleOverride
         self.locale = locale
         self.dllOverrides = dllOverrides
         self.virtualDesktopEnabled = virtualDesktopEnabled
@@ -908,6 +911,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         chromiumCompatMode = try c.decodeIfPresent(ChromiumCompatMode.self, forKey: .chromiumCompatMode) ?? .off
         hudOverride = try c.decodeIfPresent(HUDOverride.self, forKey: .hudOverride) ?? .inherit
         steamAntiFlicker = try c.decodeIfPresent(Bool.self, forKey: .steamAntiFlicker) ?? true
+        steamUIScaleOverride = try c.decodeIfPresent(SteamUIScaleMode.self, forKey: .steamUIScaleOverride)
         if let loc = try c.decodeIfPresent(String.self, forKey: .locale) {
             locale = loc
         } else {
@@ -952,6 +956,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         try c.encode(chromiumCompatMode, forKey: .chromiumCompatMode)
         try c.encode(hudOverride, forKey: .hudOverride)
         try c.encode(steamAntiFlicker, forKey: .steamAntiFlicker)
+        try c.encodeIfPresent(steamUIScaleOverride, forKey: .steamUIScaleOverride)
         try c.encode(locale, forKey: .locale)
         try c.encode(dllOverrides, forKey: .dllOverrides)
         try c.encode(virtualDesktopEnabled, forKey: .virtualDesktopEnabled)
@@ -986,6 +991,10 @@ struct LibraryItem: Codable, Identifiable, Equatable {
 
     var isSteamProduct: Bool {
         provider == .steam
+    }
+
+    var isManagedSteamClient: Bool {
+        provider == .steam && (productKind == .launcher || productID == ProductID.steamClient)
     }
 }
 
@@ -1650,5 +1659,12 @@ extension HUDOverride {
         case .topBar: return l10n.t("顶部单行条", "Top Strip")
         case .fullCard: return l10n.t("完整卡片", "Full Card")
         }
+    }
+}
+
+extension SteamUIScaleMode {
+    @MainActor
+    func title(_ l10n: L10n) -> String {
+        l10n.t(localizedLabelZH, localizedLabelEN)
     }
 }

@@ -7,7 +7,9 @@ import Port86Kit
 @MainActor
 extension BackendService {
     func appendConsole(_ line: String) {
-        if !line.isEmpty, let operationID = operations.active.last?.id {
+        guard !line.isEmpty else { return }
+        sessionLogStore.appendConsoleLog(line)
+        if let operationID = operations.active.last?.id {
             operations.appendLog(id: operationID, text: line)
         }
     }
@@ -18,18 +20,12 @@ extension BackendService {
     }
 
     func appendLiveLog(_ text: String) {
-        if !text.isEmpty {
-            liveLog += text
-            liveLog = LogBuffer.clampedTail(
-                liveLog,
-                limit: 65_536,
-                keeping: 49_152
-            )
-            if let installerOperationID {
-                operations.appendLog(id: installerOperationID, text: text)
-            }
-            inspectLogChunk(text)
+        guard !text.isEmpty else { return }
+        sessionLogStore.appendLiveLog(text)
+        if let installerOperationID {
+            operations.appendLog(id: installerOperationID, text: text)
         }
+        inspectLogChunk(text)
     }
 
     func appendSessionLog(itemID: UUID, text: String) {
@@ -44,15 +40,7 @@ extension BackendService {
         let visible = lines.filter { !LogNoiseFilter.shouldSuppress(line: $0) }
         guard !visible.isEmpty else { return }
         let text = visible.joined(separator: "\n") + "\n"
-        if var session = appSessions[itemID] {
-            session.log += text
-            session.log = LogBuffer.clampedTail(
-                session.log,
-                limit: 65_536,
-                keeping: 49_152
-            )
-            appSessions[itemID] = session
-        }
+        sessionLogStore.appendSessionLog(itemID: itemID, text: text)
         appendLiveLog(text)
     }
 
@@ -64,31 +52,28 @@ extension BackendService {
     }
 
     func clearLog(for sessionID: UUID?) {
-        if let sessionID {
-            if var session = appSessions[sessionID] {
-                session.log = ""
-                appSessions[sessionID] = session
+        sessionLogStore.clearLog(for: sessionID)
+        if sessionID == nil {
+            if !detectedMissingVerbs.isEmpty {
+                detectedMissingVerbs = []
             }
-        } else {
-            liveLog = ""
-            detectedMissingVerbs = []
-            detectedLocaleEmulatorHint = false
+            if detectedLocaleEmulatorHint {
+                detectedLocaleEmulatorHint = false
+            }
         }
     }
 
     func dismissFinishedSession(_ id: UUID) {
-        guard appSessions[id]?.isRunning != true else { return }
-        appSessions.removeValue(forKey: id)
+        guard !sessionLogStore.isItemRunning(id) else { return }
+        sessionLogStore.dismissFinishedSession(id)
         sessionLineDecoders.removeValue(forKey: id)
-        sessionOrder.removeAll { $0 == id }
-        if activeLogFilterID == id {
-            activeLogFilterID = nil
-        }
     }
 
     func inspectLogChunk(_ text: String) {
         if text.contains("LepCreateProcess") || text.localizedCaseInsensitiveContains("0xC0000142") {
-            detectedLocaleEmulatorHint = true
+            if !detectedLocaleEmulatorHint {
+                detectedLocaleEmulatorHint = true
+            }
         }
         let detected = MissingRuntimeDetector.detect(in: text)
         if !detected.isEmpty {
@@ -211,18 +196,12 @@ extension BackendService {
         let itemCustomEnv = item.customEnv
         let finalArgs = effectiveArgs
 
-        appSessions[itemID] = AppRunSession(
+        sessionLogStore.startSession(
             id: itemID,
             title: item.title,
-            isRunning: true,
-            startedAt: Date(),
-            endedAt: nil,
-            exitCode: nil,
-            log: "[Port86 CrossOver] Preparing \(bottleName)...\n"
+            initialLog: "[Port86 CrossOver] Preparing \(bottleName)...\n",
+            insertAtFront: true
         )
-        sessionOrder.removeAll { $0 == itemID }
-        sessionOrder.insert(itemID, at: 0)
-        activeLogFilterID = itemID
         lastLaunchedItem = item
         store.markLaunched(id: itemID)
         hudManager.sessionStarted(id: itemID, override: item.hudOverride)
@@ -258,12 +237,7 @@ extension BackendService {
 
             guard prepared.isExec else {
                 self.lastError = "未找到 CrossOver Wine 可执行文件：\(prepared.command.executable)"
-                if var s = self.appSessions[itemID] {
-                    s.isRunning = false
-                    s.endedAt = Date()
-                    s.exitCode = 127
-                    self.appSessions[itemID] = s
-                }
+                self.sessionLogStore.finishSession(id: itemID, exitCode: 127)
                 self.hudManager.sessionEnded(id: itemID)
                 return
             }
@@ -287,16 +261,11 @@ extension BackendService {
                 let preRes = await runPreLaunchCommand(preCmd, env: command.environment, itemID: itemID)
                 if preRes.exitCode != 0 {
                     self.appendSessionLog(itemID: itemID, text: "\n[pre-launch exited with code \(preRes.exitCode)]\n")
-                    if var s = self.appSessions[itemID] {
-                        s.isRunning = false
-                        s.endedAt = Date()
-                        s.exitCode = preRes.exitCode
-                        self.appSessions[itemID] = s
-                    }
+                    self.sessionLogStore.finishSession(id: itemID, exitCode: preRes.exitCode)
                     self.lastError = "Pre-launch command failed (exit \(preRes.exitCode))."
                     return
                 }
-                guard self.appSessions[itemID]?.isRunning == true else { return }
+                guard self.sessionLogStore.isItemRunning(itemID) else { return }
                 self.spawnWineProcess(
                     itemID: itemID,
                     command: command,
@@ -414,19 +383,14 @@ extension BackendService {
                 }
                 self.flushSessionLogDecoder(itemID: itemID)
                 self.appendSessionLog(itemID: itemID, text: "\n[process exited with code \(terminated.terminationStatus)]\n")
-                if terminated.terminationStatus != 0, let sessionLog = self.appSessions[itemID]?.log {
+                if terminated.terminationStatus != 0, let sessionLog = self.sessionLogStore.appSessions[itemID]?.log {
                     let detected = MissingRuntimeDetector.detectOnAbnormalExit(
                         log: sessionLog,
                         exitCode: terminated.terminationStatus
                     )
                     self.mergeDetectedMissingRuntimes(detected)
                 }
-                if var session = self.appSessions[itemID] {
-                    session.isRunning = false
-                    session.endedAt = Date()
-                    session.exitCode = terminated.terminationStatus
-                    self.appSessions[itemID] = session
-                }
+                self.sessionLogStore.finishSession(id: itemID, exitCode: terminated.terminationStatus)
                 self.sessionProcesses.removeValue(forKey: itemID)
                 self.hudManager.sessionEnded(id: itemID)
             }
@@ -445,12 +409,7 @@ extension BackendService {
         } catch {
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
-            if var session = appSessions[itemID] {
-                session.isRunning = false
-                session.endedAt = Date()
-                session.exitCode = 127
-                appSessions[itemID] = session
-            }
+            sessionLogStore.finishSession(id: itemID, exitCode: 127)
             sessionProcesses.removeValue(forKey: itemID)
             lastError = error.localizedDescription
             appendSessionLog(itemID: itemID, text: "Launch error: \(error.localizedDescription)\n")
@@ -466,11 +425,7 @@ extension BackendService {
                 _ = await runExecutableDirect(path: "/usr/bin/pkill", arguments: ["-TERM", "-P", "\(pid)"])
             }
             proc.terminate()
-            if var session = appSessions[targetID] {
-                session.isRunning = false
-                session.endedAt = Date()
-                appSessions[targetID] = session
-            }
+            sessionLogStore.finishSession(id: targetID)
             sessionProcesses.removeValue(forKey: targetID)
             hudManager.sessionEnded(id: targetID)
         } else if item == nil {
@@ -480,11 +435,7 @@ extension BackendService {
                     _ = await runExecutableDirect(path: "/usr/bin/pkill", arguments: ["-TERM", "-P", "\(pid)"])
                 }
                 proc.terminate()
-                if var session = appSessions[sid] {
-                    session.isRunning = false
-                    session.endedAt = Date()
-                    appSessions[sid] = session
-                }
+                sessionLogStore.finishSession(id: sid)
                 hudManager.sessionEnded(id: sid)
             }
             sessionProcesses.removeAll()

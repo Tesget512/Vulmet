@@ -65,12 +65,8 @@ final class BackendService: ObservableObject {
         }
     }
 
-    @Published var liveLog: String = ""
     @Published var lastError: String?
     @Published var isInstallingApp: Bool = false
-    @Published var appSessions: [UUID: AppRunSession] = [:]
-    @Published var sessionOrder: [UUID] = []
-    @Published var activeLogFilterID: UUID? = nil
     @Published var lastLaunchedItem: LibraryItem?
 
     @Published var winetricksStepIndex: Int = 0
@@ -102,6 +98,9 @@ final class BackendService: ObservableObject {
     var itemHealthCheckedKeys: [UUID: String] = [:]
     var itemHealthPendingIDs: Set<UUID> = []
 
+    var steamClientConfigCacheLoaded: Bool = false
+    var cachedSteamClientConfig: SteamClientConfig? = nil
+    let sessionLogStore = SessionLogStore()
     let operations = OperationCenter()
     let hudManager = PerformanceHUDManager()
     private var autoDismissTasks: [UUID: Task<Void, Never>] = [:]
@@ -138,20 +137,79 @@ final class BackendService: ObservableObject {
     var activeDownloadTask: URLSessionDownloadTask?
     var activeDownloadSession: URLSession?
 
+    var liveLog: String {
+        get { sessionLogStore.liveLog }
+        set { sessionLogStore.liveLog = newValue }
+    }
+
+    var consoleLog: String {
+        get { sessionLogStore.consoleLog }
+        set { sessionLogStore.consoleLog = newValue }
+    }
+
+    var appSessions: [UUID: AppRunSession] {
+        get {
+            sessionLogStore.appSessions.mapValues { record in
+                AppRunSession(
+                    id: record.id,
+                    title: record.title,
+                    isRunning: record.isRunning,
+                    startedAt: record.startedAt,
+                    endedAt: record.endedAt,
+                    exitCode: record.exitCode,
+                    log: record.log
+                )
+            }
+        }
+        set {
+            sessionLogStore.appSessions = newValue.mapValues { session in
+                RuntimeSessionRecord(
+                    id: session.id,
+                    title: session.title,
+                    isRunning: session.isRunning,
+                    startedAt: session.startedAt,
+                    endedAt: session.endedAt,
+                    exitCode: session.exitCode,
+                    log: session.log
+                )
+            }
+        }
+    }
+
+    var sessionOrder: [UUID] {
+        get { sessionLogStore.sessionOrder }
+        set { sessionLogStore.sessionOrder = newValue }
+    }
+
+    var activeLogFilterID: UUID? {
+        get { sessionLogStore.activeLogFilterID }
+        set { sessionLogStore.activeLogFilterID = newValue }
+    }
+
     var isGameRunning: Bool {
-        appSessions.values.contains(where: { $0.isRunning })
+        sessionLogStore.hasRunningSessions
     }
 
     var runningSessionCount: Int {
-        appSessions.values.filter(\.isRunning).count
+        sessionLogStore.runningSessionCount
     }
 
     var orderedSessions: [AppRunSession] {
-        sessionOrder.compactMap { appSessions[$0] }
+        sessionLogStore.orderedSessions.map { record in
+            AppRunSession(
+                id: record.id,
+                title: record.title,
+                isRunning: record.isRunning,
+                startedAt: record.startedAt,
+                endedAt: record.endedAt,
+                exitCode: record.exitCode,
+                log: record.log
+            )
+        }
     }
 
     func isItemRunning(_ id: UUID) -> Bool {
-        appSessions[id]?.isRunning == true
+        sessionLogStore.isItemRunning(id)
     }
 
     var detectedWineEngines: [WineEngineInfo] {
@@ -355,7 +413,7 @@ final class BackendService: ObservableObject {
         guard steamStatus?.installed == true else { return nil }
         let root = steamStatus?.steamRoot ?? ""
         let container = ContainerID.wine(managedSteamPrefixURL.path).rawValue
-        return LibraryItem(
+        let base = LibraryItem(
             id: Self.steamClientItemID,
             title: "Steam",
             provider: .steam,
@@ -376,6 +434,7 @@ final class BackendService: ObservableObject {
                 "PORT86_PROVIDER": ProductProvider.steam.rawValue,
             ]
         )
+        return applySteamClientConfig(to: base)
     }
 
     func backendResolution(for item: LibraryItem) -> BackendResolution {

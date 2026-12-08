@@ -186,9 +186,10 @@ struct InstallExecutableSheet: View {
                     if let resp = installResponse {
                         discoveredSection(resp)
                     }
-                    if service.isInstallingApp || !service.liveLog.isEmpty {
-                        installLogBox
-                    }
+                    InstallAppLogBoxView(
+                        sessionLogStore: service.sessionLogStore,
+                        isInstallingApp: service.isInstallingApp
+                    )
                 }
                 .padding(16)
             }
@@ -529,17 +530,6 @@ struct InstallExecutableSheet: View {
         }
     }
 
-    private var installLogBox: some View {
-        GroupBox(l10n.t("安装输出日志", "Installer Output")) {
-            ReadOnlyLogTextView(
-                text: service.liveLog,
-                autoScrollToBottom: true,
-                fontSize: 10.5
-            )
-            .frame(height: 110)
-        }
-    }
-
     private var footer: some View {
         VStack(alignment: .leading, spacing: 8) {
             if service.isInstallingApp {
@@ -802,6 +792,25 @@ struct InstallExecutableSheet: View {
             store.add(item)
         }
         dismiss()
+    }
+}
+
+private struct InstallAppLogBoxView: View {
+    @ObservedObject var sessionLogStore: SessionLogStore
+    let isInstallingApp: Bool
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        if isInstallingApp || !sessionLogStore.liveLog.isEmpty {
+            GroupBox(l10n.t("安装输出日志", "Installer Output")) {
+                ReadOnlyLogTextView(
+                    text: sessionLogStore.liveLog,
+                    autoScrollToBottom: true,
+                    fontSize: 10.5
+                )
+                .frame(height: 110)
+            }
+        }
     }
 }
 
@@ -1407,14 +1416,28 @@ struct EditLibraryItemSheet: View {
                             }
                         }
 
-                        if SteamCompat.isSteamExecutable(draft.exePath) {
+                        if isSteamEntry {
+                            Picker(
+                                l10n.t("Steam UI 缩放倍率", "Steam UI Scaling"),
+                                selection: $draft.steamUIScaleOverride
+                            ) {
+                                Text(l10n.t(
+                                    "跟随全局设置（\(service.globalSteamUIScale.localizedLabelZH)）",
+                                    "Follow Global Setting (\(service.globalSteamUIScale.localizedLabelEN))"
+                                ))
+                                .tag(SteamUIScaleMode?.none)
+                                ForEach(SteamUIScaleMode.allCases) { mode in
+                                    Text(mode.title(l10n)).tag(Optional(mode))
+                                }
+                            }
+
                             Toggle(
-                                l10n.t("Steam 防闪烁（仅附加于 steam.exe）", "Steam Anti-Flicker (steam.exe only)"),
+                                l10n.t("关闭 Steam 网页硬件加速 (GPUAccelWebViews=0)", "Disable Steam WebView GPU Acceleration"),
                                 isOn: $draft.steamAntiFlicker
                             )
                         }
 
-                        if (draft.chromiumCompatMode == .off || draft.graphicsBackend == .d3dmetal || draft.graphicsBackend == .accelvk) && !detectedDraftElectronMarkers.isEmpty {
+                        if !isSteamEntry && (draft.chromiumCompatMode == .off || draft.graphicsBackend == .d3dmetal || draft.graphicsBackend == .accelvk) && !detectedDraftElectronMarkers.isEmpty {
                             HStack(spacing: 8) {
                                 Image(systemName: "sparkles")
                                     .foregroundStyle(Color.accentColor)
@@ -1622,9 +1645,16 @@ struct EditLibraryItemSheet: View {
                 .background(Color.orange.opacity(0.08))
             }
             HStack {
-                Button(l10n.t("删除条目", "Delete"), role: .destructive) {
-                    store.delete(id: draft.id)
-                    dismiss()
+                if isManagedSteamClient {
+                    Button(l10n.t("恢复默认配置", "Reset to Defaults"), role: .destructive) {
+                        service.resetSteamClientConfig()
+                        dismiss()
+                    }
+                } else {
+                    Button(l10n.t("删除条目", "Delete"), role: .destructive) {
+                        store.delete(id: draft.id)
+                        dismiss()
+                    }
                 }
                 Button {
                     promptAndExportAppShortcut(for: draft, service: service, l10n: l10n)
@@ -1638,7 +1668,11 @@ struct EditLibraryItemSheet: View {
                     draft.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
                     draft.exePath = draft.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
                     draft.workingDir = draft.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
-                    store.update(draft)
+                    if isManagedSteamClient {
+                        service.saveSteamClientConfig(from: draft)
+                    } else {
+                        store.update(draft)
+                    }
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -1651,9 +1685,21 @@ struct EditLibraryItemSheet: View {
         .frame(width: 660, height: 620)
     }
 
+    private var isSteamEntry: Bool {
+        draft.isSteamProduct || SteamCompat.isSteamExecutable(draft.exePath)
+    }
+
+    private var isManagedSteamClient: Bool {
+        draft.isManagedSteamClient
+            || (draft.isSteamProduct && !store.items.contains(where: { $0.id == draft.id }))
+    }
+
     private var hardValidationError: String? {
         if draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return l10n.t("应用名称不能为空。", "Title cannot be empty.")
+        }
+        if isManagedSteamClient {
+            return nil
         }
         if draft.exePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return l10n.t("可执行文件路径不能为空。", "Executable path cannot be empty.")
@@ -1684,6 +1730,9 @@ struct EditLibraryItemSheet: View {
     }
 
     private var softPathWarning: String? {
+        if isManagedSteamClient {
+            return nil
+        }
         let exe = draft.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
         if !exe.isEmpty && (exe.contains("/") || exe.contains("\\") || exe.contains(":")) {
             if service.resolveHostPathStrict(forPath: exe, item: draft) == nil {

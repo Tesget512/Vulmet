@@ -6,6 +6,104 @@ import Port86Kit
 
 @MainActor
 extension BackendService {
+    var steamClientConfigURL: URL {
+        SteamClientConfigStore.defaultURL(supportDir: port86SupportDir)
+    }
+
+    func loadSteamClientConfig() -> SteamClientConfig? {
+        if !steamClientConfigCacheLoaded {
+            cachedSteamClientConfig = SteamClientConfigStore.load(from: steamClientConfigURL)
+            steamClientConfigCacheLoaded = true
+        }
+        return cachedSteamClientConfig
+    }
+
+    func saveSteamClientConfig(from item: LibraryItem) {
+        let trimmedLocale = item.locale.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedVDRes = item.virtualDesktopResolution.trimmingCharacters(in: .whitespacesAndNewlines)
+        let config = SteamClientConfig(
+            graphicsBackend: item.graphicsBackend.rawValue,
+            uiScaleMode: item.steamUIScaleOverride,
+            arguments: item.arguments.trimmingCharacters(in: .whitespacesAndNewlines),
+            locale: trimmedLocale.isEmpty ? "zh_CN.UTF-8" : trimmedLocale,
+            hudOverride: item.hudOverride,
+            steamAntiFlicker: item.steamAntiFlicker,
+            wineRoot: item.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines),
+            dllOverrides: item.dllOverrides,
+            customEnv: item.customEnv,
+            virtualDesktopEnabled: item.virtualDesktopEnabled,
+            virtualDesktopResolution: trimmedVDRes.isEmpty ? "1280x720" : trimmedVDRes,
+            preLaunchCommand: item.preLaunchCommand.trimmingCharacters(in: .whitespacesAndNewlines),
+            noCache: item.noCache,
+            dxvkHud: item.dxvkHud,
+            dxvkFrameRate: item.dxvkFrameRate,
+            dxvkDisableMetalArgBuffers: item.dxvkDisableMetalArgBuffers,
+            dxmtHud: item.dxmtHud
+        )
+        do {
+            try SteamClientConfigStore.save(config, to: steamClientConfigURL)
+            cachedSteamClientConfig = config
+            steamClientConfigCacheLoaded = true
+        } catch {
+            lastError = "保存 Steam 配置失败：\(error.localizedDescription)"
+        }
+        objectWillChange.send()
+    }
+
+    func resetSteamClientConfig() {
+        SteamClientConfigStore.reset(at: steamClientConfigURL)
+        cachedSteamClientConfig = nil
+        steamClientConfigCacheLoaded = true
+        objectWillChange.send()
+    }
+
+    func applySteamClientConfig(to baseItem: LibraryItem) -> LibraryItem {
+        var item = baseItem
+        guard let config = loadSteamClientConfig() else {
+            item.steamAntiFlicker = globalSteamAntiFlicker
+            return item
+        }
+        if let rawBackend = config.graphicsBackend,
+           let parsedBackend = GraphicsBackend(rawValue: rawBackend) {
+            item.graphicsBackend = parsedBackend
+        }
+        item.steamUIScaleOverride = config.uiScaleMode
+        item.arguments = config.arguments
+        let trimmedLocale = config.locale.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLocale.isEmpty {
+            item.locale = trimmedLocale
+        }
+        item.hudOverride = config.hudOverride
+        item.steamAntiFlicker = config.steamAntiFlicker
+        let trimmedWineRoot = config.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedWineRoot.isEmpty {
+            item.wineRoot = trimmedWineRoot
+        }
+        item.dllOverrides = config.dllOverrides
+        item.customEnv = config.customEnv
+        item.virtualDesktopEnabled = config.virtualDesktopEnabled
+        if !config.virtualDesktopResolution.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            item.virtualDesktopResolution = config.virtualDesktopResolution
+        }
+        item.preLaunchCommand = config.preLaunchCommand
+        item.noCache = config.noCache
+        item.dxvkHud = config.dxvkHud
+        item.dxvkFrameRate = config.dxvkFrameRate
+        item.dxvkDisableMetalArgBuffers = config.dxvkDisableMetalArgBuffers
+        item.dxmtHud = config.dxmtHud
+        return item
+    }
+
+    private static func joinShellArgs(_ args: [String]) -> String {
+        args.map { token in
+            if token.isEmpty || token.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "'" }) {
+                let escaped = token.replacingOccurrences(of: "\"", with: "\\\"")
+                return "\"\(escaped)\""
+            }
+            return token
+        }.joined(separator: " ")
+    }
+
     func refreshSteamStatus() async {
         let prefixURL = managedSteamPrefixURL
         let nativeStatus = await Task.detached(priority: .utility) {
@@ -477,7 +575,8 @@ extension BackendService {
         lastError = nil
 
         let prefixURL = managedSteamPrefixURL
-        let disableGPUAccel = globalSteamAntiFlicker
+        let config = loadSteamClientConfig()
+        let disableGPUAccel = config?.steamAntiFlicker ?? globalSteamAntiFlicker
         let launchCheck = await Task.detached(priority: .userInitiated) { () -> (URL?, Bool, Bool, SteamPrefixDisplaySettings?) in
             let root = SteamIsolationManager.findSteamRoot(in: prefixURL.path)
             var clearedInhibit = false
@@ -501,7 +600,9 @@ extension BackendService {
             appendConsole(note)
             appendLiveLog(note + "\n")
         }
-        guard !preferredWineRoot.isEmpty else {
+        let configuredWineRoot = config?.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effectiveWineRoot = configuredWineRoot.isEmpty ? preferredWineRoot : configuredWineRoot
+        guard !effectiveWineRoot.isEmpty else {
             lastError = "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
             return false
         }
@@ -514,47 +615,54 @@ extension BackendService {
         let retinaOn = launchCheck.3?.retinaMode ?? prefixSummary?.retinaMode ?? false
         let dpi = launchCheck.3?.dpi ?? prefixSummary?.dpi ?? 96
         let dxvkIsolated = launchCheck.1
-        let effectiveBackend = recommendedDefaultBackend(isElectron: false)
+        let effectiveBackend = config?.graphicsBackend.flatMap(GraphicsBackend.init(rawValue:))
+            ?? recommendedDefaultBackend(isElectron: false)
         let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
+        let effectiveScaleMode = config?.uiScaleMode ?? globalSteamUIScale
+        let configuredLocale = config?.locale.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effectiveLocale = configuredLocale.isEmpty ? "zh_CN.UTF-8" : configuredLocale
         let activeAppID = appID.flatMap { raw -> String? in
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
+
+        let userArgs = splitShellArgs(config?.arguments ?? "")
+        let userHasLanguage = userArgs.contains { $0.lowercased() == "-language" }
+        let userHasSilent = userArgs.contains { $0.lowercased() == "-silent" }
         let baseArgs = SteamIsolationManager.buildSteamLaunchArguments(
             mode: steamMode,
-            language: language,
+            language: userHasLanguage ? nil : language,
             appID: activeAppID,
-            antiFlickerEnabled: globalSteamAntiFlicker,
+            antiFlickerEnabled: disableGPUAccel,
             retinaEnabled: false,
             prefixDPI: 96,
             dxvkIsolated: dxvkIsolated,
             backend: backendKind
         )
-        let scaleArgs = SteamCompat.mergeSteamLaunchArguments(
-            exePath: steamExe,
-            existingArgs: [],
-            antiFlickerEnabled: false,
-            retinaEnabled: retinaOn,
-            prefixDPI: dpi,
-            uiScaleMode: globalSteamUIScale
-        )
-        let launchArgs = scaleArgs + baseArgs
-        var customEnv: [String: String] = [
-            "PORT86_PROVIDER": ProductProvider.steam.rawValue,
-        ]
-        if let resolvedScale = SteamCompat.resolveDesktopScalingFactor(
-            scaleMode: globalSteamUIScale,
-            retinaEnabled: retinaOn,
-            prefixDPI: dpi
-        ) {
-            customEnv["STEAM_FORCE_DESKTOPUI_SCALING"] = resolvedScale
+        let filteredBaseArgs = userHasSilent
+            ? baseArgs.filter { $0.lowercased() != "-silent" }
+            : baseArgs
+        let combinedArgs = userArgs + filteredBaseArgs
+
+        var customEnv = config?.customEnv ?? [:]
+        if customEnv["PORT86_PROVIDER"] == nil {
+            customEnv["PORT86_PROVIDER"] = ProductProvider.steam.rawValue
         }
-        if !dxvkIsolated && backendKind != .accelvk && backendKind != .dxvk {
+        if !dxvkIsolated && backendKind != .accelvk && backendKind != .dxvk && customEnv["PORT86_CEF_MODE"] == nil {
             customEnv["PORT86_CEF_MODE"] = steamMode.rawValue
         }
         if let activeAppID {
             customEnv["PORT86_STEAM_APPID"] = activeAppID
         }
+
+        let scaled = SteamCompat.resolveSteamScalingEnvironment(
+            exePath: steamExe,
+            existingArgs: combinedArgs,
+            existingEnv: customEnv,
+            scaleMode: effectiveScaleMode,
+            retinaEnabled: retinaOn,
+            prefixDPI: dpi
+        )
 
         let item = LibraryItem(
             id: activeAppID == nil ? BackendService.steamClientItemID : UUID(),
@@ -566,13 +674,25 @@ extension BackendService {
             category: .game,
             exePath: steamExe,
             workingDir: steamRoot.path,
-            arguments: launchArgs.joined(separator: " "),
+            arguments: Self.joinShellArgs(scaled.args),
             runnerMode: .customWine,
-            wineRoot: preferredWineRoot,
+            wineRoot: effectiveWineRoot,
             winePrefix: prefixURL.path,
             graphicsBackend: effectiveBackend,
-            steamAntiFlicker: globalSteamAntiFlicker,
-            customEnv: customEnv
+            hudOverride: config?.hudOverride ?? .inherit,
+            steamAntiFlicker: disableGPUAccel,
+            steamUIScaleOverride: config?.uiScaleMode,
+            locale: effectiveLocale,
+            dllOverrides: config?.dllOverrides ?? [:],
+            virtualDesktopEnabled: config?.virtualDesktopEnabled ?? false,
+            virtualDesktopResolution: config?.virtualDesktopResolution ?? "1280x720",
+            customEnv: scaled.env,
+            noCache: config?.noCache ?? false,
+            dxvkHud: config?.dxvkHud ?? "",
+            dxvkFrameRate: config?.dxvkFrameRate ?? 0,
+            dxvkDisableMetalArgBuffers: config?.dxvkDisableMetalArgBuffers ?? true,
+            dxmtHud: config?.dxmtHud ?? false,
+            preLaunchCommand: config?.preLaunchCommand ?? ""
         )
         launchDirectWineItem(item, store: nil, effectiveBackend: effectiveBackend)
         await refreshSteamStatus()

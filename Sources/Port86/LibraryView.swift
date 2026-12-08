@@ -180,9 +180,15 @@ struct LibraryView: View {
 
             if showLiveLog {
                 Divider()
-                liveLogDrawer
-                    .frame(height: 205)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                LiveLogDrawerView(
+                    service: service,
+                    store: store,
+                    sessionLogStore: service.sessionLogStore,
+                    allProducts: allProducts,
+                    autoScrollLog: $autoScrollLog
+                )
+                .frame(height: 205)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .navigationTitle(l10n.t("游戏库", "Library"))
@@ -239,23 +245,10 @@ struct LibraryView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
 
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        showLiveLog.toggle()
-                    }
-                } label: {
-                    Image(systemName: showLiveLog ? "terminal.fill" : "terminal")
-                        .overlay(alignment: .topTrailing) {
-                            if service.runningSessionCount > 0 {
-                                Circle()
-                                    .fill(Color.green)
-                                    .frame(width: 6, height: 6)
-                                    .offset(x: 2, y: -2)
-                            }
-                        }
-                }
-                .keyboardShortcut("l", modifiers: .command)
-                .help(showLiveLog ? l10n.t("收起运行日志 (⌘L)", "Hide Logs (⌘L)") : l10n.t("运行日志 (⌘L)", "Logs (⌘L)"))
+                RunningSessionsToggleButton(
+                    sessionStatus: service.sessionLogStore.status,
+                    showLiveLog: $showLiveLog
+                )
 
                 Button {
                     let extra = Array(Set(store.items.compactMap {
@@ -507,23 +500,59 @@ struct LibraryView: View {
             )
             .padding(14)
     }
+}
 
-    private var liveLogDrawer: some View {
-        let selectedSession = service.activeLogFilterID.flatMap { service.appSessions[$0] }
-        let displayedLog = selectedSession?.log ?? service.liveLog
-        let activeLogItem = service.activeLogFilterID
+private struct RunningSessionsToggleButton: View {
+    @ObservedObject var sessionStatus: SessionStatusStore
+    @Binding var showLiveLog: Bool
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                showLiveLog.toggle()
+            }
+        } label: {
+            Image(systemName: showLiveLog ? "terminal.fill" : "terminal")
+                .overlay(alignment: .topTrailing) {
+                    if sessionStatus.runningSessionCount > 0 {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 6, height: 6)
+                            .offset(x: 2, y: -2)
+                    }
+                }
+        }
+        .keyboardShortcut("l", modifiers: .command)
+        .help(showLiveLog ? l10n.t("收起运行日志 (⌘L)", "Hide Logs (⌘L)") : l10n.t("运行日志 (⌘L)", "Logs (⌘L)"))
+    }
+}
+
+private struct LiveLogDrawerView: View {
+    @ObservedObject var service: BackendService
+    @ObservedObject var store: LibraryStore
+    @ObservedObject var sessionLogStore: SessionLogStore
+    let allProducts: [LibraryItem]
+    @Binding var autoScrollLog: Bool
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        let selectedSession = sessionLogStore.activeLogFilterID.flatMap { sessionLogStore.appSessions[$0] }
+        let displayedLog = selectedSession?.log ?? sessionLogStore.liveLog
+        let activeLogItem = sessionLogStore.activeLogFilterID
             .flatMap { id in allProducts.first(where: { $0.id == id }) }
             ?? service.lastLaunchedItem
         let missingEntries = groupedMissingVerbEntries
+        let orderedSessions = sessionLogStore.orderedSessions
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Text(l10n.t("实时运行与安装日志 (stdout / stderr)", "Live Launch & Installer Output"))
                     .font(.caption.bold())
                     .foregroundStyle(.secondary)
-                if service.runningSessionCount > 0 {
+                if sessionLogStore.runningSessionCount > 0 {
                     ProgressView().controlSize(.mini)
-                    Text(l10n.t("\(service.runningSessionCount) 个进程运行中", "\(service.runningSessionCount) running"))
+                    Text(l10n.t("\(sessionLogStore.runningSessionCount) 个进程运行中", "\(sessionLogStore.runningSessionCount) running"))
                         .font(.caption2)
                         .foregroundStyle(.green)
                 }
@@ -540,7 +569,7 @@ struct LibraryView: View {
                     .buttonStyle(.borderless)
                     .font(.caption)
                     .foregroundStyle(.red)
-                } else if service.isGameRunning {
+                } else if sessionLogStore.hasRunningSessions {
                     Button(l10n.t("全部终止", "Kill All")) {
                         Task { await service.forceStopLibraryItem(nil, killWineserver: false) }
                     }
@@ -555,7 +584,7 @@ struct LibraryView: View {
                 .buttonStyle(.borderless)
                 .font(.caption)
                 Button(l10n.t("清空", "Clear")) {
-                    service.clearLog(for: service.activeLogFilterID)
+                    service.clearLog(for: sessionLogStore.activeLogFilterID)
                 }
                 .buttonStyle(.borderless)
                 .font(.caption)
@@ -563,27 +592,27 @@ struct LibraryView: View {
             .padding(.horizontal, 12)
             .padding(.top, 6)
 
-            if !service.orderedSessions.isEmpty {
+            if !orderedSessions.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         Button {
-                            service.activeLogFilterID = nil
+                            sessionLogStore.activeLogFilterID = nil
                         } label: {
                             Text(l10n.t("全部日志", "All Logs"))
-                                .font(.caption2.weight(service.activeLogFilterID == nil ? .bold : .regular))
+                                .font(.caption2.weight(sessionLogStore.activeLogFilterID == nil ? .bold : .regular))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
                                 .background(
-                                    Capsule().fill(service.activeLogFilterID == nil ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.12))
+                                    Capsule().fill(sessionLogStore.activeLogFilterID == nil ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.12))
                                 )
                         }
                         .buttonStyle(.plain)
 
-                        ForEach(service.orderedSessions) { session in
-                            let isSelected = service.activeLogFilterID == session.id
+                        ForEach(orderedSessions) { session in
+                            let isSelected = sessionLogStore.activeLogFilterID == session.id
                             HStack(spacing: 4) {
                                 Button {
-                                    service.activeLogFilterID = session.id
+                                    sessionLogStore.activeLogFilterID = session.id
                                 } label: {
                                     HStack(spacing: 4) {
                                         Circle()
