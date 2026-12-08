@@ -519,10 +519,29 @@ public enum WineRegistryEditor {
         return parsed
     }
 
-    public static func applyDPI(prefixPath: String, dpi: Int) throws {
+    public static func applyDPI(
+        prefixPath: String,
+        dpi: Int,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws {
         let root = try validatePrefixRoot(prefixPath)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let clampedDPI = max(72, min(384, dpi))
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.dpiPlan(dpi: clampedDPI)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return
+            }
+        }
+
         let hexDPI = String(format: "%08x", clampedDPI)
 
         let userRegURL = root.appendingPathComponent("user.reg")
@@ -548,9 +567,29 @@ public enum WineRegistryEditor {
         }
     }
 
-    public static func applyRetinaMode(prefixPath: String, enabled: Bool, dpi: Int) throws {
+    public static func applyRetinaMode(
+        prefixPath: String,
+        enabled: Bool,
+        dpi: Int,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws {
         let root = try validatePrefixRoot(prefixPath)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.retinaModePlan(enabled: enabled, dpi: dpi)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return
+            }
+        }
+
         let retinaVal = enabled ? "Y" : "N"
 
         let userRegURL = root.appendingPathComponent("user.reg")
@@ -566,13 +605,28 @@ public enum WineRegistryEditor {
     }
 
     @discardableResult
-    public static func applyWinver(prefixPath: String, version: String) throws -> WinverSpec {
+    public static func applyWinver(
+        prefixPath: String,
+        version: String,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> WinverSpec {
         let root = try validatePrefixRoot(prefixPath)
-        let ver = version.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let spec = winverSpecs[ver] else {
-            throw WineRegistryError.unsupportedWindowsVersion(version)
-        }
+        let (spec, plan) = try WineRegistryCommandPlan.winverPlan(version: version)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                syncPrefixMetadataWinver(prefixRoot: root, version: spec.id)
+                return spec
+            }
+        }
 
         let userRegURL = root.appendingPathComponent("user.reg")
         var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
@@ -603,36 +657,93 @@ public enum WineRegistryEditor {
         try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
 
         // Keep .port86-prefix.json metadata in sync if present.
-        let metaURL = root.appendingPathComponent(".port86-prefix.json")
+        syncPrefixMetadataWinver(prefixRoot: root, version: spec.id)
+        return spec
+    }
+
+    private static func syncPrefixMetadataWinver(prefixRoot: URL, version: String) {
+        let metaURL = prefixRoot.appendingPathComponent(".port86-prefix.json")
         if let data = try? Data(contentsOf: metaURL),
            var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            obj["winver"] = spec.id
+            obj["winver"] = version
             if let encoded = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
                 try? encoded.write(to: metaURL, options: .atomic)
             }
         }
-
-        return spec
     }
 
     @discardableResult
-    public static func applyDLLOverrides(prefixPath: String, specifications: String) throws -> [String: String] {
+    public static func applyDLLOverrides(
+        prefixPath: String,
+        specifications: String,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> [String: String] {
         let root = try validatePrefixRoot(prefixPath)
         let specs = try parseDLLOverrideSpecs(specifications)
         guard !specs.isEmpty else { return [:] }
+        return try applyDLLOverrides(
+            prefixPath: root.path,
+            overrides: specs.map { (dll: $0.name, mode: $0.mode) },
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        )
+    }
+
+    @discardableResult
+    public static func applyDLLOverrides(
+        prefixPath: String,
+        overrides: [(dll: String, mode: String)],
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> [String: String] {
+        let root = try validatePrefixRoot(prefixPath)
+        guard !overrides.isEmpty else { return [:] }
+
+        var normalizedOverrides: [(dll: String, mode: String)] = []
+        var applied: [String: String] = [:]
+        for item in overrides {
+            let rawName = item.dll.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedName = rawName.lowercased().hasSuffix(".dll")
+                ? String(rawName.dropLast(4))
+                : rawName
+            let mode = item.mode
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: " ", with: "")
+            guard !normalizedName.isEmpty, validDLLOverrideModes.contains(mode) else {
+                throw WineRegistryError.invalidDLLOverrideSpec("\(item.dll)=\(item.mode)")
+            }
+            normalizedOverrides.append((dll: normalizedName, mode: mode))
+            applied[normalizedName] = mode
+        }
+
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.dllOverridesPlan(overrides: normalizedOverrides)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return applied
+            }
+        }
 
         let userRegURL = root.appendingPathComponent("user.reg")
         var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        var applied: [String: String] = [:]
-        for item in specs {
+        for item in normalizedOverrides {
             userText = upsertRegValue(
                 in: userText,
                 section: "[Software\\\\Wine\\\\DllOverrides]",
-                key: "\"\(item.name)\"",
+                key: "\"\(item.dll)\"",
                 value: "\"\(item.mode)\""
             )
-            applied[item.name] = item.mode
         }
         try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
         return applied

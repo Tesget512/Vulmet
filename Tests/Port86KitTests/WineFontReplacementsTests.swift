@@ -32,6 +32,13 @@ final class WineFontReplacementsTests: XCTestCase {
         // Noto CJK
         "Noto Sans JP", "Noto Sans CJK JP",
         "Noto Sans SC", "Noto Sans CJK SC",
+        "Noto Serif JP", "Noto Serif CJK JP",
+        "Noto Serif SC", "Noto Serif CJK SC",
+        // Mono
+        "Consolas", "Courier New",
+        // Korean
+        "Gulim", "GulimChe", "Dotum", "DotumChe", "Batang", "BatangChe", "Malgun Gothic",
+        "\u{AD74}\u{B9BC}", "\u{B3CB}\u{C6C0}", "\u{BC14}\u{D0D5}", "\u{B9D1}\u{C740} \u{ACE0}\u{B515}",
     ]
 
     override func setUpWithError() throws {
@@ -103,6 +110,18 @@ final class WineFontReplacementsTests: XCTestCase {
         return (prefix, panCJK)
     }
 
+    private func makeMultiStyleSources() throws -> CJKFontSourceSet {
+        let fm = FileManager.default
+        let sans = tempRoot.appendingPathComponent(FontCatalog.sansAsset.filename)
+        let serif = tempRoot.appendingPathComponent(FontCatalog.serifAsset.filename)
+        let mono = tempRoot.appendingPathComponent(FontCatalog.monoAsset.filename)
+        let lxgw = tempRoot.appendingPathComponent(FontCatalog.lxgwSingleAsset.filename)
+        for url in [sans, serif, mono, lxgw] where !fm.fileExists(atPath: url.path) {
+            try makeSyntheticTTF().write(to: url)
+        }
+        return CJKFontSourceSet(sans: sans, serif: serif, mono: mono, lxgwSingle: lxgw)
+    }
+
     func testPanCJKReplacementKeysAreCompleteAndDeterministicallyDeduplicated() {
         let keys = WineFontManager.panCJKReplacementKeys
         let lowered = keys.map { $0.lowercased() }
@@ -117,37 +136,53 @@ final class WineFontReplacementsTests: XCTestCase {
     }
 
     func testNotoModeWritesUnifiedReplacementsAndEscapesNonASCIIKeys() throws {
-        let (prefix, panCJK) = try makePrefixWithPanCJKSource(name: "noto-replacements")
+        let (prefix, _) = try makePrefixWithPanCJKSource(name: "noto-replacements")
+        let sources = try makeMultiStyleSources()
 
         let result = try WineFontManager.applyCJKFontConfiguration(
             prefixPath: prefix.path,
             mode: "noto",
-            panCJKFontSource: panCJK,
+            panCJKFontSource: sources.sans,
+            fontSources: sources,
             smooth: "rgb",
             dpi: 96
         )
         XCTAssertEqual(result.normalizedMode, "noto")
         XCTAssertTrue(result.panCJKFontInstalled)
+        XCTAssertTrue(result.degradedRoles.isEmpty)
+        XCTAssertEqual(
+            Set(result.installedManagedFiles),
+            Set([
+                FontCatalog.sansAsset.filename,
+                FontCatalog.serifAsset.filename,
+                FontCatalog.monoAsset.filename,
+            ])
+        )
 
         let userReg = try String(contentsOf: prefix.appendingPathComponent("user.reg"), encoding: .utf8)
         XCTAssertTrue(userReg.contains(Self.replacementsSection))
+        let sysReg = try String(contentsOf: prefix.appendingPathComponent("system.reg"), encoding: .utf8)
+        let sysLinkSection = "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontLink\\\\SystemLink]"
 
-        // Verify literal \xXXXX UTF-16 escapes in raw user.reg for non-ASCII keys.
-        let expectedTarget = WineFontManager.defaultPanCJKFamily
-        XCTAssertEqual(expectedTarget, "LXGW Neo XiHei Plus")
-        for escapedKey in [
-            "\\x5fae\\x8f6f\\x96c5\\x9ed1",
-            "\\x30e1\\x30a4\\x30ea\\x30aa",
-            "\\xff2d\\xff33 \\x30b4\\x30b7\\x30c3\\x30af",
-            "\\x6e38\\x30b4\\x30b7\\x30c3\\x30af",
-            "\\x6e38\\x660e\\x671d",
-            "\\x5fae\\x8edf\\x6b63\\x9ed1\\x9ad4",
-            "\\x65b0\\x7d30\\x660e\\x9ad4",
-            "\\x7d30\\x660e\\x9ad4",
-        ] {
+        // Verify categorized Sans / Serif / Mono mapping with literal \xXXXX UTF-16 escapes in user.reg.
+        let expectedEscapedMappings: [(String, String)] = [
+            ("\\x5fae\\x8f6f\\x96c5\\x9ed1", WineFontManager.defaultSansFamily),
+            ("\\x30e1\\x30a4\\x30ea\\x30aa", WineFontManager.defaultSansFamily),
+            ("\\x6e38\\x30b4\\x30b7\\x30c3\\x30af", WineFontManager.defaultSansFamily),
+            ("\\x5fae\\x8edf\\x6b63\\x9ed1\\x9ad4", WineFontManager.defaultSansFamily),
+            ("\\x5b8b\\x4f53", WineFontManager.defaultSerifFamily),
+            ("\\x65b0\\x5b8b\\x4f53", WineFontManager.defaultSerifFamily),
+            ("\\x6e38\\x660e\\x671d", WineFontManager.defaultSerifFamily),
+            ("\\x65b0\\x7d30\\x660e\\x9ad4", WineFontManager.defaultSerifFamily),
+            ("\\x7d30\\x660e\\x9ad4", WineFontManager.defaultSerifFamily),
+            ("\\x4eff\\x5b8b", WineFontManager.defaultSerifFamily),
+            ("\\xff2d\\xff33 \\x30b4\\x30b7\\x30c3\\x30af", WineFontManager.defaultMonoFamily),
+            ("\\xb9d1\\xc740 \\xace0\\xb515", WineFontManager.defaultMonoFamily),
+        ]
+        for (escapedKey, expectedFamily) in expectedEscapedMappings {
             XCTAssertTrue(
-                userReg.contains("\"\(escapedKey)\"=\"\(expectedTarget)\""),
-                "Raw user.reg must contain escaped entry for \(escapedKey)"
+                userReg.contains("\"\(escapedKey)\"=\"\(expectedFamily)\""),
+                "Raw user.reg must contain escaped entry for \(escapedKey) -> \(expectedFamily)"
             )
         }
 
@@ -155,26 +190,93 @@ final class WineFontReplacementsTests: XCTestCase {
         for scalar in userReg.unicodeScalars {
             XCTAssertLessThanOrEqual(scalar.value, 0x7F, "user.reg should only contain ASCII bytes after \\xXXXX escaping")
         }
+        for scalar in sysReg.unicodeScalars {
+            XCTAssertLessThanOrEqual(scalar.value, 0x7F, "system.reg should only contain ASCII bytes after \\xXXXX escaping")
+        }
 
-        // Verify complete round-trip through WineRegistryEditor.readSectionValues.
+        // Verify categorized round-trip through WineRegistryEditor.readSectionValues.
         let parsed = WineRegistryEditor.readSectionValues(in: userReg, section: Self.replacementsSection)
         XCTAssertEqual(parsed.count, Self.expectedReplacementFamilies.count)
-        for family in Self.expectedReplacementFamilies {
-            XCTAssertEqual(
-                parsed[family],
-                expectedTarget,
-                "Replacements section in noto mode must map '\(family)' to '\(expectedTarget)'"
-            )
+        XCTAssertEqual(parsed["Microsoft YaHei"], WineFontManager.defaultSansFamily)
+        XCTAssertEqual(parsed["Meiryo"], WineFontManager.defaultSansFamily)
+        XCTAssertEqual(parsed["SimSun"], WineFontManager.defaultSerifFamily)
+        XCTAssertEqual(parsed["MS Mincho"], WineFontManager.defaultSerifFamily)
+        XCTAssertEqual(parsed["FangSong"], WineFontManager.defaultSerifFamily)
+        XCTAssertEqual(parsed["Consolas"], WineFontManager.defaultMonoFamily)
+        XCTAssertEqual(parsed["Courier New"], WineFontManager.defaultMonoFamily)
+        XCTAssertEqual(parsed["MS Gothic"], WineFontManager.defaultMonoFamily)
+        XCTAssertEqual(parsed["Malgun Gothic"], WineFontManager.defaultMonoFamily)
+
+        // Verify categorized SystemLink fallback chains in system.reg.
+        XCTAssertEqual(
+            WineRegistryEditor.readRegValue(in: sysReg, section: sysLinkSection, key: "\"Tahoma\""),
+            "str(7):\"SourceHanSansCN-Regular.ttf\\0LXGWWenKaiMono-Regular.ttf\\0\""
+        )
+        XCTAssertEqual(
+            WineRegistryEditor.readRegValue(in: sysReg, section: sysLinkSection, key: "\"SimSun\""),
+            "str(7):\"SourceHanSerifCN-Regular.ttf\\0SourceHanSansCN-Regular.ttf\\0LXGWWenKaiMono-Regular.ttf\\0\""
+        )
+        XCTAssertEqual(
+            WineRegistryEditor.readRegValue(in: sysReg, section: sysLinkSection, key: "\"Consolas\""),
+            "str(7):\"LXGWWenKaiMono-Regular.ttf\\0SourceHanSansCN-Regular.ttf\\0\""
+        )
+    }
+
+    func testStandardModeGracefullyDegradesWhenSerifOrMonoUnavailable() throws {
+        let (prefix, _) = try makePrefixWithPanCJKSource(name: "noto-degraded")
+        let sources = try makeMultiStyleSources()
+
+        let result = try WineFontManager.applyCJKFontConfiguration(
+            prefixPath: prefix.path,
+            mode: "noto",
+            panCJKFontSource: sources.sans,
+            fontSources: CJKFontSourceSet(sans: sources.sans, serif: nil, mono: nil)
+        )
+        XCTAssertTrue(result.panCJKFontInstalled)
+        XCTAssertEqual(Set(result.degradedRoles), Set(["serif", "mono"]))
+
+        let userReg = try String(contentsOf: prefix.appendingPathComponent("user.reg"), encoding: .utf8)
+        let parsed = WineRegistryEditor.readSectionValues(in: userReg, section: Self.replacementsSection)
+        XCTAssertEqual(parsed["SimSun"], WineFontManager.defaultSansFamily)
+        XCTAssertEqual(parsed["Consolas"], WineFontManager.defaultSansFamily)
+    }
+
+    func testLXGWSingleFontPresetMapsAllFamiliesToLXGWNeoXiHeiPlus() throws {
+        let (prefix, panCJK) = try makePrefixWithPanCJKSource(name: "lxgw-single")
+        let result = try WineFontManager.applyCJKFontConfiguration(
+            prefixPath: prefix.path,
+            mode: "lxgw",
+            panCJKFontSource: panCJK
+        )
+        XCTAssertEqual(result.normalizedMode, "lxgw")
+        XCTAssertTrue(result.panCJKFontInstalled)
+        XCTAssertEqual(result.installedManagedFiles, [FontCatalog.lxgwSingleAsset.filename])
+
+        let userReg = try String(contentsOf: prefix.appendingPathComponent("user.reg"), encoding: .utf8)
+        let sysReg = try String(contentsOf: prefix.appendingPathComponent("system.reg"), encoding: .utf8)
+        let parsed = WineRegistryEditor.readSectionValues(in: userReg, section: Self.replacementsSection)
+        for family in ["Microsoft YaHei", "SimSun", "Consolas", "MS Gothic"] {
+            XCTAssertEqual(parsed[family], FontCatalog.lxgwSingleAsset.familyName)
         }
+        XCTAssertEqual(
+            WineRegistryEditor.readRegValue(
+                in: sysReg,
+                section: "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontLink\\\\SystemLink]",
+                key: "\"Tahoma\""
+            ),
+            "str(7):\"LXGWNeoXiHeiPlus.ttf\\0\""
+        )
     }
 
     func testGalgameCNModeWritesFullUnifiedReplacementsSet() throws {
-        let (prefix, panCJK) = try makePrefixWithPanCJKSource(name: "galgame-cn-replacements")
+        let (prefix, _) = try makePrefixWithPanCJKSource(name: "galgame-cn-replacements")
+        let sources = try makeMultiStyleSources()
 
         let result = try WineFontManager.applyCJKFontConfiguration(
             prefixPath: prefix.path,
             mode: "galgame-cn",
-            panCJKFontSource: panCJK,
+            panCJKFontSource: sources.sans,
+            fontSources: CJKFontSourceSet(sans: sources.sans, mono: sources.mono),
             smooth: "rgb",
             dpi: 120
         )
@@ -187,8 +289,8 @@ final class WineFontReplacementsTests: XCTestCase {
         for family in Self.expectedReplacementFamilies {
             XCTAssertEqual(
                 parsed[family],
-                WineFontManager.defaultPanCJKFamily,
-                "Replacements section in galgame-cn mode must map '\(family)' to '\(WineFontManager.defaultPanCJKFamily)'"
+                WineFontManager.defaultSansFamily,
+                "Replacements section in galgame-cn mode must map '\(family)' to '\(WineFontManager.defaultSansFamily)'"
             )
         }
     }

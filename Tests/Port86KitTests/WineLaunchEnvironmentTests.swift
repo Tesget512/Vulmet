@@ -302,4 +302,124 @@ final class WineLaunchEnvironmentTests: XCTestCase {
             ).isEmpty
         )
     }
+
+    func testAccelVKDefersBaseGraphicsOverridesToPrefixRegistrySoAppDefaultsWins() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("port86-accelvk-reg-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        // Simulate deployAccelVKToPrefix writing base overrides into HKCU\Software\Wine\DllOverrides
+        // alongside a per-executable AppDefaults override for steamwebhelper.exe.
+        _ = try WineRegistryEditor.applyDLLOverrides(
+            prefixPath: tmp.path,
+            overrides: WineLaunchEnvironment.accelVKRegistryBaseOverrides
+        )
+        let userRegURL = tmp.appendingPathComponent("user.reg")
+        var userReg = try String(contentsOf: userRegURL, encoding: .utf8)
+        userReg = WineRegistryEditor.applySectionMutations(
+            in: userReg,
+            section: SteamIsolationManager.appDefaultsSection,
+            updates: [
+                ("\"d3d11\"", "\"builtin\""),
+                ("\"dxgi\"", "\"builtin\""),
+                ("\"d3d10core\"", "\"builtin\""),
+            ]
+        )
+        try userReg.write(to: userRegURL, atomically: true, encoding: .utf8)
+
+        // 1. .accelvk with no user overrides must NOT slam global WINEDLLOVERRIDES for base graphics DLLs,
+        //    so HKCU\Software\Wine\AppDefaults\steamwebhelper.exe\DllOverrides takes precedence.
+        let accelEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/tmp/isolated/engine",
+            frameworksDir: "/tmp/isolated/frameworks",
+            prefixPath: tmp.path,
+            accelVKDir: "/tmp/Layers/AccelVK/v0.1.0"
+        ))
+        XCTAssertNil(
+            accelEnv["WINEDLLOVERRIDES"],
+            "AccelVK must defer base graphics DLLs to prefix registry when already persisted: got \(accelEnv["WINEDLLOVERRIDES"] ?? "")"
+        )
+        XCTAssertEqual(accelEnv["VK_ICD_FILENAMES"], "/tmp/Layers/AccelVK/v0.1.0/accelvk_icd.json")
+        XCTAssertEqual(accelEnv["VK_DRIVER_FILES"], "/tmp/Layers/AccelVK/v0.1.0/accelvk_icd.json")
+
+        // 2. User manual overrides + app-local proxy overrides still flow into WINEDLLOVERRIDES cleanly.
+        let accelWithUserEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/tmp/isolated/engine",
+            frameworksDir: "/tmp/isolated/frameworks",
+            prefixPath: tmp.path,
+            accelVKDir: "/tmp/Layers/AccelVK/v0.1.0",
+            userDLLOverrides: ["winmm": "n,b", "d3d9": "b"],
+            userEnv: ["WINEDLLOVERRIDES": "version=n,b"]
+        ))
+        let userOverrides = accelWithUserEnv["WINEDLLOVERRIDES"] ?? ""
+        XCTAssertTrue(userOverrides.contains("version=n,b"))
+        XCTAssertTrue(userOverrides.contains("winmm=n,b"))
+        XCTAssertTrue(userOverrides.contains("d3d9=b"))
+        for baseDLL in ["d3d12=", "d3d12core=", "dxgi=", "d3d11=", "d3d10core="] {
+            XCTAssertFalse(
+                userOverrides.contains(baseDLL),
+                "AccelVK must not re-inject \(baseDLL) into WINEDLLOVERRIDES when prefix registry handles it: \(userOverrides)"
+            )
+        }
+
+        // 3. .wine mode in the SAME prefix MUST still force builtin overrides via WINEDLLOVERRIDES (anti-black-screen redline).
+        let wineEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: "/opt/winecx/engine",
+            frameworksDir: "/opt/winecx/frameworks",
+            prefixPath: tmp.path
+        ))
+        let wineOverrides = wineEnv["WINEDLLOVERRIDES"] ?? ""
+        for dll in ["d3d12=b", "d3d12core=b", "dxgi=b", "d3d11=b", "d3d10=b", "d3d10_1=b", "d3d10core=b", "d3d9=b", "winevulkan="] {
+            XCTAssertTrue(wineOverrides.contains(dll), ".wine redline missing \(dll) in \(wineOverrides)")
+        }
+    }
+
+    func testAccelVKPartialRegistryOverridesAndExplicitDeferFlag() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("port86-accelvk-partial-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        _ = try WineRegistryEditor.applyDLLOverrides(
+            prefixPath: tmp.path,
+            specifications: "d3d12=native,builtin;d3d12core=native,builtin"
+        )
+
+        let partialEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/tmp/isolated/engine",
+            prefixPath: tmp.path,
+            accelVKDir: "/tmp/Layers/AccelVK/v0.1.0"
+        ))
+        let partialOverrides = partialEnv["WINEDLLOVERRIDES"] ?? ""
+        XCTAssertFalse(partialOverrides.contains("d3d12="))
+        XCTAssertFalse(partialOverrides.contains("d3d12core="))
+        for dll in ["dxgi=n", "d3d11=n", "d3d10core=n", "d3d9=n"] {
+            XCTAssertTrue(partialOverrides.contains(dll), "Expected fallback \(dll) in \(partialOverrides)")
+        }
+
+        // Explicit deferAccelVKBaseOverridesToRegistry: true omits defaults even without prefix on disk.
+        let forcedDeferEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/tmp/isolated/engine",
+            prefixPath: "/tmp/nonexistent-prefix-\(UUID().uuidString)",
+            deferAccelVKBaseOverridesToRegistry: true
+        ))
+        XCTAssertNil(forcedDeferEnv["WINEDLLOVERRIDES"])
+
+        // Explicit deferAccelVKBaseOverridesToRegistry: false keeps all defaults even when prefix registry has entries.
+        let forcedEnvOverrides = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/tmp/isolated/engine",
+            prefixPath: tmp.path,
+            deferAccelVKBaseOverridesToRegistry: false
+        ))["WINEDLLOVERRIDES"] ?? ""
+        for dll in ["d3d12=n", "d3d12core=n", "dxgi=n", "d3d11=n", "d3d10core=n", "d3d9=n"] {
+            XCTAssertTrue(forcedEnvOverrides.contains(dll), "Expected explicit env override \(dll) in \(forcedEnvOverrides)")
+        }
+    }
 }

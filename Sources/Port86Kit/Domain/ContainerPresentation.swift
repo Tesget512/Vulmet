@@ -35,7 +35,15 @@ public struct ContainerFontInventory: Equatable, Sendable {
     }
 
     public var usesOpenSourceCJK: Bool {
-        mode == "noto" && !builtinFiles.isEmpty
+        (mode == "noto" || mode == "standard-cjk" || mode == "lxgw") && !builtinFiles.isEmpty
+    }
+
+    public var usesStandardMultiStyleCJK: Bool {
+        (mode == "noto" || mode == "standard-cjk") && !builtinFiles.isEmpty
+    }
+
+    public var usesLXGWSingleCJK: Bool {
+        mode == "lxgw" && !builtinFiles.isEmpty
     }
 
     public var usesGalgameCNOverride: Bool {
@@ -44,6 +52,15 @@ public struct ContainerFontInventory: Equatable, Sendable {
 
     public var usesWindowsNativeFonts: Bool {
         mode == "reset" || mode == "windows-native"
+    }
+
+    public var installedRoles: Set<CJKFontRole> {
+        let lower = Set(builtinFiles.map { $0.lowercased() })
+        var roles = Set<CJKFontRole>()
+        for asset in FontCatalog.managedCJKAssets where lower.contains(asset.filename.lowercased()) {
+            roles.insert(asset.role)
+        }
+        return roles
     }
 
     public var builtinCount: Int {

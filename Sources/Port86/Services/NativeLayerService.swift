@@ -139,7 +139,7 @@ extension BackendService {
             path: d3dInstalled ? resolvedRuntimePath : nil,
             installed: d3dInstalled,
             builtin: false,
-            version: d3dMeta?.version ?? (d3dInstalled ? "AIRCONV v137" : nil),
+            version: d3dMeta?.version,
             installedAt: d3dMeta?.installedAt,
             sourceUrl: d3dMeta?.sourceUrl,
             hasI386: false,
@@ -592,16 +592,29 @@ extension BackendService {
         let accelVer = accelvkLayer?.version
         let vkd3dVer = graphicsLayers.first(where: { $0.kind == ManagedLayerKind.vkd3dProton.rawValue })?.version
         let dxvkVer = graphicsLayers.first(where: { $0.kind == ManagedLayerKind.dxvkUpstream.rawValue })?.version
+        let prefixWineRoot = prefixes.first(where: { $0.path == prefixPath })?.wineRoot
+        let isCrossOver = Self.isCrossOverBottlePath(prefixPath)
+        let engine = isCrossOver ? nil : resolveWineEngine(forRoot: prefixWineRoot ?? "")
+        let supportDir = port86SupportDir
 
         let res: Result<Int, Error> = await Task.detached(priority: .userInitiated) {
             do {
+                let engineConfig = Self.resolveRegistryEngineConfigSync(
+                    engine: engine,
+                    targetRoot: prefixPath,
+                    isCrossOver: isCrossOver,
+                    supportDir: supportDir
+                )
                 let count = try Self.deployAccelVKDLLsSync(
                     prefixPath: prefixPath,
                     vkd3dDir: vkd3dPath,
                     dxvkDir: dxvkPath,
                     accelvkVersion: accelVer,
                     vkd3dVersion: vkd3dVer,
-                    dxvkVersion: dxvkVer
+                    dxvkVersion: dxvkVer,
+                    wineBinaryPath: engineConfig?.wineBinaryPath,
+                    wineserverPath: engineConfig?.wineserverPath,
+                    frameworksDir: engineConfig?.frameworksDir
                 )
                 return .success(count)
             } catch {
@@ -834,7 +847,10 @@ extension BackendService {
         dxvkDir: String?,
         accelvkVersion: String?,
         vkd3dVersion: String?,
-        dxvkVersion: String?
+        dxvkVersion: String?,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
     ) throws -> Int {
         let fm = FileManager.default
         let prefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
@@ -844,20 +860,33 @@ extension BackendService {
         let hasSyswow64 = fm.fileExists(atPath: syswow64.path)
 
         var copiedCount = 0
-        func copyDLL(from src: URL, to destDir: URL) throws {
-            guard fm.fileExists(atPath: src.path) else { return }
+        var deployedStems: [String] = []
+        var seenStems = Set<String>()
+        func recordStem(_ filename: String) {
+            let stem = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent.lowercased()
+            if !stem.isEmpty, seenStems.insert(stem).inserted {
+                deployedStems.append(stem)
+            }
+        }
+        func copyDLL(from src: URL, to destDir: URL) throws -> Bool {
+            guard fm.fileExists(atPath: src.path) else { return false }
             let dst = destDir.appendingPathComponent(src.lastPathComponent)
             try? fm.removeItem(at: dst)
             try fm.copyItem(at: src, to: dst)
             copiedCount += 1
+            return true
         }
 
         if let vkd3dDir, !vkd3dDir.isEmpty {
             let root = URL(fileURLWithPath: vkd3dDir, isDirectory: true)
             for dll in ["d3d12.dll", "d3d12core.dll"] {
-                try copyDLL(from: root.appendingPathComponent("x64/\(dll)"), to: sys32)
+                let copied64 = try copyDLL(from: root.appendingPathComponent("x64/\(dll)"), to: sys32)
+                var copied32 = false
                 if hasSyswow64 {
-                    try copyDLL(from: root.appendingPathComponent("x86/\(dll)"), to: syswow64)
+                    copied32 = try copyDLL(from: root.appendingPathComponent("x86/\(dll)"), to: syswow64)
+                }
+                if copied64 || copied32 {
+                    recordStem(dll)
                 }
             }
         }
@@ -865,11 +894,27 @@ extension BackendService {
         if let dxvkDir, !dxvkDir.isEmpty {
             let root = URL(fileURLWithPath: dxvkDir, isDirectory: true)
             for dll in ["dxgi.dll", "d3d11.dll", "d3d10core.dll", "d3d9.dll", "d3d8.dll"] {
-                try copyDLL(from: root.appendingPathComponent("x64/\(dll)"), to: sys32)
+                let copied64 = try copyDLL(from: root.appendingPathComponent("x64/\(dll)"), to: sys32)
+                var copied32 = false
                 if hasSyswow64 {
-                    try copyDLL(from: root.appendingPathComponent("x32/\(dll)"), to: syswow64)
+                    copied32 = try copyDLL(from: root.appendingPathComponent("x32/\(dll)"), to: syswow64)
+                }
+                if copied64 || copied32 {
+                    recordStem(dll)
                 }
             }
+        }
+
+        // Persist base graphics DLL overrides to HKCU\Software\Wine\DllOverrides so per-executable
+        // AppDefaults\<exe>\DllOverrides (e.g. steamwebhelper.exe) win naturally under .accelvk.
+        if !deployedStems.isEmpty {
+            _ = try WineRegistryEditor.applyDLLOverrides(
+                prefixPath: prefixPath,
+                overrides: deployedStems.map { (dll: $0, mode: "native,builtin") },
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            )
         }
 
         let marker = PrefixAccelVKMarker(

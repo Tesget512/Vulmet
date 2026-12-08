@@ -1,5 +1,62 @@
 import Foundation
 
+public enum SteamUIScaleMode: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+    case auto = "auto"
+    case scale1_0 = "1.0"
+    case scale1_25 = "1.25"
+    case scale1_5 = "1.5"
+    case scale1_75 = "1.75"
+    case scale2_0 = "2.0"
+
+    public static let userDefaultsKey = "port86.globalSteamUIScale"
+
+    public var id: String { rawValue }
+
+    public var localizedLabelZH: String {
+        switch self {
+        case .auto: return "自动（跟随 Retina/DPI）"
+        case .scale1_0: return "1.0x"
+        case .scale1_25: return "1.25x"
+        case .scale1_5: return "1.5x"
+        case .scale1_75: return "1.75x"
+        case .scale2_0: return "2.0x"
+        }
+    }
+
+    public var localizedLabelEN: String {
+        switch self {
+        case .auto: return "Auto (Follow Retina / DPI)"
+        case .scale1_0: return "1.0x"
+        case .scale1_25: return "1.25x"
+        case .scale1_5: return "1.5x"
+        case .scale1_75: return "1.75x"
+        case .scale2_0: return "2.0x"
+        }
+    }
+
+    public static func load(from defaults: UserDefaults = .standard) -> SteamUIScaleMode {
+        guard let raw = defaults.string(forKey: userDefaultsKey),
+              let parsed = SteamUIScaleMode(rawValue: raw) else {
+            return .auto
+        }
+        return parsed
+    }
+
+    public func save(to defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.userDefaultsKey)
+    }
+}
+
+public struct SteamPrefixDisplaySettings: Equatable, Sendable {
+    public let retinaMode: Bool
+    public let dpi: Int
+
+    public init(retinaMode: Bool, dpi: Int) {
+        self.retinaMode = retinaMode
+        self.dpi = dpi
+    }
+}
+
 public struct SteamHostsStatus: Equatable, Sendable {
     public let detected: Bool
     public let matchedCount: Int
@@ -74,12 +131,79 @@ public enum SteamCompat {
         return str
     }
 
+    /// Resolves the `-forcedesktopscaling` factor for `steam.exe`, or `nil` when scaling should be omitted.
+    public static func resolveDesktopScalingFactor(
+        scaleMode: SteamUIScaleMode,
+        retinaEnabled: Bool,
+        prefixDPI: Int
+    ) -> String? {
+        switch scaleMode {
+        case .scale1_0:
+            return nil
+        case .scale1_25:
+            return "1.25"
+        case .scale1_5:
+            return "1.5"
+        case .scale1_75:
+            return "1.75"
+        case .scale2_0:
+            return "2.0"
+        case .auto:
+            if prefixDPI > 96 {
+                return desktopScalingFactor(forDPI: prefixDPI)
+            }
+            if retinaEnabled {
+                return "2.0"
+            }
+            return nil
+        }
+    }
+
+    /// Parses `RetinaMode` and `LogPixels` directly from a Wine prefix `user.reg` text.
+    public static func parsePrefixDisplaySettings(userReg: String) -> SteamPrefixDisplaySettings {
+        let rawRetina = WineRegistryEditor.readRegValue(
+            in: userReg,
+            section: "[Software\\\\Wine\\\\Mac Driver]",
+            key: "\"RetinaMode\""
+        )?
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"")))
+            .lowercased()
+        let retinaEnabled = rawRetina == "y" || rawRetina == "yes" || rawRetina == "1" || rawRetina == "true"
+
+        let parseLogPixels: (String) -> Int? = { section in
+            guard let raw = WineRegistryEditor.readRegValue(in: userReg, section: section, key: "\"LogPixels\"") else {
+                return nil
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.lowercased().hasPrefix("dword:") else { return nil }
+            let hex = String(trimmed.dropFirst("dword:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let value = Int(hex, radix: 16), value >= 48 && value <= 480 else { return nil }
+            return value
+        }
+        let dpi = parseLogPixels("[Control Panel\\\\Desktop]")
+            ?? parseLogPixels("[Software\\\\Wine\\\\Fonts]")
+            ?? 96
+        return SteamPrefixDisplaySettings(retinaMode: retinaEnabled, dpi: dpi)
+    }
+
+    /// Reads `RetinaMode` and `LogPixels` directly from `<prefixPath>/user.reg` on disk.
+    public static func readPrefixDisplaySettings(prefixPath: String) -> SteamPrefixDisplaySettings? {
+        let userRegURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
+            .standardizedFileURL
+            .appendingPathComponent("user.reg")
+        guard let text = try? String(contentsOf: userRegURL, encoding: .utf8) else {
+            return nil
+        }
+        return parsePrefixDisplaySettings(userReg: text)
+    }
+
     public static func mergeSteamLaunchArguments(
         exePath: String,
         existingArgs: [String],
         antiFlickerEnabled: Bool,
         retinaEnabled: Bool,
-        prefixDPI: Int
+        prefixDPI: Int,
+        uiScaleMode: SteamUIScaleMode = .auto
     ) -> [String] {
         guard isSteamExecutable(exePath) else { return existingArgs }
         var out = existingArgs
@@ -91,14 +215,23 @@ public enum SteamCompat {
             }
         }
 
-        if retinaEnabled {
+        if let scaleFactor = resolveDesktopScalingFactor(
+            scaleMode: uiScaleMode,
+            retinaEnabled: retinaEnabled,
+            prefixDPI: prefixDPI
+        ) {
             let hasScaling = existingArgs.contains(where: {
                 let low = $0.lowercased()
                 return low == "-forcedesktopscaling" || low.hasPrefix("-forcedesktopscaling=")
             })
             if !hasScaling {
-                out.append("-forcedesktopscaling")
-                out.append(desktopScalingFactor(forDPI: prefixDPI))
+                // Insert before `-applaunch` if present so Steam treats it as a client flag instead of forwarding it to the game.
+                if let appLaunchIdx = out.firstIndex(where: { $0.lowercased() == "-applaunch" }) {
+                    out.insert(contentsOf: ["-forcedesktopscaling", scaleFactor], at: appLaunchIdx)
+                } else {
+                    out.append("-forcedesktopscaling")
+                    out.append(scaleFactor)
+                }
             }
         }
         return out

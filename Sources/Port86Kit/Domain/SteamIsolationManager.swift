@@ -408,9 +408,31 @@ public enum SteamIsolationManager {
     /// Writes CrossOver 26.3's zero-invasion Steam anti-flicker policy to `user.reg`:
     /// `HKCU\Software\Valve\Steam\GPUAccelWebViews = dword:00000000` (when `disableGPUAccel == true`)
     /// or `dword:00000001` (when `disableGPUAccel == false`).
+    /// When `wineBinaryPath` is provided and executable, executes `wine reg add` + `wineserver -w`
+    /// in a clean MoltenVK-free environment and falls back to `WineRegistryEditor` text write on failure.
     @discardableResult
-    public static func applyGPUAccelWebViewsPolicy(prefixPath: String, disableGPUAccel: Bool) throws -> Bool {
+    public static func applyGPUAccelWebViewsPolicy(
+        prefixPath: String,
+        disableGPUAccel: Bool,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> Bool {
         let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.gpuAccelWebViewsPlan(disableGPUAccel: disableGPUAccel)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return disableGPUAccel
+            }
+        }
+
         let userRegURL = root.appendingPathComponent("user.reg")
         let existing = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
         let value = disableGPUAccel ? "dword:00000000" : "dword:00000001"

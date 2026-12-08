@@ -75,25 +75,50 @@ public struct FontCleanupResult: Equatable, Sendable {
     }
 }
 
+public struct CJKFontSourceSet: Equatable, Sendable {
+    public let sans: URL?
+    public let serif: URL?
+    public let mono: URL?
+    public let lxgwSingle: URL?
+
+    public init(
+        sans: URL? = nil,
+        serif: URL? = nil,
+        mono: URL? = nil,
+        lxgwSingle: URL? = nil
+    ) {
+        self.sans = sans
+        self.serif = serif
+        self.mono = mono
+        self.lxgwSingle = lxgwSingle
+    }
+}
+
 public struct FontApplyResult: Equatable, Sendable {
     public let normalizedMode: String
     public let smoothMode: String?
     public let panCJKFontInstalled: Bool
     public let ttfPatched: Bool
     public let fonts: [ManagedPrefixFontItem]
+    public let installedManagedFiles: [String]
+    public let degradedRoles: [String]
 
     public init(
         normalizedMode: String,
         smoothMode: String?,
         panCJKFontInstalled: Bool,
         ttfPatched: Bool,
-        fonts: [ManagedPrefixFontItem]
+        fonts: [ManagedPrefixFontItem],
+        installedManagedFiles: [String] = [],
+        degradedRoles: [String] = []
     ) {
         self.normalizedMode = normalizedMode
         self.smoothMode = smoothMode
         self.panCJKFontInstalled = panCJKFontInstalled
         self.ttfPatched = ttfPatched
         self.fonts = fonts
+        self.installedManagedFiles = installedManagedFiles
+        self.degradedRoles = degradedRoles
     }
 }
 
@@ -127,11 +152,26 @@ public enum WineFontError: LocalizedError, Equatable {
 /// - Conflicting font cleanup & legacy macOS symlink removal
 /// - CJK / Galgame-CN substitution + `FontLink\SystemLink` + SFNT `OS/2` table patching
 public enum WineFontManager {
-    public static let defaultPanCJKFilename = "LXGWNeoXiHeiPlus.ttf"
-    public static let defaultPanCJKFamily = "LXGW Neo XiHei Plus"
-    public static let defaultPanCJKDownloadURL = URL(
-        string: "https://github.com/lxgw/LxgwNeoXiHei/releases/download/v1.309/LXGWNeoXiHeiPlus.ttf"
-    )!
+    /// Primary open-source Sans / Hei static TrueType base (Source Han Sans CN).
+    public static let defaultSansFilename = FontCatalog.sansAsset.filename
+    public static let defaultSansFamily = FontCatalog.sansAsset.familyName
+    /// Open-source Serif / Song / Mincho static TrueType (Source Han Serif CN).
+    public static let defaultSerifFilename = FontCatalog.serifAsset.filename
+    public static let defaultSerifFamily = FontCatalog.serifAsset.familyName
+    /// Open-source fixed-width Mono CJK + Korean Hangul static TrueType (LXGW WenKai Mono).
+    public static let defaultMonoFilename = FontCatalog.monoAsset.filename
+    public static let defaultMonoFamily = FontCatalog.monoAsset.familyName
+    /// Lightweight single-font preset (LXGW Neo XiHei Plus).
+    public static let lxgwSingleFilename = FontCatalog.lxgwSingleAsset.filename
+    public static let lxgwSingleFamily = FontCatalog.lxgwSingleAsset.familyName
+    public static let lxgwSingleDownloadURL = FontCatalog.lxgwSingleAsset.downloadURL
+
+    /// Legacy aliases retained for callers referencing the lightweight single-font filename/URL.
+    public static let defaultPanCJKFilename = FontCatalog.lxgwSingleAsset.filename
+    public static let defaultPanCJKFamily = FontCatalog.lxgwSingleAsset.familyName
+    public static let defaultPanCJKDownloadURL = FontCatalog.lxgwSingleAsset.downloadURL
+
+    public static let managedCJKKeepFiles: [String] = FontCatalog.managedCJKAssets.map(\.filename)
 
     public static let jisCodePageBit: UInt32 = 1 << 17
     public static let gb2312CodePageBit: UInt32 = 1 << 18
@@ -230,14 +270,56 @@ public enum WineFontManager {
         "\u{30E1}\u{30A4}\u{30EA}\u{30AA}",
         "\u{6E38}\u{30B4}\u{30B7}\u{30C3}\u{30AF}",
     ]
+    public static let jpProportionalGothicKeys: [String] = [
+        "MS PGothic", "MS UI Gothic",
+        "Meiryo", "Meiryo UI", "Yu Gothic", "Yu Gothic UI",
+        "\u{FF2D}\u{FF33} \u{FF30}\u{30B4}\u{30B7}\u{30C3}\u{30AF}",
+        "\u{30E1}\u{30A4}\u{30EA}\u{30AA}",
+        "\u{6E38}\u{30B4}\u{30B7}\u{30C3}\u{30AF}",
+    ]
+    public static let monoCJKFontKeys: [String] = [
+        "Consolas", "Courier New",
+        "MS Gothic", "\u{FF2D}\u{FF33} \u{30B4}\u{30B7}\u{30C3}\u{30AF}",
+    ]
     public static let notoCJKKeys: [String] = [
         "Noto Sans JP", "Noto Sans CJK JP",
         "Noto Sans SC", "Noto Sans CJK SC",
+    ]
+    public static let notoSerifCJKKeys: [String] = [
+        "Noto Serif JP", "Noto Serif CJK JP",
+        "Noto Serif SC", "Noto Serif CJK SC",
     ]
     public static let krFontKeys: [String] = [
         "Gulim", "GulimChe", "Dotum", "DotumChe", "Batang", "BatangChe", "Malgun Gothic",
         "\u{AD74}\u{B9BC}", "\u{B3CB}\u{C6C0}", "\u{BC14}\u{D0D5}", "\u{B9D1}\u{C740} \u{ACE0}\u{B515}",
     ]
+
+    /// Categorized Sans / Hei family list for multi-style Standard CJK mapping.
+    public static var standardSansReplacementKeys: [String] {
+        deduplicatedKeys(cjkSansKeys + jpProportionalGothicKeys + notoCJKKeys)
+    }
+
+    /// Categorized Serif / Song / Mincho family list for multi-style Standard CJK mapping.
+    public static var standardSerifReplacementKeys: [String] {
+        deduplicatedKeys(cjkSongtiKeys + cjkFangsongKeys + cjkKaitiKeys + jpSerifKeys + notoSerifCJKKeys)
+    }
+
+    /// Categorized Mono / Fixed-Width CJK + Korean family list for multi-style Standard CJK mapping.
+    public static var standardMonoAndKRReplacementKeys: [String] {
+        deduplicatedKeys(monoCJKFontKeys + krFontKeys)
+    }
+
+    private static func deduplicatedKeys(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(raw.count)
+        for key in raw {
+            if seen.insert(key.lowercased()).inserted {
+                result.append(key)
+            }
+        }
+        return result
+    }
 
     public static var managedFontSubstitutes: [String] {
         cjkSansKeys
@@ -247,6 +329,7 @@ public enum WineFontManager {
             + jpSerifKeys
             + jpGothicKeys
             + krFontKeys
+            + ["Consolas"]
     }
 
     /// Installed Latin/system UI fonts that must stay out of `FontSubstitutes` so Wine's
@@ -269,39 +352,38 @@ public enum WineFontManager {
     /// common Chinese, Japanese, and Noto families to one consistent typeface without
     /// mixed-size glyph splitting across Wine fallback fonts.
     public static var panCJKReplacementKeys: [String] {
-        let raw = cjkSansKeys
+        deduplicatedKeys(
+            cjkSansKeys
             + cjkSongtiKeys
             + cjkFangsongKeys
             + cjkKaitiKeys
             + jpGothicKeys
             + jpSerifKeys
             + notoCJKKeys
-        var seen = Set<String>()
-        var result: [String] = []
-        result.reserveCapacity(raw.count)
-        for key in raw {
-            if seen.insert(key.lowercased()).inserted {
-                result.append(key)
-            }
-        }
-        return result
+            + notoSerifCJKKeys
+            + monoCJKFontKeys
+            + krFontKeys
+        )
     }
 
     public static let fontLinkTargets: [String] = [
         "Tahoma", "Segoe UI", "Microsoft Sans Serif", "Arial", "Lucida Sans Unicode",
         "MS Shell Dlg", "MS Shell Dlg 2", "System", "Fixedsys",
+        "Consolas", "Courier New",
         "SimSun", "NSimSun", "Microsoft YaHei", "Microsoft YaHei UI",
         "Microsoft JhengHei", "MingLiU", "PMingLiU", "SimHei", "KaiTi", "FangSong",
-        "\u{5FAE}\u{8F6F}\u{96C5}\u{9ED1}", "\u{5B8B}\u{4F53}", "\u{65B0}\u{5B8B}\u{4F53}", "\u{9ED1}\u{4F53}",
+        "\u{5FAE}\u{8F6F}\u{96C5}\u{9ED1}", "\u{5FAE}\u{8EDF}\u{6B63}\u{9ED1}\u{9AD4}",
+        "\u{5B8B}\u{4F53}", "\u{65B0}\u{5B8B}\u{4F53}", "\u{7D30}\u{660E}\u{9AD4}", "\u{65B0}\u{7D30}\u{660E}\u{9AD4}",
+        "\u{9ED1}\u{4F53}", "\u{4EFF}\u{5B8B}", "\u{6977}\u{4F53}",
         "MS Gothic", "MS PGothic", "MS UI Gothic", "MS Mincho", "MS PMincho",
         "Meiryo", "Meiryo UI", "Yu Gothic", "Yu Gothic UI", "Yu Mincho",
         "\u{FF2D}\u{FF33} \u{30B4}\u{30B7}\u{30C3}\u{30AF}",
         "\u{FF2D}\u{FF33} \u{FF30}\u{30B4}\u{30B7}\u{30C3}\u{30AF}",
         "\u{FF2D}\u{FF33} \u{660E}\u{671D}",
         "\u{FF2D}\u{FF33} \u{FF30}\u{660E}\u{671D}",
-        "\u{30E1}\u{30A4}\u{30EA}\u{30AA}",
-        "Malgun Gothic",
-        "\u{B9D1}\u{C740} \u{ACE0}\u{B515}",
+        "\u{30E1}\u{30A4}\u{30EA}\u{30AA}", "\u{6E38}\u{30B4}\u{30B7}\u{30C3}\u{30AF}", "\u{6E38}\u{660E}\u{671D}",
+        "Malgun Gothic", "Gulim", "Dotum", "Batang",
+        "\u{B9D1}\u{C740} \u{ACE0}\u{B515}", "\u{AD74}\u{B9BC}", "\u{B3CB}\u{C6C0}", "\u{BC14}\u{D0D5}",
     ]
 
     private static let systemRegFontsSection = "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts]"
@@ -315,8 +397,10 @@ public enum WineFontManager {
     public static func normalizeFontMode(_ raw: String?) throws -> String {
         let clean = (raw ?? "noto").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch clean {
-        case "", "noto", "lxgw", "clean", "sc-compat", "jp-native":
+        case "", "noto", "standard-cjk", "clean", "sc-compat", "jp-native":
             return "noto"
+        case "lxgw":
+            return "lxgw"
         case "galgame-cn", "windows-native", "reset":
             return clean
         default:
@@ -359,6 +443,18 @@ public enum WineFontManager {
     }
 
     public static func cjkFontSubstitutes(primaryFamily: String) -> [(key: String, value: String)] {
+        cjkFontSubstitutes(
+            sansFamily: primaryFamily,
+            serifFamily: primaryFamily,
+            monoFamily: primaryFamily
+        )
+    }
+
+    public static func cjkFontSubstitutes(
+        sansFamily: String,
+        serifFamily: String,
+        monoFamily: String
+    ) -> [(key: String, value: String)] {
         var pairs: [(key: String, value: String)] = []
         var seen = Set<String>()
         // Map logical dialog shells to Tahoma so they inherit Tahoma's locale-independent
@@ -368,24 +464,48 @@ public enum WineFontManager {
                 pairs.append((name, "Tahoma"))
             }
         }
+        let serifSet = Set(standardSerifReplacementKeys.map { $0.lowercased() })
+        let monoSet = Set(standardMonoAndKRReplacementKeys.map { $0.lowercased() })
         for name in managedFontSubstitutes {
             if seen.insert(name).inserted {
-                pairs.append((name, primaryFamily))
+                let low = name.lowercased()
+                let target: String
+                if serifSet.contains(low) {
+                    target = serifFamily
+                } else if monoSet.contains(low) {
+                    target = monoFamily
+                } else {
+                    target = sansFamily
+                }
+                pairs.append((name, target))
             }
         }
         for name in shiftJISToGB2312Keys {
             let key = "\(name),128"
             if seen.insert(key).inserted {
-                pairs.append((key, "\(primaryFamily),134"))
+                let low = name.lowercased()
+                let target: String
+                if serifSet.contains(low) {
+                    target = serifFamily
+                } else if monoSet.contains(low) {
+                    target = monoFamily
+                } else {
+                    target = sansFamily
+                }
+                pairs.append((key, "\(target),134"))
             }
         }
         return pairs
     }
 
     public static func cachedPanCJKFontURL(supportDir: URL) -> URL {
+        cachedFontURL(for: FontCatalog.lxgwSingleAsset, supportDir: supportDir)
+    }
+
+    public static func cachedFontURL(for asset: ManagedCJKFontAsset, supportDir: URL) -> URL {
         supportDir
             .appendingPathComponent("Cache/Fonts", isDirectory: true)
-            .appendingPathComponent(defaultPanCJKFilename)
+            .appendingPathComponent(asset.filename)
     }
 
     // MARK: - SFNT / TrueType OS/2 Patching
@@ -650,13 +770,13 @@ public enum WineFontManager {
         ) else {
             return false
         }
-        let panCJKLower = defaultPanCJKFilename.lowercased()
         for entry in entries {
             let values = try? entry.resourceValues(forKeys: [.isDirectoryKey])
             if values?.isDirectory == true { continue }
             let low = entry.lastPathComponent.lowercased()
             if corefontsBasenames.contains(low) { continue }
-            if low == panCJKLower || FontCatalog.supportedExtensions.contains(entry.pathExtension.lowercased()) {
+            if FontCatalog.managedCJKFilenames.contains(low)
+                || FontCatalog.supportedExtensions.contains(entry.pathExtension.lowercased()) {
                 if FontCatalog.validateFontFile(at: entry).isValid {
                     return true
                 }
@@ -707,9 +827,10 @@ public enum WineFontManager {
             guard FontCatalog.supportedExtensions.contains(ext) else { continue }
             let filename = entry.lastPathComponent
             let low = filename.lowercased()
-            let isBuiltin = low == defaultPanCJKFilename.lowercased()
+            let isBuiltin = FontCatalog.managedCJKFilenames.contains(low)
                 || low.contains("lxgw")
                 || low.contains("notosanscjk")
+                || low.contains("sourcehan")
             let isCorefont = corefontsBasenames.contains(low)
             let families = (fileToFamilies[low] ?? [entry.deletingPathExtension().lastPathComponent]).sorted()
             let isSym = values?.isSymbolicLink == true
@@ -744,13 +865,14 @@ public enum WineFontManager {
                 try fm.removeItem(at: dst)
             }
             try fm.copyItem(at: src, to: dst)
-            if filename.lowercased() == defaultPanCJKFilename.lowercased() {
+            if FontCatalog.managedCJKFilenames.contains(filename.lowercased()) {
                 _ = try? patchPanCJKTTFForWine(at: dst)
             }
             let stem = src.deletingPathExtension().lastPathComponent
-            let regName = filename.lowercased() == defaultPanCJKFilename.lowercased()
-                ? "\(defaultPanCJKFamily) (TrueType)"
-                : "\(stem) (TrueType)"
+            let matchedAsset = FontCatalog.managedCJKAssets.first {
+                $0.filename.lowercased() == filename.lowercased()
+            }
+            let regName = matchedAsset.map { "\($0.familyName) (TrueType)" } ?? "\(stem) (TrueType)"
             regUpdates.append((
                 key: "\"\(WineRegistryEditor.escapeRegString(regName))\"",
                 value: "\"\(WineRegistryEditor.escapeRegString(filename))\""
@@ -879,7 +1001,7 @@ public enum WineFontManager {
     @discardableResult
     public static func cleanConflictingFonts(
         prefixPath: String,
-        keepFiles: [String] = [defaultPanCJKFilename]
+        keepFiles: [String] = managedCJKKeepFiles
     ) throws -> FontCleanupResult {
         let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
         let fm = FileManager.default
@@ -953,6 +1075,7 @@ public enum WineFontManager {
         prefixPath: String,
         mode: String,
         panCJKFontSource: URL?,
+        fontSources: CJKFontSourceSet? = nil,
         wineRoot: String? = nil,
         smooth: String? = nil,
         dpi: Int? = nil
@@ -964,23 +1087,93 @@ public enum WineFontManager {
         try fm.createDirectory(at: fontsDir, withIntermediateDirectories: true)
         _ = cleanupLegacyMacOSSymlinks(in: fontsDir)
 
-        let panCJKActive = normalizedMode == "noto" || normalizedMode == "galgame-cn"
-        let destPanCJK = fontsDir.appendingPathComponent(defaultPanCJKFilename)
-        var panCJKInstalled = fm.fileExists(atPath: destPanCJK.path)
-        var ttfPatched = false
+        let isStandardMultiStyle = normalizedMode == "noto"
+        let isLXGWSingle = normalizedMode == "lxgw"
+        let isGalgameCN = normalizedMode == "galgame-cn"
+        let panCJKActive = isStandardMultiStyle || isLXGWSingle || isGalgameCN
 
-        if panCJKActive {
-            if let src = panCJKFontSource, fm.fileExists(atPath: src.path), src.standardizedFileURL != destPanCJK.standardizedFileURL {
-                if fm.fileExists(atPath: destPanCJK.path) || (try? fm.destinationOfSymbolicLink(atPath: destPanCJK.path)) != nil {
-                    try fm.removeItem(at: destPanCJK)
+        var ttfPatched = false
+        var installedAssets: [CJKFontRole: ManagedCJKFontAsset] = [:]
+        var degradedRoles: [String] = []
+
+        func installManagedAsset(_ asset: ManagedCJKFontAsset, source: URL?) throws -> Bool {
+            let dest = fontsDir.appendingPathComponent(asset.filename)
+            var present = fm.fileExists(atPath: dest.path)
+            if let src = source, fm.fileExists(atPath: src.path) {
+                guard FontCatalog.validateStaticTrueTypeFile(at: src).isValid else {
+                    throw WineFontError.invalidFontFilename(src.lastPathComponent)
                 }
-                try fm.copyItem(at: src, to: destPanCJK)
-                panCJKInstalled = true
+                if src.standardizedFileURL != dest.standardizedFileURL {
+                    if fm.fileExists(atPath: dest.path) || (try? fm.destinationOfSymbolicLink(atPath: dest.path)) != nil {
+                        try fm.removeItem(at: dest)
+                    }
+                    try fm.copyItem(at: src, to: dest)
+                }
+                present = true
             }
-            if panCJKInstalled {
-                let patchRes = try patchPanCJKTTFForWine(at: destPanCJK)
-                ttfPatched = patchRes.patched
+            if present {
+                let patchRes = try patchPanCJKTTFForWine(at: dest)
+                if patchRes.patched {
+                    ttfPatched = true
+                }
+                installedAssets[asset.role] = asset
             }
+            return present
+        }
+
+        if isStandardMultiStyle {
+            let sansSource = fontSources?.sans ?? panCJKFontSource
+            let serifSource = fontSources?.serif
+            let monoSource = fontSources?.mono
+
+            _ = try installManagedAsset(FontCatalog.sansAsset, source: sansSource)
+            let serifOK = try installManagedAsset(FontCatalog.serifAsset, source: serifSource)
+            if !serifOK { degradedRoles.append(CJKFontRole.serif.rawValue) }
+            let monoOK = try installManagedAsset(FontCatalog.monoAsset, source: monoSource)
+            if !monoOK { degradedRoles.append(CJKFontRole.mono.rawValue) }
+        } else if isLXGWSingle {
+            let lxgwSource = fontSources?.lxgwSingle ?? panCJKFontSource
+            _ = try installManagedAsset(FontCatalog.lxgwSingleAsset, source: lxgwSource)
+        } else if isGalgameCN {
+            let sansSource = fontSources?.sans ?? panCJKFontSource
+            let monoSource = fontSources?.mono
+            _ = try installManagedAsset(FontCatalog.sansAsset, source: sansSource)
+            if let monoSource {
+                _ = try installManagedAsset(FontCatalog.monoAsset, source: monoSource)
+            }
+        }
+
+        let primaryAsset: ManagedCJKFontAsset = isLXGWSingle ? FontCatalog.lxgwSingleAsset : FontCatalog.sansAsset
+        let panCJKInstalled = installedAssets[primaryAsset.role] != nil
+
+        let effectiveSansFamily: String
+        let effectiveSerifFamily: String
+        let effectiveMonoFamily: String
+        let sansFilename: String
+        let serifFilename: String
+        let monoFilename: String
+
+        if isLXGWSingle {
+            effectiveSansFamily = FontCatalog.lxgwSingleAsset.familyName
+            effectiveSerifFamily = FontCatalog.lxgwSingleAsset.familyName
+            effectiveMonoFamily = FontCatalog.lxgwSingleAsset.familyName
+            sansFilename = FontCatalog.lxgwSingleAsset.filename
+            serifFilename = FontCatalog.lxgwSingleAsset.filename
+            monoFilename = FontCatalog.lxgwSingleAsset.filename
+        } else if isGalgameCN {
+            effectiveSansFamily = FontCatalog.sansAsset.familyName
+            effectiveSerifFamily = FontCatalog.sansAsset.familyName
+            effectiveMonoFamily = FontCatalog.sansAsset.familyName
+            sansFilename = FontCatalog.sansAsset.filename
+            serifFilename = FontCatalog.sansAsset.filename
+            monoFilename = installedAssets[.mono]?.filename ?? FontCatalog.sansAsset.filename
+        } else {
+            effectiveSansFamily = FontCatalog.sansAsset.familyName
+            effectiveSerifFamily = installedAssets[.serif]?.familyName ?? effectiveSansFamily
+            effectiveMonoFamily = installedAssets[.mono]?.familyName ?? effectiveSansFamily
+            sansFilename = FontCatalog.sansAsset.filename
+            serifFilename = installedAssets[.serif]?.filename ?? sansFilename
+            monoFilename = installedAssets[.mono]?.filename ?? sansFilename
         }
 
         // Update system.reg
@@ -999,12 +1192,18 @@ public enum WineFontManager {
             "\"Noto Sans CJK SC Bold (OpenType)\"",
         ]
         if panCJKActive && panCJKInstalled {
-            fontRegUpdates.append((
-                key: "\"\(WineRegistryEditor.escapeRegString("\(defaultPanCJKFamily) (TrueType)"))\"",
-                value: "\"\(WineRegistryEditor.escapeRegString(defaultPanCJKFilename))\""
-            ))
+            for asset in FontCatalog.managedCJKAssets {
+                if installedAssets[asset.role] != nil {
+                    fontRegUpdates.append((
+                        key: "\"\(WineRegistryEditor.escapeRegString("\(asset.familyName) (TrueType)"))\"",
+                        value: "\"\(WineRegistryEditor.escapeRegString(asset.filename))\""
+                    ))
+                }
+            }
         } else if !panCJKActive {
-            fontRegRemovals.insert("\"\(WineRegistryEditor.escapeRegString("\(defaultPanCJKFamily) (TrueType)"))\"")
+            for asset in FontCatalog.managedCJKAssets {
+                fontRegRemovals.insert("\"\(WineRegistryEditor.escapeRegString("\(asset.familyName) (TrueType)"))\"")
+            }
             fontRegRemovals.insert("\"LXGW Neo Xi Hei Plus (TrueType)\"")
         }
         sysText = WineRegistryEditor.applySectionMutations(
@@ -1016,7 +1215,11 @@ public enum WineFontManager {
 
         // FontSubstitutes
         if panCJKActive {
-            let subUpdates = cjkFontSubstitutes(primaryFamily: defaultPanCJKFamily).map { pair in
+            let subUpdates = cjkFontSubstitutes(
+                sansFamily: effectiveSansFamily,
+                serifFamily: effectiveSerifFamily,
+                monoFamily: effectiveMonoFamily
+            ).map { pair in
                 (
                     key: "\"\(WineRegistryEditor.escapeRegString(pair.key))\"",
                     value: "\"\(WineRegistryEditor.escapeRegString(pair.value))\""
@@ -1051,12 +1254,40 @@ public enum WineFontManager {
         // so Wine matches the Pan-CJK font regardless of whether LANG=zh_CN registers its localized
         // Chinese name or LANG=en_US registers its English name.
         if panCJKActive && panCJKInstalled {
-            let multiSzEntry = WineRegistryEditor.escapeRegString(defaultPanCJKFilename)
-            let multiSzValue = "str(7):\"\(multiSzEntry)\\0\""
+            func buildMultiSz(_ filenames: [String]) -> String {
+                var unique: [String] = []
+                var seen = Set<String>()
+                for file in filenames where !file.isEmpty {
+                    if seen.insert(file.lowercased()).inserted {
+                        unique.append(WineRegistryEditor.escapeRegString(file))
+                    }
+                }
+                return "str(7):\"\(unique.joined(separator: "\\0"))\\0\""
+            }
+            let serifTargetSet = Set(standardSerifReplacementKeys.map { $0.lowercased() })
+            let monoTargetSet = Set(standardMonoAndKRReplacementKeys.map { $0.lowercased() })
+
+            let sansChain = buildMultiSz([sansFilename, monoFilename])
+            let serifChain = buildMultiSz([serifFilename, sansFilename, monoFilename])
+            let monoChain = buildMultiSz([monoFilename, sansFilename])
+
             let linkUpdates = fontLinkTargets.map { target in
-                (
+                let low = target.lowercased()
+                let chain: String
+                if isLXGWSingle {
+                    chain = buildMultiSz([sansFilename])
+                } else if isGalgameCN {
+                    chain = sansChain
+                } else if serifTargetSet.contains(low) {
+                    chain = serifChain
+                } else if monoTargetSet.contains(low) {
+                    chain = monoChain
+                } else {
+                    chain = sansChain
+                }
+                return (
                     key: "\"\(WineRegistryEditor.escapeRegString(target))\"",
-                    value: multiSzValue
+                    value: chain
                 )
             }
             sysText = WineRegistryEditor.applySectionMutations(
@@ -1084,10 +1315,25 @@ public enum WineFontManager {
             userText = stripped
         }
         if panCJKActive {
+            let serifSet = Set(standardSerifReplacementKeys.map { $0.lowercased() })
+            let monoSet = Set(standardMonoAndKRReplacementKeys.map { $0.lowercased() })
             let replacementUpdates = panCJKReplacementKeys.map { name in
-                (
+                let low = name.lowercased()
+                let targetFamily: String
+                if isStandardMultiStyle {
+                    if serifSet.contains(low) {
+                        targetFamily = effectiveSerifFamily
+                    } else if monoSet.contains(low) {
+                        targetFamily = effectiveMonoFamily
+                    } else {
+                        targetFamily = effectiveSansFamily
+                    }
+                } else {
+                    targetFamily = effectiveSansFamily
+                }
+                return (
                     key: "\"\(WineRegistryEditor.escapeRegString(name))\"",
-                    value: "\"\(WineRegistryEditor.escapeRegString(defaultPanCJKFamily))\""
+                    value: "\"\(WineRegistryEditor.escapeRegString(targetFamily))\""
                 )
             }
             userText = WineRegistryEditor.applySectionMutations(
@@ -1105,10 +1351,15 @@ public enum WineFontManager {
             try WineRegistryEditor.applyDPI(prefixPath: root.path, dpi: dpi)
         }
 
+        let installedFileList = FontCatalog.managedCJKAssets
+            .filter { installedAssets[$0.role] != nil }
+            .map(\.filename)
         var metaFields: [String: Any] = [
             "font_mode": normalizedMode,
-            "cjk_fonts_files": panCJKInstalled ? [defaultPanCJKFilename] : [],
-            "cjk_primary_sans": defaultPanCJKFamily,
+            "cjk_fonts_files": panCJKInstalled ? installedFileList : [],
+            "cjk_primary_sans": effectiveSansFamily,
+            "cjk_primary_serif": effectiveSerifFamily,
+            "cjk_primary_mono": effectiveMonoFamily,
         ]
         if let smooth, !smooth.isEmpty {
             metaFields["font_smooth"] = smooth.lowercased()
@@ -1120,7 +1371,9 @@ public enum WineFontManager {
             smoothMode: smooth?.lowercased(),
             panCJKFontInstalled: panCJKInstalled,
             ttfPatched: ttfPatched,
-            fonts: listPrefixFonts(prefixPath: root.path)
+            fonts: listPrefixFonts(prefixPath: root.path),
+            installedManagedFiles: installedFileList,
+            degradedRoles: degradedRoles
         )
     }
 

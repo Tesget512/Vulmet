@@ -254,6 +254,7 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
     let license: String?
     let sha256: String?
     let engineId: String?
+    let isReadOnly: Bool
 
     var id: String { wineRoot }
 
@@ -266,15 +267,31 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         )
     }
 
+    var isReadOnlyCrossOver: Bool {
+        engineFlavor == .crossoverReadOnly
+            || source == WineEngineCatalog.crossOverReadOnlySource
+            || WineEngineCatalog.isCrossOverBundlePath(wineRoot)
+    }
+
+    var canDelete: Bool {
+        WineEngineCatalog.canDeleteEngine(source: source, wineRoot: wineRoot, isReadOnly: isReadOnly)
+    }
+
+    var requiresIsolatedAccelVKRuntime: Bool {
+        WineEngineCatalog.requiresIsolatedAccelVKRuntime(wineRoot: wineRoot, isReadOnly: isReadOnly)
+    }
+
     @MainActor
     func flavorBadge(_ l10n: L10n) -> String {
         switch engineFlavor {
         case .winecx:
-            return l10n.t("WineCX · 推荐", "WineCX · Recommended")
+            return "WineCX"
         case .gcenx:
-            return l10n.t("Gcenx · 上游", "Gcenx · Upstream")
+            return "Gcenx"
+        case .crossoverReadOnly:
+            return l10n.t("CrossOver · 只读复用", "CrossOver · Read-Only")
         case .custom:
-            return l10n.t("自定义 Wine", "Custom Wine")
+            return l10n.t("导入", "Imported")
         }
     }
 
@@ -284,6 +301,7 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         switch engineFlavor {
         case .winecx: tag = l10n.t("WineCX 推荐", "WineCX Recommended")
         case .gcenx: tag = "Gcenx"
+        case .crossoverReadOnly: tag = l10n.t("CrossOver 只读复用", "CrossOver Read-Only")
         case .custom: tag = l10n.t("自定义", "Custom")
         }
         let defaultMark = isDefault ? l10n.t(" · 默认", " · Default") : ""
@@ -306,6 +324,7 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         case license
         case sha256
         case engineId = "engine_id"
+        case isReadOnly = "is_read_only"
     }
 
     init(
@@ -323,7 +342,8 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         frameworksDir: String?,
         license: String? = nil,
         sha256: String? = nil,
-        engineId: String? = nil
+        engineId: String? = nil,
+        isReadOnly: Bool = false
     ) {
         self.name = name
         self.appPath = appPath
@@ -340,6 +360,7 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         self.license = license
         self.sha256 = sha256
         self.engineId = engineId
+        self.isReadOnly = isReadOnly
     }
 
     init(from decoder: Decoder) throws {
@@ -366,6 +387,10 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         license = try c.decodeIfPresent(String.self, forKey: .license)
         sha256 = try c.decodeIfPresent(String.self, forKey: .sha256)
         engineId = try c.decodeIfPresent(String.self, forKey: .engineId)
+        isReadOnly = try c.decodeIfPresent(Bool.self, forKey: .isReadOnly)
+            ?? (inferred == .crossoverReadOnly
+                || source == WineEngineCatalog.crossOverReadOnlySource
+                || WineEngineCatalog.isCrossOverBundlePath(wineRoot))
     }
 }
 
@@ -990,6 +1015,7 @@ enum FontSmoothMode: String, Codable, CaseIterable, Identifiable {
 
 enum FontPolicyMode: String, Codable, CaseIterable, Identifiable {
     case noto = "noto"
+    case lxgw = "lxgw"
     case galgameCN = "galgame-cn"
     case windowsNative = "windows-native"
     case reset = "reset"
@@ -997,48 +1023,53 @@ enum FontPolicyMode: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     static func fromCLI(_ raw: String) -> FontPolicyMode {
-        switch raw {
+        switch raw.lowercased() {
+        case "lxgw": return .lxgw
         case "galgame-cn": return .galgameCN
         case "windows-native": return .windowsNative
         case "reset": return .reset
-        case "noto", "clean", "sc-compat", "jp-native": return .noto
+        case "noto", "standard-cjk", "clean", "sc-compat", "jp-native": return .noto
         default: return .noto
         }
     }
 
     var labelZh: String {
         switch self {
-        case .noto: return "开源中/日文 TrueType 字库（霞鹜新晰黑）+ 平滑（推荐）"
-        case .galgameCN: return "汉化视觉小说强覆写（Galgame-CN）"
-        case .windowsNative: return "Windows 原版字体模式（零映射，视觉小说最佳）"
-        case .reset: return "已清空强制替换（原生 Wine）"
+        case .noto: return "全能标准 CJK（推荐）· 思源黑体 / 思源宋体 / 等宽 CJK"
+        case .lxgw: return "霞鹜新晰黑（轻量单字库）· LXGWNeoXiHeiPlus.ttf"
+        case .galgameCN: return "Galgame-CN 强覆写（日文字体 → 思源黑体同骨架）"
+        case .windowsNative: return "Windows 原生字体（零覆写）"
+        case .reset: return "Windows 原生字体（完整清除覆写）"
         }
     }
 
     var labelEn: String {
         switch self {
-        case .noto: return "Open-Source Chinese/Japanese TrueType Fonts (LXGW Neo XiHei Plus) + Smoothing (Recommended)"
-        case .galgameCN: return "Galgame-CN Forced Override (JP → Pan-CJK)"
-        case .windowsNative: return "Windows Native Fonts (Zero Override, VN Best)"
-        case .reset: return "Reset (Clear Forced Substitutions)"
+        case .noto: return "All-Round Standard CJK (Recommended) · Sans / Serif / Mono"
+        case .lxgw: return "LXGW Neo XiHei (Lightweight Single Font)"
+        case .galgameCN: return "Galgame-CN Forced Override (JP -> Source Han Sans)"
+        case .windowsNative: return "Windows Native Fonts (No Overrides)"
+        case .reset: return "Windows Native Fonts (Clear All Overrides)"
         }
     }
 
     var shortZh: String {
         switch self {
-        case .noto: return "霞鹜新晰黑"
+        case .noto: return "全能标准 CJK"
+        case .lxgw: return "霞鹜新晰黑"
         case .galgameCN: return "Galgame-CN 强覆写"
-        case .windowsNative: return "Windows 原版"
-        case .reset: return "已清空"
+        case .windowsNative: return "Windows 原生"
+        case .reset: return "Windows 原生"
         }
     }
 
     var shortEn: String {
         switch self {
-        case .noto: return "LXGW Neo XiHei Plus"
+        case .noto: return "Standard CJK"
+        case .lxgw: return "LXGW Single"
         case .galgameCN: return "Galgame-CN Override"
         case .windowsNative: return "Win Native"
-        case .reset: return "Reset"
+        case .reset: return "Win Native"
         }
     }
 }

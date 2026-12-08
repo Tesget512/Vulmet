@@ -203,7 +203,11 @@ extension BackendService {
         let targetRoot = engine.wineRoot
         let writeResult: Result<String?, Error> = await Task.detached(priority: .userInitiated) {
             do {
-                let saved = try DefaultEngineConfigStore.writeDefaultWineRoot(targetRoot, supportDir: supportDir)
+                let saved = try DefaultEngineConfigStore.writeDefaultWineRoot(
+                    targetRoot,
+                    supportDir: supportDir,
+                    allowReadOnlyCrossOver: true
+                )
                 return .success(saved)
             } catch {
                 return .failure(error)
@@ -222,6 +226,78 @@ extension BackendService {
         }
     }
 
+    @discardableResult
+    func removeWineEngine(_ engine: WineEngineInfo) async -> Bool {
+        lastError = nil
+        guard WineEngineCatalog.canDeleteEngine(
+            source: engine.source,
+            wineRoot: engine.wineRoot,
+            isReadOnly: engine.isReadOnly
+        ) && !engine.isReadOnlyCrossOver else {
+            lastError = "只读引擎（如本地 CrossOver.app 或系统应用包）受保护，禁止移除。"
+            appendConsole("[engine] blocked removal of read-only engine: \(engine.name) (\(engine.wineRoot))")
+            return false
+        }
+
+        let enginesRoot = defaultEnginesRoot.standardizedFileURL
+        let wineRootURL = URL(fileURLWithPath: engine.wineRoot).standardizedFileURL
+        let rootPrefix = enginesRoot.path.hasSuffix("/") ? enginesRoot.path : enginesRoot.path + "/"
+        guard wineRootURL.path.hasPrefix(rootPrefix) else {
+            lastError = "仅允许移除 Port86 托管目录中的 Wine 引擎。"
+            appendConsole("[engine] blocked removal outside Engines directory: \(engine.wineRoot)")
+            return false
+        }
+
+        let relPath = String(wineRootURL.path.dropFirst(rootPrefix.count))
+        guard let topFolder = relPath.split(separator: "/").first, !topFolder.isEmpty else {
+            lastError = "无法解析引擎目录路径。"
+            return false
+        }
+        let targetDir = enginesRoot.appendingPathComponent(String(topFolder), isDirectory: true).standardizedFileURL
+        guard targetDir.deletingLastPathComponent().path == enginesRoot.path else {
+            lastError = "引擎目录校验失败，已取消移除。"
+            return false
+        }
+
+        let operationID = operations.start(
+            kind: .engineInstall,
+            title: "移除 Wine 引擎",
+            phase: "正在移除 \(engine.name)…",
+            detail: targetDir.lastPathComponent,
+            cancellable: false
+        )
+        let removeResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let fm = FileManager.default
+                if fm.fileExists(atPath: targetDir.path) {
+                    try fm.removeItem(at: targetDir)
+                }
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch removeResult {
+        case .success:
+            if defaultWineEngineRoot == engine.wineRoot {
+                let supportDir = port86SupportDir
+                _ = await Task.detached(priority: .userInitiated) {
+                    try? DefaultEngineConfigStore.writeDefaultWineRoot(nil, supportDir: supportDir)
+                }.value
+                defaultWineEngineRoot = nil
+            }
+            appendConsole("[engine] removed managed Wine engine \(engine.name) (\(targetDir.path))")
+            completeOperationWithAutoDismiss(id: operationID)
+            await refreshBottles()
+            await refreshDoctor()
+            return true
+        case .failure(let err):
+            lastError = "移除引擎失败：\(err.localizedDescription)"
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
+        }
+    }
 
     @discardableResult
     func downloadAndInstallWineCX(

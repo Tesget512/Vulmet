@@ -478,7 +478,7 @@ extension BackendService {
 
         let prefixURL = managedSteamPrefixURL
         let disableGPUAccel = globalSteamAntiFlicker
-        let launchCheck = await Task.detached(priority: .userInitiated) { () -> (URL?, Bool, Bool) in
+        let launchCheck = await Task.detached(priority: .userInitiated) { () -> (URL?, Bool, Bool, SteamPrefixDisplaySettings?) in
             let root = SteamIsolationManager.findSteamRoot(in: prefixURL.path)
             var clearedInhibit = false
             if let root {
@@ -489,7 +489,8 @@ extension BackendService {
                 disableGPUAccel: disableGPUAccel
             )
             let isolated = SteamIsolationManager.isDXVKIsolated(prefixPath: prefixURL.path)
-            return (root, isolated, clearedInhibit)
+            let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: prefixURL.path)
+            return (root, isolated, clearedInhibit, liveDisplay)
         }.value
         guard let steamRoot = launchCheck.0 else {
             lastError = "Steam 尚未安装在容器 \(prefixURL.path) 中，请先点击「安装 Steam」。"
@@ -506,9 +507,12 @@ extension BackendService {
         }
 
         let steamExe = steamRoot.appendingPathComponent("steam.exe").path
-        let prefixSummary = prefixes.first(where: { $0.path == prefixURL.path })
-        let retinaOn = prefixSummary?.retinaMode ?? false
-        let dpi = prefixSummary?.dpi ?? 96
+        let stdPrefixPath = prefixURL.standardizedFileURL.path
+        let prefixSummary = prefixes.first(where: {
+            URL(fileURLWithPath: $0.path, isDirectory: true).standardizedFileURL.path == stdPrefixPath
+        })
+        let retinaOn = launchCheck.3?.retinaMode ?? prefixSummary?.retinaMode ?? false
+        let dpi = launchCheck.3?.dpi ?? prefixSummary?.dpi ?? 96
         let dxvkIsolated = launchCheck.1
         let effectiveBackend = recommendedDefaultBackend(isElectron: false)
         let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
@@ -516,19 +520,35 @@ extension BackendService {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
-        let launchArgs = SteamIsolationManager.buildSteamLaunchArguments(
+        let baseArgs = SteamIsolationManager.buildSteamLaunchArguments(
             mode: steamMode,
             language: language,
             appID: activeAppID,
             antiFlickerEnabled: globalSteamAntiFlicker,
-            retinaEnabled: retinaOn,
-            prefixDPI: dpi,
+            retinaEnabled: false,
+            prefixDPI: 96,
             dxvkIsolated: dxvkIsolated,
             backend: backendKind
         )
+        let scaleArgs = SteamCompat.mergeSteamLaunchArguments(
+            exePath: steamExe,
+            existingArgs: [],
+            antiFlickerEnabled: false,
+            retinaEnabled: retinaOn,
+            prefixDPI: dpi,
+            uiScaleMode: globalSteamUIScale
+        )
+        let launchArgs = scaleArgs + baseArgs
         var customEnv: [String: String] = [
             "PORT86_PROVIDER": ProductProvider.steam.rawValue,
         ]
+        if let resolvedScale = SteamCompat.resolveDesktopScalingFactor(
+            scaleMode: globalSteamUIScale,
+            retinaEnabled: retinaOn,
+            prefixDPI: dpi
+        ) {
+            customEnv["STEAM_FORCE_DESKTOPUI_SCALING"] = resolvedScale
+        }
         if !dxvkIsolated && backendKind != .accelvk && backendKind != .dxvk {
             customEnv["PORT86_CEF_MODE"] = steamMode.rawValue
         }

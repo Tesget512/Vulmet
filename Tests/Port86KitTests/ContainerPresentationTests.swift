@@ -14,12 +14,30 @@ final class ContainerPresentationTests: XCTestCase {
         let active = ContainerFontInventory(
             mode: "noto",
             smooth: "rgb",
-            builtinFiles: ["LXGWNeoXiHeiPlus.ttf"],
+            builtinFiles: [
+                "SourceHanSansCN-Regular.ttf",
+                "SourceHanSerifCN-Regular.ttf",
+                "LXGWWenKaiMono-Regular.ttf",
+            ],
             customFiles: ["Custom.ttf"]
         )
         XCTAssertTrue(active.usesOpenSourceCJK)
-        XCTAssertEqual(active.builtinCount, 1)
+        XCTAssertTrue(active.usesStandardMultiStyleCJK)
+        XCTAssertFalse(active.usesLXGWSingleCJK)
+        XCTAssertEqual(active.installedRoles, Set([.sans, .serif, .mono]))
+        XCTAssertEqual(active.builtinCount, 3)
         XCTAssertEqual(active.customCount, 1)
+
+        let lxgw = ContainerFontInventory(
+            mode: "lxgw",
+            smooth: "rgb",
+            builtinFiles: ["LXGWNeoXiHeiPlus.ttf"],
+            customFiles: []
+        )
+        XCTAssertTrue(lxgw.usesOpenSourceCJK)
+        XCTAssertTrue(lxgw.usesLXGWSingleCJK)
+        XCTAssertFalse(lxgw.usesStandardMultiStyleCJK)
+        XCTAssertEqual(lxgw.installedRoles, Set([.lxgwSingle]))
 
         let missingFiles = ContainerFontInventory(
             mode: "noto",

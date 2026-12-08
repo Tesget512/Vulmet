@@ -239,4 +239,68 @@ final class SteamAntiFlickerRegistryTests: XCTestCase {
             }
         }
     }
+
+    func testApplyGPUAccelWebViewsPolicyUsesWineRegAddWhenEngineProvidedAndFallsBackOnError() throws {
+        let binDir = tempRoot.appendingPathComponent("mock-wine/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let logFile = tempRoot.appendingPathComponent("steam-reg.log")
+        let mockWine = binDir.appendingPathComponent("wine")
+        let mockWineserver = binDir.appendingPathComponent("wineserver")
+
+        let wineScript = """
+        #!/bin/sh
+        printf 'WINE|%s\\n' "$*" >> "\(logFile.path)"
+        exit 0
+        """
+        let wsScript = """
+        #!/bin/sh
+        printf 'WINESERVER|%s\\n' "$*" >> "\(logFile.path)"
+        exit 0
+        """
+        try wineScript.write(to: mockWine, atomically: true, encoding: .utf8)
+        try wsScript.write(to: mockWineserver, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockWine.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockWineserver.path)
+
+        let prefix = tempRoot.appendingPathComponent("SteamRuntimeRegPfx", isDirectory: true)
+        try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
+
+        let disabled = try SteamIsolationManager.applyGPUAccelWebViewsPolicy(
+            prefixPath: prefix.path,
+            disableGPUAccel: true,
+            wineBinaryPath: mockWine.path,
+            wineserverPath: mockWineserver.path
+        )
+        XCTAssertTrue(disabled)
+        let enabled = try SteamIsolationManager.applyGPUAccelWebViewsPolicy(
+            prefixPath: prefix.path,
+            disableGPUAccel: false,
+            wineBinaryPath: mockWine.path,
+            wineserverPath: mockWineserver.path
+        )
+        XCTAssertFalse(enabled)
+
+        let lines = try String(contentsOf: logFile, encoding: .utf8)
+            .components(separatedBy: .newlines)
+            .filter { !$0.isEmpty }
+        XCTAssertEqual(lines, [
+            #"WINE|reg add HKCU\Software\Valve\Steam /v GPUAccelWebViews /t REG_DWORD /d 0 /f"#,
+            "WINESERVER|-w",
+            #"WINE|reg add HKCU\Software\Valve\Steam /v GPUAccelWebViews /t REG_DWORD /d 1 /f"#,
+            "WINESERVER|-w",
+        ])
+
+        // When mock wine fails, applyGPUAccelWebViewsPolicy falls back to user.reg text write.
+        let failingWine = binDir.appendingPathComponent("wine-fail")
+        try "#!/bin/sh\nexit 1\n".write(to: failingWine, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: failingWine.path)
+
+        let fallbackResult = try SteamIsolationManager.applyGPUAccelWebViewsPolicy(
+            prefixPath: prefix.path,
+            disableGPUAccel: true,
+            wineBinaryPath: failingWine.path
+        )
+        XCTAssertTrue(fallbackResult)
+        XCTAssertTrue(SteamIsolationManager.isGPUAccelWebViewsDisabled(prefixPath: prefix.path))
+    }
 }

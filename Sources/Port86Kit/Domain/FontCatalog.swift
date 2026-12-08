@@ -1,5 +1,56 @@
 import Foundation
 
+public enum CJKFontRole: String, Codable, CaseIterable, Hashable, Sendable {
+    case sans
+    case serif
+    case mono
+    case lxgwSingle
+}
+
+public struct ManagedCJKFontAsset: Identifiable, Hashable, Codable, Sendable {
+    public let role: CJKFontRole
+    public let filename: String
+    public let familyName: String
+    public let downloadURLString: String
+    public let archiveEntryName: String?
+    public let expectedDownloadBytes: Int64
+    public let license: String
+    public let zhRoleTitle: String
+    public let enRoleTitle: String
+
+    public var id: String { role.rawValue }
+
+    public var downloadURL: URL {
+        URL(string: downloadURLString)!
+    }
+
+    public var isArchive: Bool {
+        archiveEntryName != nil
+    }
+
+    public init(
+        role: CJKFontRole,
+        filename: String,
+        familyName: String,
+        downloadURLString: String,
+        archiveEntryName: String?,
+        expectedDownloadBytes: Int64,
+        license: String,
+        zhRoleTitle: String,
+        enRoleTitle: String
+    ) {
+        self.role = role
+        self.filename = filename
+        self.familyName = familyName
+        self.downloadURLString = downloadURLString
+        self.archiveEntryName = archiveEntryName
+        self.expectedDownloadBytes = expectedDownloadBytes
+        self.license = license
+        self.zhRoleTitle = zhRoleTitle
+        self.enRoleTitle = enRoleTitle
+    }
+}
+
 public struct FontScriptPack: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let zhTitle: String
@@ -38,6 +89,76 @@ public enum FontValidationResult: Equatable, Sendable {
 public enum FontCatalog {
     public static let supportedExtensions: Set<String> = ["ttf", "otf", "ttc"]
 
+    /// Verified SIL OFL 1.1 open-source static TrueType (`.ttf`, magic `00 01 00 00`, no `7z`)
+    /// CJK font assets cached in `~/Library/Application Support/Port86/Cache/Fonts/`.
+    public static let sansAsset = ManagedCJKFontAsset(
+        role: .sans,
+        filename: "SourceHanSansCN-Regular.ttf",
+        familyName: "Source Han Sans CN",
+        downloadURLString: "https://github.com/Pal3love/Source-Han-TrueType/releases/download/2.005-2.003-1.002-R/SourceHanSansCN.zip",
+        archiveEntryName: "SourceHanSansCN-Regular.ttf",
+        expectedDownloadBytes: 46_660_882,
+        license: "SIL OFL 1.1",
+        zhRoleTitle: "思源黑体 (Sans)",
+        enRoleTitle: "Source Han Sans CN (Sans)"
+    )
+
+    public static let serifAsset = ManagedCJKFontAsset(
+        role: .serif,
+        filename: "SourceHanSerifCN-Regular.ttf",
+        familyName: "Source Han Serif CN",
+        downloadURLString: "https://github.com/Pal3love/Source-Han-TrueType/releases/download/2.005-2.003-1.002-R/SourceHanSerifCN.zip",
+        archiveEntryName: "SourceHanSerifCN-Regular.ttf",
+        expectedDownloadBytes: 63_328_813,
+        license: "SIL OFL 1.1",
+        zhRoleTitle: "思源宋体 (Serif)",
+        enRoleTitle: "Source Han Serif CN (Serif)"
+    )
+
+    public static let monoAsset = ManagedCJKFontAsset(
+        role: .mono,
+        filename: "LXGWWenKaiMono-Regular.ttf",
+        familyName: "LXGW WenKai Mono",
+        downloadURLString: "https://github.com/lxgw/LxgwWenKai/releases/download/v1.530/LXGWWenKaiMono-Regular.ttf",
+        archiveEntryName: nil,
+        expectedDownloadBytes: 25_957_300,
+        license: "SIL OFL 1.1",
+        zhRoleTitle: "等宽 CJK / 韩文 (Mono)",
+        enRoleTitle: "LXGW WenKai Mono (Mono/KR)"
+    )
+
+    public static let lxgwSingleAsset = ManagedCJKFontAsset(
+        role: .lxgwSingle,
+        filename: "LXGWNeoXiHeiPlus.ttf",
+        familyName: "LXGW Neo XiHei Plus",
+        downloadURLString: "https://github.com/lxgw/LxgwNeoXiHei/releases/download/v1.309/LXGWNeoXiHeiPlus.ttf",
+        archiveEntryName: nil,
+        expectedDownloadBytes: 9_029_950,
+        license: "SIL OFL 1.1",
+        zhRoleTitle: "霞鹜新晰黑 (轻量单字库)",
+        enRoleTitle: "LXGW Neo XiHei Plus (Single Font)"
+    )
+
+    public static let managedCJKAssets: [ManagedCJKFontAsset] = [
+        sansAsset,
+        serifAsset,
+        monoAsset,
+        lxgwSingleAsset,
+    ]
+
+    public static func managedAsset(for role: CJKFontRole) -> ManagedCJKFontAsset {
+        switch role {
+        case .sans: return sansAsset
+        case .serif: return serifAsset
+        case .mono: return monoAsset
+        case .lxgwSingle: return lxgwSingleAsset
+        }
+    }
+
+    public static let managedCJKFilenames: Set<String> = Set(
+        managedCJKAssets.map { $0.filename.lowercased() }
+    )
+
     public static let scriptPacks: [FontScriptPack] = [
         FontScriptPack(
             id: "sc",
@@ -65,13 +186,43 @@ public enum FontCatalog {
         ),
         FontScriptPack(
             id: "kr",
-            zhTitle: "한국어 (KR · 可选)",
-            enTitle: "Korean (KR · Optional)",
+            zhTitle: "한국어 (KR)",
+            enTitle: "Korean (KR)",
             sampleText: "한국어 인터페이스 및 자막 표시 테스트 0123456789",
             windowsFamilies: ["Malgun Gothic", "Gulim", "Dotum", "Batang"],
-            bundledByDefault: false
+            bundledByDefault: true
         ),
     ]
+
+    /// Strictly validates a static TrueType (`.ttf`) binary with exact SFNT magic `00 01 00 00`.
+    /// Rejects CFF OpenType (`OTTO` / `.otf`), TTC collections (`ttcf`), and malformed headers.
+    public static func validateStaticTrueTypeFile(at url: URL) -> FontValidationResult {
+        let ext = url.pathExtension.lowercased()
+        guard ext == "ttf" else {
+            return .invalid(reason: "Unsupported extension .\(ext); auto-downloaded Wine CJK fonts must be static .ttf")
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return .invalid(reason: "Cannot open font file \(url.lastPathComponent)")
+        }
+        defer { try? handle.close() }
+        let attrs = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
+        let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        guard size >= 12 else {
+            return .invalid(reason: "Font file \(url.lastPathComponent) is too small (\(size) bytes)")
+        }
+        let header = (try? handle.read(upToCount: 4)) ?? Data()
+        let bytes = [UInt8](header)
+        guard bytes.count == 4 else {
+            return .invalid(reason: "Font file \(url.lastPathComponent) header is truncated")
+        }
+        if bytes == [0x00, 0x01, 0x00, 0x00] {
+            return .valid(format: "Static TrueType", sizeBytes: size)
+        }
+        if bytes == [0x4F, 0x54, 0x54, 0x4F] {
+            return .invalid(reason: "\(url.lastPathComponent) is OpenType CFF (OTTO); static TrueType (00 01 00 00) is required")
+        }
+        return .invalid(reason: "\(url.lastPathComponent) magic bytes are not static TrueType (00 01 00 00)")
+    }
 
     public static func validateFontFile(at url: URL) -> FontValidationResult {
         let ext = url.pathExtension.lowercased()

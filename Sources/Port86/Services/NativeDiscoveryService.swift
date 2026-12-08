@@ -76,7 +76,8 @@ extension BackendService {
             frameworksDir: String?,
             license: String?,
             sha256: String?,
-            engineId: String?
+            engineId: String?,
+            isReadOnly: Bool = false
         ) {
             let stdRoot = wineRoot.standardizedFileURL.path
             guard seenRoots.insert(stdRoot).inserted else { return }
@@ -90,6 +91,10 @@ extension BackendService {
                 wineRoot: stdRoot,
                 appPath: appPath
             )
+            let resolvedReadOnly = isReadOnly
+                || flavor == .crossoverReadOnly
+                || source == WineEngineCatalog.crossOverReadOnlySource
+                || WineEngineCatalog.isCrossOverBundlePath(stdRoot)
             let isDef = savedDefault == stdRoot
             results.append(WineEngineInfo(
                 name: name,
@@ -106,7 +111,8 @@ extension BackendService {
                 frameworksDir: frameworksDir,
                 license: license,
                 sha256: sha256,
-                engineId: engineId
+                engineId: engineId,
+                isReadOnly: resolvedReadOnly
             ))
         }
 
@@ -149,6 +155,7 @@ extension BackendService {
                     (entry.appendingPathComponent("wswine.bundle", isDirectory: true), nil),
                     (entry, nil),
                 ]
+                var registeredFromEntry = false
                 for (candRoot, fwCand) in candidates {
                     if findWineBinary(in: candRoot) != nil {
                         let fw = fwCand.flatMap { fm.fileExists(atPath: $0) ? $0 : nil }
@@ -164,7 +171,32 @@ extension BackendService {
                             sha256: nil,
                             engineId: entry.lastPathComponent
                         )
+                        registeredFromEntry = true
                         break
+                    }
+                }
+                // Nested *.app bundle extracted from Gcenx tarballs (e.g. Engines/<tag>/Wine Staging.app/Contents/Resources/wine)
+                if !registeredFromEntry,
+                   let subItems = try? fm.contentsOfDirectory(at: entry, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                    for sub in subItems.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+                    where sub.pathExtension.lowercased() == "app" {
+                        let nestedWineRoot = sub.appendingPathComponent("Contents/Resources/wine", isDirectory: true)
+                        if findWineBinary(in: nestedWineRoot) != nil {
+                            let appBaseName = sub.deletingPathExtension().lastPathComponent
+                            registerEngine(
+                                name: "\(appBaseName) (\(entry.lastPathComponent))",
+                                appPath: sub.path,
+                                wineRoot: nestedWineRoot,
+                                version: entry.lastPathComponent,
+                                source: "port86",
+                                explicitFlavor: nil,
+                                frameworksDir: nil,
+                                license: "LGPL-2.1+",
+                                sha256: nil,
+                                engineId: entry.lastPathComponent
+                            )
+                            break
+                        }
                     }
                 }
             }
@@ -192,13 +224,53 @@ extension BackendService {
                         frameworksDir: nil,
                         license: nil,
                         sha256: nil,
-                        engineId: nil
+                        engineId: nil,
+                        isReadOnly: true
                     )
                 }
             }
         }
 
-        // 3. Ensure preferred default is marked if none explicitly matches saved default
+        // 3. Local read-only CrossOver.app engine (untouched app bundle; AccelVK uses CoW isolation)
+        let crossOverCandidates = [
+            WineEngineCatalog.defaultCrossOverAppPath,
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/CrossOver.app").path,
+        ]
+        for cxAppPath in crossOverCandidates {
+            if let detected = WineEngineCatalog.detectReadOnlyCrossOverEngine(atAppPath: cxAppPath) {
+                registerEngine(
+                    name: detected.name,
+                    appPath: detected.appPath,
+                    wineRoot: URL(fileURLWithPath: detected.wineRoot, isDirectory: true),
+                    version: detected.version,
+                    source: detected.source,
+                    explicitFlavor: detected.flavor.rawValue,
+                    frameworksDir: nil,
+                    license: "Commercial (Read-Only)",
+                    sha256: nil,
+                    engineId: "crossover-readonly-\(detected.version)",
+                    isReadOnly: true
+                )
+            }
+        }
+
+        // 4. Deterministic peer ordering: WineCX -> Gcenx -> Read-Only CrossOver -> Imported/Custom
+        func flavorRank(_ flavor: WineEngineFlavor) -> Int {
+            switch flavor {
+            case .winecx: return 0
+            case .gcenx: return 1
+            case .crossoverReadOnly: return 2
+            case .custom: return 3
+            }
+        }
+        results.sort { lhs, rhs in
+            let lr = flavorRank(lhs.engineFlavor)
+            let rr = flavorRank(rhs.engineFlavor)
+            if lr != rr { return lr < rr }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+
+        // 5. Ensure preferred default is marked if none explicitly matches saved default
         if !results.isEmpty && !results.contains(where: \.isDefault) {
             let tuples = results.map { (wineRoot: $0.wineRoot, flavor: $0.engineFlavor, isDefault: $0.isDefault) }
             if let chosen = WineEngineCatalog.selectPreferredWineRoot(engines: tuples, savedDefault: savedDefault) {
@@ -218,7 +290,8 @@ extension BackendService {
                         frameworksDir: eng.frameworksDir,
                         license: eng.license,
                         sha256: eng.sha256,
-                        engineId: eng.engineId
+                        engineId: eng.engineId,
+                        isReadOnly: eng.isReadOnly
                     )
                 }
             }
@@ -352,9 +425,13 @@ extension BackendService {
         let fontMode: String
         if let metaMode = meta["font_mode"] as? String, !metaMode.isEmpty {
             fontMode = metaMode
+        } else if userReg.contains("Source Han Sans CN") {
+            fontMode = userReg.contains("Source Han Serif CN") ? "noto" : "galgame-cn"
+        } else if userReg.contains("LXGW Neo XiHei") {
+            fontMode = "lxgw"
         } else if userReg.contains("[Software\\\\Wine\\\\Fonts\\\\Replacements]") {
             fontMode = "galgame-cn"
-        } else if userReg.contains("LXGW Neo XiHei") || !cjkFiles.isEmpty {
+        } else if !cjkFiles.isEmpty {
             fontMode = "noto"
         } else {
             fontMode = "reset"
@@ -989,19 +1066,27 @@ extension BackendService {
                 let full = URL(fileURLWithPath: std).appendingPathComponent(bin).path
                 if fm.isExecutableFile(atPath: full) {
                     let parentFW = URL(fileURLWithPath: std).deletingLastPathComponent().appendingPathComponent("frameworks").path
-                    return WineEngineInfo(
+                    let isCrossOver = WineEngineCatalog.isCrossOverBundlePath(std)
+                    let inferredFlavor = WineEngineCatalog.classifyFlavor(
+                        explicit: nil,
                         name: URL(fileURLWithPath: std).lastPathComponent,
+                        wineRoot: std,
+                        appPath: nil
+                    )
+                    return WineEngineInfo(
+                        name: isCrossOver ? "CrossOver" : URL(fileURLWithPath: std).lastPathComponent,
                         appPath: nil,
                         wineRoot: std,
                         runner: full,
-                        version: "custom",
+                        version: isCrossOver ? "Local" : "custom",
                         hasWineserver: fm.isExecutableFile(atPath: URL(fileURLWithPath: std).appendingPathComponent("bin/wineserver").path),
                         hasUnixLibs: true,
-                        source: "custom",
-                        flavor: "custom",
-                        recommended: false,
+                        source: isCrossOver ? WineEngineCatalog.crossOverReadOnlySource : "custom",
+                        flavor: inferredFlavor.rawValue,
+                        recommended: inferredFlavor == .winecx,
                         isDefault: false,
-                        frameworksDir: fm.fileExists(atPath: parentFW) ? parentFW : nil
+                        frameworksDir: fm.fileExists(atPath: parentFW) ? parentFW : nil,
+                        isReadOnly: isCrossOver || std.hasPrefix("/Applications/")
                     )
                 }
             }

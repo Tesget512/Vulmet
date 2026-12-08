@@ -125,11 +125,18 @@ struct GeneralSettingsView: View {
             Section(l10n.t("Steam 兼容与网络", "Steam Compatibility & Network")) {
                 Toggle(
                     l10n.t(
-                        "Steam 客户端防闪烁（默认附加 -cef-disable-gpu 与 -cef-disable-gpu-compositing，不影响子游戏）",
-                        "Steam Anti-Flicker (passes -cef-disable-gpu & -cef-disable-gpu-compositing to steam.exe only)"
+                        "Steam 客户端防闪烁（写入 GPUAccelWebViews=0 注册表策略，不影响子游戏）",
+                        "Steam Anti-Flicker (applies GPUAccelWebViews=0 registry policy for Steam only)"
                     ),
                     isOn: $service.globalSteamAntiFlicker
                 )
+
+                Picker(l10n.t("Steam UI 缩放倍率", "Steam UI Scaling"), selection: $service.globalSteamUIScale) {
+                    ForEach(SteamUIScaleMode.allCases) { mode in
+                        Text(l10n.t(mode.localizedLabelZH, mode.localizedLabelEN))
+                            .tag(mode)
+                    }
+                }
 
                 LabeledContent(l10n.t("/etc/hosts Steam 反代", "/etc/hosts Steam Loopback")) {
                     HStack(spacing: 8) {

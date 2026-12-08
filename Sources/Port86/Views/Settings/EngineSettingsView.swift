@@ -1,4 +1,5 @@
 import AppKit
+import Port86Kit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -6,156 +7,452 @@ struct EngineSettingsView: View {
     @ObservedObject var service: BackendService
     @EnvironmentObject var l10n: L10n
 
+    @State private var pendingRemoveEngine: WineEngineInfo?
+    @State private var gcenxReleasesExpanded = true
+
+    private var hasInstalledGcenx: Bool {
+        service.detectedWineEngines.contains { $0.engineFlavor == .gcenx }
+    }
+
     var body: some View {
         Form {
-            Section(l10n.t("推荐开源引擎 · WineCX (CrossOver-FOSS)", "Recommended Open-Source Engine · WineCX (CrossOver-FOSS)")) {
-                ForEach(service.curatedWineCXReleases) { release in
-                    let installed = service.isInstalledWineCX(release)
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .center, spacing: 8) {
-                            Image(systemName: "sparkles")
-                                .foregroundStyle(.green)
-                            Text(release.name)
-                                .font(.subheadline.weight(.semibold))
-                            BadgeChip(text: release.license, tint: .green)
-                            if installed {
-                                BadgeChip(text: l10n.t("已安装", "Installed"), tint: .accentColor)
-                            }
+            if service.isDownloadingEngine {
+                Section(l10n.t("下载与安装进度", "Download & Install Progress")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(service.downloadStatusText.isEmpty
+                                 ? l10n.t("正在准备 Wine 引擎…", "Preparing Wine engine…")
+                                 : service.downloadStatusText)
+                                .font(.caption)
+                                .lineLimit(2)
                             Spacer()
-                            Button {
-                                Task {
-                                    _ = await service.downloadAndInstallWineCX(release, setAsDefault: true)
-                                }
-                            } label: {
-                                Label(
-                                    installed
-                                        ? l10n.t("重新校验安装", "Reinstall & Verify")
-                                        : l10n.t("一键下载并安装", "Download & Install"),
-                                    systemImage: "arrow.down.circle.fill"
-                                )
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(service.isDownloadingEngine)
+                            Text("\(Int((service.downloadProgress * 100).rounded()))%")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
-                        Text(l10n.t(
-                            "基于开源 CrossOver 26.3 Wine 11.0 源码树构建（附带独立 Frameworks 运行库），原生支持 Steam 跨进程渲染、Denuvo 正版游戏与 D3DMetal-x86 v137。",
-                            "Built from open-source CrossOver 26.3 Wine 11.0 sources with self-contained Frameworks. Supports native Steam cross-process rendering, Denuvo direct syscalls, and D3DMetal-x86 v137."
-                        ))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        Text("v\(release.version) · \(formatByteCount(release.totalDownloadSize)) · SHA-256: \(release.archiveSha256.prefix(16))…")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.tertiary)
+                        ProgressView(value: service.downloadProgress, total: 1)
+                            .progressViewStyle(.linear)
                     }
                     .padding(.vertical, 2)
                 }
             }
 
-            Section(l10n.t("已安装引擎 (\(service.detectedWineEngines.count))", "Installed Engines (\(service.detectedWineEngines.count))")) {
+            // Section 1: Installed & Available Engines
+            Section(l10n.t(
+                "已安装与可用引擎 (\(service.detectedWineEngines.count))",
+                "Installed & Available Engines (\(service.detectedWineEngines.count))"
+            )) {
                 if service.detectedWineEngines.isEmpty {
-                    Text(l10n.t("尚未安装 Wine 引擎。", "No Wine engine installed."))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Image(systemName: "shippingbox")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(l10n.t("尚未检测到可用的 Wine 引擎", "No Wine Engines Detected"))
+                                .font(.subheadline.weight(.medium))
+                            Text(l10n.t(
+                                "可在下方在线目录安装 WineCX 26.3 或 Gcenx 官方构建，或点击工具栏导入本地引擎包。",
+                                "Install WineCX 26.3 or an official Gcenx build from the catalog below, or import a local package from the toolbar."
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
                 } else {
                     ForEach(service.detectedWineEngines) { engine in
-                        let isPreferred = service.preferredWineEngine?.id == engine.id
-                        let isWineCX = engine.engineFlavor == .winecx
-                        HStack(spacing: 10) {
-                            Image(systemName: isWineCX ? "checkmark.seal.fill" : "shippingbox.fill")
-                                .foregroundStyle(isWineCX ? .green : .secondary)
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text("\(engine.name) · v\(engine.version)")
-                                        .font(.subheadline.weight(.semibold))
-                                    BadgeChip(
-                                        text: engine.flavorBadge(l10n),
-                                        tint: isWineCX ? .green : .secondary
-                                    )
-                                    if engine.isDefault || isPreferred {
-                                        BadgeChip(text: l10n.t("默认", "Default"), tint: .accentColor)
-                                    }
-                                }
-                                Text(engine.wineRoot)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            Spacer()
-                            if !engine.isDefault {
-                                Button(l10n.t("设为默认", "Set Default")) {
-                                    Task { _ = await service.setDefaultWineEngine(engine) }
-                                }
-                                .controlSize(.small)
-                                .disabled(service.isDownloadingEngine)
-                            }
-                            Button(l10n.t("打开", "Open")) {
-                                service.revealInFinder(path: engine.appPath ?? engine.wineRoot)
-                            }
-                            .controlSize(.small)
-                        }
+                        installedEngineRow(engine)
                     }
                 }
             }
 
-            if service.isDownloadingEngine {
-                Section(l10n.t("下载进度", "Download Progress")) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(service.downloadStatusText)
-                            .font(.caption)
-                        ProgressView(value: service.downloadProgress, total: 1)
-                    }
+            // Section 2: Online Engine Catalog (WineCX 26.3 & Gcenx as peer first-class entries)
+            Section(l10n.t("在线引擎目录", "Online Engine Catalog")) {
+                ForEach(service.curatedWineCXReleases) { release in
+                    wineCXCatalogRow(release)
                 }
-            }
-
-            if !service.gcenxReleases.isEmpty {
-                Section(l10n.t("上游 Gcenx Wine-Staging / Devel 可用版本", "Upstream Gcenx Wine-Staging / Devel Releases")) {
-                    ForEach(service.gcenxReleases) { release in
-                        DisclosureGroup("\(release.name) (\(release.tagName))") {
-                            ForEach(release.assets) { asset in
-                                HStack {
-                                    Text("\(asset.name) · \(formatByteCount(asset.size))")
-                                        .font(.caption2.monospaced())
-                                    Spacer()
-                                    Button(l10n.t("安装", "Install")) {
-                                        Task {
-                                            _ = await service.downloadAndInstallGcenxAsset(
-                                                asset,
-                                                tagName: release.tagName
-                                            )
-                                        }
-                                    }
-                                    .controlSize(.mini)
-                                    .disabled(service.isDownloadingEngine)
-                                }
-                            }
-                        }
-                    }
-                }
+                gcenxCatalogRow
             }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .confirmationDialog(
+            l10n.t("移除 Wine 引擎？", "Remove Wine Engine?"),
+            isPresented: Binding(
+                get: { pendingRemoveEngine != nil },
+                set: { if !$0 { pendingRemoveEngine = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let engine = pendingRemoveEngine {
+                Button(l10n.t("移除引擎", "Remove Engine"), role: .destructive) {
+                    pendingRemoveEngine = nil
+                    Task { _ = await service.removeWineEngine(engine) }
+                }
+            }
+            Button(l10n.t("取消", "Cancel"), role: .cancel) {
+                pendingRemoveEngine = nil
+            }
+        } message: {
+            if let engine = pendingRemoveEngine {
+                Text(l10n.t(
+                    "将删除 Port86 托管目录中的「\(engine.name)」，不会影响任何已创建的容器或游戏数据。",
+                    "This will delete \"\(engine.name)\" from Port86's managed Engines folder. Existing containers and game files will not be affected."
+                ))
+            }
+        }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    Task {
+                        await service.refreshBottles()
+                        await service.refreshDoctor()
+                    }
+                } label: {
+                    Label(l10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
+                }
+                .help(l10n.t("重新扫描本地与托管 Wine 引擎", "Rescan local and managed Wine engines"))
+
                 Button {
                     importLocalEngine()
                 } label: {
                     Label(l10n.t("导入本地", "Import Local"), systemImage: "folder.badge.plus")
                 }
-                .help(l10n.t("导入本地 Wine 引擎", "Import Local Wine Engine"))
+                .disabled(service.isDownloadingEngine)
+                .help(l10n.t("导入本地 Wine .app 或压缩包", "Import local Wine .app or archive"))
 
                 Button {
+                    gcenxReleasesExpanded = true
                     Task { await service.fetchGcenxReleases() }
                 } label: {
-                    Label(l10n.t("获取 Gcenx Releases", "Fetch Gcenx Releases"), systemImage: "arrow.down.circle")
+                    Label(l10n.t("拉取 Gcenx 列表", "Fetch Gcenx Releases"), systemImage: "arrow.down.circle")
                 }
                 .disabled(service.isFetchingReleases)
-                .help(l10n.t("获取 Gcenx Wine Releases", "Fetch Gcenx Releases"))
+                .help(l10n.t("从 GitHub 获取 Gcenx macOS_Wine_builds 发行版", "Fetch Gcenx macOS_Wine_builds releases from GitHub"))
             }
         }
+    }
+
+    // MARK: - Section 1 Row: Installed & Available Engine
+
+    @ViewBuilder
+    private func installedEngineRow(_ engine: WineEngineInfo) -> some View {
+        let isPreferred = service.preferredWineEngine?.id == engine.id
+        let flavor = engine.engineFlavor
+
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: flavorSymbol(flavor))
+                .font(.title3)
+                .foregroundStyle(flavorTint(flavor))
+                .frame(width: 24, alignment: .center)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(engineDisplayTitle(engine))
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    BadgeChip(text: engine.flavorBadge(l10n), tint: flavorTint(flavor))
+                    if engine.isDefault || isPreferred {
+                        BadgeChip(text: l10n.t("默认", "Default"), tint: .accentColor)
+                    }
+                }
+
+                if engine.isReadOnlyCrossOver {
+                    HStack(spacing: 4) {
+                        Image(systemName: "lock.shield")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Text(l10n.t(
+                            "只读复用 · 零修改本体 · AccelVK 启动时自动通过 CoW 隔离副本运行",
+                            "Read-Only Reuse · Untouched App Bundle · Runs AccelVK via isolated CoW copy at launch"
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Text(engineCapabilitiesSummary(engine))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Text(engine.wineRoot)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                if !engine.isDefault {
+                    Button(l10n.t("设为默认", "Set Default")) {
+                        Task { _ = await service.setDefaultWineEngine(engine) }
+                    }
+                    .controlSize(.small)
+                    .disabled(service.isDownloadingEngine)
+                }
+
+                Button {
+                    service.revealInFinder(path: engine.appPath ?? engine.wineRoot)
+                } label: {
+                    Label(l10n.t("打开目录", "Open Folder"), systemImage: "folder")
+                }
+                .controlSize(.small)
+                .help(l10n.t("在访达中显示引擎目录", "Reveal engine directory in Finder"))
+
+                if engine.canDelete {
+                    Button(role: .destructive) {
+                        pendingRemoveEngine = engine
+                    } label: {
+                        Label(l10n.t("移除", "Remove"), systemImage: "trash")
+                    }
+                    .controlSize(.small)
+                    .disabled(service.isDownloadingEngine)
+                    .help(l10n.t("从 Port86 移除此托管引擎", "Remove this managed engine from Port86"))
+                } else {
+                    HStack(spacing: 3) {
+                        Image(systemName: "lock.fill")
+                        Text(l10n.t("只读", "Read-Only"))
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .help(l10n.t(
+                        "只读外部引擎受保护，无法从 Port86 删除",
+                        "Read-only external engine is protected and cannot be removed from Port86"
+                    ))
+                }
+            }
+            .padding(.top, 2)
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: - Section 2 Peer Entry A: WineCX 26.3
+
+    @ViewBuilder
+    private func wineCXCatalogRow(_ release: CuratedWineEngineRelease) -> some View {
+        let installed = service.isInstalledWineCX(release)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(.green)
+                Text(release.name)
+                    .font(.subheadline.weight(.semibold))
+                BadgeChip(text: "WineCX", tint: .green)
+                BadgeChip(text: release.license, tint: .secondary)
+                if installed {
+                    BadgeChip(text: l10n.t("已安装", "Installed"), tint: .accentColor)
+                }
+                Spacer()
+                Button {
+                    Task {
+                        _ = await service.downloadAndInstallWineCX(release, setAsDefault: true)
+                    }
+                } label: {
+                    Label(
+                        installed
+                            ? l10n.t("重新校验安装", "Reinstall & Verify")
+                            : l10n.t("一键下载并安装", "Download & Install"),
+                        systemImage: "arrow.down.circle.fill"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(service.isDownloadingEngine)
+            }
+
+            Text(l10n.t(
+                "基于开源 CrossOver 26.3 Wine 11.0 源码树构建（附带独立 Frameworks 运行库），原生支持 AccelVK RADV、D3DMetal-x86 与 WineD3D，兼容 Steam 跨进程渲染与 Denuvo 直接系统调用。",
+                "Built from open-source CrossOver 26.3 Wine 11.0 sources with self-contained Frameworks. Native support for AccelVK RADV, D3DMetal-x86, and WineD3D, with Steam cross-process rendering and Denuvo direct syscalls."
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Text("v\(release.version) · \(formatByteCount(release.totalDownloadSize)) · SHA-256: \(release.archiveSha256.prefix(16))…")
+                .font(.caption2.monospaced())
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: - Section 2 Peer Entry B: Gcenx macOS_Wine_builds
+
+    private var gcenxCatalogRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "shippingbox.fill")
+                    .foregroundStyle(.blue)
+                Text(l10n.t("Gcenx 官方 macOS_Wine_builds", "Gcenx Official macOS_Wine_builds"))
+                    .font(.subheadline.weight(.semibold))
+                BadgeChip(text: "Gcenx", tint: .blue)
+                BadgeChip(text: "LGPL-2.1+", tint: .secondary)
+                if hasInstalledGcenx {
+                    BadgeChip(text: l10n.t("已安装", "Installed"), tint: .accentColor)
+                }
+                Spacer()
+                Button {
+                    gcenxReleasesExpanded = true
+                    Task { await service.fetchGcenxReleases() }
+                } label: {
+                    if service.isFetchingReleases {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(l10n.t("拉取中…", "Fetching…"))
+                        }
+                    } else {
+                        Label(
+                            service.gcenxReleases.isEmpty
+                                ? l10n.t("拉取列表", "Fetch Releases")
+                                : l10n.t("刷新列表", "Refresh Releases"),
+                            systemImage: "arrow.clockwise.circle"
+                        )
+                    }
+                }
+                .controlSize(.small)
+                .disabled(service.isFetchingReleases)
+            }
+
+            Text(l10n.t(
+                "上游 \(WineEngineCatalog.gcenxRepository) 官方 Wine Staging / Devel / Stable 构建，原生支持 AccelVK RADV、D3DMetal-x86 与 WineD3D，适合追踪上游 Wine 特性或按应用切换分支。",
+                "Official upstream \(WineEngineCatalog.gcenxRepository) Wine Staging, Devel, and Stable builds. Supports AccelVK RADV, D3DMetal-x86, and WineD3D for upstream compatibility and per-app branch testing."
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if service.gcenxReleases.isEmpty {
+                Text(l10n.t(
+                    "点击「拉取列表」从 GitHub 获取最新发行版与可下载包。",
+                    "Click \"Fetch Releases\" to load available builds from GitHub."
+                ))
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            } else {
+                DisclosureGroup(
+                    l10n.t(
+                        "可用发行版（\(service.gcenxReleases.count)）",
+                        "Available Releases (\(service.gcenxReleases.count))"
+                    ),
+                    isExpanded: $gcenxReleasesExpanded
+                ) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(service.gcenxReleases) { release in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(release.name.isEmpty ? release.tagName : release.name)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                        Text(release.tagName)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                        if release.prerelease {
+                                            BadgeChip(text: l10n.t("预览", "Pre"), tint: .orange)
+                                        }
+                                        Spacer()
+                                    }
+                                    ForEach(release.assets) { asset in
+                                        HStack(spacing: 8) {
+                                            Text(asset.name)
+                                                .font(.caption2.monospaced())
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Text("· \(formatByteCount(asset.size))")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                            Spacer()
+                                            Button {
+                                                Task {
+                                                    _ = await service.downloadAndInstallGcenxAsset(
+                                                        asset,
+                                                        tagName: release.tagName
+                                                    )
+                                                }
+                                            } label: {
+                                                Label(l10n.t("下载安装", "Install"), systemImage: "arrow.down.circle")
+                                            }
+                                            .controlSize(.mini)
+                                            .disabled(service.isDownloadingEngine)
+                                        }
+                                        .padding(.leading, 8)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                                if release.id != service.gcenxReleases.last?.id {
+                                    Divider()
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                    .frame(maxHeight: 260)
+                }
+                .font(.caption.weight(.medium))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: - Presentation Helpers
+
+    private func flavorSymbol(_ flavor: WineEngineFlavor) -> String {
+        switch flavor {
+        case .winecx: return "checkmark.seal.fill"
+        case .gcenx: return "shippingbox.fill"
+        case .crossoverReadOnly: return "lock.shield.fill"
+        case .custom: return "wrench.and.screwdriver.fill"
+        }
+    }
+
+    private func flavorTint(_ flavor: WineEngineFlavor) -> Color {
+        switch flavor {
+        case .winecx: return .green
+        case .gcenx: return .blue
+        case .crossoverReadOnly: return .orange
+        case .custom: return .secondary
+        }
+    }
+
+    private func engineDisplayTitle(_ engine: WineEngineInfo) -> String {
+        let ver = engine.version.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ver.isEmpty || engine.name.localizedCaseInsensitiveContains(ver) {
+            return engine.name
+        }
+        return "\(engine.name) · v\(ver)"
+    }
+
+    private func engineCapabilitiesSummary(_ engine: WineEngineInfo) -> String {
+        var parts: [String] = ["x86_64"]
+        if !engine.version.isEmpty {
+            parts.append("v\(engine.version)")
+        }
+        if engine.hasWineserver {
+            parts.append("wineserver")
+        }
+        if engine.hasUnixLibs {
+            parts.append("x86_64-unix")
+        }
+        if engine.frameworksDir != nil {
+            parts.append("Frameworks")
+        }
+        if let lic = engine.license, !lic.isEmpty {
+            parts.append(lic)
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func importLocalEngine() {
@@ -164,6 +461,7 @@ struct EngineSettingsView: View {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [
+            .applicationBundle,
             UTType(filenameExtension: "xz") ?? .data,
             UTType(filenameExtension: "gz") ?? .data,
             UTType(filenameExtension: "tgz") ?? .data,

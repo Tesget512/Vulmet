@@ -221,10 +221,14 @@ extension BackendService {
         store?.markLaunched(id: itemID)
         hudManager.sessionStarted(id: itemID, override: item.hudOverride)
 
-        let prefixSummary = prefixes.first(where: { $0.path == item.winePrefix })
-        let prefixRetina = prefixSummary?.retinaMode ?? false
-        let prefixDPI = prefixSummary?.dpi ?? 96
+        let standardizedPrefixPath = URL(fileURLWithPath: item.winePrefix, isDirectory: true).standardizedFileURL.path
+        let prefixSummary = prefixes.first(where: {
+            URL(fileURLWithPath: $0.path, isDirectory: true).standardizedFileURL.path == standardizedPrefixPath
+        })
+        let fallbackRetina = prefixSummary?.retinaMode ?? false
+        let fallbackDPI = prefixSummary?.dpi ?? 96
         let steamAntiFlickerOn = globalSteamAntiFlicker && item.steamAntiFlicker
+        let steamUIScaleMode = globalSteamUIScale
         let supportDir = port86SupportDir
         let vkd3dDir = installedLayerPath(for: .vkd3dProton)
         let dxvkUpstreamDir = installedLayerPath(for: .dxvkUpstream)
@@ -251,6 +255,8 @@ extension BackendService {
             var launchWineRoot = baseEngine.wineRoot
             var launchFWDir = baseEngine.frameworksDir
             var launchWineBin = baseEngine.runner
+            let baseWineserverPath = URL(fileURLWithPath: baseEngine.wineRoot, isDirectory: true)
+                .appendingPathComponent("bin/wineserver").path
 
             if backendKind == .wine, let fwDir = baseEngine.frameworksDir, !fwDir.isEmpty {
                 let cacheBase = supportDir.appendingPathComponent("RuntimeCache", isDirectory: true)
@@ -273,7 +279,10 @@ extension BackendService {
                         dxvkDir: dxvkUpstreamDir,
                         accelvkVersion: accelVer,
                         vkd3dVersion: vkd3dVer,
-                        dxvkVersion: dxvkVer
+                        dxvkVersion: dxvkVer,
+                        wineBinaryPath: baseEngine.runner,
+                        wineserverPath: baseWineserverPath,
+                        frameworksDir: baseEngine.frameworksDir
                     )
                 }
                 do {
@@ -309,14 +318,25 @@ extension BackendService {
 
             var steamInhibitClearedNote: String? = nil
             var steamGPUAccelNote: String? = nil
-            if SteamCompat.isSteamExecutable(exe) {
+            var steamScaleNote: String? = nil
+            var prefixRetina = fallbackRetina
+            var prefixDPI = fallbackDPI
+            let isSteamExe = SteamCompat.isSteamExecutable(exe)
+            if isSteamExe {
+                if let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: item.winePrefix) {
+                    prefixRetina = liveDisplay.retinaMode
+                    prefixDPI = liveDisplay.dpi
+                }
                 if let steamRoot = SteamIsolationManager.findSteamRoot(in: item.winePrefix),
                    (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: steamRoot)) == true {
                     steamInhibitClearedNote = "[Port86 Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
                 }
                 if let applied = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(
                     prefixPath: item.winePrefix,
-                    disableGPUAccel: steamAntiFlickerOn
+                    disableGPUAccel: steamAntiFlickerOn,
+                    wineBinaryPath: baseEngine.runner,
+                    wineserverPath: baseWineserverPath,
+                    frameworksDir: baseEngine.frameworksDir
                 ) {
                     steamGPUAccelNote = "[Port86 Steam] Applied HKCU\\Software\\Valve\\Steam\\GPUAccelWebViews=\(applied ? 0 : 1)"
                 }
@@ -372,7 +392,7 @@ extension BackendService {
                 mergedUserDLLOverrides[dll] = mode
             }
 
-            let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            var env = WineLaunchEnvironment.build(WineDirectLaunchInput(
                 backend: backendKind,
                 wineRoot: launchWineRoot,
                 frameworksDir: launchFWDir,
@@ -398,7 +418,7 @@ extension BackendService {
                 mode: item.chromiumCompatMode,
                 existingArgs: splitArgs
             )
-            let steamDXVKIsolated = SteamCompat.isSteamExecutable(exe)
+            let steamDXVKIsolated = isSteamExe
                 ? SteamIsolationManager.isDXVKIsolated(prefixPath: item.winePrefix)
                 : false
             let effectiveSteamAntiFlicker = SteamCompat.shouldApplyAntiFlicker(
@@ -406,12 +426,28 @@ extension BackendService {
                 antiFlickerEnabled: steamAntiFlickerOn,
                 dxvkIsolated: steamDXVKIsolated
             )
+            if isSteamExe {
+                let resolvedScale = SteamCompat.resolveDesktopScalingFactor(
+                    scaleMode: steamUIScaleMode,
+                    retinaEnabled: prefixRetina,
+                    prefixDPI: prefixDPI
+                )
+                let userForcedScale = appArgs.contains(where: {
+                    let low = $0.lowercased()
+                    return low == "-forcedesktopscaling" || low.hasPrefix("-forcedesktopscaling=")
+                })
+                if let resolvedScale, !userForcedScale, env["STEAM_FORCE_DESKTOPUI_SCALING"] == nil {
+                    env["STEAM_FORCE_DESKTOPUI_SCALING"] = resolvedScale
+                }
+                steamScaleNote = "[Port86 Steam] UI scale mode=\(steamUIScaleMode.rawValue) retina=\(prefixRetina) dpi=\(prefixDPI) factor=\(resolvedScale ?? "1.0(off)")"
+            }
             appArgs = SteamCompat.mergeSteamLaunchArguments(
                 exePath: exe,
                 existingArgs: appArgs,
                 antiFlickerEnabled: effectiveSteamAntiFlicker,
                 retinaEnabled: prefixRetina,
-                prefixDPI: prefixDPI
+                prefixDPI: prefixDPI,
+                uiScaleMode: steamUIScaleMode
             )
 
             var wineArgs: [String] = []
@@ -442,6 +478,7 @@ extension BackendService {
                 autoProxyNote,
                 steamInhibitClearedNote ?? "",
                 steamGPUAccelNote ?? "",
+                steamScaleNote ?? "",
                 isElectronApp ? "[Port86 Direct] Electron/Chromium mode: stdout -> /dev/null, stderr -> regular log file, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
             ].filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
 
@@ -631,7 +668,11 @@ extension BackendService {
             FileManager.default.fileExists(atPath: steamExe)
         }.value
         if steamExists {
-            let item = store.items.first(where: { SteamCompat.isSteamExecutable($0.exePath) && $0.winePrefix == targetPrefix })
+            let stdTargetPrefix = URL(fileURLWithPath: targetPrefix, isDirectory: true).standardizedFileURL.path
+            let item = store.items.first(where: {
+                SteamCompat.isSteamExecutable($0.exePath)
+                    && URL(fileURLWithPath: $0.winePrefix, isDirectory: true).standardizedFileURL.path == stdTargetPrefix
+            })
                 ?? LibraryItem(
                     id: BackendService.steamClientItemID,
                     title: "Steam",
@@ -645,7 +686,8 @@ extension BackendService {
                     runnerMode: .customWine,
                     wineRoot: preferredWineRoot,
                     winePrefix: targetPrefix,
-                    graphicsBackend: recommendedDefaultBackend(isElectron: false)
+                    graphicsBackend: recommendedDefaultBackend(isElectron: false),
+                    steamAntiFlicker: globalSteamAntiFlicker
                 )
             launchLibraryItem(item, store: store)
             completeOperationWithAutoDismiss(id: opID)

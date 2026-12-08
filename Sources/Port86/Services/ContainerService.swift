@@ -317,400 +317,6 @@ extension BackendService {
         return prefixes.first(where: { $0.path == targetPath })
     }
 
-    private static func mapManagedFontItem(_ item: ManagedPrefixFontItem) -> PrefixFontItem {
-        PrefixFontItem(
-            filename: item.filename,
-            path: item.path,
-            families: item.families,
-            sizeBytes: item.sizeBytes,
-            isSymlink: item.isSymlink,
-            builtin: item.builtin,
-            custom: item.custom
-        )
-    }
-
-    func applyCJKFonts(
-        prefixPath: String?,
-        wineRoot: String?,
-        crossoverBottle: String?,
-        mode: String = "noto",
-        smooth: String? = nil,
-        dpi: Int? = nil,
-        parentOperationID: UUID? = nil,
-        progressRange: ClosedRange<Double> = 0.0...1.0
-    ) async -> Bool {
-        lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
-            return false
-        }
-        let ownsOperation = parentOperationID == nil
-        let operationID = parentOperationID ?? operations.start(
-            kind: .fontSetup,
-            title: mode == "galgame-cn"
-                ? "应用汉化视觉小说强覆写 (Galgame-CN)"
-                : (mode == "noto" || mode == "lxgw" ? "应用开源中/日文字库" : "更新字体映射"),
-            phase: "准备中文字体配置…",
-            detail: mode,
-            cancellable: true
-        )
-        let mapProgress: (Double) -> Double = { local in
-            progressRange.lowerBound + min(1.0, max(0.0, local)) * (progressRange.upperBound - progressRange.lowerBound)
-        }
-
-        let normalized = (try? WineFontManager.normalizeFontMode(mode)) ?? mode.lowercased()
-        let needsPanCJK = normalized == "noto" || normalized == "galgame-cn"
-        let cachedFontURL = WineFontManager.cachedPanCJKFontURL(supportDir: port86SupportDir)
-        let prefixFontURL = URL(fileURLWithPath: targetRoot, isDirectory: true)
-            .appendingPathComponent("drive_c/windows/Fonts/\(WineFontManager.defaultPanCJKFilename)")
-        var panCJKSource: URL? = nil
-        var panCJKDownloadError: String? = nil
-
-        if needsPanCJK {
-            let existingFont = await Task.detached(priority: .userInitiated) { () -> URL? in
-                if FontCatalog.validateFontFile(at: prefixFontURL).isValid {
-                    return prefixFontURL
-                }
-                if FontCatalog.validateFontFile(at: cachedFontURL).isValid {
-                    return cachedFontURL
-                }
-                return nil
-            }.value
-            if let existingFont {
-                panCJKSource = existingFont
-            } else {
-                operations.update(
-                    id: operationID,
-                    phase: "下载开源泛 CJK 字体 (LXGW Neo XiHei Plus)…",
-                    progress: mapProgress(0.15)
-                )
-                do {
-                    let preferredProxy = await resolvePreferredProxyAsync()
-                    try await downloadFileWithProxyFallback(
-                        url: WineFontManager.defaultPanCJKDownloadURL,
-                        to: cachedFontURL,
-                        expectedHint: 24_000_000,
-                        preferredProxy: preferredProxy,
-                        progressBase: mapProgress(0.15),
-                        progressSpan: mapProgress(0.80) - mapProgress(0.15),
-                        label: WineFontManager.defaultPanCJKFilename,
-                        operationID: operationID
-                    )
-                    let downloadedValid = await Task.detached(priority: .userInitiated) {
-                        FontCatalog.validateFontFile(at: cachedFontURL).isValid
-                    }.value
-                    if downloadedValid {
-                        panCJKSource = cachedFontURL
-                    } else {
-                        panCJKDownloadError = "已下载的字体文件校验失败"
-                    }
-                } catch {
-                    if cancelledOperationIDs.contains(operationID) {
-                        if ownsOperation {
-                            cancelledOperationIDs.remove(operationID)
-                        }
-                        return false
-                    }
-                    panCJKDownloadError = error.localizedDescription
-                    appendConsole("[fonts] Warning: could not download \(WineFontManager.defaultPanCJKFilename): \(error.localizedDescription)")
-                }
-            }
-        }
-
-        if cancelledOperationIDs.contains(operationID) {
-            if ownsOperation {
-                cancelledOperationIDs.remove(operationID)
-            }
-            return false
-        }
-
-        if needsPanCJK && panCJKSource == nil {
-            let detailSuffix = panCJKDownloadError.map { "（\($0)）" } ?? ""
-            let errMsg = "未能获取开源泛 CJK 字体 \(WineFontManager.defaultPanCJKFilename)\(detailSuffix)。请检查网络或代理设置后重试，或在容器字体设置中手动导入 CJK 字体文件。"
-            lastError = errMsg
-            appendConsole("[fonts] Error: \(errMsg)")
-            operations.appendLog(id: operationID, text: "[fonts] Error: \(errMsg)")
-            if ownsOperation {
-                operations.fail(id: operationID, error: errMsg)
-            }
-            return false
-        }
-
-        operations.update(id: operationID, phase: "写入字体注册表与 OS/2 补丁…", progress: mapProgress(0.85))
-        let effectiveWineRoot = wineRoot ?? preferredWineRoot
-        let resolvedBottleName = crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let wineserverPath: String?
-        if let bottle = resolvedBottleName, !bottle.isEmpty {
-            let cxRoot = bottlesResponse?.bottles.first(where: { $0.bottle == bottle })?.cxRoot
-                ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
-            wineserverPath = URL(fileURLWithPath: cxRoot, isDirectory: true)
-                .appendingPathComponent("bin/wineserver").path
-        } else if !effectiveWineRoot.isEmpty {
-            wineserverPath = URL(fileURLWithPath: effectiveWineRoot, isDirectory: true)
-                .appendingPathComponent("bin/wineserver").path
-        } else {
-            wineserverPath = nil
-        }
-        let result: Result<FontApplyResult, Error> = await Task.detached(priority: .userInitiated) {
-            do {
-                // Flush any idle live wineserver before mutating system.reg/user.reg so it does not overwrite our edits on exit.
-                if let ws = wineserverPath, FileManager.default.isExecutableFile(atPath: ws) {
-                    var wsEnv = ProcessInfo.processInfo.environment
-                    wsEnv["WINEPREFIX"] = targetRoot
-                    if let bottle = resolvedBottleName, !bottle.isEmpty {
-                        wsEnv["CX_BOTTLE"] = bottle
-                    }
-                    _ = Self.runProcessWithTimeoutSync(
-                        executable: ws,
-                        arguments: ["-w"],
-                        environment: wsEnv,
-                        timeoutSeconds: 4.0
-                    )
-                }
-                let res = try WineFontManager.applyCJKFontConfiguration(
-                    prefixPath: targetRoot,
-                    mode: mode,
-                    panCJKFontSource: panCJKSource,
-                    wineRoot: effectiveWineRoot.isEmpty ? nil : effectiveWineRoot,
-                    smooth: smooth,
-                    dpi: dpi
-                )
-                return .success(res)
-            } catch {
-                return .failure(error)
-            }
-        }.value
-
-        switch result {
-        case .success(let applied):
-            if needsPanCJK && !applied.panCJKFontInstalled {
-                let errMsg = "泛 CJK 字体 \(WineFontManager.defaultPanCJKFilename) 未能写入容器 Fonts 目录，请检查容器目录权限后重试。"
-                lastError = errMsg
-                appendConsole("[fonts] Error: \(errMsg)")
-                operations.appendLog(id: operationID, text: "[fonts] Error: \(errMsg)")
-                if ownsOperation {
-                    operations.fail(id: operationID, error: errMsg)
-                }
-                return false
-            }
-            let msg = "[fonts] Applied mode=\(applied.normalizedMode) panCJK=\(applied.panCJKFontInstalled) ttfPatched=\(applied.ttfPatched) count=\(applied.fonts.count)"
-            appendConsole(msg)
-            operations.appendLog(id: operationID, text: msg)
-            if ownsOperation {
-                operations.update(id: operationID, phase: "完成", progress: 1.0)
-                completeOperationWithAutoDismiss(id: operationID)
-            } else {
-                operations.update(id: operationID, phase: "字体配置完成", progress: mapProgress(1.0))
-            }
-            if let prefixPath, !prefixPath.isEmpty, prefixPath == selectedPrefixPath {
-                selectedPrefixFonts = applied.fonts.map(Self.mapManagedFontItem)
-            }
-            if ownsOperation {
-                await refreshPrefixes()
-            }
-            return true
-        case .failure(let err):
-            lastError = err.localizedDescription
-            if ownsOperation {
-                operations.fail(id: operationID, error: err.localizedDescription)
-            }
-            return false
-        }
-    }
-
-    func applyFontSmooth(
-        prefixPath: String?,
-        wineRoot: String?,
-        crossoverBottle: String?,
-        mode: String
-    ) async -> Bool {
-        _ = wineRoot
-        lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
-            return false
-        }
-        let operationID = operations.start(
-            kind: .fontSetup,
-            title: "配置字体平滑",
-            phase: "写入 user.reg FontSmoothing (\(mode))…",
-            detail: targetRoot,
-            cancellable: false
-        )
-        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
-            do {
-                try WineFontManager.applyFontSmoothing(prefixPath: targetRoot, mode: mode)
-                return .success(())
-            } catch {
-                return .failure(error)
-            }
-        }.value
-        switch result {
-        case .success:
-            appendConsole("[fonts] Font smoothing set to \(mode) for \(targetRoot)")
-            completeOperationWithAutoDismiss(id: operationID)
-            await refreshPrefixes()
-            return true
-        case .failure(let err):
-            lastError = err.localizedDescription
-            operations.fail(id: operationID, error: err.localizedDescription)
-            return false
-        }
-    }
-
-    func cleanConflictingFonts(
-        prefixPath: String,
-        wineRoot: String?
-    ) async -> Bool {
-        _ = wineRoot
-        lastError = nil
-        let operationID = operations.start(
-            kind: .fontSetup,
-            title: "清理冲突字库",
-            phase: "扫描并清理冲突字体文件…",
-            detail: prefixPath,
-            cancellable: false
-        )
-        let result: Result<FontCleanupResult, Error> = await Task.detached(priority: .userInitiated) {
-            do {
-                return .success(try WineFontManager.cleanConflictingFonts(prefixPath: prefixPath))
-            } catch {
-                return .failure(error)
-            }
-        }.value
-        switch result {
-        case .success(let summary):
-            let msg = "[fonts] Cleaned \(summary.removedFiles.count) conflicting font(s), freed \(formatByteCount(summary.freedBytes))"
-            appendConsole(msg)
-            operations.appendLog(id: operationID, text: msg)
-            completeOperationWithAutoDismiss(id: operationID)
-            await refreshPrefixes()
-            if prefixPath == selectedPrefixPath {
-                await refreshPrefixFonts(prefixPath: prefixPath)
-            }
-            return true
-        case .failure(let err):
-            lastError = err.localizedDescription
-            operations.fail(id: operationID, error: err.localizedDescription)
-            return false
-        }
-    }
-
-    func importWindowsFontsDirectory(
-        prefixPath: String?,
-        wineRoot: String?,
-        crossoverBottle: String?,
-        directoryURL: URL,
-        smooth: String? = nil
-    ) async -> Bool {
-        _ = wineRoot
-        lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
-            return false
-        }
-        let operationID = operations.start(
-            kind: .fontSetup,
-            title: "导入 Windows 字体",
-            phase: "复制并注册 Windows 字体目录…",
-            detail: directoryURL.lastPathComponent,
-            cancellable: false
-        )
-        let result: Result<(importedCount: Int, fonts: [ManagedPrefixFontItem]), Error> = await Task.detached(priority: .userInitiated) {
-            do {
-                return .success(try WineFontManager.importWindowsFontsDirectory(
-                    prefixPath: targetRoot,
-                    directoryURL: directoryURL,
-                    smooth: smooth
-                ))
-            } catch {
-                return .failure(error)
-            }
-        }.value
-        switch result {
-        case .success(let res):
-            selectedPrefixFonts = res.fonts.map(Self.mapManagedFontItem)
-            let msg = "[fonts] Imported \(res.importedCount) Windows font(s) into \(targetRoot)"
-            appendConsole(msg)
-            operations.appendLog(id: operationID, text: msg)
-            completeOperationWithAutoDismiss(id: operationID)
-            await refreshPrefixes()
-            return true
-        case .failure(let err):
-            lastError = err.localizedDescription
-            operations.fail(id: operationID, error: err.localizedDescription)
-            return false
-        }
-    }
-
-    func refreshPrefixFonts(prefixPath: String?, crossoverBottle: String? = nil) async {
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            selectedPrefixFonts = []
-            return
-        }
-        let fonts = await Task.detached(priority: .utility) {
-            WineFontManager.listPrefixFonts(prefixPath: targetRoot)
-        }.value
-        selectedPrefixFonts = fonts.map(Self.mapManagedFontItem)
-    }
-
-    func addCustomFonts(prefixPath: String?, crossoverBottle: String? = nil, urls: [URL]) async -> Bool {
-        guard !urls.isEmpty else { return false }
-        lastError = nil
-        let (validURLs, invalidReasons) = await Task.detached(priority: .userInitiated) { () -> ([URL], [String]) in
-            var valid: [URL] = []
-            var invalid: [String] = []
-            for url in urls {
-                switch FontCatalog.validateFontFile(at: url) {
-                case .valid:
-                    valid.append(url)
-                case .invalid(let reason):
-                    invalid.append(reason)
-                }
-            }
-            return (valid, invalid)
-        }.value
-        if validURLs.isEmpty {
-            lastError = invalidReasons.joined(separator: "; ")
-            appendConsole("[fonts] validation failed: \(lastError ?? "")")
-            return false
-        }
-        if !invalidReasons.isEmpty {
-            appendConsole("[fonts] skipped invalid font(s): \(invalidReasons.joined(separator: "; "))")
-        }
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
-            return false
-        }
-        let operationID = operations.start(
-            kind: .fontSetup,
-            title: "导入自定义字体",
-            phase: "复制并注册 \(validURLs.count) 个字体…",
-            detail: targetRoot,
-            cancellable: false
-        )
-        let urlsToCopy = validURLs
-        let result: Result<[ManagedPrefixFontItem], Error> = await Task.detached(priority: .userInitiated) {
-            do {
-                return .success(try WineFontManager.addCustomFonts(prefixPath: targetRoot, urls: urlsToCopy))
-            } catch {
-                return .failure(error)
-            }
-        }.value
-        switch result {
-        case .success(let updated):
-            selectedPrefixFonts = updated.map(Self.mapManagedFontItem)
-            appendConsole("[fonts] Added \(urlsToCopy.count) custom font(s) to \(targetRoot)")
-            completeOperationWithAutoDismiss(id: operationID)
-            await refreshPrefixes()
-            return true
-        case .failure(let err):
-            lastError = err.localizedDescription
-            operations.fail(id: operationID, error: err.localizedDescription)
-            return false
-        }
-    }
-
     func refreshContainerTemplates() async {
         let templatesRoot = port86SupportDir.appendingPathComponent("Templates", isDirectory: true)
         let count = await Task.detached(priority: .utility) {
@@ -729,47 +335,50 @@ extension BackendService {
         return removed
     }
 
-    func removeCustomFont(prefixPath: String?, crossoverBottle: String? = nil, filename: String) async -> Bool {
-        lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
-            return false
+    nonisolated static func isCrossOverBottlePath(_ path: String) -> Bool {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        return normalized.contains("/Applications/CrossOver.app")
+            || normalized.contains("/Library/Application Support/CrossOver/Bottles/")
+    }
+
+    nonisolated static func resolveRegistryEngineConfigSync(
+        engine: WineEngineInfo?,
+        targetRoot: String,
+        isCrossOver: Bool,
+        supportDir: URL
+    ) -> WineRegistryEngineConfig? {
+        guard !isCrossOver, !isCrossOverBottlePath(targetRoot), let engine else {
+            return nil
         }
-        let operationID = operations.start(
-            kind: .fontSetup,
-            title: "移除自定义字体",
-            phase: "移除 \(filename)…",
-            detail: targetRoot,
-            cancellable: false
+        let sysReg = URL(fileURLWithPath: targetRoot, isDirectory: true)
+            .appendingPathComponent("system.reg").path
+        guard FileManager.default.fileExists(atPath: sysReg) else {
+            return nil
+        }
+        let cleanFW = resolveMoltenVKFreeFrameworksDirSync(
+            sourceFrameworksDir: engine.frameworksDir,
+            supportDir: supportDir
         )
-        let result: Result<[ManagedPrefixFontItem], Error> = await Task.detached(priority: .userInitiated) {
-            do {
-                return .success(try WineFontManager.removeCustomFont(prefixPath: targetRoot, filename: filename))
-            } catch {
-                return .failure(error)
-            }
-        }.value
-        switch result {
-        case .success(let updated):
-            selectedPrefixFonts = updated.map(Self.mapManagedFontItem)
-            appendConsole("[fonts] Removed font '\(filename)' from \(targetRoot)")
-            completeOperationWithAutoDismiss(id: operationID)
-            await refreshPrefixes()
-            return true
-        case .failure(let err):
-            lastError = err.localizedDescription
-            operations.fail(id: operationID, error: err.localizedDescription)
-            return false
-        }
+        let wineserver = URL(fileURLWithPath: engine.wineRoot, isDirectory: true)
+            .appendingPathComponent("bin/wineserver").path
+        return WineRegistryEngineConfig.resolve(
+            wineBinaryPath: engine.runner,
+            wineserverPath: wineserver,
+            wineRoot: engine.wineRoot,
+            frameworksDir: cleanFW
+        )
     }
 
     func applyDPI(prefixPath: String?, wineRoot: String?, crossoverBottle: String?, dpi: Int) async -> Bool {
         lastError = nil
-        _ = wineRoot
         guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
             lastError = "A Wine container or CrossOver bottle is required."
             return false
         }
+        let isCrossOver = !(crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || Self.isCrossOverBottlePath(targetRoot)
+        let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
+        let supportDir = port86SupportDir
         let operationID = operations.start(
             kind: .containerConfig,
             title: "设置容器 DPI",
@@ -779,7 +388,19 @@ extension BackendService {
         )
         let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
             do {
-                try WineRegistryEditor.applyDPI(prefixPath: targetRoot, dpi: dpi)
+                let engineConfig = Self.resolveRegistryEngineConfigSync(
+                    engine: engine,
+                    targetRoot: targetRoot,
+                    isCrossOver: isCrossOver,
+                    supportDir: supportDir
+                )
+                try WineRegistryEditor.applyDPI(
+                    prefixPath: targetRoot,
+                    dpi: dpi,
+                    wineBinaryPath: engineConfig?.wineBinaryPath,
+                    wineserverPath: engineConfig?.wineserverPath,
+                    frameworksDir: engineConfig?.frameworksDir
+                )
                 return .success(())
             } catch {
                 return .failure(error)
@@ -819,12 +440,49 @@ extension BackendService {
         } else {
             targetDPI = currentDPI == 144 ? 96 : currentDPI
         }
-        return await applyRetinaAndDPINative(
-            prefixPath: targetRoot,
-            wineRoot: wineRoot,
-            retinaEnabled: enabled,
-            dpi: targetDPI
+        let isCrossOver = !(crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || Self.isCrossOverBottlePath(targetRoot)
+        let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
+        let supportDir = port86SupportDir
+        let operationID = operations.start(
+            kind: .containerConfig,
+            title: enabled ? "开启 Retina 高清模式" : "关闭 Retina 高清模式",
+            phase: "写入注册表 RetinaMode 与 LogPixels…",
+            detail: "DPI \(targetDPI)",
+            cancellable: false
         )
+        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let engineConfig = Self.resolveRegistryEngineConfigSync(
+                    engine: engine,
+                    targetRoot: targetRoot,
+                    isCrossOver: isCrossOver,
+                    supportDir: supportDir
+                )
+                try WineRegistryEditor.applyRetinaMode(
+                    prefixPath: targetRoot,
+                    enabled: enabled,
+                    dpi: targetDPI,
+                    wineBinaryPath: engineConfig?.wineBinaryPath,
+                    wineserverPath: engineConfig?.wineserverPath,
+                    frameworksDir: engineConfig?.frameworksDir
+                )
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success:
+            appendConsole("[prefix] RetinaMode=\(enabled ? "Y" : "N") (DPI \(targetDPI)) for \(targetRoot)")
+            completeOperationWithAutoDismiss(id: operationID)
+            await refreshPrefixes()
+            return true
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+            return false
+        }
     }
 
     func applyWinver(
@@ -839,6 +497,7 @@ extension BackendService {
             return false
         }
         let isCrossOver = !(crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || Self.isCrossOverBottlePath(targetRoot)
         let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
         let supportDir = port86SupportDir
         let operationID = operations.start(
@@ -850,29 +509,19 @@ extension BackendService {
         )
         let result: Result<WinverSpec, Error> = await Task.detached(priority: .userInitiated) {
             do {
-                let spec = try WineRegistryEditor.applyWinver(prefixPath: targetRoot, version: version)
-                let sysReg = URL(fileURLWithPath: targetRoot).appendingPathComponent("system.reg").path
-                if !isCrossOver, let engine, FileManager.default.fileExists(atPath: sysReg) {
-                    let env = Self.prepareMoltenVKFreeWineEnvironmentSync(
-                        engine: engine,
-                        prefixPath: targetRoot,
-                        supportDir: supportDir,
-                        userDLLOverrides: ["mscoree": "", "mshtml": ""],
-                        baseEnv: ProcessInfo.processInfo.environment
-                    )
-                    _ = Self.runProcessSync(
-                        executable: engine.runner,
-                        arguments: ["wineboot", "-u"],
-                        environment: env,
-                        currentDirectory: targetRoot
-                    )
-                    let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
-                    if FileManager.default.isExecutableFile(atPath: wineserver) {
-                        _ = Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: env, currentDirectory: nil)
-                    }
-                    // Re-apply registry keys after wineboot -u in case wineboot reset NT version fields.
-                    _ = try WineRegistryEditor.applyWinver(prefixPath: targetRoot, version: version)
-                }
+                let engineConfig = Self.resolveRegistryEngineConfigSync(
+                    engine: engine,
+                    targetRoot: targetRoot,
+                    isCrossOver: isCrossOver,
+                    supportDir: supportDir
+                )
+                let spec = try WineRegistryEditor.applyWinver(
+                    prefixPath: targetRoot,
+                    version: version,
+                    wineBinaryPath: engineConfig?.wineBinaryPath,
+                    wineserverPath: engineConfig?.wineserverPath,
+                    frameworksDir: engineConfig?.frameworksDir
+                )
                 return .success(spec)
             } catch {
                 return .failure(error)
@@ -1471,15 +1120,26 @@ extension BackendService {
         wineRoot: String?,
         specifications: String
     ) async -> Bool {
-        _ = wineRoot
         lastError = nil
         let trimmed = specifications.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
+        let isCrossOver = Self.isCrossOverBottlePath(prefixPath)
+        let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
+        let supportDir = port86SupportDir
         let result: Result<[String: String], Error> = await Task.detached(priority: .userInitiated) {
             do {
+                let engineConfig = Self.resolveRegistryEngineConfigSync(
+                    engine: engine,
+                    targetRoot: prefixPath,
+                    isCrossOver: isCrossOver,
+                    supportDir: supportDir
+                )
                 let applied = try WineRegistryEditor.applyDLLOverrides(
                     prefixPath: prefixPath,
-                    specifications: trimmed
+                    specifications: trimmed,
+                    wineBinaryPath: engineConfig?.wineBinaryPath,
+                    wineserverPath: engineConfig?.wineserverPath,
+                    frameworksDir: engineConfig?.frameworksDir
                 )
                 return .success(applied)
             } catch {
@@ -2461,7 +2121,7 @@ extension BackendService {
         return false
     }
 
-    private nonisolated static func runProcessWithTimeoutSync(
+    nonisolated static func runProcessWithTimeoutSync(
         executable: String,
         arguments: [String],
         environment: [String: String],

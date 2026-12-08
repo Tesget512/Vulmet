@@ -966,6 +966,57 @@ private struct WineFontsCard: View {
 
             Divider()
 
+            VStack(alignment: .leading, spacing: 8) {
+                Text(l10n.t("容器字库预设（4 档）", "Container Font Presets (4 Modes)"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(minimum: 180), spacing: 8),
+                        GridItem(.flexible(minimum: 180), spacing: 8),
+                    ],
+                    spacing: 8
+                ) {
+                    fontPresetTile(
+                        mode: .noto,
+                        title: l10n.t("全能标准 CJK（推荐）", "Standard CJK (Recommended)"),
+                        badge: l10n.t("黑体 / 宋体 / 等宽", "Sans / Serif / Mono"),
+                        subtitle: l10n.t(
+                            "思源黑体 + 思源宋体 + 等宽 CJK 分类精准映射，全面覆盖简/繁/日/韩。",
+                            "Categorized Source Han Sans + Serif + Mono CJK covering SC / TC / JP / KR."
+                        )
+                    )
+                    fontPresetTile(
+                        mode: .lxgw,
+                        title: l10n.t("霞鹜新晰黑（轻量单字库）", "LXGW Neo XiHei (Lightweight)"),
+                        badge: l10n.t("单文件 9 MB", "Single 9 MB"),
+                        subtitle: l10n.t(
+                            "保留轻量级 LXGWNeoXiHeiPlus.ttf 单文件映射，占用极低。",
+                            "Lightweight single-file LXGWNeoXiHeiPlus.ttf mapping with minimal footprint."
+                        )
+                    )
+                    fontPresetTile(
+                        mode: .galgameCN,
+                        title: l10n.t("Galgame-CN 强覆写", "Galgame-CN Forced Override"),
+                        badge: l10n.t("同骨架日→中", "JP -> Source Han"),
+                        subtitle: l10n.t(
+                            "将全部常见日文字体强映射至思源黑体底座，消除视觉小说大小字差与缺字。",
+                            "Forces all common Japanese families to Source Han Sans CN with matching metrics."
+                        )
+                    )
+                    fontPresetTile(
+                        mode: .reset,
+                        title: l10n.t("Windows 原生字体", "Windows Native Fonts"),
+                        badge: l10n.t("清除全部覆写", "Clear Overrides"),
+                        subtitle: l10n.t(
+                            "一键完整清除全部 Wine Replacements、FontSubstitutes 与 SystemLink。",
+                            "Removes all managed Replacements, FontSubstitutes, and SystemLink entries."
+                        )
+                    )
+                }
+            }
+
             ContainerLabeledRow(l10n.t("字体平滑", "Font Smoothing")) {
                 Picker("", selection: $selectedFontSmooth) {
                     ForEach(FontSmoothMode.allCases) { mode in
@@ -976,23 +1027,9 @@ private struct WineFontsCard: View {
                 .frame(width: 240)
             }
 
-            ContainerLabeledRow(l10n.t("兼容模式", "Compatibility Mode")) {
-                Picker("", selection: $selectedFontMode) {
-                    Text(l10n.t("标准开源泛 CJK（霞鹜新晰黑）", "Standard Pan-CJK (LXGW Neo XiHei)")).tag(FontPolicyMode.noto)
-                    Text(l10n.t("汉化视觉小说强覆写（Galgame-CN）", "Galgame-CN Forced Override (JP → Pan-CJK)")).tag(FontPolicyMode.galgameCN)
-                    Text(l10n.t("Windows 原生字体（清空覆写）", "Windows Native (Clear Overrides)")).tag(FontPolicyMode.reset)
-                }
-                .labelsHidden()
-                .frame(width: 280)
-            }
-
             ContainerFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                 Button(
-                    selectedFontMode == .galgameCN
-                        ? l10n.t("应用 Galgame-CN 强覆写", "Apply Galgame-CN Override")
-                        : (selectedFontMode == .reset
-                            ? l10n.t("恢复原生字体", "Reset to Native")
-                            : l10n.t("应用开源字库", "Apply Open-Source Fonts"))
+                    applyPresetButtonTitle
                 ) {
                     Task {
                         _ = await service.applyCJKFonts(
@@ -1003,6 +1040,10 @@ private struct WineFontsCard: View {
                             smooth: selectedFontSmooth.rawValue,
                             dpi: selectedDPI
                         )
+                        let path = prefix.path
+                        hasPanCJKFont = await Task.detached(priority: .utility) {
+                            WineFontManager.hasPanCJKFontInstalled(prefixPath: path)
+                        }.value
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -1017,20 +1058,6 @@ private struct WineFontsCard: View {
                     onImportWindowsFonts()
                 }
                 .disabled(service.isBusy)
-
-                if activeScript?.id == "kr" {
-                    Button(l10n.t("安装韩文字体包", "Install KR Pack")) {
-                        Task {
-                            _ = await service.runWinetricks(
-                                prefixPath: prefix.path,
-                                wineRoot: prefix.wineRoot,
-                                preset: nil,
-                                verbs: ["cjkfonts"]
-                            )
-                        }
-                    }
-                    .disabled(service.isBusy)
-                }
 
                 Button(l10n.t("恢复默认", "Reset")) {
                     Task {
@@ -1085,6 +1112,63 @@ private struct WineFontsCard: View {
         }
     }
 
+    private var applyPresetButtonTitle: String {
+        switch selectedFontMode {
+        case .noto:
+            return l10n.t("应用全能标准 CJK", "Apply Standard CJK")
+        case .lxgw:
+            return l10n.t("应用霞鹜新晰黑", "Apply LXGW Single Font")
+        case .galgameCN:
+            return l10n.t("应用 Galgame-CN 强覆写", "Apply Galgame-CN Override")
+        case .reset, .windowsNative:
+            return l10n.t("恢复 Windows 原生字体", "Reset to Windows Native")
+        }
+    }
+
+    @ViewBuilder
+    private func fontPresetTile(
+        mode: FontPolicyMode,
+        title: String,
+        badge: String,
+        subtitle: String
+    ) -> some View {
+        let isSelected = selectedFontMode == mode
+            || (mode == .reset && selectedFontMode == .windowsNative)
+        Button {
+            selectedFontMode = mode
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 6) {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .font(.subheadline)
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                }
+                BadgeChip(text: badge, tint: isSelected ? .accentColor : .secondary)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+            .padding(9)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(isSelected ? Color.accentColor : Color.primary.opacity(0.10), lineWidth: isSelected ? 1.5 : 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
     private func fontStatusPresentation(
         for inventory: ContainerFontInventory
     ) -> (statusText: String, badgeText: String, badgeTint: Color, dotColor: Color, hint: String) {
@@ -1095,20 +1179,40 @@ private struct WineFontsCard: View {
                 .accentColor,
                 .green,
                 l10n.t(
-                    "通过 HKCU\\Software\\Wine\\Fonts\\Replacements 强制将 MS Gothic / MS PGothic / MS Mincho / Meiryo / Yu Gothic / ＭＳ ゴシック 指向泛 CJK 静态字库，并启用 ,128 → ,134 映射与首顺位 FontLink。",
-                    "Forces MS Gothic / MS PGothic / MS Mincho / Meiryo / Yu Gothic to the pan-CJK static TrueType font via Wine Replacements, with ,128 -> ,134 charset substitutes and first-priority SystemLink."
+                    "已将全部常见日文字体强映射至同骨架思源黑体（Source Han Sans CN）静态 TTF，并启用 ,128 → ,134 映射与首顺位 SystemLink。",
+                    "Forces all common Japanese families to Source Han Sans CN static TTF with ,128 -> ,134 substitutes and first-priority SystemLink."
                 )
             )
         }
-        if inventory.usesOpenSourceCJK {
+        if inventory.usesStandardMultiStyleCJK {
+            let roles = inventory.installedRoles
+            var roleTags: [String] = []
+            if roles.contains(.sans) { roleTags.append(l10n.t("黑体", "Sans")) }
+            if roles.contains(.serif) { roleTags.append(l10n.t("宋体", "Serif")) }
+            if roles.contains(.mono) { roleTags.append(l10n.t("等宽/韩文", "Mono/KR")) }
+            let roleSummary = roleTags.isEmpty
+                ? l10n.t("多风格分类映射", "Categorized CJK")
+                : roleTags.joined(separator: " · ")
             return (
-                l10n.t("已启用开源中/日文 TrueType 字库（霞鹜新晰黑）", "Open-Source Chinese/Japanese TrueType fonts enabled"),
-                l10n.t("标准泛 CJK", "Standard Pan-CJK"),
+                l10n.t("已启用全能标准 CJK 字库（\(roleSummary)）", "All-Round Standard CJK Enabled (\(roleSummary))"),
+                l10n.t("全能标准 CJK", "Standard CJK"),
                 .green,
                 .green,
                 l10n.t(
-                    "已配置 ,128 → ,134 字符集映射并将泛 CJK 静态 TTF 置于 FontLink 首位；若容器已安装 cjkfonts 日文字体导致汉化视觉小说缺字，请切换至 Galgame-CN 强覆写。",
-                    "Configured ,128 -> ,134 charset substitutes with pan-CJK static TTF first in SystemLink; switch to Galgame-CN Forced Override if installed cjkfonts bypass FontSubstitutes."
+                    "按黑体（思源黑体）/ 宋体（思源宋体）/ 等宽与韩文（霞鹜文楷等宽）分类精准写入 Wine Replacements 与 SystemLink，覆盖简/繁/日/韩。",
+                    "Mapped Sans (Source Han Sans CN), Serif (Source Han Serif CN), and Mono/KR (LXGW WenKai Mono) across Wine Replacements and SystemLink."
+                )
+            )
+        }
+        if inventory.usesLXGWSingleCJK {
+            return (
+                l10n.t("已启用霞鹜新晰黑（轻量单字库）", "LXGW Neo XiHei Plus (Lightweight Single Font) Enabled"),
+                l10n.t("霞鹜新晰黑", "LXGW Single"),
+                .green,
+                .green,
+                l10n.t(
+                    "使用轻量级 LXGWNeoXiHeiPlus.ttf 单文件承载 CJK 映射与 FontLink；如需区分宋体/等宽或补全韩文字形，可切换至「全能标准 CJK」。",
+                    "Uses lightweight single-file LXGWNeoXiHeiPlus.ttf for CJK mappings; switch to Standard CJK for categorized Serif/Mono/KR coverage."
                 )
             )
         }

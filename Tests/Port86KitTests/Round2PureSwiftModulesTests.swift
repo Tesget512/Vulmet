@@ -151,20 +151,20 @@ final class Round2PureSwiftModulesTests: XCTestCase {
 
         let sysReg = try String(contentsOf: prefix.appendingPathComponent("system.reg"), encoding: .utf8)
         let userReg = try String(contentsOf: prefix.appendingPathComponent("user.reg"), encoding: .utf8)
-        XCTAssertTrue(sysReg.contains("\"Tahoma\"=str(7):\"LXGWNeoXiHeiPlus.ttf\\0\""))
+        XCTAssertTrue(sysReg.contains("\"Tahoma\"=str(7):\"SourceHanSansCN-Regular.ttf\\0\""))
         XCTAssertEqual(
             WineRegistryEditor.readRegValue(in: sysReg, section: "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes]", key: "\"MS Shell Dlg\""),
             "\"Tahoma\""
         )
         XCTAssertEqual(
             WineRegistryEditor.readRegValue(in: userReg, section: "[Software\\\\Wine\\\\Fonts\\\\Replacements]", key: "\"MS Gothic\""),
-            "\"LXGW Neo XiHei Plus\""
+            "\"Source Han Sans CN\""
         )
 
-        // Clean conflicting fonts preserves LXGWNeoXiHeiPlus.ttf and removes CustomSans/LegacyConflict
+        // Clean conflicting fonts preserves managed CJK fonts and removes CustomSans/LegacyConflict
         let cleanup = try WineFontManager.cleanConflictingFonts(prefixPath: prefix.path)
         XCTAssertEqual(Set(cleanup.removedFiles), Set(["CustomSans.ttf", "LegacyConflict.ttf"]))
-        XCTAssertTrue(cleanup.keptFiles.contains("LXGWNeoXiHeiPlus.ttf"))
+        XCTAssertTrue(cleanup.keptFiles.contains("SourceHanSansCN-Regular.ttf"))
 
         // Remove font rejects traversal
         XCTAssertThrowsError(try WineFontManager.removeCustomFont(prefixPath: prefix.path, filename: "../user.reg"))
@@ -250,7 +250,7 @@ final class Round2PureSwiftModulesTests: XCTestCase {
         let sysReg = try String(contentsOf: prefix.appendingPathComponent("system.reg"), encoding: .utf8)
         let sysLinkSection = "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontLink\\\\SystemLink]"
         let subSection = "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes]"
-        let expectedMultiSz = "str(7):\"LXGWNeoXiHeiPlus.ttf\\0\""
+        let expectedMultiSz = "str(7):\"SourceHanSansCN-Regular.ttf\\0\""
 
         for family in [
             "Tahoma", "MS Shell Dlg", "MS Shell Dlg 2", "Microsoft Sans Serif", "Segoe UI", "Arial",
@@ -287,15 +287,15 @@ final class Round2PureSwiftModulesTests: XCTestCase {
         ] {
             XCTAssertEqual(
                 WineRegistryEditor.readRegValue(in: sysReg, section: subSection, key: "\"\(cjkFamily)\""),
-                "\"LXGW Neo XiHei Plus\"",
+                "\"Source Han Sans CN\"",
                 "FontSubstitutes must include \(cjkFamily)"
             )
         }
 
         // Non-ASCII CJK font keys must be emitted as \xXXXX escapes in system.reg (never raw UTF-8).
-        XCTAssertTrue(sysReg.contains("\"\\x5fae\\x8f6f\\x96c5\\x9ed1\"=\"LXGW Neo XiHei Plus\""))
-        XCTAssertTrue(sysReg.contains("\"\\x5b8b\\x4f53\"=\"LXGW Neo XiHei Plus\""))
-        XCTAssertTrue(sysReg.contains("\"\\x9ed1\\x4f53\"=\"LXGW Neo XiHei Plus\""))
+        XCTAssertTrue(sysReg.contains("\"\\x5fae\\x8f6f\\x96c5\\x9ed1\"=\"Source Han Sans CN\""))
+        XCTAssertTrue(sysReg.contains("\"\\x5b8b\\x4f53\"=\"Source Han Sans CN\""))
+        XCTAssertTrue(sysReg.contains("\"\\x9ed1\\x4f53\"=\"Source Han Sans CN\""))
         XCTAssertFalse(sysReg.contains("\"\u{5FAE}\u{8F6F}\u{96C5}\u{9ED1}\""))
         XCTAssertFalse(sysReg.contains("\"\u{5B8B}\u{4F53}\""))
     }

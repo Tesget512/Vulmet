@@ -54,9 +54,14 @@ final class BackendService: ObservableObject {
     @Published var hasCachedStartupSnapshot: Bool = false
     @Published var rdnaDetection: AMDRDNADetection = AMDRDNADetection(isAMDRDNA: false)
     @Published var steamHostsStatus: SteamHostsStatus = SteamHostsStatus(detected: false, matchedCount: 0, sampleDomains: [], markerHint: nil)
-    @Published var globalSteamAntiFlicker: Bool = UserDefaults.standard.object(forKey: "port86.globalSteamAntiFlicker") as? Bool ?? false {
+    @Published var globalSteamAntiFlicker: Bool = UserDefaults.standard.object(forKey: "port86.globalSteamAntiFlicker") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(globalSteamAntiFlicker, forKey: Self.globalSteamAntiFlickerDefaultsKey)
+        }
+    }
+    @Published var globalSteamUIScale: SteamUIScaleMode = SteamUIScaleMode.load() {
+        didSet {
+            globalSteamUIScale.save()
         }
     }
 

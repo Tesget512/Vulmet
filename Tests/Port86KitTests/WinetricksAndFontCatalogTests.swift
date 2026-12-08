@@ -17,7 +17,7 @@ final class WinetricksAndFontCatalogTests: XCTestCase {
     func testFontCatalogDefinesFourScriptsAndValidatesMagicBytes() throws {
         let ids = FontCatalog.scriptPacks.map(\.id)
         XCTAssertEqual(ids, ["sc", "tc", "jp", "kr"])
-        XCTAssertFalse(FontCatalog.scriptPacks.first(where: { $0.id == "kr" })?.bundledByDefault ?? true)
+        XCTAssertTrue(FontCatalog.scriptPacks.first(where: { $0.id == "kr" })?.bundledByDefault ?? false)
 
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("port86-font-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -38,6 +38,20 @@ final class WinetricksAndFontCatalogTests: XCTestCase {
         let wrongExt = tmp.appendingPathComponent("note.txt")
         try Data([0x00, 0x01, 0x00, 0x00] + Array(repeating: UInt8(0), count: 32)).write(to: wrongExt)
         XCTAssertFalse(FontCatalog.validateFontFile(at: wrongExt).isValid)
+
+        // Strict static TrueType check must accept 00 01 00 00 .ttf and reject OTTO .otf / .ttc.
+        XCTAssertTrue(FontCatalog.validateStaticTrueTypeFile(at: ttf).isValid)
+        XCTAssertFalse(FontCatalog.validateStaticTrueTypeFile(at: otf).isValid)
+        let fakeOtfNamedTTF = tmp.appendingPathComponent("disguised.ttf")
+        try Data([0x4F, 0x54, 0x54, 0x4F] + Array(repeating: UInt8(0), count: 32)).write(to: fakeOtfNamedTTF)
+        XCTAssertFalse(FontCatalog.validateStaticTrueTypeFile(at: fakeOtfNamedTTF).isValid)
+
+        // Verify managed CJK catalog never uses .otf or .7z archives.
+        for asset in FontCatalog.managedCJKAssets {
+            XCTAssertTrue(asset.filename.lowercased().hasSuffix(".ttf"))
+            XCTAssertFalse(asset.downloadURLString.lowercased().hasSuffix(".7z"))
+            XCTAssertFalse(asset.downloadURLString.lowercased().hasSuffix(".otf"))
+        }
     }
 
     func testHasPanCJKFontInstalledIgnoresCorefontsAndDetectsPanCJK() throws {

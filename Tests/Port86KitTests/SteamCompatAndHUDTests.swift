@@ -166,4 +166,212 @@ final class SteamCompatAndHUDTests: XCTestCase {
             .ready
         )
     }
+
+    func testSteamUIScaleModeCasesLabelsAndUserDefaultsRoundTrip() {
+        let expectedCases: [SteamUIScaleMode] = [
+            .auto, .scale1_0, .scale1_25, .scale1_5, .scale1_75, .scale2_0,
+        ]
+        XCTAssertEqual(SteamUIScaleMode.allCases, expectedCases)
+        XCTAssertEqual(SteamUIScaleMode.auto.rawValue, "auto")
+        XCTAssertEqual(SteamUIScaleMode.auto.localizedLabelZH, "自动（跟随 Retina/DPI）")
+        XCTAssertEqual(SteamUIScaleMode.auto.localizedLabelEN, "Auto (Follow Retina / DPI)")
+        XCTAssertEqual(SteamUIScaleMode.scale1_0.localizedLabelEN, "1.0x")
+        XCTAssertEqual(SteamUIScaleMode.scale1_25.localizedLabelEN, "1.25x")
+        XCTAssertEqual(SteamUIScaleMode.scale1_5.localizedLabelEN, "1.5x")
+        XCTAssertEqual(SteamUIScaleMode.scale1_75.localizedLabelEN, "1.75x")
+        XCTAssertEqual(SteamUIScaleMode.scale2_0.localizedLabelEN, "2.0x")
+
+        let suiteName = "com.port86.tests.steamScale.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Unset defaults fall back to .auto
+        XCTAssertEqual(SteamUIScaleMode.load(from: defaults), .auto)
+
+        // Invalid raw value falls back to .auto
+        defaults.set("invalid_scale", forKey: SteamUIScaleMode.userDefaultsKey)
+        XCTAssertEqual(SteamUIScaleMode.load(from: defaults), .auto)
+
+        // Every valid mode round-trips cleanly
+        for mode in SteamUIScaleMode.allCases {
+            mode.save(to: defaults)
+            XCTAssertEqual(SteamUIScaleMode.load(from: defaults), mode)
+        }
+    }
+
+    func testResolveDesktopScalingFactorAllModesAndAutoMatrix() {
+        // .auto mode
+        XCTAssertEqual(
+            SteamCompat.resolveDesktopScalingFactor(scaleMode: .auto, retinaEnabled: true, prefixDPI: 144),
+            "1.5"
+        )
+        XCTAssertEqual(
+            SteamCompat.resolveDesktopScalingFactor(scaleMode: .auto, retinaEnabled: true, prefixDPI: 192),
+            "2.0"
+        )
+        XCTAssertEqual(
+            SteamCompat.resolveDesktopScalingFactor(scaleMode: .auto, retinaEnabled: true, prefixDPI: 96),
+            "2.0"
+        )
+        XCTAssertNil(
+            SteamCompat.resolveDesktopScalingFactor(scaleMode: .auto, retinaEnabled: false, prefixDPI: 96)
+        )
+        XCTAssertEqual(
+            SteamCompat.resolveDesktopScalingFactor(scaleMode: .auto, retinaEnabled: false, prefixDPI: 144),
+            "1.5"
+        )
+
+        // .scale1_0 suppresses -forcedesktopscaling even under Retina + 144 DPI
+        XCTAssertNil(
+            SteamCompat.resolveDesktopScalingFactor(scaleMode: .scale1_0, retinaEnabled: true, prefixDPI: 144)
+        )
+        XCTAssertNil(
+            SteamCompat.resolveDesktopScalingFactor(scaleMode: .scale1_0, retinaEnabled: false, prefixDPI: 96)
+        )
+
+        // Explicit factors apply regardless of Retina/DPI
+        XCTAssertEqual(
+            SteamCompat.resolveDesktopScalingFactor(scaleMode: .scale1_25, retinaEnabled: false, prefixDPI: 96),
+            "1.25"
+        )
+        XCTAssertEqual(
+            SteamCompat.resolveDesktopScalingFactor(scaleMode: .scale1_5, retinaEnabled: false, prefixDPI: 96),
+            "1.5"
+        )
+        XCTAssertEqual(
+            SteamCompat.resolveDesktopScalingFactor(scaleMode: .scale1_75, retinaEnabled: false, prefixDPI: 96),
+            "1.75"
+        )
+        XCTAssertEqual(
+            SteamCompat.resolveDesktopScalingFactor(scaleMode: .scale2_0, retinaEnabled: false, prefixDPI: 96),
+            "2.0"
+        )
+    }
+
+    func testMergeSteamLaunchArgumentsScaleModesPreservationAndGuards() {
+        let steamExe = "C:\\Program Files (x86)\\Steam\\steam.exe"
+
+        // Explicit 1.75x with antiFlickerEnabled: false omits -cef-disable-gpu* and passes -forcedesktopscaling 1.75
+        let explicitArgs = SteamCompat.mergeSteamLaunchArguments(
+            exePath: steamExe,
+            existingArgs: ["-language", "schinese"],
+            antiFlickerEnabled: false,
+            retinaEnabled: false,
+            prefixDPI: 96,
+            uiScaleMode: .scale1_75
+        )
+        XCTAssertEqual(explicitArgs, ["-language", "schinese", "-forcedesktopscaling", "1.75"])
+        XCTAssertFalse(explicitArgs.contains("-cef-disable-gpu"))
+        XCTAssertFalse(explicitArgs.contains("-cef-disable-gpu-compositing"))
+
+        // Explicit 1.0x omits -forcedesktopscaling even with RetinaMode=Y and DPI 144
+        let oneXArgs = SteamCompat.mergeSteamLaunchArguments(
+            exePath: steamExe,
+            existingArgs: ["-language", "schinese"],
+            antiFlickerEnabled: false,
+            retinaEnabled: true,
+            prefixDPI: 144,
+            uiScaleMode: .scale1_0
+        )
+        XCTAssertEqual(oneXArgs, ["-language", "schinese"])
+
+        // When -applaunch is present, -forcedesktopscaling is inserted BEFORE -applaunch so Steam parses it
+        let appLaunchArgs = SteamCompat.mergeSteamLaunchArguments(
+            exePath: steamExe,
+            existingArgs: ["-silent", "-applaunch", "570"],
+            antiFlickerEnabled: false,
+            retinaEnabled: true,
+            prefixDPI: 144,
+            uiScaleMode: .scale2_0
+        )
+        XCTAssertEqual(appLaunchArgs, ["-silent", "-forcedesktopscaling", "2.0", "-applaunch", "570"])
+
+        // Does not override user-provided -forcedesktopscaling (space-separated or equals-separated)
+        let customSpaceArgs = SteamCompat.mergeSteamLaunchArguments(
+            exePath: steamExe,
+            existingArgs: ["-forcedesktopscaling", "1.35"],
+            antiFlickerEnabled: false,
+            retinaEnabled: true,
+            prefixDPI: 144,
+            uiScaleMode: .scale2_0
+        )
+        XCTAssertEqual(customSpaceArgs, ["-forcedesktopscaling", "1.35"])
+
+        let customEqualsArgs = SteamCompat.mergeSteamLaunchArguments(
+            exePath: steamExe,
+            existingArgs: ["-forcedesktopscaling=1.35"],
+            antiFlickerEnabled: false,
+            retinaEnabled: true,
+            prefixDPI: 144,
+            uiScaleMode: .scale2_0
+        )
+        XCTAssertEqual(customEqualsArgs, ["-forcedesktopscaling=1.35"])
+
+        // Non-Steam executables are never modified even with explicit scale mode
+        let nonSteamArgs = SteamCompat.mergeSteamLaunchArguments(
+            exePath: "C:\\Games\\Sample\\game.exe",
+            existingArgs: ["-windowed"],
+            antiFlickerEnabled: false,
+            retinaEnabled: true,
+            prefixDPI: 144,
+            uiScaleMode: .scale2_0
+        )
+        XCTAssertEqual(nonSteamArgs, ["-windowed"])
+    }
+
+    func testParseAndReadPrefixDisplaySettingsFromUserReg() throws {
+        let sampleReg = """
+        WINE REGISTRY Version 2
+
+        [Control Panel\\\\Desktop] 1796655060
+        #time=1dd865a5f98a200
+        "LogPixels"=dword:00000090
+
+        [Software\\\\Wine\\\\Mac Driver] 1796655060
+        #time=1dd865a5f98a200
+        "RetinaMode"="Y"
+        """
+        let parsed = SteamCompat.parsePrefixDisplaySettings(userReg: sampleReg)
+        XCTAssertEqual(parsed, SteamPrefixDisplaySettings(retinaMode: true, dpi: 144))
+
+        let lowercaseReg = """
+        WINE REGISTRY Version 2
+
+        [Software\\\\Wine\\\\Fonts] 1796696933
+        "LogPixels"=dword:000000c0
+
+        [Software\\\\Wine\\\\Mac Driver]
+        "RetinaMode"="y"
+        """
+        XCTAssertEqual(
+            SteamCompat.parsePrefixDisplaySettings(userReg: lowercaseReg),
+            SteamPrefixDisplaySettings(retinaMode: true, dpi: 192)
+        )
+
+        let disabledReg = """
+        WINE REGISTRY Version 2
+
+        [Software\\\\Wine\\\\Mac Driver]
+        "RetinaMode"="N"
+        """
+        XCTAssertEqual(
+            SteamCompat.parsePrefixDisplaySettings(userReg: disabledReg),
+            SteamPrefixDisplaySettings(retinaMode: false, dpi: 96)
+        )
+
+        // Round-trip file read from temporary prefix directory
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("port86-steam-display-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        XCTAssertNil(SteamCompat.readPrefixDisplaySettings(prefixPath: tmpDir.path))
+        try sampleReg.write(to: tmpDir.appendingPathComponent("user.reg"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(
+            SteamCompat.readPrefixDisplaySettings(prefixPath: tmpDir.path),
+            SteamPrefixDisplaySettings(retinaMode: true, dpi: 144)
+        )
+    }
 }

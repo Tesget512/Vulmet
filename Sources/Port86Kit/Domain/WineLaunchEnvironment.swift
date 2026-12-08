@@ -20,6 +20,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
     public let dxvkFrameRate: Int
     public let dxmtHud: Bool
     public let isElectronOrChromium: Bool
+    public let deferAccelVKBaseOverridesToRegistry: Bool?
 
     public init(
         backend: GraphicsBackendKind,
@@ -40,7 +41,8 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         dxvkHud: String = "",
         dxvkFrameRate: Int = 0,
         dxmtHud: Bool = false,
-        isElectronOrChromium: Bool = false
+        isElectronOrChromium: Bool = false,
+        deferAccelVKBaseOverridesToRegistry: Bool? = nil
     ) {
         self.backend = backend
         self.wineRoot = wineRoot
@@ -61,6 +63,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         self.dxvkFrameRate = dxvkFrameRate
         self.dxmtHud = dxmtHud
         self.isElectronOrChromium = isElectronOrChromium
+        self.deferAccelVKBaseOverridesToRegistry = deferAccelVKBaseOverridesToRegistry
     }
 }
 
@@ -104,6 +107,18 @@ public enum WineLaunchEnvironment {
         ("d3d11", "n"),
         ("d3d10core", "n"),
         ("d3d9", "n"),
+    ]
+
+    /// Base graphics DLL overrides persisted to `HKCU\Software\Wine\DllOverrides` by `deployAccelVKToPrefix`.
+    /// Storing these in the prefix registry allows per-executable
+    /// `HKCU\Software\Wine\AppDefaults\<exe>\DllOverrides` (e.g. `steamwebhelper.exe`) to win naturally.
+    public static let accelVKRegistryBaseOverrides: [(dll: String, mode: String)] = [
+        ("d3d12", "native,builtin"),
+        ("d3d12core", "native,builtin"),
+        ("dxgi", "native,builtin"),
+        ("d3d11", "native,builtin"),
+        ("d3d10core", "native,builtin"),
+        ("d3d9", "native,builtin"),
     ]
 
     public static let d3dMetalModeDefaultOverrides: [(dll: String, mode: String)] = [
@@ -259,6 +274,49 @@ public enum WineLaunchEnvironment {
         return detected
     }
 
+    /// Reads lowercased DLL override entries from `<prefixPath>/user.reg` `[Software\\Wine\\DllOverrides]`.
+    public static func readPrefixRegistryDLLOverrides(prefixPath: String) -> [String: String] {
+        let trimmed = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [:] }
+        let userRegURL = URL(fileURLWithPath: trimmed, isDirectory: true)
+            .standardizedFileURL
+            .appendingPathComponent("user.reg")
+        guard let userReg = try? String(contentsOf: userRegURL, encoding: .utf8) else {
+            return [:]
+        }
+        let raw = WineRegistryEditor.readSectionValues(in: userReg, section: "[Software\\\\Wine\\\\DllOverrides]")
+        var normalized: [String: String] = [:]
+        for (key, value) in raw {
+            var stem = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if stem.hasSuffix(".dll") {
+                stem = String(stem.dropLast(4))
+            }
+            if !stem.isEmpty {
+                normalized[stem] = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+        }
+        return normalized
+    }
+
+    /// Returns the fallback `WINEDLLOVERRIDES` defaults for `.accelvk`.
+    /// Any base graphics DLL already configured in `[Software\\Wine\\DllOverrides]` is omitted from global
+    /// `WINEDLLOVERRIDES` so per-executable `[Software\\Wine\\AppDefaults\\<exe>\\DllOverrides]` takes precedence.
+    public static func effectiveAccelVKDefaultOverrides(
+        prefixPath: String,
+        deferToRegistry: Bool? = nil
+    ) -> [(dll: String, mode: String)] {
+        if let deferToRegistry {
+            return deferToRegistry ? [] : accelVKModeDefaultOverrides
+        }
+        let registryOverrides = readPrefixRegistryDLLOverrides(prefixPath: prefixPath)
+        guard !registryOverrides.isEmpty else {
+            return accelVKModeDefaultOverrides
+        }
+        return accelVKModeDefaultOverrides.filter { item in
+            registryOverrides[item.dll.lowercased()] == nil
+        }
+    }
+
     public static func mergeDLLOverrides(
         defaults: [(dll: String, mode: String)],
         userMap: [String: String],
@@ -401,7 +459,10 @@ public enum WineLaunchEnvironment {
                 env["WINE_D3D_CONFIG"] = "renderer=gl"
             }
         case .accelvk:
-            defaultOverrides = accelVKModeDefaultOverrides
+            defaultOverrides = effectiveAccelVKDefaultOverrides(
+                prefixPath: input.prefixPath,
+                deferToRegistry: input.deferAccelVKBaseOverridesToRegistry
+            )
             if let accelDir = input.accelVKDir, !accelDir.isEmpty {
                 let icd = URL(fileURLWithPath: accelDir).appendingPathComponent("accelvk_icd.json").path
                 env["VK_ICD_FILENAMES"] = icd
@@ -465,11 +526,16 @@ public enum WineLaunchEnvironment {
             }
         }
 
-        env["WINEDLLOVERRIDES"] = mergeDLLOverrides(
+        let mergedOverrides = mergeDLLOverrides(
             defaults: defaultOverrides,
             userMap: input.userDLLOverrides,
             existingEnvValue: input.userEnv["WINEDLLOVERRIDES"]
         )
+        if mergedOverrides.isEmpty {
+            env.removeValue(forKey: "WINEDLLOVERRIDES")
+        } else {
+            env["WINEDLLOVERRIDES"] = mergedOverrides
+        }
 
         env["DYLD_FALLBACK_LIBRARY_PATH"] = buildDYLDLibraryPath(
             backend: input.backend,
