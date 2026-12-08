@@ -46,7 +46,7 @@ struct WineRuntimesCard: View {
                 Task {
                     _ = await service.runWinetricks(
                         prefixPath: prefix.path,
-                        wineRoot: prefix.wineRoot,
+                        wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
                         preset: "app",
                         verbs: []
                     )
@@ -75,7 +75,7 @@ struct WineRuntimesCard: View {
                             Task {
                                 _ = await service.runWinetricks(
                                     prefixPath: prefix.path,
-                                    wineRoot: prefix.wineRoot,
+                                    wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
                                     preset: preset.id,
                                     verbs: []
                                 )
@@ -151,7 +151,7 @@ struct WineRuntimesCard: View {
                         Task {
                             _ = await service.runWinetricks(
                                 prefixPath: prefix.path,
-                                wineRoot: prefix.wineRoot,
+                                wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
                                 preset: nil,
                                 verbs: verbs
                             )
@@ -240,7 +240,7 @@ struct WineRuntimesCard: View {
                     Task {
                         let ok = await service.runWinetricks(
                             prefixPath: prefix.path,
-                            wineRoot: prefix.wineRoot,
+                            wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
                             preset: nil,
                             verbs: ordered
                         )

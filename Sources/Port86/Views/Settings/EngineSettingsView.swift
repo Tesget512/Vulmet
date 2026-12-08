@@ -5,10 +5,16 @@ import UniformTypeIdentifiers
 
 struct EngineSettingsView: View {
     @ObservedObject var service: BackendService
+    @ObservedObject var store: LibraryStore
     @EnvironmentObject var l10n: L10n
 
     @StateObject private var rebasedStore = WineCXRebasedCatalogStore()
     @State private var pendingRemoveEngine: WineEngineInfo?
+    @State private var pendingDefaultEngine: WineEngineInfo?
+    @State private var pendingDefaultPlan: EngineMigrationPlanner.MigrationPlan?
+    @State private var showUnifyConfirmation = false
+    @State private var unifyPlan: EngineMigrationPlanner.MigrationPlan?
+    @State private var unifyFeedbackText: String?
     @State private var rebasedReleasesExpanded = true
     @State private var gcenxReleasesExpanded = true
     @State private var gcenxChannelFilter: GcenxReleaseChannelFilter = .all
@@ -86,6 +92,25 @@ struct EngineSettingsView: View {
             Divider()
 
             Form {
+            if let unifyFeedbackText {
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(unifyFeedbackText)
+                            .font(.caption)
+                        Spacer(minLength: 0)
+                        Button {
+                            self.unifyFeedbackText = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+
             if service.isDownloadingEngine {
                 Section(l10n.t("下载与安装进度", "Download & Install Progress")) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -176,6 +201,88 @@ struct EngineSettingsView: View {
                 ))
             }
         }
+        .confirmationDialog(
+            l10n.t("切换默认 Wine 引擎", "Switch Default Wine Engine"),
+            isPresented: Binding(
+                get: { pendingDefaultEngine != nil },
+                set: { if !$0 { pendingDefaultEngine = nil; pendingDefaultPlan = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = pendingDefaultEngine {
+                let plan = pendingDefaultPlan ?? service.buildEngineMigrationPlan(store: store)
+                Button(l10n.t(
+                    "仅设为默认（影响跟随默认的容器与新容器）",
+                    "Set Default Only (Follow-Global & New Containers)"
+                )) {
+                    pendingDefaultEngine = nil
+                    pendingDefaultPlan = nil
+                    Task { _ = await service.setDefaultWineEngine(target) }
+                }
+                Button(l10n.t(
+                    "设为默认并将全部托管容器与已安装程序切为「跟随默认引擎」",
+                    "Set Default & Switch All Managed Containers and Apps to Follow Default"
+                )) {
+                    pendingDefaultEngine = nil
+                    pendingDefaultPlan = nil
+                    Task {
+                        if await service.setDefaultWineEngine(target) {
+                            let res = await service.applyEngineMigrationPlan(plan, store: store)
+                            unifyFeedbackText = l10n.t(
+                                "已设为默认引擎，并将 \(res.containersUpdated) 个托管容器、\(res.itemsUpdated) 个程序切为「跟随默认引擎」（首次启动时自动平滑更新前缀，保留全部数据）。",
+                                "Set as default and unified \(res.containersUpdated) container(s) and \(res.itemsUpdated) app(s) to follow the default engine."
+                            )
+                        }
+                    }
+                }
+            }
+            Button(l10n.t("取消", "Cancel"), role: .cancel) {
+                pendingDefaultEngine = nil
+                pendingDefaultPlan = nil
+            }
+        } message: {
+            if let target = pendingDefaultEngine {
+                let plan = pendingDefaultPlan ?? service.buildEngineMigrationPlan(store: store)
+                Text(l10n.t(
+                    "检测到 \(plan.containersToFollowGlobal.count) 个托管容器与 \(plan.itemsToInheritContainer.count) 个已安装程序仍绑定历史引擎路径。切为「跟随默认引擎」后，后续切换默认引擎时将自动无缝跟随并保留全部容器数据；不会改动 CrossOver 只读条目。",
+                    "Detected \(plan.containersToFollowGlobal.count) managed container(s) and \(plan.itemsToInheritContainer.count) app(s) with explicit engine paths. Switching them to Follow Default keeps all prefix data intact and skips read-only CrossOver entries."
+                ))
+                .accessibilityLabel(target.name)
+            }
+        }
+        .confirmationDialog(
+            l10n.t("统一应用默认引擎到托管容器？", "Apply Default Engine to Managed Containers?"),
+            isPresented: $showUnifyConfirmation,
+            titleVisibility: .visible
+        ) {
+            let plan = unifyPlan ?? service.buildEngineMigrationPlan(store: store)
+            Button(l10n.t(
+                "全部切为「跟随默认引擎」",
+                "Switch All to Follow Default Engine"
+            )) {
+                Task {
+                    let res = await service.applyEngineMigrationPlan(plan, store: store)
+                    unifyFeedbackText = l10n.t(
+                        "已完成归一化：\(res.containersUpdated) 个托管容器、\(res.itemsUpdated) 个程序已设为跟随默认引擎（保留全部 C 盘与存档数据）。",
+                        "Unified \(res.containersUpdated) container(s) and \(res.itemsUpdated) app(s) to follow the default engine."
+                    )
+                }
+            }
+            Button(l10n.t("取消", "Cancel"), role: .cancel) {}
+        } message: {
+            let plan = unifyPlan ?? service.buildEngineMigrationPlan(store: store)
+            if plan.hasPendingChanges {
+                Text(l10n.t(
+                    "将把 \(plan.containersToFollowGlobal.count) 个托管容器设为「跟随全局默认」、并将 \(plan.itemsToInheritContainer.count) 个已安装程序设为「跟随所属容器」。不会修改任何 C 盘文件、存档或 CrossOver 只读条目。",
+                    "Will set \(plan.containersToFollowGlobal.count) managed container(s) to Follow Global Default and \(plan.itemsToInheritContainer.count) app(s) to Follow Container. C: drive files, saves, and CrossOver entries remain untouched."
+                ))
+            } else {
+                Text(l10n.t(
+                    "当前全部托管容器与程序均已设为跟随默认引擎，无需额外更改；确认后将同步检查并清理 Steam 客户端覆写。",
+                    "All managed containers and apps already follow the default engine. Confirming will also normalize any explicit Steam client override."
+                ))
+            }
+        }
     }
 
     // MARK: - Section 1 Row: Installed & Available Engine
@@ -242,10 +349,29 @@ struct EngineSettingsView: View {
             HStack(spacing: 6) {
                 if !engine.isDefault {
                     Button(l10n.t("设为默认", "Set Default")) {
-                        Task { _ = await service.setDefaultWineEngine(engine) }
+                        let plan = service.buildEngineMigrationPlan(store: store)
+                        if plan.hasPendingChanges {
+                            pendingDefaultPlan = plan
+                            pendingDefaultEngine = engine
+                        } else {
+                            Task { _ = await service.setDefaultWineEngine(engine) }
+                        }
                     }
                     .controlSize(.small)
                     .disabled(service.isDownloadingEngine)
+                    .accessibilityIdentifier("set-default-engine-\(engine.engineId ?? engine.name)")
+                } else {
+                    Button(l10n.t("统一应用到托管容器…", "Apply to Managed Containers…")) {
+                        unifyPlan = service.buildEngineMigrationPlan(store: store)
+                        showUnifyConfirmation = true
+                    }
+                    .controlSize(.small)
+                    .disabled(service.isDownloadingEngine || service.isBusy)
+                    .accessibilityIdentifier("apply-default-engine-to-containers")
+                    .help(l10n.t(
+                        "一键将全部托管容器与已安装程序收敛为「跟随默认引擎」",
+                        "Unify all managed containers and installed apps to follow the default engine"
+                    ))
                 }
 
                 Button {

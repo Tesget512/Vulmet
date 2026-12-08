@@ -273,9 +273,15 @@ extension BackendService {
                         enabled: targetRetinaMode,
                         dpi: targetDPI
                     )
+                    let followGlobal = requestedWineRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let slotFields = ContainerEnginePolicy.metadataFields(
+                        followGlobal: followGlobal,
+                        pinnedWineRoot: followGlobal ? nil : engine.wineRoot,
+                        lastBootedWineRoot: engine.wineRoot
+                    )
                     WineFontManager.updatePrefixMetadata(
                         root: steamPrefixURL,
-                        fields: ["wine_root": engine.wineRoot]
+                        fields: slotFields
                     )
                     return .success(())
                 } catch {
@@ -601,17 +607,23 @@ extension BackendService {
             appendLiveLog(note + "\n")
         }
         let configuredWineRoot = config?.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let effectiveWineRoot = configuredWineRoot.isEmpty ? preferredWineRoot : configuredWineRoot
-        guard !effectiveWineRoot.isEmpty else {
+        let stdPrefixPath = prefixURL.standardizedFileURL.path
+        let prefixSummary = prefixSummary(forPath: stdPrefixPath)
+        let slotMeta = prefixSummary == nil
+            ? ContainerEngineSlotConfig.parse(metadata: WineFontManager.readPrefixMetadata(root: prefixURL))
+            : nil
+        let resolvedEngineInfo = ContainerEnginePolicy.resolveEffectiveWineRoot(
+            itemWineRoot: configuredWineRoot,
+            containerWineRoot: prefixSummary?.wineRoot ?? slotMeta?.pinnedWineRoot,
+            containerFollowsGlobal: prefixSummary?.followGlobalEngine ?? slotMeta?.followGlobalEngine ?? true,
+            globalDefaultWineRoot: preferredWineRoot
+        )
+        guard !resolvedEngineInfo.wineRoot.isEmpty, resolveWineEngine(forRoot: resolvedEngineInfo.wineRoot) != nil else {
             lastError = "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
             return false
         }
 
         let steamExe = steamRoot.appendingPathComponent("steam.exe").path
-        let stdPrefixPath = prefixURL.standardizedFileURL.path
-        let prefixSummary = prefixes.first(where: {
-            URL(fileURLWithPath: $0.path, isDirectory: true).standardizedFileURL.path == stdPrefixPath
-        })
         let retinaOn = launchCheck.3?.retinaMode ?? prefixSummary?.retinaMode ?? false
         let dpi = launchCheck.3?.dpi ?? prefixSummary?.dpi ?? 96
         let dxvkIsolated = launchCheck.1
@@ -676,7 +688,7 @@ extension BackendService {
             workingDir: steamRoot.path,
             arguments: Self.joinShellArgs(scaled.args),
             runnerMode: .customWine,
-            wineRoot: effectiveWineRoot,
+            wineRoot: configuredWineRoot,
             winePrefix: prefixURL.path,
             graphicsBackend: effectiveBackend,
             hudOverride: config?.hudOverride ?? .inherit,
@@ -758,10 +770,18 @@ extension BackendService {
 
         let itemWineRoot = gameItem.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines)
         let cfgWineRoot = config?.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let effectiveWineRoot = !itemWineRoot.isEmpty
-            ? itemWineRoot
-            : (!cfgWineRoot.isEmpty ? cfgWineRoot : preferredWineRoot)
-        guard !effectiveWineRoot.isEmpty else {
+        let explicitOverrideRoot = !itemWineRoot.isEmpty ? itemWineRoot : cfgWineRoot
+        let steamPrefixSummary = prefixSummary(forPath: prefixURL.path)
+        let steamSlotMeta = steamPrefixSummary == nil
+            ? ContainerEngineSlotConfig.parse(metadata: WineFontManager.readPrefixMetadata(root: prefixURL))
+            : nil
+        let resolvedGameEngine = ContainerEnginePolicy.resolveEffectiveWineRoot(
+            itemWineRoot: explicitOverrideRoot,
+            containerWineRoot: steamPrefixSummary?.wineRoot ?? steamSlotMeta?.pinnedWineRoot,
+            containerFollowsGlobal: steamPrefixSummary?.followGlobalEngine ?? steamSlotMeta?.followGlobalEngine ?? true,
+            globalDefaultWineRoot: preferredWineRoot
+        )
+        guard !resolvedGameEngine.wineRoot.isEmpty, resolveWineEngine(forRoot: resolvedGameEngine.wineRoot) != nil else {
             lastError = "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
             return false
         }
@@ -828,7 +848,7 @@ extension BackendService {
         launchItem.exePath = steamExe
         launchItem.workingDir = steamRoot.path
         launchItem.winePrefix = prefixURL.path
-        launchItem.wineRoot = effectiveWineRoot
+        launchItem.wineRoot = explicitOverrideRoot
         launchItem.graphicsBackend = effectiveBackend
         launchItem.arguments = Self.joinShellArgs(finalArgs)
         launchItem.customEnv = mergedEnv
@@ -876,7 +896,6 @@ extension BackendService {
         let steamExe = URL(fileURLWithPath: steamRoot)
             .appendingPathComponent("steam.exe")
             .path
-        let wineRoot = preferredWineRoot
         let defaultBackend = recommendedDefaultBackend(isElectron: false)
         let defaultBackendKind = GraphicsBackendKind(rawValue: defaultBackend.rawValue) ?? .wine
         let existing = Set(
@@ -906,7 +925,7 @@ extension BackendService {
                 workingDir: steamRoot,
                 arguments: "-silent -applaunch \(game.appid)",
                 runnerMode: .customWine,
-                wineRoot: wineRoot,
+                wineRoot: "",
                 winePrefix: managedSteamPrefixURL.path,
                 graphicsBackend: defaultBackend,
                 customEnv: gameEnv,

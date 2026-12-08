@@ -225,6 +225,86 @@ extension BackendService {
         }
     }
 
+    /// Computes which managed containers and library items still have legacy hardcoded `wineRoot`
+    /// bindings so the user can unify them to follow the global default engine in one click.
+    func buildEngineMigrationPlan(store: LibraryStore) -> EngineMigrationPlanner.MigrationPlan {
+        let containerRecords = prefixes.map { prefix in
+            EngineMigrationPlanner.ContainerRecord(
+                path: prefix.path,
+                name: prefix.name,
+                followGlobalEngine: prefix.followGlobalEngine,
+                wineRoot: prefix.wineRoot,
+                lastBootedWineRoot: prefix.lastBootedWineRoot,
+                isCrossOver: Self.isCrossOverBottlePath(prefix.path)
+            )
+        }
+        let itemRecords = store.items.map { item in
+            EngineMigrationPlanner.ItemRecord(
+                id: item.id,
+                title: item.title,
+                wineRoot: item.wineRoot,
+                winePrefix: item.winePrefix,
+                isCrossOver: item.runnerMode == .crossoverBottle
+            )
+        }
+        return EngineMigrationPlanner.plan(containers: containerRecords, items: itemRecords)
+    }
+
+    /// Applies a planned migration: sets managed containers to `follow_global_engine = true`
+    /// (preserving `last_booted_wine_root` so next launch runs `wineboot -u` seamlessly) and
+    /// normalizes managed library items to `wineRoot = ""` (follow container).
+    @discardableResult
+    func applyEngineMigrationPlan(
+        _ plan: EngineMigrationPlanner.MigrationPlan,
+        store: LibraryStore,
+        clearSteamClientOverride: Bool = true
+    ) async -> (containersUpdated: Int, itemsUpdated: Int) {
+        let containers = plan.containersToFollowGlobal
+        let updatedContainers = await Task.detached(priority: .userInitiated) { () -> Int in
+            var count = 0
+            for container in containers {
+                let rootURL = URL(fileURLWithPath: container.path, isDirectory: true)
+                let prevMeta = WineFontManager.readPrefixMetadata(root: rootURL)
+                let prevSlot = ContainerEngineSlotConfig.parse(metadata: prevMeta)
+                let fields = ContainerEnginePolicy.metadataFields(
+                    followGlobal: true,
+                    pinnedWineRoot: nil,
+                    lastBootedWineRoot: prevSlot.lastBootedWineRoot ?? container.lastBootedWineRoot ?? container.wineRoot
+                )
+                WineFontManager.updatePrefixMetadata(root: rootURL, fields: fields)
+                count += 1
+            }
+            return count
+        }.value
+
+        let targetItemIDs = Set(plan.itemsToInheritContainer.map(\.id))
+        var updatedItems = 0
+        if !targetItemIDs.isEmpty {
+            for idx in store.items.indices where targetItemIDs.contains(store.items[idx].id) {
+                store.items[idx].wineRoot = ""
+                updatedItems += 1
+            }
+            if updatedItems > 0 {
+                store.save()
+            }
+        }
+
+        if clearSteamClientOverride,
+           let steamCfg = loadSteamClientConfig(),
+           !steamCfg.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            var updatedCfg = steamCfg
+            updatedCfg.wineRoot = ""
+            if (try? SteamClientConfigStore.save(updatedCfg, to: steamClientConfigURL)) != nil {
+                cachedSteamClientConfig = updatedCfg
+                steamClientConfigCacheLoaded = true
+            }
+        }
+
+        appendConsole("[engine] Unified \(updatedContainers) container(s) to follow global default and \(updatedItems) item(s) to inherit container engine.")
+        await refreshPrefixes()
+        return (updatedContainers, updatedItems)
+    }
+
     @discardableResult
     func removeWineEngine(_ engine: WineEngineInfo) async -> Bool {
         lastError = nil

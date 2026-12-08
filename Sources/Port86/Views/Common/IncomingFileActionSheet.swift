@@ -155,8 +155,8 @@ struct IncomingFileActionSheet: View {
                     icon: "play.circle.fill",
                     title: l10n.t("临时运行", "Run Once (Temporary)"),
                     subtitle: l10n.t(
-                        "直接使用所选容器运行该文件，完整支持 Mod 代理探测，不添加到游戏库。",
-                        "Launch directly in the selected container without adding an entry to the Library."
+                        "直接使用所选容器运行该文件，完整支持 Mod 代理探测，不添加到主页。",
+                        "Launch directly in the selected container without adding an entry to Home."
                     )
                 )
                 actionRow(
@@ -164,17 +164,17 @@ struct IncomingFileActionSheet: View {
                     icon: "arrow.down.app.fill",
                     title: l10n.t("走安装器流程", "Run Installer Wizard"),
                     subtitle: l10n.t(
-                        "打开安装向导运行安装包，完成后自动扫描新增快捷方式并入库。",
-                        "Run inside the installer wizard and capture new shortcuts into the Library."
+                        "打开安装向导运行安装包，完成后自动扫描新增快捷方式并加入主页。",
+                        "Run inside the installer wizard and capture new shortcuts into Home."
                     )
                 )
                 actionRow(
                     kind: .addToLibrary,
                     icon: "plus.square.on.square",
-                    title: l10n.t("添加到游戏库", "Add to Library"),
+                    title: l10n.t("添加到主页", "Add to Home"),
                     subtitle: l10n.t(
-                        "直接将此程序登记到游戏库，适合免安装绿色程序或便携工具。",
-                        "Register this executable directly in the Library for portable apps or games."
+                        "直接将此程序登记到主页，适合免安装绿色程序或便携工具。",
+                        "Register this executable directly in Home for portable apps or games."
                     )
                 )
             }
@@ -260,7 +260,7 @@ struct IncomingFileActionSheet: View {
         case .installer:
             EmptyView()
         case .addToLibrary:
-            GroupBox(l10n.t("入库设置", "Library Settings")) {
+            GroupBox(l10n.t("主页设置", "Home Settings")) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         Text(l10n.t("显示名称：", "Title:"))
@@ -283,7 +283,7 @@ struct IncomingFileActionSheet: View {
                         service: service,
                         onNavigateToLayers: { dismiss() }
                     )
-                    Toggle(l10n.t("添加到游戏库后立即启动", "Launch immediately after adding"), isOn: $launchAfterAdd)
+                    Toggle(l10n.t("添加到主页后立即启动", "Launch immediately after adding"), isOn: $launchAfterAdd)
                         .font(.caption)
                 }
                 .padding(6)
@@ -332,7 +332,7 @@ struct IncomingFileActionSheet: View {
         case .addToLibrary:
             return launchAfterAdd
                 ? l10n.t("添加并启动", "Add & Launch")
-                : l10n.t("添加到游戏库", "Add to Library")
+                : l10n.t("添加到主页", "Add to Home")
         }
     }
 
@@ -371,9 +371,6 @@ struct IncomingFileActionSheet: View {
     private func performSelectedAction() {
         switch selectedAction {
         case .temporaryRun:
-            let resolvedWineRoot = selectedPrefix?.wineRoot?.isEmpty == false
-                ? (selectedPrefix?.wineRoot ?? service.preferredWineRoot)
-                : service.preferredWineRoot
             let itemID = UUID()
             let item = LibraryItem(
                 id: itemID,
@@ -387,7 +384,7 @@ struct IncomingFileActionSheet: View {
                 workingDir: WineCommandInvocation.defaultWorkingDirectory(forPath: filePath),
                 arguments: arguments.trimmingCharacters(in: .whitespacesAndNewlines),
                 runnerMode: .customWine,
-                wineRoot: resolvedWineRoot,
+                wineRoot: "",
                 winePrefix: selectedPrefixPath,
                 graphicsBackend: backend,
                 chromiumCompatMode: chromiumCompatMode
@@ -409,9 +406,6 @@ struct IncomingFileActionSheet: View {
             let resolvedTitle = customTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? WineCommandInvocation.defaultTitle(forPath: filePath)
                 : customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedWineRoot = selectedPrefix?.wineRoot?.isEmpty == false
-                ? (selectedPrefix?.wineRoot ?? service.preferredWineRoot)
-                : service.preferredWineRoot
             let itemID = UUID()
             var item = LibraryItem(
                 id: itemID,
@@ -423,7 +417,7 @@ struct IncomingFileActionSheet: View {
                 exePath: filePath,
                 workingDir: WineCommandInvocation.defaultWorkingDirectory(forPath: filePath),
                 runnerMode: .customWine,
-                wineRoot: resolvedWineRoot,
+                wineRoot: "",
                 winePrefix: selectedPrefixPath,
                 graphicsBackend: backend,
                 chromiumCompatMode: chromiumCompatMode

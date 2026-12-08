@@ -9,7 +9,7 @@ public enum AppRoute: String, CaseIterable, Identifiable, Sendable {
 
     public var systemImage: String {
         switch self {
-        case .library: "square.grid.2x2"
+        case .library: "house"
         case .containers: "shippingbox"
         case .settings: "gearshape"
         }

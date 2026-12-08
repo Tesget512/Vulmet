@@ -17,6 +17,7 @@ struct EditLibraryItemSheet: View {
     @EnvironmentObject var l10n: L10n
     @Environment(\.dismiss) private var dismiss
 
+    private let originalWinePrefix: String
     @State private var draft: LibraryItem
     @State private var newEnvKey: String = ""
     @State private var newEnvVal: String = ""
@@ -31,6 +32,7 @@ struct EditLibraryItemSheet: View {
     init(service: BackendService, store: LibraryStore, item: LibraryItem) {
         self.service = service
         self.store = store
+        self.originalWinePrefix = item.winePrefix
         _draft = State(initialValue: item)
         _virtualDesktopPreset = State(
             initialValue: VirtualDesktopPreset.matching(resolution: item.virtualDesktopResolution)
@@ -165,10 +167,18 @@ struct EditLibraryItemSheet: View {
 
                 if selectedTab == .runner {
                     Section(l10n.t("运行器与容器", "Runner & Container")) {
-                        Picker(l10n.t("运行模式", "Mode"), selection: $draft.runnerMode) {
-                            ForEach(LaunchTargetMode.allCases) { m in Text(m.title(l10n)).tag(m) }
+                        if canRebindContainer {
+                            Picker(l10n.t("运行模式", "Mode"), selection: $draft.runnerMode) {
+                                ForEach(LaunchTargetMode.allCases) { m in Text(m.title(l10n)).tag(m) }
+                            }
+                            .pickerStyle(.segmented)
+                        } else {
+                            LabeledContent(l10n.t("运行模式", "Mode")) {
+                                Text(draft.runnerMode.title(l10n))
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        .pickerStyle(.segmented)
 
                         if draft.runnerMode == .crossoverBottle {
                             Picker(l10n.t("CrossOver 容器", "Bottle"), selection: $draft.selectedBottle) {
@@ -176,13 +186,50 @@ struct EditLibraryItemSheet: View {
                             }
                         } else {
                             Picker(l10n.t("Wine 引擎", "Wine Engine"), selection: $draft.wineRoot) {
+                                Text(l10n.t(
+                                    "跟随所属容器（\(containerEffectiveEngineLabel)）",
+                                    "Follow Container (\(containerEffectiveEngineLabel))"
+                                ))
+                                .tag("")
                                 ForEach(service.detectedWineEngines) { e in Text(e.pickerLabel(l10n)).tag(e.wineRoot) }
-                            }
-                            Picker(l10n.t("Wine 容器", "Container"), selection: $draft.winePrefix) {
-                                ForEach(service.prefixes) { p in Text(p.name).tag(p.path) }
-                                if !draft.winePrefix.isEmpty && !service.prefixes.contains(where: { $0.path == draft.winePrefix }) {
-                                    Text(draft.winePrefix).tag(draft.winePrefix)
+                                if !draft.wineRoot.isEmpty
+                                    && !service.detectedWineEngines.contains(where: { $0.wineRoot == draft.wineRoot }) {
+                                    Text(service.engineDisplayName(forWineRoot: draft.wineRoot))
+                                        .tag(draft.wineRoot)
                                 }
+                            }
+                            .accessibilityIdentifier("edit-item-engine-picker")
+
+                            if canRebindContainer {
+                                Picker(l10n.t("Wine 容器", "Container"), selection: $draft.winePrefix) {
+                                    ForEach(service.prefixes) { p in Text(p.name).tag(p.path) }
+                                    if !draft.winePrefix.isEmpty && !service.prefixes.contains(where: { $0.path == draft.winePrefix }) {
+                                        Text(draft.winePrefix).tag(draft.winePrefix)
+                                    }
+                                }
+                                .accessibilityIdentifier("edit-item-container-picker")
+                                Text(ContainerIsolationPolicy.portableRebindHint(isChinese: l10n.language == .zhHans))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                LabeledContent(l10n.t("Wine 容器", "Container")) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "lock.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Text(lockedContainerDisplayName)
+                                            .font(.callout.weight(.medium))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    .accessibilityIdentifier("edit-item-container-locked")
+                                }
+                                Text(ContainerIsolationPolicy.lockedExplanation(isChinese: l10n.language == .zhHans))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityIdentifier("edit-item-container-locked-note")
                             }
                         }
                     }
@@ -590,6 +637,14 @@ struct EditLibraryItemSheet: View {
                     draft.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
                     draft.exePath = draft.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
                     draft.workingDir = draft.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
+                    // Defense-in-depth: strictly preserve container binding for container-bound / Steam items.
+                    if !canRebindContainer && !originalWinePrefix.isEmpty {
+                        draft.runnerMode = .customWine
+                        draft.winePrefix = originalWinePrefix
+                        draft.containerID = ContainerID.wine(originalWinePrefix).rawValue
+                    } else if draft.runnerMode == .customWine && !draft.winePrefix.isEmpty {
+                        draft.containerID = ContainerID.wine(draft.winePrefix).rawValue
+                    }
                     if isManagedSteamClient {
                         service.saveSteamClientConfig(from: draft)
                     } else {
@@ -615,8 +670,50 @@ struct EditLibraryItemSheet: View {
         isManagedSteamClient || (!draft.isSteamGame && SteamCompat.isSteamExecutable(draft.exePath))
     }
 
+    private var canRebindContainer: Bool {
+        if draft.runnerMode == .crossoverBottle && originalWinePrefix.isEmpty {
+            return true
+        }
+        let effectivePrefix = originalWinePrefix.isEmpty ? draft.winePrefix : originalWinePrefix
+        return ContainerIsolationPolicy.canRebindContainer(
+            exePath: draft.exePath,
+            currentPrefix: effectivePrefix,
+            isSteamProduct: isSteamEntry
+        )
+    }
+
+    private var lockedContainerDisplayName: String {
+        let effectivePrefix = originalWinePrefix.isEmpty ? draft.winePrefix : originalWinePrefix
+        if let summary = service.prefixSummary(forPath: effectivePrefix) {
+            return summary.name
+        }
+        let last = URL(fileURLWithPath: effectivePrefix).lastPathComponent
+        return last.isEmpty ? l10n.t("当前容器", "Current Container") : last
+    }
+
+    private var containerEffectiveEngineLabel: String {
+        let effectivePrefix = originalWinePrefix.isEmpty ? draft.winePrefix : originalWinePrefix
+        let resolution: EngineResolution
+        if let summary = service.prefixSummary(forPath: effectivePrefix) {
+            resolution = service.resolveEffectiveEngine(for: summary).resolution
+        } else {
+            let meta = effectivePrefix.isEmpty
+                ? [:]
+                : WineFontManager.readPrefixMetadata(root: URL(fileURLWithPath: effectivePrefix, isDirectory: true))
+            let slot = ContainerEngineSlotConfig.parse(metadata: meta)
+            resolution = ContainerEnginePolicy.resolveEffectiveWineRoot(
+                itemWineRoot: nil,
+                containerWineRoot: slot.pinnedWineRoot,
+                containerFollowsGlobal: slot.followGlobalEngine,
+                globalDefaultWineRoot: service.preferredWineRoot
+            )
+        }
+        let name = service.engineDisplayName(forWineRoot: resolution.wineRoot)
+        return name.isEmpty ? l10n.t("默认引擎", "Default Engine") : name
+    }
+
     private func applyPreset(_ kind: GameLaunchPresetKind) {
-        let engineCaps = service.resolveWineEngine(forRoot: draft.wineRoot)?.resolvedCapabilities
+        let engineCaps = service.resolveEffectiveEngine(for: draft).engine?.resolvedCapabilities
         let hasAMDRDNA = service.recommendedDefaultBackend(isElectron: false) == .accelvk
         let accelVKInstalled = service.isLayerInstalled(.accelvk)
         let patch = GameLaunchPresets.buildPatch(
@@ -683,7 +780,7 @@ struct EditLibraryItemSheet: View {
         let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
         let effectiveHUD = service.hudManager.effectiveMode(for: draft.hudOverride) != .off
 
-        let baseEngine = service.resolveWineEngine(forRoot: draft.wineRoot)
+        let baseEngine = service.resolveEffectiveEngine(for: draft).engine
         let wineBin = baseEngine?.runner ?? "/path/to/wine"
         let wineRoot = baseEngine?.wineRoot ?? draft.wineRoot
         let accelVKDir = service.installedLayerPath(for: .accelvk)

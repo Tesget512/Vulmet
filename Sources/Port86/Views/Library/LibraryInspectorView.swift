@@ -265,7 +265,7 @@ struct LibraryInspectorView: View {
             }
 
             if item.runnerMode == .customWine,
-               let resolvedEngine = service.resolveWineEngine(forRoot: item.wineRoot) {
+               let resolvedEngine = service.resolveEffectiveEngine(for: item).engine {
                 let adaptation = WineEngineCapabilities.adaptLaunchConfiguration(
                     capabilities: resolvedEngine.resolvedCapabilities,
                     requestedBackend: GraphicsBackendKind(rawValue: item.graphicsBackend.rawValue) ?? .wine,
@@ -505,7 +505,7 @@ struct LibraryInspectorView: View {
                 .padding(.vertical, 2)
 
             inspectorActionRow(
-                title: l10n.t("从库中移除", "Remove from Library"),
+                title: l10n.t("从主页移除", "Remove from Home"),
                 systemImage: "minus.circle"
             ) {
                 store.delete(id: item.id)
@@ -586,13 +586,25 @@ struct LibraryInspectorView: View {
         if item.runnerMode == .crossoverBottle {
             return "CrossOver"
         }
-        if let match = service.detectedWineEngines.first(where: { $0.wineRoot == item.wineRoot }) {
-            return "\(match.name) v\(match.version)"
+        let resolved = service.resolveEffectiveEngine(for: item)
+        let engineName: String
+        if let match = resolved.engine {
+            let ver = match.version.trimmingCharacters(in: .whitespacesAndNewlines)
+            if ver.isEmpty || match.name.localizedCaseInsensitiveContains(ver) {
+                engineName = match.name
+            } else {
+                let formattedVer = (ver.lowercased().hasPrefix("v") || ver.lowercased().hasPrefix("wine-"))
+                    ? ver
+                    : "v\(ver)"
+                engineName = "\(match.name) \(formattedVer)"
+            }
+        } else {
+            let fallback = service.engineDisplayName(forWineRoot: resolved.resolution.wineRoot)
+            engineName = fallback.isEmpty ? l10n.t("默认引擎", "Default Engine") : fallback
         }
-        let rootURL = URL(fileURLWithPath: item.wineRoot)
-        let parentName = rootURL.lastPathComponent == "engine"
-            ? rootURL.deletingLastPathComponent().lastPathComponent
-            : rootURL.lastPathComponent
-        return parentName.isEmpty ? l10n.t("默认引擎", "Default Engine") : parentName
+        let sourceTag = l10n.t(resolved.resolution.source.itemLabelZH, resolved.resolution.source.itemLabelEN)
+        return l10n.language == .zhHans
+            ? "\(engineName)（\(sourceTag)）"
+            : "\(engineName) (\(sourceTag))"
     }
 }

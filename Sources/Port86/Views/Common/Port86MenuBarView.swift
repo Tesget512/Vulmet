@@ -62,7 +62,7 @@ struct Port86MenuBarView: View {
 
         Section(l10n.t("最近游玩", "Recently Played")) {
             if snap.recentItems.isEmpty {
-                Text(l10n.t("暂无游戏库条目", "No Library Items"))
+                Text(l10n.t("暂无主页条目", "No Home Items"))
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(snap.recentItems) { entry in

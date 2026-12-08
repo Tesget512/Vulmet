@@ -4,6 +4,7 @@ import XCTest
 final class AppRouteTests: XCTestCase {
     func testTopLevelRoutesAreExactlyThree() {
         XCTAssertEqual(AppRoute.allCases, [.library, .containers, .settings])
+        XCTAssertEqual(AppRoute.library.systemImage, "house")
     }
 
     func testSettingsContainsOnlyGlobalSections() {

@@ -245,10 +245,10 @@ struct RunCommandSheet: View {
     }
 
     private var persistenceSection: some View {
-        GroupBox(l10n.t("5. 游戏库记录", "5. Library Persistence")) {
+        GroupBox(l10n.t("5. 主页记录", "5. Home Persistence")) {
             VStack(alignment: .leading, spacing: 8) {
                 Toggle(
-                    l10n.t("同时添加到游戏库（未勾选时仅临时运行，不写入游戏库）", "Also add to Library (unchecked runs once without adding to Library)"),
+                    l10n.t("同时添加到主页（未勾选时仅临时运行，不写入主页）", "Also add to Home (unchecked runs once without adding to Home)"),
                     isOn: $addToLibrary
                 )
                 .font(.caption)
@@ -278,8 +278,8 @@ struct RunCommandSheet: View {
     private var footer: some View {
         HStack {
             Text(addToLibrary
-                 ? l10n.t("将写入游戏库并立即启动", "Will persist to Library and launch")
-                 : l10n.t("临时运行模式：复用完整 DirectWine 链路，不污染游戏库", "Temporary run: full DirectWine pipeline, no library entry created"))
+                 ? l10n.t("将写入主页并立即启动", "Will persist to Home and launch")
+                 : l10n.t("临时运行模式：复用完整 DirectWine 链路，不写入主页", "Temporary run: full DirectWine pipeline, no Home entry created"))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             Spacer()
@@ -433,9 +433,6 @@ struct RunCommandSheet: View {
         let resolvedCwd = workingDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? WineCommandInvocation.defaultWorkingDirectory(forPath: targetExe)
             : workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedWineRoot = selectedPrefix?.wineRoot?.isEmpty == false
-            ? (selectedPrefix?.wineRoot ?? service.preferredWineRoot)
-            : service.preferredWineRoot
 
         let itemID = UUID()
         var item = LibraryItem(
@@ -450,7 +447,7 @@ struct RunCommandSheet: View {
             workingDir: resolvedCwd,
             arguments: arguments.trimmingCharacters(in: .whitespacesAndNewlines),
             runnerMode: .customWine,
-            wineRoot: resolvedWineRoot,
+            wineRoot: "",
             winePrefix: selectedPrefixPath,
             graphicsBackend: backend,
             chromiumCompatMode: chromiumCompatMode

@@ -226,7 +226,7 @@ struct Port86App: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
             CommandMenu(l10n.t("导航", "Navigate")) {
-                Button(l10n.t("游戏库", "Library")) {
+                Button(l10n.t("主页", "Home")) {
                     selectedRoute = .library
                 }
                 .keyboardShortcut("1", modifiers: .command)
@@ -426,7 +426,7 @@ private struct MainWindowView: View {
     private func routeTitle(_ route: AppRoute) -> String {
         switch route {
         case .library:
-            l10n.t("游戏库", "Library")
+            l10n.t("主页", "Home")
         case .containers:
             l10n.t("容器", "Containers")
         case .settings:

@@ -555,4 +555,203 @@ extension BackendService {
         await refreshBottles()
     }
 
+    /// Checks whether a container's effective engine changed since `last_booted_wine_root`.
+    /// If changed (or forced), stops any old `wineserver` for the prefix, runs `wineboot -u`
+    /// with the effective engine to refresh system DLLs while preserving `drive_c`, installed
+    /// apps, Steam, saves, fonts, and registry, and updates `last_booted_wine_root`.
+    @discardableResult
+    nonisolated static func runWinebootUpdateIfNeededSync(
+        prefixPath: String,
+        effectiveEngine: WineEngineInfo,
+        forceRun: Bool = false,
+        onLog: ((String) -> Void)? = nil
+    ) -> Bool {
+        let trimmedPrefix = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrefix.isEmpty, !isCrossOverBottlePath(trimmedPrefix) else { return false }
+        let prefixURL = URL(fileURLWithPath: trimmedPrefix, isDirectory: true).standardizedFileURL
+        let sysRegPath = prefixURL.appendingPathComponent("system.reg").path
+        guard FileManager.default.fileExists(atPath: sysRegPath) else { return false }
+
+        let meta = WineFontManager.readPrefixMetadata(root: prefixURL)
+        let slot = ContainerEngineSlotConfig.parse(metadata: meta)
+        let effectiveRoot = ContainerEnginePolicy.normalizeWineRoot(effectiveEngine.wineRoot)
+        guard !effectiveRoot.isEmpty else { return false }
+
+        let needsUpdate = forceRun || ContainerEnginePolicy.needsWinebootUpdate(
+            lastBootedWineRoot: slot.lastBootedWineRoot,
+            effectiveWineRoot: effectiveRoot
+        )
+        if !needsUpdate {
+            if ContainerEnginePolicy.normalizeWineRoot(meta[ContainerEnginePolicy.lastBootedWineRootKey] as? String).isEmpty {
+                WineFontManager.updatePrefixMetadata(
+                    root: prefixURL,
+                    fields: [ContainerEnginePolicy.lastBootedWineRootKey: effectiveRoot]
+                )
+            }
+            return false
+        }
+
+        let containerName = prefixURL.lastPathComponent
+        onLog?("[Port86 Engine] Container '\(containerName)' switched engine -> running wineboot -u (preserving prefix data)...")
+
+        let fm = FileManager.default
+        let hostEnv = buildHostEnvironmentSync()
+
+        // Stop any running wineserver spawned by the previous engine first.
+        if let prevRoot = slot.lastBootedWineRoot, !prevRoot.isEmpty {
+            let prevServer = URL(fileURLWithPath: prevRoot, isDirectory: true)
+                .appendingPathComponent("bin/wineserver").path
+            if fm.isExecutableFile(atPath: prevServer) {
+                var prevEnv = hostEnv
+                prevEnv["WINEPREFIX"] = prefixURL.path
+                _ = runProcessWithTimeoutSync(
+                    executable: prevServer,
+                    arguments: ["-k"],
+                    environment: prevEnv,
+                    timeoutSeconds: 8
+                )
+            }
+        }
+
+        let newServer = URL(fileURLWithPath: effectiveRoot, isDirectory: true)
+            .appendingPathComponent("bin/wineserver").path
+        let bootEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: effectiveEngine.wineRoot,
+            frameworksDir: effectiveEngine.frameworksDir,
+            prefixPath: prefixURL.path,
+            userDLLOverrides: ["mscoree": "", "mshtml": ""],
+            baseEnv: hostEnv
+        ))
+        if fm.isExecutableFile(atPath: newServer) {
+            _ = runProcessWithTimeoutSync(
+                executable: newServer,
+                arguments: ["-k"],
+                environment: bootEnv,
+                timeoutSeconds: 8
+            )
+        }
+
+        _ = runProcessWithTimeoutSync(
+            executable: effectiveEngine.runner,
+            arguments: ["wineboot", "-u"],
+            environment: bootEnv,
+            timeoutSeconds: 45
+        )
+        if fm.isExecutableFile(atPath: newServer) {
+            _ = runProcessWithTimeoutSync(
+                executable: newServer,
+                arguments: ["-w"],
+                environment: bootEnv,
+                timeoutSeconds: 20
+            )
+        }
+
+        WineFontManager.updatePrefixMetadata(
+            root: prefixURL,
+            fields: [ContainerEnginePolicy.lastBootedWineRootKey: effectiveRoot]
+        )
+        return true
+    }
+
+    /// Switches a container slot's Wine engine policy (Follow Global Default vs Pinned Engine),
+    /// stops any active wineserver, runs `wineboot -u` to refresh system DLLs without touching
+    /// `drive_c` / saves / installed apps, and optionally normalizes hardcoded items in that container.
+    @discardableResult
+    func switchContainerEngine(
+        prefixPath: String,
+        followGlobal: Bool,
+        pinnedWineRoot: String?,
+        normalizeItemsIn store: LibraryStore? = nil
+    ) async -> Bool {
+        lastError = nil
+        let prefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL
+        let containerName = prefixURL.lastPathComponent
+        let resolution = ContainerEnginePolicy.resolveEffectiveWineRoot(
+            itemWineRoot: nil,
+            containerWineRoot: pinnedWineRoot,
+            containerFollowsGlobal: followGlobal,
+            globalDefaultWineRoot: preferredWineRoot
+        )
+        guard let effectiveEngine = resolveWineEngine(forRoot: resolution.wineRoot) else {
+            lastError = "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
+            return false
+        }
+
+        let opID = operations.start(
+            kind: .containerConfig,
+            title: "切换容器引擎：\(containerName)",
+            phase: "更新容器槽位配置并平滑升级前缀…",
+            detail: effectiveEngine.name,
+            cancellable: false
+        )
+
+        let prevMeta = WineFontManager.readPrefixMetadata(root: prefixURL)
+        let prevSlot = ContainerEngineSlotConfig.parse(metadata: prevMeta)
+        let updatedFields = ContainerEnginePolicy.metadataFields(
+            followGlobal: followGlobal,
+            pinnedWineRoot: followGlobal ? nil : effectiveEngine.wineRoot,
+            lastBootedWineRoot: prevSlot.lastBootedWineRoot
+        )
+        WineFontManager.updatePrefixMetadata(root: prefixURL, fields: updatedFields)
+
+        let didBootUpdate = await Task.detached(priority: .userInitiated) { [weak self] in
+            Self.runWinebootUpdateIfNeededSync(
+                prefixPath: prefixURL.path,
+                effectiveEngine: effectiveEngine,
+                forceRun: false
+            ) { line in
+                Task { @MainActor [weak self] in
+                    self?.appendConsole(line)
+                    self?.appendLiveLog(line + "\n")
+                    self?.operations.appendLog(id: opID, text: line)
+                }
+            }
+        }.value
+
+        var normalizedCount = 0
+        if let store {
+            normalizedCount = normalizeContainerItemsToInheritEngine(prefixPath: prefixURL.path, store: store)
+        }
+
+        let summaryNote = "[Port86 Engine] Container '\(containerName)' engine policy -> \(followGlobal ? "follow_global" : "pinned") (\(effectiveEngine.name)), winebootUpdate=\(didBootUpdate), normalizedItems=\(normalizedCount)"
+        appendConsole(summaryNote)
+        operations.appendLog(id: opID, text: summaryNote)
+        operations.update(
+            id: opID,
+            phase: "容器引擎切换完成",
+            detail: normalizedCount > 0
+                ? "\(effectiveEngine.name) · 已同步 \(normalizedCount) 个程序跟随容器"
+                : effectiveEngine.name,
+            progress: 1.0
+        )
+        completeOperationWithAutoDismiss(id: opID)
+        await refreshPrefixes()
+        return true
+    }
+
+    /// Normalizes hardcoded `LibraryItem.wineRoot` entries belonging to `prefixPath` to `""` (inherit container).
+    @discardableResult
+    func normalizeContainerItemsToInheritEngine(prefixPath: String, store: LibraryStore) -> Int {
+        let records = store.items.map { item in
+            EngineMigrationPlanner.ItemRecord(
+                id: item.id,
+                title: item.title,
+                wineRoot: item.wineRoot,
+                winePrefix: item.winePrefix,
+                isCrossOver: item.runnerMode == .crossoverBottle
+            )
+        }
+        let targets = Set(EngineMigrationPlanner.hardcodedItems(inContainerPath: prefixPath, items: records).map(\.id))
+        guard !targets.isEmpty else { return 0 }
+        var updated = 0
+        for idx in store.items.indices where targets.contains(store.items[idx].id) {
+            store.items[idx].wineRoot = ""
+            updated += 1
+        }
+        if updated > 0 {
+            store.save()
+        }
+        return updated
+    }
 }

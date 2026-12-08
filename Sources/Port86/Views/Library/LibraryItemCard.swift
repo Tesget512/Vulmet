@@ -381,7 +381,7 @@ struct LibraryItemCard: View {
             }
         }
         Divider()
-        Button(l10n.t("从库中移除", "Remove from Library")) {
+        Button(l10n.t("从主页移除", "Remove from Home")) {
             store.delete(id: item.id)
         }
         Button(l10n.t("卸载 / 删除软件…", "Uninstall / Delete Software…"), role: .destructive, action: onRequestUninstall)
@@ -587,7 +587,7 @@ struct LibraryItemListRow: View {
                         }
                     }
                     Divider()
-                    Button(l10n.t("从库中移除", "Remove from Library")) {
+                    Button(l10n.t("从主页移除", "Remove from Home")) {
                         store.delete(id: item.id)
                     }
                     Button(l10n.t("卸载 / 删除软件…", "Uninstall / Delete Software…"), role: .destructive, action: onRequestUninstall)
@@ -645,7 +645,7 @@ struct LibraryItemListRow: View {
                 }
             }
             Divider()
-            Button(l10n.t("从库中移除", "Remove from Library")) {
+            Button(l10n.t("从主页移除", "Remove from Home")) {
                 store.delete(id: item.id)
             }
             Button(l10n.t("卸载 / 删除软件…", "Uninstall / Delete Software…"), role: .destructive, action: onRequestUninstall)

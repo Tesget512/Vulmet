@@ -32,6 +32,11 @@ struct CreatePrefixSheet: View {
                 Section(l10n.t("基本设置", "General")) {
                     TextField(l10n.t("容器名称", "Container Name"), text: $name)
                     Picker(l10n.t("Wine 引擎", "Wine Engine"), selection: $wineRoot) {
+                        Text(l10n.t(
+                            "跟随全局默认（\(service.preferredWineEngine?.name ?? "默认引擎")）",
+                            "Follow Global Default (\(service.preferredWineEngine?.name ?? "Default"))"
+                        ))
+                        .tag("")
                         ForEach(service.detectedWineEngines) { engine in
                             Text(engine.pickerLabel(l10n)).tag(engine.wineRoot)
                         }
@@ -97,6 +102,7 @@ struct CreatePrefixSheet: View {
                         _ = await service.createPrefix(
                             name: targetName,
                             wineRoot: targetWineRoot,
+                            followGlobalEngine: targetWineRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                             cjkFonts: useCJKFonts,
                             fontMode: "noto",
                             fontSmooth: smoothMode,
@@ -119,9 +125,6 @@ struct CreatePrefixSheet: View {
         }
         .frame(width: 540, height: 430)
         .onAppear {
-            if wineRoot.isEmpty {
-                wineRoot = service.preferredWineRoot
-            }
             let isRetinaDisplay = (NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0
             retinaMode = isRetinaDisplay
             dpi = isRetinaDisplay ? 144 : 96
@@ -286,8 +289,8 @@ struct RenamePrefixSheet: View {
                 .disabled(isRenaming)
             if linkedCount > 0 {
                 Text(l10n.t(
-                    "重命名后将自动同步更新 \(linkedCount) 个关联游戏库条目的容器路径，绝不失联。",
-                    "Will automatically update \(linkedCount) linked library item(s) to the new path."
+                    "重命名后将自动同步更新 \(linkedCount) 个关联主页条目的容器路径，绝不失联。",
+                    "Will automatically update \(linkedCount) linked Home item(s) to the new path."
                 ))
                 .font(.caption)
                 .foregroundStyle(.secondary)

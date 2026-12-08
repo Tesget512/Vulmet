@@ -157,7 +157,7 @@ struct InstallExecutableSheet: View {
                 }
 
                 Toggle(
-                    l10n.t("这是绿色单文件程序（无需运行安装向导，直接加入应用库）", "Standalone single executable (skip installer wizard, add directly to Library)"),
+                    l10n.t("这是绿色单文件程序（无需运行安装向导，直接加入主页）", "Standalone single executable (skip installer wizard, add directly to Home)"),
                     isOn: $directMode
                 )
                 .font(.caption)
@@ -349,8 +349,8 @@ struct InstallExecutableSheet: View {
                             .foregroundStyle(.secondary)
                         } else {
                             Text(l10n.t(
-                                "已自动捕获新增或本次覆盖更新的程序，请确认勾选并点击右下角「将选中项收入应用库」。",
-                                "Captured new or updated executables; review the selection and click 'Add Selected to Library'."
+                                "已自动捕获新增或本次覆盖更新的程序，请确认勾选并点击右下角「将选中项收入主页」。",
+                                "Captured new or updated executables; review the selection and click 'Add Selected to Home'."
                             ))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -461,13 +461,13 @@ struct InstallExecutableSheet: View {
                     }
                     Spacer()
                     if let resp = installResponse, !resp.discoveredApps.isEmpty {
-                        Button(l10n.t("将选中项收入应用库", "Add Selected to Library")) {
+                        Button(l10n.t("将选中项收入主页", "Add Selected to Home")) {
                             Task { await commitDiscovered(resp) }
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(selectedShortcutIDs.isEmpty)
                     } else if directMode {
-                        Button(l10n.t("直接加入应用库", "Add Directly to Library")) {
+                        Button(l10n.t("直接加入主页", "Add Directly to Home")) {
                             Task { await addDirectExecutable() }
                         }
                         .buttonStyle(.borderedProminent)
@@ -529,7 +529,7 @@ struct InstallExecutableSheet: View {
             iconPath: gotIcon ? iconOut : "",
             runnerMode: mode,
             selectedBottle: selectedBottle,
-            wineRoot: wineRoot,
+            wineRoot: "",
             winePrefix: mode == .customWine ? effectivePrefixPath : "",
             graphicsBackend: resolvedBackend,
             chromiumCompatMode: detection.recommendedMode,
@@ -613,7 +613,7 @@ struct InstallExecutableSheet: View {
             iconPath: gotIcon ? iconOut : "",
             runnerMode: mode,
             selectedBottle: selectedBottle,
-            wineRoot: wineRoot,
+            wineRoot: "",
             winePrefix: targetPrefix,
             graphicsBackend: backend,
             chromiumCompatMode: chromiumCompatMode,
@@ -652,7 +652,7 @@ struct InstallExecutableSheet: View {
                 iconPath: iconPath,
                 runnerMode: mode,
                 selectedBottle: selectedBottle,
-                wineRoot: wineRoot,
+                wineRoot: "",
                 winePrefix: mode == .customWine ? resp.root : "",
                 graphicsBackend: resolvedBackend,
                 chromiumCompatMode: detectedCompat,

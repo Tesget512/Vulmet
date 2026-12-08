@@ -49,7 +49,7 @@ struct SettingsView: View {
                         section = next
                     })
                 case .engines:
-                    AnyView(EngineSettingsView(service: service))
+                    AnyView(EngineSettingsView(service: service, store: store))
                 case .layers:
                     AnyView(LayerSettingsView(service: service, store: store))
                 case .cache:

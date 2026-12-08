@@ -2,7 +2,7 @@ import Foundation
 import Port86Kit
 
 enum PatcherTab: String, CaseIterable, Identifiable {
-    case library = "Library"
+    case library = "Home"
     case containers = "Containers"
     case settings = "Settings"
     case cache = "Shader Cache"
@@ -12,7 +12,7 @@ enum PatcherTab: String, CaseIterable, Identifiable {
 
     var symbol: String {
         switch self {
-        case .library: return "square.grid.2x2.fill"
+        case .library: return "house.fill"
         case .containers: return "shippingbox.fill"
         case .settings: return "gearshape.fill"
         case .cache: return "internaldrive.fill"
@@ -23,7 +23,7 @@ enum PatcherTab: String, CaseIterable, Identifiable {
     @MainActor
     func title(_ l10n: L10n) -> String {
         switch self {
-        case .library: return l10n.t("应用与游戏库", "Library")
+        case .library: return l10n.t("主页", "Home")
         case .containers: return l10n.t("容器", "Containers")
         case .settings: return l10n.t("设置", "Settings")
         case .cache: return l10n.t("着色器缓存", "Shader Cache")

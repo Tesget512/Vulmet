@@ -15,6 +15,7 @@ struct LibraryView: View {
 
     @State private var searchText = ""
     @State private var filter: LibraryFilter = .all
+    @State private var containerFilterID: String = ""
     @AppStorage("libraryViewMode") private var viewModeRaw: String = LibraryViewMode.grid.rawValue
     @AppStorage("librarySortOrder") private var sortOrderRaw: String = LibrarySortOrder.favoritesFirst.rawValue
     @State private var selectedItemID: UUID?
@@ -65,12 +66,45 @@ struct LibraryView: View {
         return products
     }
 
+    private struct ContainerFilterOption: Identifiable, Hashable {
+        let id: String
+        let label: String
+    }
+
+    private var containerFilterOptions: [ContainerFilterOption] {
+        var seen = Set<String>()
+        var options: [ContainerFilterOption] = []
+        for prefix in service.prefixes {
+            let cid = ContainerID.wine(prefix.path).rawValue
+            if seen.insert(cid).inserted {
+                options.append(ContainerFilterOption(id: cid, label: prefix.name))
+            }
+        }
+        for item in allProducts {
+            let cid = item.resolvedContainerID.rawValue
+            guard !cid.isEmpty, seen.insert(cid).inserted else { continue }
+            let label: String
+            switch item.runnerMode {
+            case .crossoverBottle:
+                label = item.selectedBottle.isEmpty ? "CrossOver" : "CrossOver · \(item.selectedBottle)"
+            case .customWine:
+                let name = URL(fileURLWithPath: item.winePrefix).lastPathComponent
+                label = name.isEmpty ? cid : name
+            }
+            options.append(ContainerFilterOption(id: cid, label: label))
+        }
+        return options
+    }
+
     private var filteredItems: [LibraryItem] {
         let matching = allProducts.filter { item in
             switch filter {
             case .all: break
             case .app: if item.category != .app { return false }
             case .game: if item.category != .game { return false }
+            }
+            if !containerFilterID.isEmpty, item.resolvedContainerID.rawValue != containerFilterID {
+                return false
             }
             let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if q.isEmpty { return true }
@@ -151,7 +185,7 @@ struct LibraryView: View {
             InstallSteamSheet(service: service)
         }
         .confirmationDialog(
-            l10n.t("移除失效库条目？", "Remove Broken Library Items?"),
+            l10n.t("移除失效主页条目？", "Remove Broken Home Items?"),
             isPresented: $confirmBrokenRemoval,
             titleVisibility: .visible
         ) {
@@ -245,7 +279,8 @@ struct LibraryView: View {
     }
 
     private var libraryHeaderBar: some View {
-        HStack(spacing: 10) {
+        let containerOptions = containerFilterOptions
+        return HStack(spacing: 10) {
             Picker("", selection: $filter) {
                 ForEach(LibraryFilter.allCases) { itemFilter in
                     Text(itemFilter.title(l10n)).tag(itemFilter)
@@ -253,7 +288,23 @@ struct LibraryView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 216)
+            .frame(width: 196)
+
+            Picker(
+                l10n.t("容器槽位", "Container Slot"),
+                selection: $containerFilterID
+            ) {
+                Text(l10n.t("全部容器", "All Containers")).tag("")
+                ForEach(containerOptions) { option in
+                    Text(option.label).tag(option.id)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .frame(minWidth: 108, maxWidth: 156)
+            .accessibilityIdentifier("home-container-filter")
+            .help(l10n.t("按独立容器槽位筛选应用", "Filter apps by container slot"))
 
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
@@ -305,7 +356,7 @@ struct LibraryView: View {
             .pickerStyle(.menu)
             .controlSize(.small)
             .frame(width: 112)
-            .help(l10n.t("游戏库排序", "Sort Library"))
+            .help(l10n.t("主页排序", "Sort Home"))
 
             Picker(
                 l10n.t("视图模式", "View Mode"),
@@ -347,7 +398,7 @@ struct LibraryView: View {
             }
             .buttonStyle(.borderless)
             .disabled(service.isBusy || service.isRefreshing)
-            .help(l10n.t("刷新游戏库", "Refresh Library"))
+            .help(l10n.t("刷新主页", "Refresh Home"))
 
             Menu {
                 Button {
@@ -986,7 +1037,7 @@ private struct UninstallSoftwareSheet: View {
 
                         Spacer(minLength: 0)
 
-                        Button(l10n.t("仅移除容器软链并移出库", "Remove Symlink & Library Entry Only")) {
+                        Button(l10n.t("仅移除容器软链并移出主页", "Remove Symlink & Home Entry Only")) {
                             runAction {
                                 await service.uninstallGreenSymlinkItem(item, trashSource: false, store: store)
                             }
@@ -1003,7 +1054,7 @@ private struct UninstallSoftwareSheet: View {
                             }
                         } label: {
                             Label(
-                                l10n.t("同时将源目录移入废纸篓并移出库", "Move Source Folder to Trash & Remove"),
+                                l10n.t("同时将源目录移入废纸篓并移出主页", "Move Source Folder to Trash & Remove"),
                                 systemImage: "trash"
                             )
                         }
@@ -1040,7 +1091,7 @@ private struct UninstallSoftwareSheet: View {
                             }
                         } label: {
                             Label(
-                                l10n.t("将程序目录移入废纸篓并移出库", "Move App Folder to Trash & Remove"),
+                                l10n.t("将程序目录移入废纸篓并移出主页", "Move App Folder to Trash & Remove"),
                                 systemImage: "trash"
                             )
                         }
@@ -1059,7 +1110,7 @@ private struct UninstallSoftwareSheet: View {
 
                         Spacer(minLength: 0)
 
-                        Button(l10n.t("仅从库中移除", "Remove from Library Only")) {
+                        Button(l10n.t("仅从主页移除", "Remove from Home Only")) {
                             store.delete(id: item.id)
                             dismiss()
                         }

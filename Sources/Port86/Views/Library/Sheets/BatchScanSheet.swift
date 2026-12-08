@@ -185,7 +185,7 @@ struct BatchScanSheet: View {
                     workingDir: rec.windowsWorkdir ?? "",
                     iconPath: okIcon ? iconOut : "",
                     runnerMode: .customWine,
-                    wineRoot: wineRoot,
+                    wineRoot: "",
                     winePrefix: selectedPrefixPath,
                     graphicsBackend: resolvedBackend,
                     chromiumCompatMode: detection.recommendedMode,
@@ -213,7 +213,7 @@ struct BatchScanSheet: View {
                     arguments: sc.arguments,
                     iconPath: iconPath,
                     runnerMode: .customWine,
-                    wineRoot: wineRoot,
+                    wineRoot: "",
                     winePrefix: selectedPrefixPath,
                     graphicsBackend: .wineNative,
                     chromiumCompatMode: detectedCompat

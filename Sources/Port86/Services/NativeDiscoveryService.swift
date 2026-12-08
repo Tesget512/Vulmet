@@ -485,7 +485,7 @@ extension BackendService {
         let recordedVerbs = (meta["winetricks_applied"] as? [String]) ?? []
         let installedVerbs = WinetricksRunner.readInstalledVerbs(prefixPath: path, recorded: recordedVerbs)
         let recordedPresets = (meta["presets_applied"] as? [String]) ?? []
-        let recordedWineRoot = meta["wine_root"] as? String
+        let slotConfig = ContainerEngineSlotConfig.parse(metadata: meta)
 
         return PrefixSummary(
             name: dir.lastPathComponent,
@@ -502,7 +502,9 @@ extension BackendService {
             drives: drives,
             customFonts: customFonts,
             dpi: dpi,
-            wineRoot: recordedWineRoot,
+            wineRoot: slotConfig.pinnedWineRoot,
+            followGlobalEngine: slotConfig.followGlobalEngine,
+            lastBootedWineRoot: slotConfig.lastBootedWineRoot,
             winetricksApplied: installedVerbs,
             presetsApplied: recordedPresets,
             accelvkDeployed: accelvkDeployed,
@@ -1070,6 +1072,75 @@ extension BackendService {
             stdout: String(data: outData, encoding: .utf8) ?? "",
             stderr: String(data: errData, encoding: .utf8) ?? ""
         )
+    }
+
+    func prefixSummary(forPath rawPath: String) -> PrefixSummary? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let std = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL.path
+        return prefixes.first(where: {
+            URL(fileURLWithPath: $0.path, isDirectory: true).standardizedFileURL.path == std
+        })
+    }
+
+    /// Single source of truth for resolving a container slot's effective Wine engine.
+    func resolveEffectiveEngine(for prefix: PrefixSummary) -> (resolution: EngineResolution, engine: WineEngineInfo?) {
+        let resolution = ContainerEnginePolicy.resolveEffectiveWineRoot(
+            itemWineRoot: nil,
+            containerWineRoot: prefix.wineRoot,
+            containerFollowsGlobal: prefix.followGlobalEngine,
+            globalDefaultWineRoot: preferredWineRoot
+        )
+        return (resolution, resolveWineEngine(forRoot: resolution.wineRoot))
+    }
+
+    /// Single source of truth for resolving a LibraryItem's effective Wine engine
+    /// across the three-tier inheritance chain (Item Override -> Container Slot -> Global Default).
+    func resolveEffectiveEngine(for item: LibraryItem) -> (resolution: EngineResolution, engine: WineEngineInfo?) {
+        let prefix = prefixSummary(forPath: item.winePrefix)
+        let containerWineRoot: String?
+        let containerFollowsGlobal: Bool
+        if let prefix {
+            containerWineRoot = prefix.wineRoot
+            containerFollowsGlobal = prefix.followGlobalEngine
+        } else if !item.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let meta = WineFontManager.readPrefixMetadata(root: URL(fileURLWithPath: item.winePrefix, isDirectory: true))
+            let slot = ContainerEngineSlotConfig.parse(metadata: meta)
+            containerWineRoot = slot.pinnedWineRoot
+            containerFollowsGlobal = slot.followGlobalEngine
+        } else {
+            containerWineRoot = nil
+            containerFollowsGlobal = true
+        }
+        let resolution = ContainerEnginePolicy.resolveEffectiveWineRoot(
+            itemWineRoot: item.wineRoot,
+            containerWineRoot: containerWineRoot,
+            containerFollowsGlobal: containerFollowsGlobal,
+            globalDefaultWineRoot: preferredWineRoot
+        )
+        return (resolution, resolveWineEngine(forRoot: resolution.wineRoot))
+    }
+
+    func engineDisplayName(forWineRoot rawRoot: String) -> String {
+        let norm = ContainerEnginePolicy.normalizeWineRoot(rawRoot)
+        if !norm.isEmpty,
+           let match = detectedWineEngines.first(where: {
+               ContainerEnginePolicy.normalizeWineRoot($0.wineRoot) == norm
+           }) {
+            return match.name
+        }
+        if !norm.isEmpty {
+            let url = URL(fileURLWithPath: norm)
+            if url.lastPathComponent == "engine" || url.lastPathComponent == "Wine" {
+                let parent = url.deletingLastPathComponent()
+                if parent.lastPathComponent == "Libraries" {
+                    return parent.deletingLastPathComponent().lastPathComponent
+                }
+                return parent.lastPathComponent
+            }
+            return url.lastPathComponent
+        }
+        return preferredWineEngine?.name ?? ""
     }
 
     func resolveWineEngine(forRoot requestedRoot: String) -> WineEngineInfo? {

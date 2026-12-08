@@ -60,6 +60,7 @@ struct WineContainerDetailView: View {
             LazyVStack(alignment: .leading, spacing: 14) {
                 WineOverviewCard(
                     service: service,
+                    store: store,
                     prefix: prefix,
                     onLaunchTool: { launchTool($0) },
                     onRequestClone: onRequestClone,
@@ -191,7 +192,7 @@ struct WineContainerDetailView: View {
         let currentValue = retinaPendingValue ?? prefix.retinaMode
         guard enabled != currentValue, !isApplyingRetina else { return }
         let targetPath = prefix.path
-        let targetWineRoot = prefix.wineRoot
+        let targetWineRoot = service.resolveEffectiveEngine(for: prefix).resolution.wineRoot
         retinaPendingPrefixPath = targetPath
         retinaPendingValue = enabled
         isApplyingRetina = true
@@ -212,9 +213,10 @@ struct WineContainerDetailView: View {
 
     private func launchTool(_ tool: String) {
         Task {
+            let targetWineRoot = service.resolveEffectiveEngine(for: prefix).resolution.wineRoot
             await service.launchPrefixTool(
                 prefixPath: prefix.path,
-                wineRoot: prefix.wineRoot,
+                wineRoot: targetWineRoot,
                 crossoverBottle: nil,
                 tool: tool
             )
@@ -253,7 +255,7 @@ struct WineContainerDetailView: View {
         panel.message = l10n.t("选择 Windows Fonts 文件夹", "Choose the Windows Fonts folder")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let targetPath = prefix.path
-        let targetWineRoot = prefix.wineRoot
+        let targetWineRoot = service.resolveEffectiveEngine(for: prefix).resolution.wineRoot
         let smooth = selectedFontSmooth.rawValue
         Task {
             _ = await service.importWindowsFontsDirectory(

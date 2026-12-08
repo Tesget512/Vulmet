@@ -113,7 +113,7 @@ struct WineAdvancedConfigCard: View {
                                 Task {
                                     _ = await service.applyGamepadMode(
                                         prefixPath: prefix.path,
-                                        wineRoot: prefix.wineRoot,
+                                        wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
                                         mode: selectedGamepadMode
                                     )
                                 }
@@ -141,7 +141,7 @@ struct WineAdvancedConfigCard: View {
                                 Task {
                                     _ = await service.applyPrefixDLLOverrides(
                                         prefixPath: prefix.path,
-                                        wineRoot: prefix.wineRoot,
+                                        wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
                                         specifications: dllOverrides
                                     )
                                 }

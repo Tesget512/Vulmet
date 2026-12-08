@@ -281,6 +281,7 @@ extension BackendService {
     func createPrefix(
         name: String,
         wineRoot: String,
+        followGlobalEngine: Bool? = nil,
         cjkFonts: Bool,
         fontMode: String = "noto",
         fontSmooth: String = "rgb",
@@ -294,6 +295,8 @@ extension BackendService {
             lastError = "Prefix name is required."
             return nil
         }
+        let trimmedRequestedRoot = wineRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldFollowGlobal = followGlobalEngine ?? trimmedRequestedRoot.isEmpty
         guard let engine = resolveWineEngine(forRoot: wineRoot) else {
             lastError = "未检测到已安装的 Wine 引擎，请先下载或导入 Wine 引擎。"
             return nil
@@ -324,6 +327,7 @@ extension BackendService {
         guard await bootstrapPrefixWithWineboot(
             targetURL: targetURL,
             engine: engine,
+            followGlobalEngine: shouldFollowGlobal,
             defaultRetina: defaultRetina,
             effectiveDPI: effectiveDPI,
             operationID: operationID
@@ -372,6 +376,7 @@ extension BackendService {
     private func bootstrapPrefixWithWineboot(
         targetURL: URL,
         engine: WineEngineInfo,
+        followGlobalEngine: Bool,
         defaultRetina: Bool,
         effectiveDPI: Int,
         operationID: UUID
@@ -481,9 +486,14 @@ extension BackendService {
                     retinaEnabled: defaultRetina,
                     dpi: effectiveDPI
                 )
+                let fields = ContainerEnginePolicy.metadataFields(
+                    followGlobal: followGlobalEngine,
+                    pinnedWineRoot: followGlobalEngine ? nil : engine.wineRoot,
+                    lastBootedWineRoot: engine.wineRoot
+                )
                 WineFontManager.updatePrefixMetadata(
                     root: targetURL,
-                    fields: ["wine_root": engine.wineRoot]
+                    fields: fields
                 )
                 return .success(())
             } catch {
@@ -852,7 +862,8 @@ extension BackendService {
         let isRetina = (NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0
         return await createPrefix(
             name: "DefaultApps",
-            wineRoot: preferredWineRoot,
+            wineRoot: "",
+            followGlobalEngine: true,
             cjkFonts: true,
             dpi: isRetina ? 144 : 96,
             preset: "app",

@@ -489,7 +489,8 @@ extension BackendService {
             case .crossoverBottle:
                 await launchPrefixTool(prefixPath: nil, wineRoot: nil, crossoverBottle: item.selectedBottle, tool: "kill")
             case .customWine:
-                await launchPrefixTool(prefixPath: item.winePrefix, wineRoot: item.wineRoot, crossoverBottle: nil, tool: "kill")
+                let resolvedRoot = resolveEffectiveEngine(for: item).resolution.wineRoot
+                await launchPrefixTool(prefixPath: item.winePrefix, wineRoot: resolvedRoot, crossoverBottle: nil, tool: "kill")
             }
         }
     }
@@ -530,7 +531,7 @@ extension BackendService {
         let supportDir = port86SupportDir
         let accelVKDir = installedLayerPath(for: .accelvk)
         let d3dMetalRT = resolvedRuntimePath
-        let baseEngine = item.runnerMode == .customWine ? resolveWineEngine(forRoot: item.wineRoot) : nil
+        let baseEngine = item.runnerMode == .customWine ? resolveEffectiveEngine(for: item).engine : nil
         let bottleName = item.selectedBottle.trimmingCharacters(in: .whitespacesAndNewlines)
         let bottleInfo = item.runnerMode == .crossoverBottle
             ? bottlesResponse?.bottles.first(where: { $0.bottle == bottleName })

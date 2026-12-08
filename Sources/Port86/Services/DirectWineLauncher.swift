@@ -187,7 +187,8 @@ extension BackendService {
             lastError = "目标 Wine 容器目录不存在：\(item.winePrefix)"
             return
         }
-        guard let baseEngine = resolveWineEngine(forRoot: item.wineRoot) else {
+        let engineLookup = resolveEffectiveEngine(for: item)
+        guard let baseEngine = engineLookup.engine else {
             lastError = "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
             return
         }
@@ -262,6 +263,21 @@ extension BackendService {
             var launchWineBin = baseEngine.runner
             let baseWineserverPath = URL(fileURLWithPath: baseEngine.wineRoot, isDirectory: true)
                 .appendingPathComponent("bin/wineserver").path
+
+            // If the container's effective engine changed since last boot, smoothly run `wineboot -u`
+            // before launching so system DLLs match the new engine while preserving all prefix data.
+            if !steamIPCHandoff {
+                _ = Self.runWinebootUpdateIfNeededSync(
+                    prefixPath: item.winePrefix,
+                    effectiveEngine: baseEngine,
+                    forceRun: false
+                ) { logLine in
+                    Task { @MainActor [weak self] in
+                        self?.appendConsole(logLine)
+                        self?.appendSessionLog(itemID: itemID, text: logLine + "\n")
+                    }
+                }
+            }
 
             if backendKind == .wine, let fwDir = baseEngine.frameworksDir, !fwDir.isEmpty {
                 let cacheBase = supportDir.appendingPathComponent("RuntimeCache", isDirectory: true)
@@ -791,7 +807,7 @@ extension BackendService {
                     exePath: steamExe,
                     workingDir: URL(fileURLWithPath: steamExe).deletingLastPathComponent().path,
                     runnerMode: .customWine,
-                    wineRoot: preferredWineRoot,
+                    wineRoot: "",
                     winePrefix: targetPrefix,
                     graphicsBackend: recommendedDefaultBackend(isElectron: false),
                     steamAntiFlicker: globalSteamAntiFlicker

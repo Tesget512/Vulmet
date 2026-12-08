@@ -601,6 +601,8 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
     let customFonts: [String]
     let dpi: Int
     let wineRoot: String?
+    let followGlobalEngine: Bool
+    let lastBootedWineRoot: String?
     let winetricksApplied: [String]
     let presetsApplied: [String]
     let accelvkDeployed: Bool
@@ -627,6 +629,8 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         case customFonts = "custom_fonts"
         case dpi
         case wineRoot = "wine_root"
+        case followGlobalEngine = "follow_global_engine"
+        case lastBootedWineRoot = "last_booted_wine_root"
         case winetricksApplied = "winetricks_applied"
         case presetsApplied = "presets_applied"
         case accelvkDeployed = "accelvk_deployed"
@@ -649,6 +653,8 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         customFonts: [String],
         dpi: Int,
         wineRoot: String?,
+        followGlobalEngine: Bool? = nil,
+        lastBootedWineRoot: String? = nil,
         winetricksApplied: [String],
         presetsApplied: [String],
         accelvkDeployed: Bool = false,
@@ -669,6 +675,9 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         self.customFonts = customFonts
         self.dpi = dpi
         self.wineRoot = wineRoot
+        let normRoot = ContainerEnginePolicy.normalizeWineRoot(wineRoot)
+        self.followGlobalEngine = followGlobalEngine ?? normRoot.isEmpty
+        self.lastBootedWineRoot = lastBootedWineRoot ?? (normRoot.isEmpty ? nil : normRoot)
         self.winetricksApplied = winetricksApplied
         self.presetsApplied = presetsApplied
         self.accelvkDeployed = accelvkDeployed
@@ -692,6 +701,14 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         customFonts = try c.decodeIfPresent([String].self, forKey: .customFonts) ?? []
         dpi = try c.decodeIfPresent(Int.self, forKey: .dpi) ?? 96
         wineRoot = try c.decodeIfPresent(String.self, forKey: .wineRoot)
+        let normRoot = ContainerEnginePolicy.normalizeWineRoot(wineRoot)
+        followGlobalEngine = try c.decodeIfPresent(Bool.self, forKey: .followGlobalEngine) ?? normRoot.isEmpty
+        let decodedLastBooted = ContainerEnginePolicy.normalizeWineRoot(
+            try c.decodeIfPresent(String.self, forKey: .lastBootedWineRoot)
+        )
+        lastBootedWineRoot = !decodedLastBooted.isEmpty
+            ? decodedLastBooted
+            : (normRoot.isEmpty ? nil : normRoot)
         winetricksApplied = try c.decodeIfPresent([String].self, forKey: .winetricksApplied) ?? []
         presetsApplied = try c.decodeIfPresent([String].self, forKey: .presetsApplied) ?? []
         accelvkDeployed = try c.decodeIfPresent(Bool.self, forKey: .accelvkDeployed) ?? false

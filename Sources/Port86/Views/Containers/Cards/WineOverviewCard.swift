@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 
 struct WineOverviewCard: View {
     @ObservedObject var service: BackendService
+    @ObservedObject var store: LibraryStore
     let prefix: PrefixSummary
     let onLaunchTool: (String) -> Void
     let onRequestClone: () -> Void
@@ -14,17 +15,50 @@ struct WineOverviewCard: View {
     @EnvironmentObject private var l10n: L10n
     @State private var isDropTargeted = false
     @State private var showRunningProcesses = false
+    @State private var isSwitchingEngine = false
 
-    private var engineLabel: String? {
-        guard let enginePath = prefix.wineRoot, !enginePath.isEmpty else { return nil }
-        let url = URL(fileURLWithPath: enginePath)
-        if url.lastPathComponent == "engine" {
-            return url.deletingLastPathComponent().lastPathComponent
+    private var effectiveEngineInfo: (resolution: EngineResolution, engine: WineEngineInfo?) {
+        service.resolveEffectiveEngine(for: prefix)
+    }
+
+    private var effectiveEngineLabel: String {
+        let resolved = effectiveEngineInfo
+        if let engine = resolved.engine {
+            return engine.name
         }
-        return url.lastPathComponent
+        let fallback = service.engineDisplayName(forWineRoot: resolved.resolution.wineRoot)
+        return fallback.isEmpty ? l10n.t("默认引擎", "Default Engine") : fallback
+    }
+
+    private var globalDefaultEngineName: String {
+        service.preferredWineEngine?.name ?? l10n.t("未设置", "Not Set")
+    }
+
+    private var currentSlotSelectionTag: String {
+        if prefix.followGlobalEngine {
+            return ""
+        }
+        return ContainerEnginePolicy.normalizeWineRoot(prefix.wineRoot)
+    }
+
+    private var hardcodedContainerItemCount: Int {
+        let records = store.items.map { item in
+            EngineMigrationPlanner.ItemRecord(
+                id: item.id,
+                title: item.title,
+                wineRoot: item.wineRoot,
+                winePrefix: item.winePrefix,
+                isCrossOver: item.runnerMode == .crossoverBottle
+            )
+        }
+        return EngineMigrationPlanner.hardcodedItems(inContainerPath: prefix.path, items: records).count
     }
 
     var body: some View {
+        let resolvedEngine = effectiveEngineInfo
+        let slotTag = currentSlotSelectionTag
+        let hardcodedCount = hardcodedContainerItemCount
+
         ContainerSectionCard {
             HStack(alignment: .center, spacing: 12) {
                 Image(systemName: "shippingbox.fill")
@@ -43,9 +77,10 @@ struct WineOverviewCard: View {
                         if service.isExternalPrefix(prefix.path) {
                             BadgeChip(text: l10n.t("外置挂载", "External"), tint: .blue)
                         }
-                        if let engineLabel {
-                            BadgeChip(text: engineLabel, tint: .secondary)
-                        }
+                        BadgeChip(
+                            text: "\(effectiveEngineLabel) · \(l10n.t(resolvedEngine.resolution.source.containerLabelZH, resolvedEngine.resolution.source.containerLabelEN))",
+                            tint: resolvedEngine.resolution.source == .globalDefault ? .accentColor : .secondary
+                        )
                     }
                     Text(prefix.path)
                         .font(.caption2.monospaced())
@@ -79,6 +114,100 @@ struct WineOverviewCard: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 10) {
+                    Label(l10n.t("运行引擎", "Running Engine"), systemImage: "cpu")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+
+                    Picker(
+                        l10n.t("运行引擎", "Running Engine"),
+                        selection: Binding(
+                            get: { slotTag },
+                            set: { newValue in
+                                guard newValue != slotTag, !isSwitchingEngine else { return }
+                                isSwitchingEngine = true
+                                let targetPath = prefix.path
+                                let followGlobal = newValue.isEmpty
+                                let pinnedRoot: String? = followGlobal ? nil : newValue
+                                Task {
+                                    _ = await service.switchContainerEngine(
+                                        prefixPath: targetPath,
+                                        followGlobal: followGlobal,
+                                        pinnedWineRoot: pinnedRoot,
+                                        normalizeItemsIn: store
+                                    )
+                                    isSwitchingEngine = false
+                                }
+                            }
+                        )
+                    ) {
+                        Text(l10n.t(
+                            "跟随全局默认（\(globalDefaultEngineName)）",
+                            "Follow Global Default (\(globalDefaultEngineName))"
+                        ))
+                        .tag("")
+
+                        ForEach(service.detectedWineEngines) { engine in
+                            Text(engine.pickerLabel(l10n))
+                                .tag(ContainerEnginePolicy.normalizeWineRoot(engine.wineRoot))
+                        }
+
+                        if !slotTag.isEmpty
+                            && !service.detectedWineEngines.contains(where: {
+                                ContainerEnginePolicy.normalizeWineRoot($0.wineRoot) == slotTag
+                            }) {
+                            Text(service.engineDisplayName(forWineRoot: slotTag))
+                                .tag(slotTag)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .disabled(service.isBusy || isSwitchingEngine)
+                    .accessibilityIdentifier("container-slot-engine-picker")
+                    .accessibilityLabel(l10n.t("容器运行引擎", "Container Running Engine"))
+
+                    if isSwitchingEngine {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    if hardcodedCount > 0 {
+                        Button {
+                            _ = service.normalizeContainerItemsToInheritEngine(prefixPath: prefix.path, store: store)
+                        } label: {
+                            Label(
+                                l10n.t(
+                                    "同步 \(hardcodedCount) 个程序跟随容器",
+                                    "Sync \(hardcodedCount) App(s) to Container"
+                                ),
+                                systemImage: "arrow.triangle.2.circlepath"
+                            )
+                        }
+                        .controlSize(.small)
+                        .disabled(service.isBusy || isSwitchingEngine)
+                        .help(l10n.t(
+                            "将该容器内固定绑定旧引擎的程序统一设为「跟随所属容器」",
+                            "Switch apps with hardcoded engine paths in this container to follow the container engine"
+                        ))
+                    }
+                }
+
+                Text(l10n.t(
+                    "切换运行引擎时自动执行 wineboot -u 平滑更新前缀系统组件，完整保留 C 盘文件、已安装程序、Steam 与存档。",
+                    "Switching engines runs wineboot -u to refresh prefix system DLLs while preserving C: drive files, installed apps, Steam, and saves."
+                ))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             Divider()

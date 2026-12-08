@@ -54,7 +54,7 @@ struct WineFontsCard: View {
                         Task {
                             _ = await service.applyCJKFonts(
                                 prefixPath: prefix.path,
-                                wineRoot: prefix.wineRoot,
+                                wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
                                 crossoverBottle: nil,
                                 mode: "noto",
                                 smooth: nil,
@@ -192,7 +192,7 @@ struct WineFontsCard: View {
                     Task {
                         _ = await service.applyCJKFonts(
                             prefixPath: prefix.path,
-                            wineRoot: prefix.wineRoot,
+                            wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
                             crossoverBottle: nil,
                             mode: selectedFontMode.rawValue,
                             smooth: selectedFontSmooth.rawValue,
@@ -221,7 +221,7 @@ struct WineFontsCard: View {
                     Task {
                         _ = await service.applyCJKFonts(
                             prefixPath: prefix.path,
-                            wineRoot: prefix.wineRoot,
+                            wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
                             crossoverBottle: nil,
                             mode: "reset",
                             smooth: selectedFontSmooth.rawValue
@@ -234,7 +234,7 @@ struct WineFontsCard: View {
                     Task {
                         _ = await service.cleanConflictingFonts(
                             prefixPath: prefix.path,
-                            wineRoot: prefix.wineRoot
+                            wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot
                         )
                     }
                 }

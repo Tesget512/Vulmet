@@ -290,7 +290,7 @@ struct ImportFolderSheet: View {
                 if isCommitting {
                     ProgressView().controlSize(.small)
                 }
-                Button(l10n.t("确认导入应用库", "Add to Library")) {
+                Button(l10n.t("确认导入主页", "Add to Home")) {
                     Task { await commitImport() }
                 }
                 .buttonStyle(.borderedProminent)
@@ -418,7 +418,7 @@ struct ImportFolderSheet: View {
             iconPath: gotIcon ? iconOut : "",
             runnerMode: mode,
             selectedBottle: selectedBottle,
-            wineRoot: wineRoot,
+            wineRoot: "",
             winePrefix: mode == .customWine ? targetPrefix : "",
             graphicsBackend: backend,
             chromiumCompatMode: chromiumCompatMode,

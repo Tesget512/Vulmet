@@ -448,7 +448,7 @@ final class BackendService: ObservableObject {
             arguments: "",
             iconPath: "",
             runnerMode: .customWine,
-            wineRoot: preferredWineRoot,
+            wineRoot: "",
             winePrefix: managedSteamPrefixURL.path,
             graphicsBackend: recommendedDefaultBackend(isElectron: false),
             customEnv: [
