@@ -294,6 +294,7 @@ private struct WineOverviewCard: View {
     let onRequestClone: () -> Void
     @EnvironmentObject private var l10n: L10n
     @State private var isDropTargeted = false
+    @State private var showRunningProcesses = false
 
     private var engineLabel: String? {
         guard let enginePath = prefix.wineRoot, !enginePath.isEmpty else { return nil }
@@ -396,6 +397,13 @@ private struct WineOverviewCard: View {
                     Label(l10n.t("克隆", "Clone"), systemImage: "doc.on.doc")
                 }
 
+                Button {
+                    showRunningProcesses = true
+                } label: {
+                    Label(l10n.t("运行中进程", "Running Processes"), systemImage: "list.bullet.rectangle")
+                }
+                .accessibilityLabel(l10n.t("运行中进程", "Running Processes"))
+
                 Button(role: .destructive) {
                     onLaunchTool("kill")
                 } label: {
@@ -404,6 +412,14 @@ private struct WineOverviewCard: View {
                 .accessibilityLabel("Kill Wineserver")
             }
             .controlSize(.small)
+        }
+        .sheet(isPresented: $showRunningProcesses) {
+            ContainerProcessesSheet(
+                service: service,
+                prefix: prefix,
+                onKillWineserver: { onLaunchTool("kill") }
+            )
+            .environmentObject(l10n)
         }
         .overlay {
             if isDropTargeted {
