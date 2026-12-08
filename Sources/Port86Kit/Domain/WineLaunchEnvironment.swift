@@ -24,6 +24,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
     public let deferAccelVKBaseOverridesToRegistry: Bool?
     public let appLocalProxyOverrides: [String: String]
     public let workingDir: String?
+    public let engineCapabilities: WineEngineCapabilities?
 
     public init(
         backend: GraphicsBackendKind,
@@ -48,7 +49,8 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         isElectronOrChromium: Bool = false,
         deferAccelVKBaseOverridesToRegistry: Bool? = nil,
         appLocalProxyOverrides: [String: String] = [:],
-        workingDir: String? = nil
+        workingDir: String? = nil,
+        engineCapabilities: WineEngineCapabilities? = nil
     ) {
         self.backend = backend
         self.wineRoot = wineRoot
@@ -73,6 +75,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         self.deferAccelVKBaseOverridesToRegistry = deferAccelVKBaseOverridesToRegistry
         self.appLocalProxyOverrides = appLocalProxyOverrides
         self.workingDir = workingDir
+        self.engineCapabilities = engineCapabilities
     }
 }
 
@@ -839,6 +842,10 @@ public enum WineLaunchEnvironment {
     }
 
     public static func build(_ input: WineDirectLaunchInput) -> [String: String] {
+        buildWithAdaptation(input).env
+    }
+
+    public static func buildWithAdaptation(_ input: WineDirectLaunchInput) -> (env: [String: String], adaptation: EngineLaunchAdaptation) {
         var env = input.baseEnv
         env["WINEPREFIX"] = input.prefixPath
         env["WINEARCH"] = env["WINEARCH"] ?? "win64"
@@ -855,9 +862,40 @@ public enum WineLaunchEnvironment {
             env["LC_ALL"] = locale
         }
 
+        let resolvedAdaptation: EngineLaunchAdaptation
+        if let explicitCaps = input.engineCapabilities {
+            resolvedAdaptation = WineEngineCapabilities.adaptLaunchConfiguration(
+                capabilities: explicitCaps,
+                requestedBackend: input.backend,
+                requestedSyncMode: input.syncMode,
+                legacyMSync: input.msync,
+                legacyESync: input.esync,
+                isElectronOrChromium: input.isElectronOrChromium
+            )
+        } else {
+            let probedCaps = WineEngineCapabilities.detect(
+                name: "",
+                version: "",
+                wineRoot: input.wineRoot,
+                frameworksDir: input.frameworksDir
+            )
+            if probedCaps.channel == .gcenxDevel || probedCaps.channel == .gcenxStaging || probedCaps.channel == .wine12RC {
+                resolvedAdaptation = WineEngineCapabilities.adaptLaunchConfiguration(
+                    capabilities: probedCaps,
+                    requestedBackend: input.backend,
+                    requestedSyncMode: input.syncMode,
+                    legacyMSync: input.msync,
+                    legacyESync: input.esync,
+                    isElectronOrChromium: input.isElectronOrChromium
+                )
+            } else {
+                resolvedAdaptation = EngineLaunchAdaptation(effectiveSyncMode: input.syncMode)
+            }
+        }
+
         // Apply Wine sync mode (`auto` preserves Electron automatic MSync suppression).
         WineSyncMode.apply(
-            mode: input.syncMode,
+            mode: resolvedAdaptation.effectiveSyncMode,
             legacyMSync: input.msync,
             legacyESync: input.esync,
             isElectronOrChromium: input.isElectronOrChromium,
@@ -975,6 +1013,6 @@ public enum WineLaunchEnvironment {
         // Ensure Steam302 / loopback reverse-proxy domains bypass HTTP proxies.
         SteamCompat.ensureLoopbackNoProxy(in: &env)
 
-        return env
+        return (env, resolvedAdaptation)
     }
 }

@@ -133,8 +133,20 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
     let sha256: String?
     let engineId: String?
     let isReadOnly: Bool
+    let capabilities: WineEngineCapabilities?
 
     var id: String { wineRoot }
+
+    var resolvedCapabilities: WineEngineCapabilities {
+        capabilities ?? WineEngineCapabilities.detect(
+            name: name,
+            version: version,
+            wineRoot: wineRoot,
+            frameworksDir: frameworksDir,
+            appPath: appPath,
+            explicitFlavor: flavor
+        )
+    }
 
     var engineFlavor: WineEngineFlavor {
         WineEngineCatalog.classifyFlavor(
@@ -203,6 +215,7 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         case sha256
         case engineId = "engine_id"
         case isReadOnly = "is_read_only"
+        case capabilities
     }
 
     init(
@@ -221,7 +234,8 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         license: String? = nil,
         sha256: String? = nil,
         engineId: String? = nil,
-        isReadOnly: Bool = false
+        isReadOnly: Bool = false,
+        capabilities: WineEngineCapabilities? = nil
     ) {
         self.name = name
         self.appPath = appPath
@@ -239,6 +253,7 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         self.sha256 = sha256
         self.engineId = engineId
         self.isReadOnly = isReadOnly
+        self.capabilities = capabilities
     }
 
     init(from decoder: Decoder) throws {
@@ -269,6 +284,7 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
             ?? (inferred == .crossoverReadOnly
                 || source == WineEngineCatalog.crossOverReadOnlySource
                 || WineEngineCatalog.isCrossOverBundlePath(wineRoot))
+        capabilities = try c.decodeIfPresent(WineEngineCapabilities.self, forKey: .capabilities)
     }
 }
 

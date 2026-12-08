@@ -600,7 +600,8 @@ struct EditLibraryItemSheet: View {
             dxvkFrameRate: draft.dxvkFrameRate,
             dxmtHud: draft.dxmtHud,
             isElectronOrChromium: isElectron,
-            workingDir: workDir
+            workingDir: workDir,
+            engineCapabilities: baseEngine?.resolvedCapabilities
         ))
 
         let appArgs = ChromiumCompatibility.mergeLaunchArguments(

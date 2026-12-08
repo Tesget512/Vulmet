@@ -151,7 +151,7 @@ extension BackendService {
     func fetchGcenxReleases() async {
         isFetchingReleases = true
         lastError = nil
-        let url = "https://api.github.com/repos/Gcenx/macOS_Wine_builds/releases?per_page=10"
+        let url = "https://api.github.com/repos/Gcenx/macOS_Wine_builds/releases?per_page=20"
         let preferredProxy = await resolvePreferredProxyAsync()
         var res: ProcessResult
         if let preferredProxy {
@@ -181,8 +181,7 @@ extension BackendService {
             let decoded = try JSONDecoder().decode([GcenxRelease].self, from: data)
             gcenxReleases = decoded.map { rel in
                 let filtered = rel.assets.filter { a in
-                    let low = a.name.lowercased()
-                    return (low.hasSuffix(".tar.xz") || low.hasSuffix(".tar.gz")) && low.contains("wine")
+                    WineEngineCapabilities.matchesGcenxAssetName(a.name)
                 }
                 return GcenxRelease(tagName: rel.tagName, name: rel.name, prerelease: rel.prerelease, publishedAt: rel.publishedAt, assets: filtered)
             }.filter { !$0.assets.isEmpty }
@@ -608,9 +607,16 @@ extension BackendService {
             try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
         }.value
 
-        let tarRes = await runExecutableDirect(path: "/usr/bin/tar", arguments: ["-xf", tmpArchive.path, "-C", destDir.path])
+        let tarRes = await extractWineArchive(archiveURL: tmpArchive, to: destDir)
         if tarRes.exitCode == 0 {
             await stripQuarantineAttribute(at: destDir)
+            await writeEngineMetadataIfNeeded(
+                in: destDir,
+                fallbackDisplayName: asset.name,
+                fallbackTag: tagName,
+                sourceURL: asset.browserDownloadUrl,
+                explicitFlavor: WineEngineFlavor.gcenx.rawValue
+            )
         }
         isDownloadingEngine = false
         activeDownloadOperationID = nil
@@ -671,6 +677,175 @@ extension BackendService {
         return false
     }
 
+    private func extractWineArchive(archiveURL: URL, to destDir: URL) async -> ProcessResult {
+        let low = archiveURL.lastPathComponent.lowercased()
+        if low.hasSuffix(".tar.zst") || low.hasSuffix(".tzst") {
+            let zstdCandidates = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"]
+            if let zstdPath = zstdCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+                return await runExecutableDirect(
+                    path: "/usr/bin/tar",
+                    arguments: ["--use-compress-program=\(zstdPath)", "-xf", archiveURL.path, "-C", destDir.path]
+                )
+            }
+            return ProcessResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: "未找到 zstd 解压工具，无法解压 \(archiveURL.lastPathComponent)。"
+            )
+        }
+        return await runExecutableDirect(
+            path: "/usr/bin/tar",
+            arguments: ["-xf", archiveURL.path, "-C", destDir.path]
+        )
+    }
+
+    private nonisolated static func locateWineRootSync(in baseDir: URL) -> (wineRoot: URL, runner: URL, frameworksDir: URL?)? {
+        let fm = FileManager.default
+        let binNames = ["wine", "wine64", "wineloader"]
+        func runnerIn(_ root: URL) -> URL? {
+            for name in binNames {
+                let candidate = root.appendingPathComponent("bin/\(name)")
+                if fm.isExecutableFile(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+            return nil
+        }
+
+        let directCandidates: [(URL, URL?)] = [
+            (baseDir.appendingPathComponent("engine", isDirectory: true), baseDir.appendingPathComponent("frameworks", isDirectory: true)),
+            (baseDir.appendingPathComponent("Contents/Resources/wine", isDirectory: true), baseDir.appendingPathComponent("Contents/Frameworks", isDirectory: true)),
+            (baseDir.appendingPathComponent("Contents/SharedSupport/wine", isDirectory: true), nil),
+            (baseDir.appendingPathComponent("wswine.bundle", isDirectory: true), nil),
+            (baseDir, nil),
+        ]
+        for (candRoot, fwCand) in directCandidates {
+            if let runner = runnerIn(candRoot) {
+                let fw = fwCand.flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+                return (candRoot, runner, fw)
+            }
+        }
+        if let subItems = try? fm.contentsOfDirectory(at: baseDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            for sub in subItems.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let nestedCandidates: [(URL, URL?)] = [
+                    (sub.appendingPathComponent("Contents/Resources/wine", isDirectory: true), sub.appendingPathComponent("Contents/Frameworks", isDirectory: true)),
+                    (sub.appendingPathComponent("engine", isDirectory: true), sub.appendingPathComponent("frameworks", isDirectory: true)),
+                    (sub, nil),
+                ]
+                for (candRoot, fwCand) in nestedCandidates {
+                    if let runner = runnerIn(candRoot) {
+                        let fw = fwCand.flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+                        return (candRoot, runner, fw)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func writeEngineMetadataIfNeeded(
+        in destDir: URL,
+        fallbackDisplayName: String,
+        fallbackTag: String? = nil,
+        sourceURL: String? = nil,
+        explicitFlavor: String? = nil
+    ) async {
+        let metaURL = destDir.appendingPathComponent("port86-engine.json")
+        let located = await Task.detached(priority: .userInitiated) {
+            Self.locateWineRootSync(in: destDir)
+        }.value
+        guard let located else { return }
+
+        var probedVersion = ""
+        let versionRes = await runExecutableDirect(
+            path: located.runner.path,
+            arguments: ["--version"]
+        )
+        if versionRes.exitCode == 0 {
+            let firstLine = versionRes.stdout
+                .split(whereSeparator: \.isNewline)
+                .first
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            if !firstLine.isEmpty {
+                let parsed = WineEngineCapabilities.parseVersion(from: [firstLine])
+                probedVersion = parsed.isEmpty ? firstLine : parsed
+            }
+        }
+
+        await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            var meta: [String: Any] = [:]
+            if let existingData = try? Data(contentsOf: metaURL),
+               let existingJSON = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any] {
+                meta = existingJSON
+            }
+
+            let stdDest = destDir.standardizedFileURL.path
+            let stdWineRoot = located.wineRoot.standardizedFileURL.path
+            let relWineSubdir: String
+            if stdWineRoot == stdDest {
+                relWineSubdir = "."
+            } else if stdWineRoot.hasPrefix(stdDest + "/") {
+                relWineSubdir = String(stdWineRoot.dropFirst(stdDest.count + 1))
+            } else {
+                relWineSubdir = "engine"
+            }
+
+            let existingVersion = (meta["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let finalVersion: String
+            if !probedVersion.isEmpty {
+                finalVersion = probedVersion
+            } else if !existingVersion.isEmpty {
+                finalVersion = existingVersion
+            } else {
+                let parsedFallback = WineEngineCapabilities.parseVersion(from: [fallbackTag ?? "", fallbackDisplayName, destDir.lastPathComponent])
+                finalVersion = parsedFallback.isEmpty ? destDir.lastPathComponent : parsedFallback
+            }
+
+            let existingDisplay = (meta["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let cleanedDisplay = existingDisplay.isEmpty ? fallbackDisplayName : existingDisplay
+            let inferredFlavor = WineEngineCatalog.classifyFlavor(
+                explicit: (meta["flavor"] as? String) ?? explicitFlavor,
+                name: cleanedDisplay,
+                wineRoot: stdWineRoot,
+                appPath: destDir.pathExtension.lowercased() == "app" ? destDir.path : nil
+            )
+            let caps = WineEngineCapabilities.detect(
+                name: cleanedDisplay,
+                version: finalVersion,
+                tagName: fallbackTag,
+                wineRoot: stdWineRoot,
+                frameworksDir: located.frameworksDir?.path,
+                appPath: destDir.pathExtension.lowercased() == "app" ? destDir.path : nil,
+                explicitFlavor: inferredFlavor.rawValue
+            )
+
+            if meta["id"] == nil { meta["id"] = destDir.lastPathComponent }
+            if meta["display_name"] == nil { meta["display_name"] = cleanedDisplay }
+            if meta["flavor"] == nil { meta["flavor"] = inferredFlavor.rawValue }
+            meta["version"] = finalVersion
+            meta["channel"] = (meta["channel"] as? String) ?? caps.channel.rawValue
+            if meta["wine_subdir"] == nil { meta["wine_subdir"] = relWineSubdir }
+            if let fw = located.frameworksDir {
+                let stdFW = fw.standardizedFileURL.path
+                if meta["frameworks_subdir"] == nil && stdFW.hasPrefix(stdDest + "/") {
+                    meta["frameworks_subdir"] = String(stdFW.dropFirst(stdDest.count + 1))
+                }
+            }
+            if meta["supports_msync"] == nil { meta["supports_msync"] = caps.supportsMsync }
+            if meta["supports_d3dmetal_abi"] == nil { meta["supports_d3dmetal_abi"] = caps.supportsD3DMetalABI }
+            if meta["has_gstreamer"] == nil { meta["has_gstreamer"] = caps.hasGStreamer }
+            if let fallbackTag, !fallbackTag.isEmpty, meta["tag"] == nil { meta["tag"] = fallbackTag }
+            if let sourceURL, !sourceURL.isEmpty, meta["source_url"] == nil { meta["source_url"] = sourceURL }
+            if meta["installed_at"] == nil { meta["installed_at"] = Int(Date().timeIntervalSince1970) }
+
+            if let data = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: metaURL, options: .atomic)
+            }
+            _ = fm
+        }.value
+    }
+
     func importLocalWineEngine(url: URL) async -> Bool {
         isDownloadingEngine = true
         let operationID = operations.start(
@@ -689,6 +864,8 @@ extension BackendService {
         }.value
 
         let low = url.lastPathComponent.lowercased()
+        var importedDestDir: URL?
+        var importedDisplayName = url.deletingPathExtension().lastPathComponent
         if url.pathExtension.lowercased() == "app" {
             let validApp = await Task.detached(priority: .userInitiated) {
                 Self.containsValidWineBinarySync(in: url)
@@ -715,6 +892,8 @@ extension BackendService {
             switch copyResult {
             case .success:
                 await stripQuarantineAttribute(at: dest)
+                importedDestDir = dest
+                importedDisplayName = url.deletingPathExtension().lastPathComponent
             case .failure(let error):
                 lastError = error.localizedDescription
                 operations.fail(id: operationID, error: lastError ?? "Wine import failed.")
@@ -723,8 +902,18 @@ extension BackendService {
                 downloadPhase = ""
                 return false
             }
-        } else if low.hasSuffix(".tar.xz") || low.hasSuffix(".tar.gz") || low.hasSuffix(".tgz") || low.hasSuffix(".txz") {
-            let stem = url.deletingPathExtension().deletingPathExtension().lastPathComponent
+        } else if low.hasSuffix(".tar.xz")
+            || low.hasSuffix(".tar.gz")
+            || low.hasSuffix(".tar.zst")
+            || low.hasSuffix(".tgz")
+            || low.hasSuffix(".txz")
+            || low.hasSuffix(".tzst") {
+            let stem: String
+            if low.hasSuffix(".tar.xz") || low.hasSuffix(".tar.gz") || low.hasSuffix(".tar.zst") {
+                stem = url.deletingPathExtension().deletingPathExtension().lastPathComponent
+            } else {
+                stem = url.deletingPathExtension().lastPathComponent
+            }
             let dest = defaultEnginesRoot.appendingPathComponent(stem.isEmpty ? "ImportedWine" : stem, isDirectory: true)
             let existedBefore = await Task.detached(priority: .userInitiated) { () -> Bool in
                 let bgFM = FileManager.default
@@ -733,7 +922,7 @@ extension BackendService {
                 return existed
             }.value
             downloadStatusText = "Extracting \(url.lastPathComponent)..."
-            let res = await runExecutableDirect(path: "/usr/bin/tar", arguments: ["-xf", url.path, "-C", dest.path])
+            let res = await extractWineArchive(archiveURL: url, to: dest)
             if res.exitCode != 0 {
                 if !existedBefore {
                     await Task.detached(priority: .utility) {
@@ -766,13 +955,22 @@ extension BackendService {
                 return false
             }
             await stripQuarantineAttribute(at: dest)
+            importedDestDir = dest
+            importedDisplayName = stem.isEmpty ? "ImportedWine" : stem
         } else {
-            lastError = "Select a Wine *.app bundle or .tar.xz/.tar.gz archive."
+            lastError = "Select a Wine *.app bundle or .tar.xz/.tar.gz/.tar.zst archive."
             operations.fail(id: operationID, error: lastError ?? "Unsupported Wine bundle.")
             activeDownloadOperationID = nil
             isDownloadingEngine = false
             downloadPhase = ""
             return false
+        }
+
+        if let importedDestDir {
+            await writeEngineMetadataIfNeeded(
+                in: importedDestDir,
+                fallbackDisplayName: importedDisplayName
+            )
         }
 
         isDownloadingEngine = false

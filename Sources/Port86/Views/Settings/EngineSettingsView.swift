@@ -9,9 +9,22 @@ struct EngineSettingsView: View {
 
     @State private var pendingRemoveEngine: WineEngineInfo?
     @State private var gcenxReleasesExpanded = true
+    @State private var gcenxChannelFilter: GcenxReleaseChannelFilter = .all
 
     private var hasInstalledGcenx: Bool {
         service.detectedWineEngines.contains { $0.engineFlavor == .gcenx }
+    }
+
+    private var filteredGcenxReleases: [GcenxRelease] {
+        service.gcenxReleases.filter { release in
+            WineEngineCapabilities.matchesGcenxFilter(
+                gcenxChannelFilter,
+                tagName: release.tagName,
+                name: release.name,
+                assetNames: release.assets.map(\.name),
+                prerelease: release.prerelease
+            )
+        }
     }
 
     var body: some View {
@@ -148,6 +161,7 @@ struct EngineSettingsView: View {
     private func installedEngineRow(_ engine: WineEngineInfo) -> some View {
         let isPreferred = service.preferredWineEngine?.id == engine.id
         let flavor = engine.engineFlavor
+        let caps = engine.resolvedCapabilities
 
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: flavorSymbol(flavor))
@@ -188,6 +202,10 @@ struct EngineSettingsView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+
+                if !caps.badgeLabels.isEmpty {
+                    capabilityBadgesRow(caps.badgeLabels)
+                }
 
                 Text(engine.wineRoot)
                     .font(.caption2.monospaced())
@@ -250,6 +268,12 @@ struct EngineSettingsView: View {
     @ViewBuilder
     private func wineCXCatalogRow(_ release: CuratedWineEngineRelease) -> some View {
         let installed = service.isInstalledWineCX(release)
+        let caps = WineEngineCapabilities.forOnlineRelease(
+            tagName: release.tagName,
+            name: release.name,
+            prerelease: false,
+            explicitFlavor: release.flavor.rawValue
+        )
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 Image(systemName: "sparkles")
@@ -290,6 +314,10 @@ struct EngineSettingsView: View {
             Text("v\(release.version) · \(formatByteCount(release.totalDownloadSize)) · SHA-256: \(release.archiveSha256.prefix(16))…")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.tertiary)
+
+            if !caps.badgeLabels.isEmpty {
+                capabilityBadgesRow(caps.badgeLabels)
+            }
         }
         .padding(.vertical, 4)
     }
@@ -333,79 +361,116 @@ struct EngineSettingsView: View {
             }
 
             Text(l10n.t(
-                "上游 \(WineEngineCatalog.gcenxRepository) 官方 Wine Staging / Devel / Stable 构建，原生支持 AccelVK RADV、D3DMetal-x86 与 WineD3D，适合追踪上游 Wine 特性或按应用切换分支。",
-                "Official upstream \(WineEngineCatalog.gcenxRepository) Wine Staging, Devel, and Stable builds. Supports AccelVK RADV, D3DMetal-x86, and WineD3D for upstream compatibility and per-app branch testing."
+                "上游 \(WineEngineCatalog.gcenxRepository) 官方 Wine Staging / Devel / 12.0 RC 构建，支持 AccelVK RADV 与 WineD3D，支持按频道筛选并自动适配引擎能力（缺失 msync 时自动降级为 esync）。",
+                "Official upstream \(WineEngineCatalog.gcenxRepository) Wine Staging, Devel, and 12.0 RC builds. Supports AccelVK RADV and WineD3D with channel filtering and automatic capability adaptation (msync downgrades cleanly to esync)."
             ))
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
 
+            HStack(spacing: 8) {
+                Text(l10n.t("频道筛选", "Channel"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker("", selection: $gcenxChannelFilter) {
+                    ForEach(GcenxReleaseChannelFilter.allCases) { filter in
+                        Text(l10n.t(filter.labelZH, filter.labelEN))
+                            .tag(filter)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(maxWidth: 360)
+                Spacer(minLength: 0)
+            }
+
             if service.gcenxReleases.isEmpty {
                 Text(l10n.t(
-                    "点击「拉取列表」从 GitHub 获取最新发行版与可下载包。",
-                    "Click \"Fetch Releases\" to load available builds from GitHub."
+                    "点击「拉取列表」从 GitHub 获取最新发行版（含 11.23 / 12.0 RC 预览版与可下载包）。",
+                    "Click \"Fetch Releases\" to load the latest builds (including 11.23 and 12.0 RC previews) from GitHub."
                 ))
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
             } else {
                 DisclosureGroup(
                     l10n.t(
-                        "可用发行版（\(service.gcenxReleases.count)）",
-                        "Available Releases (\(service.gcenxReleases.count))"
+                        "可用发行版（\(filteredGcenxReleases.count)/\(service.gcenxReleases.count)）",
+                        "Available Releases (\(filteredGcenxReleases.count)/\(service.gcenxReleases.count))"
                     ),
                     isExpanded: $gcenxReleasesExpanded
                 ) {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(service.gcenxReleases) { release in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Text(release.name.isEmpty ? release.tagName : release.name)
-                                            .font(.caption.weight(.semibold))
-                                            .lineLimit(1)
-                                        Text(release.tagName)
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.secondary)
-                                        if release.prerelease {
-                                            BadgeChip(text: l10n.t("预览", "Pre"), tint: .orange)
-                                        }
-                                        Spacer()
-                                    }
-                                    ForEach(release.assets) { asset in
-                                        HStack(spacing: 8) {
-                                            Text(asset.name)
-                                                .font(.caption2.monospaced())
+                    if filteredGcenxReleases.isEmpty {
+                        Text(l10n.t(
+                            "当前频道筛选条件下暂无匹配版本，可切换为「全部」查看全部上游发行版。",
+                            "No releases match this channel filter. Switch to \"All\" to view all upstream releases."
+                        ))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 6)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                ForEach(filteredGcenxReleases) { release in
+                                    let relCaps = WineEngineCapabilities.forOnlineRelease(
+                                        tagName: release.tagName,
+                                        name: release.name,
+                                        assetNames: release.assets.map(\.name),
+                                        prerelease: release.prerelease,
+                                        explicitFlavor: WineEngineFlavor.gcenx.rawValue
+                                    )
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Text(release.name.isEmpty ? release.tagName : release.name)
+                                                .font(.caption.weight(.semibold))
                                                 .lineLimit(1)
-                                                .truncationMode(.middle)
-                                            Text("· \(formatByteCount(asset.size))")
-                                                .font(.caption2.monospacedDigit())
+                                            Text(release.tagName)
+                                                .font(.caption2.monospaced())
                                                 .foregroundStyle(.secondary)
-                                            Spacer()
-                                            Button {
-                                                Task {
-                                                    _ = await service.downloadAndInstallGcenxAsset(
-                                                        asset,
-                                                        tagName: release.tagName
-                                                    )
-                                                }
-                                            } label: {
-                                                Label(l10n.t("下载安装", "Install"), systemImage: "arrow.down.circle")
+                                            if release.prerelease {
+                                                BadgeChip(text: l10n.t("预览", "Pre"), tint: .orange)
                                             }
-                                            .controlSize(.mini)
-                                            .disabled(service.isDownloadingEngine)
+                                            Spacer()
                                         }
-                                        .padding(.leading, 8)
+                                        if !relCaps.badgeLabels.isEmpty {
+                                            capabilityBadgesRow(relCaps.badgeLabels)
+                                        }
+                                        ForEach(release.assets) { asset in
+                                            HStack(spacing: 8) {
+                                                Text(asset.name)
+                                                    .font(.caption2.monospaced())
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                Text("· \(formatByteCount(asset.size))")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                                Spacer()
+                                                Button {
+                                                    Task {
+                                                        _ = await service.downloadAndInstallGcenxAsset(
+                                                            asset,
+                                                            tagName: release.tagName
+                                                        )
+                                                    }
+                                                } label: {
+                                                    Label(l10n.t("下载安装", "Install"), systemImage: "arrow.down.circle")
+                                                }
+                                                .controlSize(.mini)
+                                                .disabled(service.isDownloadingEngine)
+                                            }
+                                            .padding(.leading, 8)
+                                        }
                                     }
-                                }
-                                .padding(.vertical, 4)
-                                if release.id != service.gcenxReleases.last?.id {
-                                    Divider()
+                                    .padding(.vertical, 4)
+                                    if release.id != filteredGcenxReleases.last?.id {
+                                        Divider()
+                                    }
                                 }
                             }
+                            .padding(.top, 4)
                         }
-                        .padding(.top, 4)
+                        .frame(maxHeight: 260)
                     }
-                    .frame(maxHeight: 260)
                 }
                 .font(.caption.weight(.medium))
             }
@@ -414,6 +479,26 @@ struct EngineSettingsView: View {
     }
 
     // MARK: - Presentation Helpers
+
+    @ViewBuilder
+    private func capabilityBadgesRow(_ badges: [String]) -> some View {
+        HStack(spacing: 5) {
+            ForEach(badges, id: \.self) { label in
+                BadgeChip(text: label, tint: capabilityBadgeTint(label))
+            }
+        }
+    }
+
+    private func capabilityBadgeTint(_ label: String) -> Color {
+        switch label {
+        case "msync": return .teal
+        case "D3DMetal": return .indigo
+        case "Vulkan Portability": return .blue
+        case "GStreamer": return .secondary
+        case "RC": return .orange
+        default: return .secondary
+        }
+    }
 
     private func flavorSymbol(_ flavor: WineEngineFlavor) -> String {
         switch flavor {
@@ -470,6 +555,8 @@ struct EngineSettingsView: View {
             .applicationBundle,
             UTType(filenameExtension: "xz") ?? .data,
             UTType(filenameExtension: "gz") ?? .data,
+            UTType(filenameExtension: "zst") ?? .data,
+            UTType(filenameExtension: "tzst") ?? .data,
             UTType(filenameExtension: "tgz") ?? .data,
             UTType(filenameExtension: "tar") ?? .data,
             .folder,

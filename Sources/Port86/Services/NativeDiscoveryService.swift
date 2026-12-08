@@ -96,6 +96,14 @@ extension BackendService {
                 || source == WineEngineCatalog.crossOverReadOnlySource
                 || WineEngineCatalog.isCrossOverBundlePath(stdRoot)
             let isDef = savedDefault == stdRoot
+            let caps = WineEngineCapabilities.detect(
+                name: name,
+                version: version,
+                wineRoot: stdRoot,
+                frameworksDir: frameworksDir,
+                appPath: appPath,
+                explicitFlavor: explicitFlavor ?? flavor.rawValue
+            )
             results.append(WineEngineInfo(
                 name: name,
                 appPath: appPath,
@@ -112,7 +120,8 @@ extension BackendService {
                 license: license,
                 sha256: sha256,
                 engineId: engineId,
-                isReadOnly: resolvedReadOnly
+                isReadOnly: resolvedReadOnly,
+                capabilities: caps
             ))
         }
 
@@ -291,7 +300,8 @@ extension BackendService {
                         license: eng.license,
                         sha256: eng.sha256,
                         engineId: eng.engineId,
-                        isReadOnly: eng.isReadOnly
+                        isReadOnly: eng.isReadOnly,
+                        capabilities: eng.capabilities
                     )
                 }
             }
@@ -1082,6 +1092,14 @@ extension BackendService {
                         wineRoot: std,
                         appPath: nil
                     )
+                    let fwPath = fm.fileExists(atPath: parentFW) ? parentFW : nil
+                    let caps = WineEngineCapabilities.detect(
+                        name: isCrossOver ? "CrossOver" : URL(fileURLWithPath: std).lastPathComponent,
+                        version: isCrossOver ? "Local" : "custom",
+                        wineRoot: std,
+                        frameworksDir: fwPath,
+                        explicitFlavor: inferredFlavor.rawValue
+                    )
                     return WineEngineInfo(
                         name: isCrossOver ? "CrossOver" : URL(fileURLWithPath: std).lastPathComponent,
                         appPath: nil,
@@ -1094,8 +1112,9 @@ extension BackendService {
                         flavor: inferredFlavor.rawValue,
                         recommended: inferredFlavor == .winecx,
                         isDefault: false,
-                        frameworksDir: fm.fileExists(atPath: parentFW) ? parentFW : nil,
-                        isReadOnly: isCrossOver || std.hasPrefix("/Applications/")
+                        frameworksDir: fwPath,
+                        isReadOnly: isCrossOver || std.hasPrefix("/Applications/"),
+                        capabilities: caps
                     )
                 }
             }

@@ -400,7 +400,7 @@ extension BackendService {
                 workingDir: workDir
             )
 
-            var env = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            let builtLaunch = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
                 backend: backendKind,
                 wineRoot: launchWineRoot,
                 frameworksDir: launchFWDir,
@@ -422,8 +422,11 @@ extension BackendService {
                 dxmtHud: item.dxmtHud,
                 isElectronOrChromium: isElectronApp,
                 appLocalProxyOverrides: proxyDiscovery.overrides,
-                workingDir: workDir
+                workingDir: workDir,
+                engineCapabilities: baseEngine.resolvedCapabilities
             ))
+            var env = builtLaunch.env
+            let engineAdaptation = builtLaunch.adaptation
 
             var appArgs = ChromiumCompatibility.mergeLaunchArguments(
                 mode: item.chromiumCompatMode,
@@ -494,6 +497,8 @@ extension BackendService {
                 "[Port86 Direct] DYLD_FALLBACK_LIBRARY_PATH=\(env["DYLD_FALLBACK_LIBRARY_PATH"] ?? "")",
                 "[Port86 Direct] ARGS=\(wineArgs.joined(separator: " "))",
                 autoProxyNote,
+                engineAdaptation.msyncDowngradeLogMessage ?? "",
+                engineAdaptation.d3dMetalAdvisoryEN.map { "[Port86 Engine] Note: \($0)" } ?? "",
                 steamInhibitClearedNote ?? "",
                 steamGPUAccelNote ?? "",
                 steamScaleNote ?? "",

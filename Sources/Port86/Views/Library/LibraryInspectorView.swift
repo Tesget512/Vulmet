@@ -249,6 +249,31 @@ struct LibraryInspectorView: View {
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
 
+            if item.runnerMode == .customWine,
+               let resolvedEngine = service.resolveWineEngine(forRoot: item.wineRoot) {
+                let adaptation = WineEngineCapabilities.adaptLaunchConfiguration(
+                    capabilities: resolvedEngine.resolvedCapabilities,
+                    requestedBackend: GraphicsBackendKind(rawValue: item.graphicsBackend.rawValue) ?? .wine,
+                    requestedSyncMode: item.options.syncMode,
+                    legacyMSync: item.options.msync,
+                    legacyESync: item.options.esync,
+                    isElectronOrChromium: false
+                )
+                if let advisory = l10n.language == .zhHans ? adaptation.d3dMetalAdvisoryZH : adaptation.d3dMetalAdvisoryEN {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.caption)
+                        Text(advisory)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+            }
+
             inspectorRow(
                 label: l10n.t("运行引擎", "Engine"),
                 value: engineLabel(for: item)
