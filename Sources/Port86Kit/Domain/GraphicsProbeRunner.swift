@@ -1,0 +1,514 @@
+import Foundation
+
+// MARK: - Win64 Graphics & Audio Capability Probe Models
+
+public struct Win64ProbeOSInfo: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let major: UInt32
+    public let minor: UInt32
+    public let build: UInt32
+    public let platformId: UInt32
+    public let csdVersion: String?
+    public let wineVersion: String?
+    public let wineBuildId: String?
+}
+
+public struct Win64ProbeModuleInfo: Codable, Equatable, Identifiable, Sendable {
+    public let name: String
+    public let loaded: Bool
+    public let path: String?
+    public let fileSize: UInt64
+    public let fileVersion: String?
+    public let productVersion: String?
+    public let fileDescription: String?
+    public let companyName: String?
+    public let isVkd3dProton: Bool
+    public let hasAllowFlWithoutSparse: Bool
+    public let isDxvk: Bool
+    public let isWineBuiltin: Bool
+
+    public var id: String { name }
+}
+
+public struct Win64ProbeDXGIAdapter: Codable, Equatable, Identifiable, Sendable {
+    public let index: UInt32
+    public let description: String?
+    public let vendorId: String?
+    public let deviceId: String?
+    public let subSysId: String?
+    public let revision: UInt32
+    public let dedicatedVideoMemory: UInt64
+    public let dedicatedSystemMemory: UInt64
+    public let sharedSystemMemory: UInt64
+    public let flags: UInt32
+    public let driverVersion: String?
+
+    public var id: UInt32 { index }
+}
+
+public struct Win64ProbeD3D12Info: Codable, Equatable, Sendable {
+    public let available: Bool
+    public let error: String?
+    public let createHResult: String?
+    public let adapterIndex: UInt32?
+    public let adapterName: String?
+    public let maxSupportedFeatureLevel: String?
+    public let maxSupportedFeatureLevelRaw: UInt32?
+    public let highestShaderModel: String?
+    public let highestShaderModelRaw: UInt32?
+    public let resourceBindingTier: UInt32?
+    public let tiledResourcesTier: UInt32?
+    public let rovsSupported: Bool?
+    public let conservativeRasterizationTier: UInt32?
+    public let variableShadingRateTier: UInt32?
+    public let shadingRateImageTileSize: UInt32?
+    public let additionalShadingRatesSupported: Bool?
+    public let meshShaderTier: UInt32?
+    public let samplerFeedbackTier: UInt32?
+    public let raytracingTier: UInt32?
+    public let renderPassesTier: UInt32?
+    public let shaderCacheFlags: UInt32?
+    public let shaderCacheFlagsText: String?
+    public let typedUAVLoadAdditionalFormats: Bool?
+    public let doublePrecisionFloatShaderOps: Bool?
+}
+
+public struct Win64ProbeVulkanInfo: Codable, Equatable, Sendable {
+    public let available: Bool
+    public let error: String?
+    public let apiVersion: String?
+    public let apiVersionRaw: UInt32?
+    public let vendorId: String?
+    public let deviceId: String?
+    public let deviceName: String?
+    public let driverId: UInt32?
+    public let driverIdName: String?
+    public let driverName: String?
+    public let driverInfo: String?
+    public let deviceExtensionCount: UInt32?
+    public let sparseBinding: Bool?
+    public let sparseResidencyBuffer: Bool?
+    public let sparseResidencyImage2D: Bool?
+    public let meshShader: Bool?
+    public let taskShader: Bool?
+    public let fragmentShadingRate: Bool?
+    public let conservativeRasterization: Bool?
+    public let fragmentShaderInterlock: Bool?
+    public let rayQuery: Bool?
+    public let rayTracingPipeline: Bool?
+    public let extMeshShader: Bool?
+    public let extFragmentShadingRate: Bool?
+    public let extConservativeRasterization: Bool?
+    public let extFragmentShaderInterlock: Bool?
+    public let extRayQuery: Bool?
+    public let extRayTracingPipeline: Bool?
+}
+
+public struct Win64ProbeD3D11Info: Codable, Equatable, Sendable {
+    public let available: Bool
+    public let createHResult: String?
+    public let maxFeatureLevel: String?
+    public let error: String?
+}
+
+public struct Win64ProbeOpenGLInfo: Codable, Equatable, Sendable {
+    public let available: Bool
+    public let vendor: String?
+    public let renderer: String?
+    public let version: String?
+    public let glslVersion: String?
+    public let error: String?
+}
+
+public struct Win64ProbeAudioInfo: Codable, Equatable, Sendable {
+    public let waveOutNumDevs: UInt32
+    public let mmdevapiOk: Bool
+    public let mmdevapiHResult: String?
+    public let activeRenderEndpoints: UInt32
+    public let defaultRenderEndpoint: String?
+    public let xaudio29Loaded: Bool?
+    public let xaudio29HasCreateExport: Bool?
+    public let xaudio29Ok: Bool?
+    public let xaudio29HResult: String?
+    public let xaudio29Path: String?
+    public let xaudio27Ok: Bool?
+    public let xaudio27HResult: String?
+    public let error: String?
+}
+
+public struct Win64GraphicsProbeReport: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let os: Win64ProbeOSInfo
+    public let environment: [String: String?]
+    public let modules: [Win64ProbeModuleInfo]
+    public let dxgiAdapters: [Win64ProbeDXGIAdapter]
+    public let d3d12: Win64ProbeD3D12Info
+    public let vulkan: Win64ProbeVulkanInfo
+    public let d3d11: Win64ProbeD3D11Info
+    public let opengl: Win64ProbeOpenGLInfo
+    public let audio: Win64ProbeAudioInfo
+}
+
+public struct Win64GraphicsProbeParsedOutput: Equatable, Sendable {
+    public let report: Win64GraphicsProbeReport
+    public let rawJSON: String
+    public let summaryText: String
+}
+
+public enum Win64GraphicsProbeError: LocalizedError, Equatable {
+    case missingProbeBinary([String])
+    case missingJSONPayload
+    case invalidJSON(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingProbeBinary(let searched):
+            return "未找到 port86-gfx-probe.exe（已查找：\(searched.joined(separator: ", "))）"
+        case .missingJSONPayload:
+            return "探针输出中未包含有效的 JSON 能力报告"
+        case .invalidJSON(let detail):
+            return "解析探针 JSON 报告失败：\(detail)"
+        }
+    }
+}
+
+// MARK: - Probe Binary Locator & Output Parser
+
+public enum GraphicsProbeLocator {
+    public static let binaryFileName = "port86-gfx-probe.exe"
+    public static let jsonBeginMarker = "---PORT86-GFX-PROBE-JSON-BEGIN---"
+    public static let jsonEndMarker = "---PORT86-GFX-PROBE-JSON-END---"
+
+    public static func bundledProbeURL(bundleResourceURL: URL? = Bundle.main.resourceURL) -> URL? {
+        bundleResourceURL?
+            .appendingPathComponent("tools", isDirectory: true)
+            .appendingPathComponent(binaryFileName)
+    }
+
+    public static func searchCandidates(
+        supportDir: URL,
+        bundleResourceURL: URL? = Bundle.main.resourceURL,
+        extraDirectories: [String] = []
+    ) -> [String] {
+        var candidates: [String] = []
+        var seen = Set<String>()
+        func add(_ path: String) {
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
+            candidates.append(trimmed)
+        }
+
+        if let bundled = bundledProbeURL(bundleResourceURL: bundleResourceURL) {
+            add(bundled.path)
+        }
+        add(supportDir.appendingPathComponent("Tools/\(binaryFileName)").path)
+        for dir in extraDirectories {
+            add(URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent(binaryFileName).path)
+        }
+        let cwd = FileManager.default.currentDirectoryPath
+        add(URL(fileURLWithPath: cwd, isDirectory: true)
+            .appendingPathComponent("Resources/tools/\(binaryFileName)").path)
+        return candidates
+    }
+
+    public static func locate(
+        supportDir: URL,
+        bundleResourceURL: URL? = Bundle.main.resourceURL,
+        extraDirectories: [String] = []
+    ) throws -> String {
+        let fm = FileManager.default
+        let candidates = searchCandidates(
+            supportDir: supportDir,
+            bundleResourceURL: bundleResourceURL,
+            extraDirectories: extraDirectories
+        )
+        for path in candidates where fm.fileExists(atPath: path) {
+            return path
+        }
+        throw Win64GraphicsProbeError.missingProbeBinary(candidates)
+    }
+
+    public static func parseOutput(_ rawOutput: String) throws -> Win64GraphicsProbeParsedOutput {
+        let normalized = rawOutput.replacingOccurrences(of: "\r\n", with: "\n")
+        let jsonText: String
+        let summaryText: String
+
+        if let beginRange = normalized.range(of: jsonBeginMarker),
+           let endRange = normalized.range(of: jsonEndMarker, range: beginRange.upperBound..<normalized.endIndex) {
+            summaryText = String(normalized[..<beginRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            jsonText = String(normalized[beginRange.upperBound..<endRange.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let firstBrace = normalized.firstIndex(of: "{"),
+                  let lastBrace = normalized.lastIndex(of: "}"),
+                  firstBrace < lastBrace {
+            summaryText = String(normalized[..<firstBrace]).trimmingCharacters(in: .whitespacesAndNewlines)
+            jsonText = String(normalized[firstBrace...lastBrace]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            throw Win64GraphicsProbeError.missingJSONPayload
+        }
+
+        guard let data = jsonText.data(using: .utf8) else {
+            throw Win64GraphicsProbeError.missingJSONPayload
+        }
+        do {
+            let report = try JSONDecoder().decode(Win64GraphicsProbeReport.self, from: data)
+            return Win64GraphicsProbeParsedOutput(
+                report: report,
+                rawJSON: jsonText,
+                summaryText: summaryText
+            )
+        } catch {
+            throw Win64GraphicsProbeError.invalidJSON(error.localizedDescription)
+        }
+    }
+}
+
+// MARK: - AccelVK Prefix Deployment Sync Policy
+
+public struct AccelVKDeploymentSyncCheck: Equatable, Sendable {
+    public let needsRedeploy: Bool
+    public let reason: String?
+
+    public init(needsRedeploy: Bool, reason: String?) {
+        self.needsRedeploy = needsRedeploy
+        self.reason = reason
+    }
+}
+
+public enum AccelVKDeploymentSyncPolicy {
+    private struct MarkerRecord: Codable {
+        let accelvkVersion: String?
+        let vkd3dVersion: String?
+        let dxvkVersion: String?
+        let deployedAt: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case accelvkVersion = "accelvk_version"
+            case vkd3dVersion = "vkd3d_version"
+            case dxvkVersion = "dxvk_version"
+            case deployedAt = "deployed_at"
+        }
+    }
+
+    /// Evaluates whether an existing prefix's deployed vkd3d-proton / DXVK DLLs are missing or out-of-sync
+    /// with the currently active managed graphics layers.
+    public static func evaluate(
+        prefixPath: String,
+        installedAccelVKVersion: String?,
+        installedVKD3DVersion: String?,
+        installedDXVKVersion: String?,
+        vkd3dDir: String?,
+        dxvkDir: String?
+    ) -> AccelVKDeploymentSyncCheck {
+        let hasPayloads = (vkd3dDir?.isEmpty == false) || (dxvkDir?.isEmpty == false)
+        guard hasPayloads else {
+            return AccelVKDeploymentSyncCheck(needsRedeploy: false, reason: nil)
+        }
+
+        let fm = FileManager.default
+        let prefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
+        let markerURL = prefixURL.appendingPathComponent(".port86-accelvk.json")
+
+        guard fm.fileExists(atPath: markerURL.path),
+              let data = try? Data(contentsOf: markerURL),
+              let marker = try? JSONDecoder().decode(MarkerRecord.self, from: data) else {
+            return AccelVKDeploymentSyncCheck(needsRedeploy: true, reason: "missing_marker")
+        }
+
+        if let installedVKD3DVersion, !installedVKD3DVersion.isEmpty,
+           marker.vkd3dVersion != installedVKD3DVersion {
+            return AccelVKDeploymentSyncCheck(
+                needsRedeploy: true,
+                reason: "vkd3d_version_changed(\(marker.vkd3dVersion ?? "none")->\(installedVKD3DVersion))"
+            )
+        }
+        if let installedDXVKVersion, !installedDXVKVersion.isEmpty,
+           marker.dxvkVersion != installedDXVKVersion {
+            return AccelVKDeploymentSyncCheck(
+                needsRedeploy: true,
+                reason: "dxvk_version_changed(\(marker.dxvkVersion ?? "none")->\(installedDXVKVersion))"
+            )
+        }
+        if let installedAccelVKVersion, !installedAccelVKVersion.isEmpty,
+           marker.accelvkVersion != installedAccelVKVersion {
+            return AccelVKDeploymentSyncCheck(
+                needsRedeploy: true,
+                reason: "accelvk_version_changed(\(marker.accelvkVersion ?? "none")->\(installedAccelVKVersion))"
+            )
+        }
+
+        let sys32 = prefixURL.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+        func fileSize(_ url: URL) -> UInt64? {
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  let size = attrs[.size] as? NSNumber else {
+                return nil
+            }
+            return size.uint64Value
+        }
+
+        if let vkd3dDir, !vkd3dDir.isEmpty {
+            let srcCore = URL(fileURLWithPath: vkd3dDir, isDirectory: true)
+                .appendingPathComponent("x64/d3d12core.dll")
+            let dstCore = sys32.appendingPathComponent("d3d12core.dll")
+            if let srcSz = fileSize(srcCore) {
+                guard let dstSz = fileSize(dstCore), dstSz == srcSz else {
+                    return AccelVKDeploymentSyncCheck(needsRedeploy: true, reason: "d3d12core_size_mismatch")
+                }
+            }
+        }
+
+        if let dxvkDir, !dxvkDir.isEmpty {
+            let srcD3D11 = URL(fileURLWithPath: dxvkDir, isDirectory: true)
+                .appendingPathComponent("x64/d3d11.dll")
+            let dstD3D11 = sys32.appendingPathComponent("d3d11.dll")
+            if let srcSz = fileSize(srcD3D11) {
+                guard let dstSz = fileSize(dstD3D11), dstSz == srcSz else {
+                    return AccelVKDeploymentSyncCheck(needsRedeploy: true, reason: "d3d11_size_mismatch")
+                }
+            }
+        }
+
+        return AccelVKDeploymentSyncCheck(needsRedeploy: false, reason: nil)
+    }
+}
+
+// MARK: - Prefix Audio Health Inspector & Repair
+
+public struct PrefixAudioHealth: Equatable, Sendable {
+    public let prefixPath: String
+    public let driverSetting: String?
+    public let hasDisabledOrInvalidDriver: Bool
+    public let brokenNativeAudioOverrides: [String]
+
+    public var isHealthy: Bool {
+        !hasDisabledOrInvalidDriver && brokenNativeAudioOverrides.isEmpty
+    }
+
+    public init(
+        prefixPath: String,
+        driverSetting: String?,
+        hasDisabledOrInvalidDriver: Bool,
+        brokenNativeAudioOverrides: [String]
+    ) {
+        self.prefixPath = prefixPath
+        self.driverSetting = driverSetting
+        self.hasDisabledOrInvalidDriver = hasDisabledOrInvalidDriver
+        self.brokenNativeAudioOverrides = brokenNativeAudioOverrides
+    }
+}
+
+public struct PrefixAudioRepairResult: Equatable, Sendable {
+    public let removedOverrides: [String]
+    public let resetAudioDriverKey: Bool
+
+    public var didChange: Bool {
+        !removedOverrides.isEmpty || resetAudioDriverKey
+    }
+}
+
+public enum PrefixAudioHealthInspector {
+    /// DLL stems written as strict `"native"` by `winetricks faudio` which break modern Wine 10/11
+    /// built-in FAudio (`xaudio2_9.dll` loses `XAudio2Create` export and 32-bit `syswow64` XAudio2 fails).
+    public static let winetricksFAudioOverrideStems: [String] = [
+        "faudio",
+        "sdl2",
+        "xaudio2_0", "xaudio2_1", "xaudio2_2", "xaudio2_3", "xaudio2_4",
+        "xaudio2_5", "xaudio2_6", "xaudio2_7", "xaudio2_8", "xaudio2_9",
+        "x3daudio1_3", "x3daudio1_4", "x3daudio1_5", "x3daudio1_6", "x3daudio1_7",
+        "xapofx1_1", "xapofx1_2", "xapofx1_3", "xapofx1_4", "xapofx1_5",
+        "xactengine3_0", "xactengine3_1", "xactengine3_2", "xactengine3_3",
+        "xactengine3_4", "xactengine3_5", "xactengine3_6", "xactengine3_7",
+    ]
+
+    private static let faudioStemSet = Set(winetricksFAudioOverrideStems)
+
+    public static func inspect(prefixPath: String) -> PrefixAudioHealth {
+        let trimmed = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return PrefixAudioHealth(
+                prefixPath: prefixPath,
+                driverSetting: nil,
+                hasDisabledOrInvalidDriver: false,
+                brokenNativeAudioOverrides: []
+            )
+        }
+        let userRegURL = URL(fileURLWithPath: trimmed, isDirectory: true)
+            .standardizedFileURL
+            .appendingPathComponent("user.reg")
+        guard let userReg = try? String(contentsOf: userRegURL, encoding: .utf8) else {
+            return PrefixAudioHealth(
+                prefixPath: trimmed,
+                driverSetting: nil,
+                hasDisabledOrInvalidDriver: false,
+                brokenNativeAudioOverrides: []
+            )
+        }
+
+        let driverVals = WineRegistryEditor.readSectionValues(in: userReg, section: "[Software\\\\Wine\\\\Drivers]")
+        let audioVal = driverVals.first(where: { $0.key.caseInsensitiveCompare("Audio") == .orderedSame })?.value
+        let hasInvalidDriver: Bool
+        if let audioVal {
+            let norm = audioVal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            hasInvalidDriver = norm.isEmpty || !norm.contains("coreaudio")
+        } else {
+            hasInvalidDriver = false
+        }
+
+        let dllOverrides = WineRegistryEditor.readSectionValues(in: userReg, section: "[Software\\\\Wine\\\\DllOverrides]")
+        var broken: [String] = []
+        for (rawKey, rawMode) in dllOverrides {
+            let stem = WineLaunchEnvironment.normalizeDLLOverrideKey(rawKey)
+            let mode = rawMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if faudioStemSet.contains(stem), (mode == "native" || mode == "n") {
+                broken.append(rawKey)
+            }
+        }
+        broken.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+
+        return PrefixAudioHealth(
+            prefixPath: trimmed,
+            driverSetting: audioVal,
+            hasDisabledOrInvalidDriver: hasInvalidDriver,
+            brokenNativeAudioOverrides: broken
+        )
+    }
+
+    /// Removes broken `winetricks faudio` strict-`"native"` overrides and resets any disabled/non-CoreAudio
+    /// `[Software\\Wine\\Drivers]` `"Audio"` key so Wine 10/11's built-in FAudio & CoreAudio driver work cleanly.
+    @discardableResult
+    public static func repair(prefixPath: String) throws -> PrefixAudioRepairResult {
+        let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
+        let health = inspect(prefixPath: root.path)
+        guard !health.isHealthy else {
+            return PrefixAudioRepairResult(removedOverrides: [], resetAudioDriverKey: false)
+        }
+
+        let userRegURL = root.appendingPathComponent("user.reg")
+        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+
+        if !health.brokenNativeAudioOverrides.isEmpty {
+            let removalKeys = Set(health.brokenNativeAudioOverrides.map { "\"\($0)\"" })
+            userText = WineRegistryEditor.applySectionMutations(
+                in: userText,
+                section: "[Software\\\\Wine\\\\DllOverrides]",
+                updates: [],
+                removals: removalKeys
+            )
+        }
+
+        if health.hasDisabledOrInvalidDriver {
+            userText = WineRegistryEditor.applySectionMutations(
+                in: userText,
+                section: "[Software\\\\Wine\\\\Drivers]",
+                updates: [],
+                removals: ["\"Audio\""]
+            )
+        }
+
+        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
+        return PrefixAudioRepairResult(
+            removedOverrides: health.brokenNativeAudioOverrides,
+            resetAudioDriverKey: health.hasDisabledOrInvalidDriver
+        )
+    }
+}

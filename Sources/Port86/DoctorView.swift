@@ -66,6 +66,7 @@ struct DoctorView: View {
                             }
                         }
 
+                        win64ContainerProbeSection()
                         hostAndRuntimeSection(doc)
                         hostToolsSection(doc)
                         ForEach(doc.hardware.gpus) { gpu in
@@ -78,6 +79,259 @@ struct DoctorView: View {
             }
         }
         }
+        .onAppear {
+            if service.win64ProbePrefixPath.isEmpty {
+                let fallback = service.selectedPrefixPath.isEmpty
+                    ? (service.prefixes.first?.path ?? "")
+                    : service.selectedPrefixPath
+                if !fallback.isEmpty {
+                    service.win64ProbePrefixPath = fallback
+                    service.refreshPrefixAudioHealth(prefixPath: fallback)
+                }
+            } else {
+                service.refreshPrefixAudioHealth(prefixPath: service.win64ProbePrefixPath)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func win64ContainerProbeSection() -> some View {
+        Section(l10n.t("容器图形与音频实测探针（Win64 内部回读）", "Container Graphics & Audio Probe (Win64 In-Prefix)")) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Picker(l10n.t("目标容器", "Container"), selection: Binding(
+                        get: { service.win64ProbePrefixPath },
+                        set: { newPath in
+                            service.win64ProbePrefixPath = newPath
+                            service.refreshPrefixAudioHealth(prefixPath: newPath)
+                        }
+                    )) {
+                        if service.prefixes.isEmpty {
+                            Text(l10n.t("暂无 Wine 容器", "No Wine Containers")).tag("")
+                        }
+                        ForEach(service.prefixes) { p in
+                            Text(p.name).tag(p.path)
+                        }
+                    }
+                    .frame(maxWidth: 220)
+
+                    Picker(l10n.t("图形后端", "Backend"), selection: $service.win64ProbeBackend) {
+                        ForEach([GraphicsBackend.accelvk, .wineNative, .dxvk, .d3dmetal], id: \.self) { b in
+                            Text(b.title(l10n)).tag(b)
+                        }
+                    }
+                    .frame(maxWidth: 200)
+
+                    Spacer(minLength: 0)
+
+                    if !service.win64ProbeRawJSON.isEmpty {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(service.win64ProbeRawJSON, forType: .string)
+                        } label: {
+                            Label(l10n.t("复制探针 JSON", "Copy Probe JSON"), systemImage: "doc.on.doc")
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Button {
+                        Task {
+                            await service.runWin64GraphicsProbe(
+                                prefixPath: service.win64ProbePrefixPath,
+                                backend: service.win64ProbeBackend
+                            )
+                        }
+                    } label: {
+                        if service.isRunningWin64Probe {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text(l10n.t("探测中…", "Probing…"))
+                            }
+                        } else {
+                            Label(l10n.t("运行 Win64 探针", "Run Win64 Probe"), systemImage: "waveform.path.ecg")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(service.isRunningWin64Probe || service.win64ProbePrefixPath.isEmpty)
+                }
+
+                if let audioHealth = service.prefixAudioHealth, !audioHealth.isHealthy {
+                    HStack(alignment: .center, spacing: 8) {
+                        Image(systemName: "speaker.slash.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(l10n.t(
+                                "检测到容器音频配置异常（可能导致无声）",
+                                "Container audio configuration issue detected (may cause silence)"
+                            ))
+                            .font(.caption.bold())
+                            Text(audioHealthSummaryText(audioHealth))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            Task { await service.repairPrefixAudio(prefixPath: audioHealth.prefixPath) }
+                        } label: {
+                            Label(l10n.t("修复音频", "Repair Audio"), systemImage: "wrench.and.screwdriver")
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                }
+
+                if let msg = service.audioRepairStatusMessage {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let err = service.win64ProbeError {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                if let report = service.win64ProbeReport {
+                    Divider()
+                    win64ProbeResultBody(report)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func win64ProbeResultBody(_ report: Win64GraphicsProbeReport) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                StatusPill(
+                    label: report.d3d12.available
+                        ? "D3D12 FL \(report.d3d12.maxSupportedFeatureLevel ?? "?") · SM \(report.d3d12.highestShaderModel ?? "?")"
+                        : l10n.t("D3D12 不可用", "D3D12 Unavailable"),
+                    ok: report.d3d12.available
+                )
+                if report.vulkan.available {
+                    StatusPill(
+                        label: "Vulkan \(report.vulkan.apiVersion ?? "?") · \(report.vulkan.driverName ?? "?") (\(report.vulkan.deviceExtensionCount ?? 0) ext)",
+                        ok: true
+                    )
+                }
+                let xaudioHealthy = (report.audio.xaudio29Ok ?? true) && (report.audio.xaudio27Ok ?? true) && report.audio.mmdevapiOk
+                StatusPill(
+                    label: xaudioHealthy
+                        ? l10n.t("音频就绪", "Audio Ready")
+                        : l10n.t("XAudio2 异常", "XAudio2 Broken"),
+                    ok: xaudioHealthy
+                )
+                Spacer()
+            }
+
+            CompactInfoRow(
+                label: l10n.t("Windows / Wine 版本", "Windows / Wine"),
+                value: "\(report.os.major).\(report.os.minor).\(report.os.build) · Wine \(report.os.wineVersion ?? "?")"
+            )
+
+            if report.d3d12.available {
+                CompactInfoRow(
+                    label: "D3D12 Core",
+                    value: "FL=\(report.d3d12.maxSupportedFeatureLevel ?? "?") · SM \(report.d3d12.highestShaderModel ?? "?") · ResBind=\(report.d3d12.resourceBindingTier ?? 0) · Tiled=\(report.d3d12.tiledResourcesTier ?? 0) · ROV=\(yn(report.d3d12.rovsSupported ?? false))",
+                    monospaced: true
+                )
+                CompactInfoRow(
+                    label: "D3D12 Tiers",
+                    value: "ConsRast=\(report.d3d12.conservativeRasterizationTier ?? 0) · VSR=\(report.d3d12.variableShadingRateTier ?? 0)(tile=\(report.d3d12.shadingRateImageTileSize ?? 0)) · Mesh=\(report.d3d12.meshShaderTier ?? 0) · RT=\(report.d3d12.raytracingTier ?? 0)",
+                    monospaced: true
+                )
+                if let cacheText = report.d3d12.shaderCacheFlagsText {
+                    CompactInfoRow(
+                        label: "D3D12 ShaderCache",
+                        value: cacheText,
+                        monospaced: true
+                    )
+                }
+            } else if let err = report.d3d12.error {
+                CompactInfoRow(label: "D3D12", value: err)
+            }
+
+            if report.vulkan.available {
+                CompactInfoRow(
+                    label: "Vulkan Driver",
+                    value: "\(report.vulkan.deviceName ?? "?") · \(report.vulkan.driverName ?? "?") (\(report.vulkan.driverInfo ?? "?"))"
+                )
+                CompactInfoRow(
+                    label: l10n.t("Vulkan 过滤后扩展", "Wine Vulkan Caps"),
+                    value: "ext=\(report.vulkan.deviceExtensionCount ?? 0) · sparse=\(yn(report.vulkan.sparseBinding ?? false)) · mesh/task=\(yn(report.vulkan.meshShader ?? false))/\(yn(report.vulkan.taskShader ?? false)) · VSR=\(yn(report.vulkan.fragmentShadingRate ?? false)) · ROV=\(yn(report.vulkan.fragmentShaderInterlock ?? false)) · RT=\(yn(report.vulkan.rayTracingPipeline ?? false))",
+                    monospaced: true
+                )
+            }
+
+            CompactInfoRow(
+                label: "D3D11 / OpenGL",
+                value: "D3D11=\(report.d3d11.maxFeatureLevel ?? "N/A") · GL=\(report.opengl.version ?? "N/A") (\(report.opengl.renderer ?? "N/A"))"
+            )
+
+            CompactInfoRow(
+                label: l10n.t("音频链路", "Audio Pipeline"),
+                value: "WinMM=\(report.audio.waveOutNumDevs) · MMDevAPI=\(report.audio.activeRenderEndpoints) (\(report.audio.defaultRenderEndpoint ?? "none")) · XAudio2_9=\(report.audio.xaudio29Ok == true ? "OK" : "BROKEN") · XAudio2_7=\(report.audio.xaudio27Ok == true ? "OK" : "FAILED")"
+            )
+
+            DisclosureGroup(l10n.t("已加载 DLL 与生效环境变量", "Loaded Modules & Active Environment")) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(report.modules) { mod in
+                        CompactInfoRow(
+                            label: mod.name,
+                            value: formatModuleDetail(mod),
+                            monospaced: true
+                        )
+                    }
+                    Divider()
+                    ForEach(["VKD3D_CONFIG", "VKD3D_FEATURE_LEVEL", "MESA_SHADER_CACHE_DIR", "VKD3D_SHADER_CACHE_PATH", "DRIRC_CONFIGDIR", "WINEDLLOVERRIDES"], id: \.self) { key in
+                        let val = report.environment[key] ?? nil
+                        CompactInfoRow(
+                            label: key,
+                            value: val ?? "<unset>",
+                            monospaced: true
+                        )
+                    }
+                }
+                .padding(.top, 4)
+            }
+            .font(.caption)
+        }
+    }
+
+    private func formatModuleDetail(_ mod: Win64ProbeModuleInfo) -> String {
+        guard mod.loaded else { return "NOT LOADED" }
+        var tags: [String] = []
+        if mod.isVkd3dProton { tags.append("vkd3d-proton") }
+        if mod.hasAllowFlWithoutSparse { tags.append("port86:allow_fl_without_sparse") }
+        if mod.isDxvk { tags.append("DXVK") }
+        if mod.isWineBuiltin { tags.append("Wine-builtin") }
+        let tagSuffix = tags.isEmpty ? "" : " [\(tags.joined(separator: ", "))]"
+        return "\(mod.path ?? "?") (\(formatByteCount(mod.fileSize)))\(tagSuffix)"
+    }
+
+    private func audioHealthSummaryText(_ health: PrefixAudioHealth) -> String {
+        var parts: [String] = []
+        if health.hasDisabledOrInvalidDriver {
+            parts.append(l10n.t(
+                "Wine Audio 驱动被设为 \"\(health.driverSetting ?? "")\"（非 coreaudio）",
+                "Wine Audio driver is set to \"\(health.driverSetting ?? "")\" (not coreaudio)"
+            ))
+        }
+        if !health.brokenNativeAudioOverrides.isEmpty {
+            parts.append(l10n.t(
+                "检测到 \(health.brokenNativeAudioOverrides.count) 条 winetricks faudio 强制 native 覆写（破坏 XAudio2_9 与 32 位音频）",
+                "Found \(health.brokenNativeAudioOverrides.count) winetricks faudio strict-native override(s) breaking XAudio2_9 & 32-bit audio"
+            ))
+        }
+        return parts.joined(separator: "；")
     }
 
     private func hostAndRuntimeSection(_ doc: DoctorResponse) -> some View {

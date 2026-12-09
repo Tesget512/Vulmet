@@ -117,6 +117,10 @@ if [ ! -f "$BUNDLED_WINETRICKS" ]; then
   echo "build-app: missing bundled winetricks script $BUNDLED_WINETRICKS" >&2
   exit 1
 fi
+BUNDLED_GFX_PROBE="$REPO_ROOT/Resources/tools/port86-gfx-probe.exe"
+if [ ! -f "$BUNDLED_GFX_PROBE" ] && [ -x "$REPO_ROOT/scripts/build-gfx-probe.sh" ]; then
+  "$REPO_ROOT/scripts/build-gfx-probe.sh" "$BUNDLED_GFX_PROBE" || true
+fi
 case "$(head -n 1 "$BUNDLED_WINETRICKS")" in
   '#!'*) ;;
   *)
@@ -154,6 +158,10 @@ cp -p "$TMP_ICON/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp -R "$TMP_ICON/Wine.app" "$APP_BUNDLE/Contents/Resources/Wine.app"
 cp -p "$BUNDLED_WINETRICKS" "$APP_BUNDLE/Contents/Resources/tools/winetricks"
 chmod 755 "$APP_BUNDLE/Contents/Resources/tools/winetricks"
+if [ -f "$BUNDLED_GFX_PROBE" ]; then
+  cp -p "$BUNDLED_GFX_PROBE" "$APP_BUNDLE/Contents/Resources/tools/port86-gfx-probe.exe"
+  chmod 755 "$APP_BUNDLE/Contents/Resources/tools/port86-gfx-probe.exe"
+fi
 cp -p "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/share/Port86-LICENSE"
 cp -p "$REPO_ROOT/README.md" "$APP_BUNDLE/Contents/Resources/share/Port86-README.md"
 

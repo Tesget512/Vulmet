@@ -137,6 +137,199 @@ extension BackendService {
         doctorResponse = report.0
         rawDoctorJSON = report.1
         doctorState = .ready(report.0)
+        if win64ProbePrefixPath.isEmpty {
+            win64ProbePrefixPath = selectedPrefixPath.isEmpty ? (prefixes.first?.path ?? "") : selectedPrefixPath
+        }
+        if !win64ProbePrefixPath.isEmpty {
+            refreshPrefixAudioHealth(prefixPath: win64ProbePrefixPath)
+        }
+    }
+
+    func refreshPrefixAudioHealth(prefixPath: String) {
+        let target = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else {
+            prefixAudioHealth = nil
+            return
+        }
+        Task { @MainActor [weak self] in
+            let health = await Task.detached(priority: .utility) {
+                PrefixAudioHealthInspector.inspect(prefixPath: target)
+            }.value
+            self?.prefixAudioHealth = health
+        }
+    }
+
+    func repairPrefixAudio(prefixPath: String) async {
+        let target = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
+        audioRepairStatusMessage = nil
+        let result: Result<(PrefixAudioRepairResult, PrefixAudioHealth), Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let repaired = try PrefixAudioHealthInspector.repair(prefixPath: target)
+                let updated = PrefixAudioHealthInspector.inspect(prefixPath: target)
+                return .success((repaired, updated))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let (repaired, updated)):
+            prefixAudioHealth = updated
+            if repaired.didChange {
+                audioRepairStatusMessage = "已清理 \(repaired.removedOverrides.count) 条异常 FAudio/XAudio2 原生覆写\(repaired.resetAudioDriverKey ? "并恢复 CoreAudio 音频驱动" : "")，Wine 内置 XAudio2/CoreAudio 已恢复。"
+            } else {
+                audioRepairStatusMessage = "容器音频注册表正常，无需修改。"
+            }
+        case .failure(let err):
+            audioRepairStatusMessage = "修复失败：\(err.localizedDescription)"
+        }
+    }
+
+    func runWin64GraphicsProbe(prefixPath: String? = nil, backend: GraphicsBackend? = nil) async {
+        let targetPrefix = (prefixPath ?? win64ProbePrefixPath).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetPrefix.isEmpty, FileManager.default.fileExists(atPath: targetPrefix) else {
+            win64ProbeError = "请先选择一个有效的 Wine 容器目录。"
+            return
+        }
+        let chosenBackend = backend ?? win64ProbeBackend
+        win64ProbePrefixPath = targetPrefix
+        win64ProbeBackend = chosenBackend
+        isRunningWin64Probe = true
+        win64ProbeError = nil
+        audioRepairStatusMessage = nil
+
+        let engineLookup: (resolution: EngineResolution, engine: WineEngineInfo?)
+        if let prefix = prefixSummary(forPath: targetPrefix) {
+            engineLookup = resolveEffectiveEngine(for: prefix)
+        } else {
+            let fallbackRoot = preferredWineRoot
+            engineLookup = (
+                EngineResolution(wineRoot: fallbackRoot, source: .globalDefault),
+                resolveWineEngine(forRoot: fallbackRoot)
+            )
+        }
+        guard let baseEngine = engineLookup.engine else {
+            isRunningWin64Probe = false
+            win64ProbeError = "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
+            return
+        }
+
+        let backendKind = GraphicsBackendKind(rawValue: chosenBackend.rawValue) ?? .wine
+        let accelVKDir = installedLayerPath(for: .accelvk)
+        if backendKind == .accelvk && (accelVKDir?.isEmpty ?? true) {
+            isRunningWin64Probe = false
+            win64ProbeError = "尚未安装 AccelVK，请先在「设置 → 图形转译层」安装 AccelVK。"
+            return
+        }
+
+        let supportDir = port86SupportDir
+        let bundleResURL = Bundle.main.resourceURL
+        let vkd3dDir = installedLayerPath(for: .vkd3dProton)
+        let dxvkUpstreamDir = installedLayerPath(for: .dxvkUpstream)
+        let accelVer = graphicsLayers.first(where: { $0.kind == ManagedLayerKind.accelvk.rawValue })?.version
+        let vkd3dVer = graphicsLayers.first(where: { $0.kind == ManagedLayerKind.vkd3dProton.rawValue })?.version
+        let dxvkVer = graphicsLayers.first(where: { $0.kind == ManagedLayerKind.dxvkUpstream.rawValue })?.version
+        let d3dMetalRT = resolvedRuntimePath
+
+        let outcome: Result<(Win64GraphicsProbeParsedOutput, PrefixAudioHealth), Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let probeExePath = try GraphicsProbeLocator.locate(
+                    supportDir: supportDir,
+                    bundleResourceURL: bundleResURL
+                )
+                let baseWineserverPath = URL(fileURLWithPath: baseEngine.wineRoot, isDirectory: true)
+                    .appendingPathComponent("bin/wineserver").path
+
+                var launchWineRoot = baseEngine.wineRoot
+                var launchFWDir = baseEngine.frameworksDir
+                var launchWineBin = baseEngine.runner
+
+                if backendKind == .wine, let fwDir = baseEngine.frameworksDir, !fwDir.isEmpty {
+                    let cacheBase = supportDir.appendingPathComponent("RuntimeCache", isDirectory: true)
+                    if let cleanFW = try? IsolatedAccelVKRuntimeBuilder.prepareMoltenVKFreeFrameworks(
+                        sourceFrameworksDir: fwDir,
+                        cacheBaseDir: cacheBase
+                    ) {
+                        launchFWDir = cleanFW
+                    }
+                }
+
+                if backendKind == .accelvk, let accelDir = accelVKDir {
+                    let syncCheck = AccelVKDeploymentSyncPolicy.evaluate(
+                        prefixPath: targetPrefix,
+                        installedAccelVKVersion: accelVer,
+                        installedVKD3DVersion: vkd3dVer,
+                        installedDXVKVersion: dxvkVer,
+                        vkd3dDir: vkd3dDir,
+                        dxvkDir: dxvkUpstreamDir
+                    )
+                    if syncCheck.needsRedeploy, (vkd3dDir != nil || dxvkUpstreamDir != nil) {
+                        _ = try? Self.deployAccelVKDLLsSync(
+                            prefixPath: targetPrefix,
+                            vkd3dDir: vkd3dDir,
+                            dxvkDir: dxvkUpstreamDir,
+                            accelvkVersion: accelVer,
+                            vkd3dVersion: vkd3dVer,
+                            dxvkVersion: dxvkVer,
+                            wineBinaryPath: baseEngine.runner,
+                            wineserverPath: baseWineserverPath,
+                            frameworksDir: baseEngine.frameworksDir
+                        )
+                    }
+                    let isolated = try Self.prepareIsolatedAccelVKRuntimeSync(
+                        engine: baseEngine,
+                        accelVKDir: accelDir,
+                        supportDir: supportDir
+                    )
+                    launchWineRoot = isolated.wineRoot
+                    launchFWDir = isolated.frameworksDir
+                    launchWineBin = isolated.wineBinary
+                }
+
+                let mesaCache = ShaderCacheManager.defaultMesaCacheRoot()
+                let vkd3dCache = ShaderCacheManager.defaultVKD3DCacheRoot()
+                let built = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
+                    backend: backendKind,
+                    wineRoot: launchWineRoot,
+                    frameworksDir: launchFWDir,
+                    prefixPath: targetPrefix,
+                    accelVKDir: accelVKDir,
+                    vkd3dCacheDir: vkd3dCache.path,
+                    mesaShaderCacheDir: mesaCache.path,
+                    d3dMetalRuntimeDir: d3dMetalRT.isEmpty ? nil : d3dMetalRT,
+                    locale: "zh_CN.UTF-8",
+                    userEnv: ["WINEDEBUG": "-all"],
+                    baseEnv: ProcessInfo.processInfo.environment,
+                    hudEnabled: false,
+                    syncMode: .auto
+                ))
+
+                let res = Self.runProcessSync(
+                    executable: launchWineBin,
+                    arguments: [probeExePath],
+                    environment: built.env,
+                    currentDirectory: URL(fileURLWithPath: probeExePath).deletingLastPathComponent().path
+                )
+                let parsed = try GraphicsProbeLocator.parseOutput(res.stdout)
+                let audioHealth = PrefixAudioHealthInspector.inspect(prefixPath: targetPrefix)
+                return .success((parsed, audioHealth))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        isRunningWin64Probe = false
+        switch outcome {
+        case .success(let (parsed, audioHealth)):
+            win64ProbeReport = parsed.report
+            win64ProbeRawJSON = parsed.rawJSON
+            win64ProbeSummary = parsed.summaryText
+            prefixAudioHealth = audioHealth
+            win64ProbeError = nil
+        case .failure(let err):
+            win64ProbeError = err.localizedDescription
+            refreshPrefixAudioHealth(prefixPath: targetPrefix)
+        }
     }
 
     func refreshCache() async {

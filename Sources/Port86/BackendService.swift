@@ -28,6 +28,15 @@ final class BackendService: ObservableObject {
     @Published var doctorResponse: DoctorResponse?
     @Published var doctorState: ResourceState<DoctorResponse> = .loading
     @Published var rawDoctorJSON: String = ""
+    @Published var win64ProbeReport: Win64GraphicsProbeReport?
+    @Published var win64ProbeRawJSON: String = ""
+    @Published var win64ProbeSummary: String = ""
+    @Published var win64ProbeError: String?
+    @Published var isRunningWin64Probe: Bool = false
+    @Published var win64ProbePrefixPath: String = ""
+    @Published var win64ProbeBackend: GraphicsBackend = .accelvk
+    @Published var prefixAudioHealth: PrefixAudioHealth?
+    @Published var audioRepairStatusMessage: String?
     @Published var cacheResponse: CacheStatusResponse?
     @Published var cacheState: ResourceState<CacheStatusResponse> = .loading
 

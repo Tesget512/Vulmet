@@ -290,9 +290,16 @@ extension BackendService {
             }
 
             if backendKind == .accelvk, let accelDir = accelVKDir {
-                // Ensure vkd3d-proton / DXVK DLLs are deployed into prefix if missing
-                let marker = URL(fileURLWithPath: item.winePrefix).appendingPathComponent(".port86-accelvk.json")
-                if !FileManager.default.fileExists(atPath: marker.path),
+                // Ensure vkd3d-proton / DXVK DLLs are deployed and kept in sync when managed layers update
+                let syncCheck = AccelVKDeploymentSyncPolicy.evaluate(
+                    prefixPath: item.winePrefix,
+                    installedAccelVKVersion: accelVer,
+                    installedVKD3DVersion: vkd3dVer,
+                    installedDXVKVersion: dxvkVer,
+                    vkd3dDir: vkd3dDir,
+                    dxvkDir: dxvkUpstreamDir
+                )
+                if syncCheck.needsRedeploy,
                    (vkd3dDir != nil || dxvkUpstreamDir != nil) {
                     _ = try? Self.deployAccelVKDLLsSync(
                         prefixPath: item.winePrefix,
@@ -305,6 +312,13 @@ extension BackendService {
                         wineserverPath: baseWineserverPath,
                         frameworksDir: baseEngine.frameworksDir
                     )
+                    let reason = syncCheck.reason ?? "sync"
+                    Task { @MainActor [weak self] in
+                        self?.appendSessionLog(
+                            itemID: itemID,
+                            text: "[Port86 AccelVK] Auto-synced prefix DLLs (\(reason)): vkd3d=\(vkd3dVer ?? "-") dxvk=\(dxvkVer ?? "-") accelvk=\(accelVer ?? "-")\n"
+                        )
+                    }
                 }
                 do {
                     let isolated = try Self.prepareIsolatedAccelVKRuntimeSync(
@@ -335,6 +349,7 @@ extension BackendService {
             let vkd3dCache = ShaderCacheManager.defaultVKD3DCacheRoot()
 
             var displaySyncNote: String? = nil
+            var audioRepairNote: String? = nil
             var steamInhibitClearedNote: String? = nil
             var steamGPUAccelNote: String? = nil
             var steamScaleNote: String? = nil
@@ -367,6 +382,17 @@ extension BackendService {
             // Synchronize container-level High Resolution Mode (`RetinaMode="N"` or `"Y"`) into
             // `user.reg` on every non-IPC launch without ever modifying macOS system HiDPI.
             if !steamIPCHandoff {
+                if let audioRepair = try? PrefixAudioHealthInspector.repair(prefixPath: item.winePrefix),
+                   audioRepair.didChange {
+                    var parts: [String] = []
+                    if !audioRepair.removedOverrides.isEmpty {
+                        parts.append("removed \(audioRepair.removedOverrides.count) stale native FAudio/XAudio2 override(s)")
+                    }
+                    if audioRepair.resetAudioDriverKey {
+                        parts.append("reset invalid Wine Audio driver key to CoreAudio default")
+                    }
+                    audioRepairNote = "[Port86 Audio] Auto-repaired prefix audio: \(parts.joined(separator: "; "))"
+                }
                 if let synced = try? ContainerDisplayPolicy.syncRetinaModeOnLaunch(
                     prefixPath: item.winePrefix,
                     fallbackRetinaMode: fallbackRetina,
@@ -574,6 +600,7 @@ extension BackendService {
             ]
             summaryParts.append(contentsOf: [
                 displaySyncNote ?? "",
+                audioRepairNote ?? "",
                 engineAdaptation.msyncDowngradeLogMessage ?? "",
                 engineAdaptation.d3dMetalAdvisoryEN.map { "[Port86 Engine] Note: \($0)" } ?? "",
                 gamepadOverrideNote ?? "",

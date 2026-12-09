@@ -20,6 +20,8 @@ private struct IsolatedRuntimeStampV2: Codable {
     let sourceFrameworksDir: String?
     let accelvkDir: String
     let accelvkLibMTime: Int
+    let radeonLibMTime: Int?
+    let radeonLibSize: UInt64?
     let schemaVersion: Int
 }
 
@@ -39,6 +41,10 @@ public enum IsolatedAccelVKRuntimeBuilder {
             ])
         }
         let libMTime = Int(((try? fm.attributesOfItem(atPath: accelLib.path)[.modificationDate] as? Date)?.timeIntervalSince1970) ?? 0)
+        let radeonLib = URL(fileURLWithPath: accelVKDir).appendingPathComponent("libvulkan_radeon.dylib")
+        let radeonAttrs = try? fm.attributesOfItem(atPath: radeonLib.path)
+        let radeonMTime = Int(((radeonAttrs?[.modificationDate] as? Date)?.timeIntervalSince1970) ?? 0)
+        let radeonSize = (radeonAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
 
         let keyStr = "\(sourceWineRoot)|\(sourceFrameworksDir ?? "")|\(accelVKDir)|v2"
         let keyHash = SHA256.hash(data: Data(keyStr.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -50,7 +56,9 @@ public enum IsolatedAccelVKRuntimeBuilder {
             sourceFrameworksDir: sourceFrameworksDir,
             accelvkDir: accelVKDir,
             accelvkLibMTime: libMTime,
-            schemaVersion: 2
+            radeonLibMTime: radeonMTime,
+            radeonLibSize: radeonSize,
+            schemaVersion: 3
         )
 
         let srcWineURL = URL(fileURLWithPath: sourceWineRoot, isDirectory: true).standardizedFileURL
@@ -91,6 +99,8 @@ public enum IsolatedAccelVKRuntimeBuilder {
            existing.sourceFrameworksDir == desiredStamp.sourceFrameworksDir,
            existing.accelvkDir == desiredStamp.accelvkDir,
            existing.accelvkLibMTime == desiredStamp.accelvkLibMTime,
+           existing.radeonLibMTime == desiredStamp.radeonLibMTime,
+           existing.radeonLibSize == desiredStamp.radeonLibSize,
            existing.schemaVersion == desiredStamp.schemaVersion,
            fm.isExecutableFile(atPath: expectedRunner),
            fm.fileExists(atPath: clonedWineRoot.appendingPathComponent("lib/libMoltenVK.dylib").path),

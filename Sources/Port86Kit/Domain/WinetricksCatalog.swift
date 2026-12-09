@@ -111,7 +111,7 @@ public enum WinetricksCatalog {
         WinetricksVerbItem(verb: "xact", title: "XACT 音频库", zhSummary: "传统 DirectX 音频引擎依赖", enSummary: "Legacy DirectX audio engine runtime", category: .directX),
 
         // Media & Codecs
-        WinetricksVerbItem(verb: "faudio", title: "FAudio", zhSummary: "XAudio2 高兼容开源音频实现", enSummary: "High-compatibility XAudio2 implementation", category: .media, recommended: true),
+        WinetricksVerbItem(verb: "faudio", title: "FAudio (旧版兼容)", zhSummary: "仅旧版 Wine 使用；Wine 10/11 已内置 FAudio，覆盖安装会导致 XAudio2_9 与 32 位无声", enSummary: "Legacy Wine only; Wine 10/11 already bundles FAudio and overriding breaks XAudio2_9 & 32-bit audio", category: .media, recommended: false),
         WinetricksVerbItem(verb: "mf", title: "Media Foundation", zhSummary: "现代游戏过场 MP4/WMV 视频解码", enSummary: "Modern cutscene MP4/WMV video playback", category: .media),
         WinetricksVerbItem(verb: "quartz", title: "DirectShow (quartz)", zhSummary: "日系游戏与老软件视频播放", enSummary: "DirectShow playback for older games/VNs", category: .media),
         WinetricksVerbItem(verb: "lavfilters", title: "LAV Filters", zhSummary: "通用开源音视频分离与解码器", enSummary: "Open-source audio/video splitter & decoders", category: .media),
@@ -131,11 +131,11 @@ public enum WinetricksCatalog {
     public static let presets: [WinetricksScenePreset] = [
         WinetricksScenePreset(
             id: "standard",
-            zhTitle: "标准六件套",
+            zhTitle: "标准基础运行库",
             enTitle: "Standard Base",
-            zhSummary: "corefonts + vcrun2022 + d3dcompiler_47/43 + d3dx11_43 + faudio",
-            enSummary: "corefonts + vcrun2022 + d3dcompiler_47/43 + d3dx11_43 + faudio",
-            verbs: ["corefonts", "vcrun2022", "d3dcompiler_47", "d3dcompiler_43", "d3dx11_43", "faudio"]
+            zhSummary: "corefonts + vcrun2022 + d3dcompiler_47/43 + d3dx11_43（使用 Wine 内置 FAudio）",
+            enSummary: "corefonts + vcrun2022 + d3dcompiler_47/43 + d3dx11_43 (uses Wine built-in FAudio)",
+            verbs: ["corefonts", "vcrun2022", "d3dcompiler_47", "d3dcompiler_43", "d3dx11_43"]
         ),
         WinetricksScenePreset(
             id: "game",
@@ -165,9 +165,9 @@ public enum WinetricksCatalog {
             id: "media",
             zhTitle: "音视频与过场动画",
             enTitle: "Media & Cutscenes",
-            zhSummary: "Media Foundation + DirectShow + LAV + FAudio",
-            enSummary: "Media Foundation + DirectShow + LAV + FAudio",
-            verbs: ["mf", "quartz", "lavfilters", "faudio"]
+            zhSummary: "Media Foundation + DirectShow + LAV（音频由 Wine 内置 FAudio/CoreAudio 提供）",
+            enSummary: "Media Foundation + DirectShow + LAV (audio provided by Wine built-in FAudio/CoreAudio)",
+            verbs: ["mf", "quartz", "lavfilters"]
         ),
     ]
 
