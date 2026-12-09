@@ -140,6 +140,10 @@ public enum WineLaunchEnvironment {
     /// triggering repeated shader eviction/recompilation). Follows Mesa upstream default multi-file mode.
     public static let defaultMesaShaderCacheMaxSize: String = "12G"
 
+    /// Opt-in vkd3d-proton config flag for AccelVK (macOS AMDRadeonX6000.kext has no sparse/PRT
+    /// support, so TiledResourcesTier stays honestly 0 while FL 12_0/12_1 are decoupled).
+    public static let defaultAccelVKVKD3DConfig: String = "allow_fl_without_sparse"
+
     /// Standard Windows non-KnownDLL proxy DLL stems commonly shipped next to an app executable
     /// (UnityDoorstop/BepInEx/MelonLoader/UE4SS/ASI loaders, localization hooks, input/audio/legacy DX wrappers).
     /// Deliberately excludes Wine KnownDLLs and D3D9-D3D12 graphics backend DLLs.
@@ -1010,6 +1014,7 @@ public enum WineLaunchEnvironment {
             injectDefaultEnvIfUnset(key: "MESA_SHADER_CACHE_DIR", value: resolvedMesaCacheDir, into: &env, userEnv: input.userEnv)
             injectDefaultEnvIfUnset(key: "MESA_SHADER_CACHE_MAX_SIZE", value: resolvedMesaMaxSize, into: &env, userEnv: input.userEnv)
             injectDefaultEnvIfUnset(key: "VKD3D_SHADER_CACHE_PATH", value: resolvedVKD3DCacheDir, into: &env, userEnv: input.userEnv)
+            injectDefaultEnvIfUnset(key: "VKD3D_CONFIG", value: Self.defaultAccelVKVKD3DConfig, into: &env, userEnv: input.userEnv)
             if let drircDir = resolveAccelVKDrircConfigDir(accelVKDir: input.accelVKDir) {
                 injectDefaultEnvIfUnset(key: "DRIRC_CONFIGDIR", value: drircDir, into: &env, userEnv: input.userEnv)
             }

@@ -1,0 +1,257 @@
+Subject: [PATCH] vkd3d: decouple max_feature_level from TiledResourcesTier via opt-in allow_fl_without_sparse
+
+On macOS AccelVK (RADV over AMDRadeonX6000.kext), the kernel driver does not
+expose sparse / PRT memory binding (sparseBinding = VK_FALSE), which sets
+TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED (0). Upstream
+vkd3d-proton gates D3D_FEATURE_LEVEL_12_0 on TiledResourcesTier >= 2, locking
+max_feature_level at 11_1 and forcing UE5 titles to fall back to SM5 without
+startup PSO precompilation.
+
+This patch adds an opt-in VKD3D_CONFIG=allow_fl_without_sparse flag:
+- Only activates when allow_fl_without_sparse is set AND !features->sparseBinding.
+- Decouples FL 12_0 (and naturally 12_1 if ROVs + ConservativeRasterizationTier >= 1
+  are genuinely supported) from TiledResourcesTier >= 2 while keeping FL 12_2
+  strictly gated on all hardware capabilities.
+- Keeps TiledResourcesTier honestly reported as 0 (NOT_SUPPORTED) across all
+  CheckFeatureSupport queries.
+- Hardens CreateReservedResource / CreateReservedResource1 / CreateReservedResource2,
+  GetResourceTiling, UpdateTileMappings, and CopyTileMappings when TiledResourcesTier == 0
+  or sparseBinding is unavailable so callers receive a one-time warning and E_NOTIMPL
+  (or safe no-op) without crashing or submitting invalid Vulkan sparse operations.
+
+---
+diff --git a/include/private/config_flag_decl.h b/include/private/config_flag_decl.h
+index 50c6761..a3a5582 100644
+--- a/include/private/config_flag_decl.h
++++ b/include/private/config_flag_decl.h
+@@ -76,3 +76,4 @@ VKD3D_DECL_CONFIG("adreno_7xx_extra_compat", ADRENO_7XX_EXTRA_COMPAT)
+ VKD3D_DECL_CONFIG("descriptor_heap_robustness", DESCRIPTOR_HEAP_ROBUSTNESS)
+ VKD3D_DECL_CONFIG("no_default_heap_robustness", NO_DEFAULT_HEAP_ROBUSTNESS)
+ VKD3D_DECL_CONFIG("clear_table_offsets_on_rebind", CLEAR_TABLE_OFFSETS_ON_REBIND)
++VKD3D_DECL_CONFIG("allow_fl_without_sparse", ALLOW_FL_WITHOUT_SPARSE)
+diff --git a/include/private/config_flags.h b/include/private/config_flags.h
+index a5768a3..361c54d 100644
+--- a/include/private/config_flags.h
++++ b/include/private/config_flags.h
+@@ -31,7 +31,7 @@ struct vkd3d_config_flags_bitfield
+ 	 * we may end up with stray uninitialized bits which can subtly break bitwise operations later.
+ 	 * Adding more configs will cause the static assert below to fail,
+ 	 * which indicates the need to subtract a reserved bit. */
+-	uint32_t reserved0 : 20;
++	uint32_t reserved0 : 19;
+ };
+ 
+ STATIC_ASSERT(sizeof(struct vkd3d_config_flags_bitfield) == 12);
+diff --git a/include/private/vkd3d_debug.h b/include/private/vkd3d_debug.h
+index 90e7a36..b3d6ec8 100644
+--- a/include/private/vkd3d_debug.h
++++ b/include/private/vkd3d_debug.h
+@@ -119,6 +119,7 @@ const char *debugstr_w(const WCHAR *wstr);
+ #endif
+ 
+ #define FIXME_ONCE VKD3D_DBG_LOG_ONCE(FIXME, TRACE)
++#define WARN_ONCE VKD3D_DBG_LOG_ONCE(WARN, TRACE)
+ 
+ static inline const char *debugstr_guid(const GUID *guid)
+ {
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index c97af6a..5cae6ad 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -23698,7 +23698,8 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
+     unsigned int region_tile = 0, region_idx = 0, range_tile = 0, range_idx = 0;
+     struct d3d12_resource *res = impl_from_ID3D12Resource(resource);
+     struct d3d12_heap *memory_heap = impl_from_ID3D12Heap(heap);
+-    struct d3d12_sparse_info *sparse = &res->sparse;
++    struct d3d12_device *device = command_queue->device;
++    struct d3d12_sparse_info *sparse;
+     D3D12_TILED_RESOURCE_COORDINATE region_coord;
+     struct d3d12_command_queue_submission sub;
+     struct vkd3d_sparse_memory_bind *bind;
+@@ -23716,6 +23717,26 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
+             iface, resource, region_count, region_coords, region_sizes, heap,
+             range_count, range_flags, heap_range_offsets, range_tile_counts, flags);
+ 
++    if (device->d3d12_caps.options.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED ||
++            !device->device_info.features2.features.sparseBinding ||
++            !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING] ||
++            !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING]->queue_count)
++    {
++        WARN_ONCE("Ignoring UpdateTileMappings because tiled/sparse resources are not supported on this device "
++                "(TiledResourcesTier=%u, sparseBinding=%u).\n",
++                device->d3d12_caps.options.TiledResourcesTier,
++                device->device_info.features2.features.sparseBinding);
++        return;
++    }
++
++    if (!res)
++    {
++        WARN_ONCE("Ignoring UpdateTileMappings with NULL resource.\n");
++        return;
++    }
++
++    sparse = &res->sparse;
++
+     /* This can be a fallback sparse resource, just ignore any UpdateTileMapping calls on this. */
+     if (!(res->flags & VKD3D_RESOURCE_RESERVED))
+     {
+@@ -23888,6 +23909,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_CopyTileMappings(ID3D12CommandQueue
+         const D3D12_TILE_REGION_SIZE *region_size, D3D12_TILE_MAPPING_FLAGS flags)
+ {
+     struct d3d12_command_queue *command_queue = impl_from_ID3D12CommandQueue(iface);
++    struct d3d12_device *device = command_queue->device;
+     struct d3d12_resource *dst_res = impl_from_ID3D12Resource(dst_resource);
+     struct d3d12_resource *src_res = impl_from_ID3D12Resource(src_resource);
+     struct d3d12_command_queue_submission sub;
+@@ -23899,6 +23921,25 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_CopyTileMappings(ID3D12CommandQueue
+             iface, dst_resource, dst_region_start_coordinate, src_resource,
+             src_region_start_coordinate, region_size, flags);
+ 
++    if (device->d3d12_caps.options.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED ||
++            !device->device_info.features2.features.sparseBinding ||
++            !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING] ||
++            !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING]->queue_count)
++    {
++        WARN_ONCE("Ignoring CopyTileMappings because tiled/sparse resources are not supported on this device "
++                "(TiledResourcesTier=%u, sparseBinding=%u).\n",
++                device->d3d12_caps.options.TiledResourcesTier,
++                device->device_info.features2.features.sparseBinding);
++        return;
++    }
++
++    if (!dst_res || !src_res || !region_size ||
++            !(dst_res->flags & VKD3D_RESOURCE_RESERVED) || !(src_res->flags & VKD3D_RESOURCE_RESERVED))
++    {
++        WARN_ONCE("Ignoring CopyTileMappings on NULL or non-reserved resource.\n");
++        return;
++    }
++
+     sub.type = VKD3D_SUBMISSION_BIND_SPARSE;
+     sub.bind_sparse.mode = VKD3D_SPARSE_MEMORY_BIND_MODE_COPY;
+     sub.bind_sparse.bind_count = region_size->NumTiles;
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 53da50d..09ba2b9 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -7380,7 +7380,8 @@ static void STDMETHODCALLTYPE d3d12_device_GetResourceTiling(d3d12_device_iface
+         D3D12_TILE_SHAPE *tile_shape, UINT *tiling_count, UINT first_tiling,
+         D3D12_SUBRESOURCE_TILING *tilings)
+ {
+-    struct d3d12_sparse_info *sparse = &impl_from_ID3D12Resource(resource)->sparse;
++    struct d3d12_resource *res;
++    struct d3d12_sparse_info *sparse;
+     unsigned int max_tiling_count, i;
+ 
+     TRACE("iface %p, resource %p, tile_count %p, packed_mip_info %p, "
+@@ -7388,6 +7389,23 @@ static void STDMETHODCALLTYPE d3d12_device_GetResourceTiling(d3d12_device_iface
+             iface, resource, tile_count, packed_mip_info, tile_shape, tiling_count,
+             first_tiling, tilings);
+ 
++    if (!resource)
++    {
++        WARN_ONCE("GetResourceTiling called with NULL resource.\n");
++        if (tile_count)
++            *tile_count = 0;
++        if (packed_mip_info)
++            memset(packed_mip_info, 0, sizeof(*packed_mip_info));
++        if (tile_shape)
++            memset(tile_shape, 0, sizeof(*tile_shape));
++        if (tiling_count)
++            *tiling_count = 0;
++        return;
++    }
++
++    res = impl_from_ID3D12Resource(resource);
++    sparse = &res->sparse;
++
+     if (tile_count)
+         *tile_count = sparse->tile_count;
+ 
+@@ -7841,6 +7859,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateReservedResource1(d3d12_devi
+     TRACE("iface %p, desc %p, initial_state %#x, optimized_clear_value %p, protected_session %p, iid %s, resource %p.\n",
+             iface, desc, initial_state, optimized_clear_value, protected_session, debugstr_guid(iid), resource);
+ 
++    if (resource)
++        *resource = NULL;
++
++    if (!desc)
++        return E_INVALIDARG;
++
+     if (protected_session)
+         FIXME("Ignoring protected session %p.\n", protected_session);
+ 
+@@ -8724,6 +8748,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateReservedResource2(d3d12_devi
+             desc, initial_layout, optimized_clear_value, protected_session, num_castable_formats,
+             castable_formats, debugstr_guid(iid), resource);
+ 
++    if (resource)
++        *resource = NULL;
++
++    if (!desc)
++        return E_INVALIDARG;
++
+     if (protected_session)
+         FIXME("Ignoring protected session %p.\n", protected_session);
+ 
+@@ -9791,6 +9821,8 @@ static void d3d12_device_caps_init_feature_level(struct d3d12_device *device)
+     const VkPhysicalDeviceFeatures *features = &device->device_info.features2.features;
+     const struct vkd3d_vulkan_info *vk_info = &device->vk_info;
+     struct d3d12_caps *caps = &device->d3d12_caps;
++    const bool allow_fl_without_sparse = VKD3D_CONFIG_FLAG_IS_SET(ALLOW_FL_WITHOUT_SPARSE) &&
++            !features->sparseBinding;
+ 
+     caps->max_feature_level = D3D_FEATURE_LEVEL_11_0;
+ 
+@@ -9800,7 +9832,7 @@ static void d3d12_device_caps_init_feature_level(struct d3d12_device *device)
+         caps->max_feature_level = D3D_FEATURE_LEVEL_11_1;
+ 
+     if (caps->max_feature_level >= D3D_FEATURE_LEVEL_11_1 &&
+-            caps->options.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2 &&
++            (caps->options.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2 || allow_fl_without_sparse) &&
+             caps->options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2 &&
+             caps->options.TypedUAVLoadAdditionalFormats)
+         caps->max_feature_level = D3D_FEATURE_LEVEL_12_0;
+@@ -9822,7 +9854,19 @@ static void d3d12_device_caps_init_feature_level(struct d3d12_device *device)
+             caps->options7.SamplerFeedbackTier >= D3D12_SAMPLER_FEEDBACK_TIER_0_9)
+         caps->max_feature_level = D3D_FEATURE_LEVEL_12_2;
+ 
+-    TRACE("Max feature level: %#x.\n", caps->max_feature_level);
++    if (allow_fl_without_sparse && caps->max_feature_level >= D3D_FEATURE_LEVEL_12_0)
++    {
++        INFO("Decoupled max_feature_level (%#x) from TiledResourcesTier (%u) via allow_fl_without_sparse "
++                "(sparseBinding=%u, ROVsSupported=%u, ConservativeRasterizationTier=%u, max_shader_model=%#x).\n",
++                caps->max_feature_level, caps->options.TiledResourcesTier,
++                features->sparseBinding, caps->options.ROVsSupported,
++                caps->options.ConservativeRasterizationTier, caps->max_shader_model);
++    }
++    else
++    {
++        INFO("Max feature level: %#x (TiledResourcesTier=%u, max_shader_model=%#x).\n",
++                caps->max_feature_level, caps->options.TiledResourcesTier, caps->max_shader_model);
++    }
+ 
+     if (caps->max_feature_level >= D3D_FEATURE_LEVEL_12_2)
+         INFO("DX Ultimate supported!\n");
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index b95ca81..524bb48 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -4806,6 +4806,18 @@ HRESULT d3d12_resource_create_reserved(struct d3d12_device *device,
+     struct d3d12_resource *object;
+     HRESULT hr;
+ 
++    if (device->d3d12_caps.options.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED ||
++            !device->device_info.features2.features.sparseBinding ||
++            !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING] ||
++            !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING]->queue_count)
++    {
++        WARN_ONCE("Reserved/tiled resources are not supported on this device "
++                "(TiledResourcesTier=%u, sparseBinding=%u); returning E_NOTIMPL.\n",
++                device->d3d12_caps.options.TiledResourcesTier,
++                device->device_info.features2.features.sparseBinding);
++        return E_NOTIMPL;
++    }
++
+     if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+     {
+         format = vkd3d_get_format(device, desc->Format, !!(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));

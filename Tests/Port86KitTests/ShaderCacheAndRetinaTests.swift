@@ -304,7 +304,79 @@ final class ShaderCacheAndRetinaTests: XCTestCase {
         XCTAssertTrue(keys.contains("MESA_SHADER_CACHE_DIR"))
         XCTAssertTrue(keys.contains("MESA_SHADER_CACHE_MAX_SIZE"))
         XCTAssertTrue(keys.contains("VKD3D_SHADER_CACHE_PATH"))
+        XCTAssertTrue(keys.contains("VKD3D_CONFIG"))
         XCTAssertTrue(keys.contains("DRIRC_CONFIGDIR"))
+    }
+
+    func testAccelVKInjectsVKD3DConfigAllowFLWithoutSparseAndRespectsOverrides() throws {
+        let accelEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: "/tmp/accelvk"
+        ))
+        XCTAssertEqual(accelEnv["VKD3D_CONFIG"], "allow_fl_without_sparse")
+
+        // Explicit user override replaces default cleanly.
+        let userCustom = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: "/tmp/accelvk",
+            userEnv: ["VKD3D_CONFIG": "nodxr,force_static_cbv"]
+        ))
+        XCTAssertEqual(userCustom["VKD3D_CONFIG"], "nodxr,force_static_cbv")
+
+        // Explicit empty string opts out without being overwritten by default.
+        let userOptOut = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: "/tmp/accelvk",
+            userEnv: ["VKD3D_CONFIG": ""]
+        ))
+        XCTAssertEqual(userOptOut["VKD3D_CONFIG"], "")
+
+        // Inherited baseEnv override is respected when userEnv omits VKD3D_CONFIG.
+        let baseOverride = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: "/tmp/accelvk",
+            baseEnv: ["VKD3D_CONFIG": "force_static_cbv"]
+        ))
+        XCTAssertEqual(baseOverride["VKD3D_CONFIG"], "force_static_cbv")
+
+        // Non-AccelVK backends must never auto-inject VKD3D_CONFIG.
+        for backend in [GraphicsBackendKind.wine, .d3dmetal, .dxvk, .dxmt] {
+            let nonAccelEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+                backend: backend,
+                wineRoot: "/opt/winecx/engine",
+                prefixPath: "/tmp/prefix",
+                accelVKDir: "/tmp/accelvk"
+            ))
+            XCTAssertNil(nonAccelEnv["VKD3D_CONFIG"], "Backend \(backend.rawValue) must not inject VKD3D_CONFIG")
+        }
+
+        // Headless registry runner must strip VKD3D_CONFIG from inherited environment.
+        let cleanRegEnv = WineRegistryCommandRunner.buildCleanEnvironment(
+            prefixPath: "/tmp/prefix",
+            baseEnv: ["VKD3D_CONFIG": "allow_fl_without_sparse", "PATH": "/usr/bin:/bin"]
+        )
+        XCTAssertNil(cleanRegEnv["VKD3D_CONFIG"])
+
+        // Desktop shortcut export & command preview preserve VKD3D_CONFIG.
+        let exported = DesktopAppShortcutBuilder.selectExportedEnvironment(from: accelEnv)
+        XCTAssertEqual(exported["VKD3D_CONFIG"], "allow_fl_without_sparse")
+        let preview = LaunchCommandPreviewBuilder.build(
+            executablePath: "/opt/wine/bin/wine",
+            arguments: ["game.exe"],
+            environment: accelEnv
+        )
+        XCTAssertEqual(
+            preview.environmentEntries.first(where: { $0.key == "VKD3D_CONFIG" })?.value,
+            "allow_fl_without_sparse"
+        )
     }
 
     // MARK: - 3. ContainerDisplayPolicy & RetinaMode / LogPixels Sync

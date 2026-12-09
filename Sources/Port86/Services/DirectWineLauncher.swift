@@ -558,7 +558,7 @@ extension BackendService {
                 autoProxyNote = "[Port86 Direct] App-local proxy DLL overrides: \(pairs.joined(separator: ";"))\(hintSuffix)"
             }
 
-            let summaryLines = [
+            var summaryParts: [String] = [
                 "[Port86 Direct] backend=\(backendKind.rawValue) wine=\(launchWineBin)",
                 "[Port86 Direct] WINEPREFIX=\(item.winePrefix)",
                 workDir.map { "[Port86 Direct] CWD=\($0)" } ?? "",
@@ -566,10 +566,13 @@ extension BackendService {
                 env["VK_ICD_FILENAMES"].map { "[Port86 Direct] VK_ICD_FILENAMES=\($0)" } ?? "",
                 env["MESA_SHADER_CACHE_DIR"].map { "[Port86 Direct] MESA_SHADER_CACHE_DIR=\($0) (max=\(env["MESA_SHADER_CACHE_MAX_SIZE"] ?? "default"))" } ?? "",
                 env["VKD3D_SHADER_CACHE_PATH"].map { "[Port86 Direct] VKD3D_SHADER_CACHE_PATH=\($0)" } ?? "",
+                env["VKD3D_CONFIG"].map { "[Port86 Direct] VKD3D_CONFIG=\($0)" } ?? "",
                 env["DRIRC_CONFIGDIR"].map { "[Port86 Direct] DRIRC_CONFIGDIR=\($0)" } ?? "",
                 "[Port86 Direct] DYLD_FALLBACK_LIBRARY_PATH=\(env["DYLD_FALLBACK_LIBRARY_PATH"] ?? "")",
                 "[Port86 Direct] ARGS=\(wineArgs.joined(separator: " "))",
                 autoProxyNote,
+            ]
+            summaryParts.append(contentsOf: [
                 displaySyncNote ?? "",
                 engineAdaptation.msyncDowngradeLogMessage ?? "",
                 engineAdaptation.d3dMetalAdvisoryEN.map { "[Port86 Engine] Note: \($0)" } ?? "",
@@ -579,7 +582,8 @@ extension BackendService {
                 steamScaleNote ?? "",
                 steamIPCHandoff ? "[Port86 Steam] Steam already running in prefix; forwarding -applaunch \(steamGameAppID ?? "") via IPC" : "",
                 isElectronApp ? "[Port86 Direct] Electron/Chromium mode: stdout -> /dev/null, stderr -> regular log file, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
-            ].filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
+            ])
+            let summaryLines = summaryParts.filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
 
             await MainActor.run {
                 self.appendSessionLog(itemID: itemID, text: summaryLines)

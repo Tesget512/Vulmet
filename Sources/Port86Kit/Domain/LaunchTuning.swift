@@ -187,6 +187,7 @@ public enum LaunchCommandPreviewBuilder {
         "MESA_SHADER_CACHE_DIR",
         "MESA_SHADER_CACHE_MAX_SIZE",
         "VKD3D_SHADER_CACHE_PATH",
+        "VKD3D_CONFIG",
         "DRIRC_CONFIGDIR",
         "DXVK_FRAME_RATE",
         "DXVK_HUD",

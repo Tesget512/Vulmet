@@ -255,6 +255,7 @@ public enum WineRegistryCommandRunner {
         "MTL_HUD_ENABLED",
         "WINEDLLPATH",
         "VKD3D_SHADER_CACHE_PATH",
+        "VKD3D_CONFIG",
         "MESA_SHADER_CACHE_DIR",
         "MESA_SHADER_CACHE_MAX_SIZE",
         "DRIRC_CONFIGDIR",
