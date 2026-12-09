@@ -302,8 +302,10 @@ extension BackendService {
             return nil
         }
 
-        let defaultRetina = retinaMode ?? ((NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0)
-        let effectiveDPI = (defaultRetina && dpi <= 96) ? 144 : dpi
+        let defaultRetina = retinaMode ?? ContainerDisplayPolicy.defaultRetinaMode
+        let effectiveDPI = defaultRetina
+            ? ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: true, currentDPI: dpi)
+            : dpi
         let safeFolder = cleanName.replacingOccurrences(of: "/", with: "_")
         let targetURL = defaultPrefixesRoot.appendingPathComponent(safeFolder, isDirectory: true)
         let targetPath = targetURL.path
@@ -490,7 +492,7 @@ extension BackendService {
                     followGlobal: followGlobalEngine,
                     pinnedWineRoot: followGlobalEngine ? nil : engine.wineRoot,
                     lastBootedWineRoot: engine.wineRoot
-                )
+                ).merging([ContainerDisplayPolicy.metadataRetinaModeKey: defaultRetina]) { _, new in new }
                 WineFontManager.updatePrefixMetadata(
                     root: targetURL,
                     fields: fields
@@ -859,16 +861,15 @@ extension BackendService {
 
 
     func prepareDefaultContainer() async -> PrefixSummary? {
-        let isRetina = (NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0
         return await createPrefix(
             name: "DefaultApps",
             wineRoot: "",
             followGlobalEngine: true,
             cjkFonts: true,
-            dpi: isRetina ? 144 : 96,
+            dpi: ContainerDisplayPolicy.defaultDPI,
             preset: "app",
             noWinetricks: false,
-            retinaMode: isRetina
+            retinaMode: ContainerDisplayPolicy.defaultRetinaMode
         )
     }
 

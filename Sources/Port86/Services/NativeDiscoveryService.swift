@@ -420,7 +420,10 @@ extension BackendService {
         let meta = WineFontManager.readPrefixMetadata(root: dir)
 
         let dpi = parseRegLogPixels(userReg) ?? 96
-        let retinaMode = parseRegRetinaMode(userReg)
+        let retinaMode = ContainerDisplayPolicy.resolveConfiguredRetinaMode(
+            metadata: meta,
+            userReg: userReg
+        )
         let fontSmooth = parseRegFontSmooth(userReg)
         let winver = WineRegistryEditor.parseWinver(userReg: userReg, systemReg: systemReg)
 
@@ -565,7 +568,7 @@ extension BackendService {
     ) -> DoctorResponse {
         let probe = HardwareProbe.probeSystem()
         let (cxInfo, _, _) = scanCrossOverInfoNative()
-        let cache = scanShaderCacheNative()
+        let cache = scanShaderCacheNative(supportDir: supportDir)
 
         let gpus: [GPUInfo] = probe.gpus.map { g in
             var advisories: [String] = []
@@ -684,32 +687,65 @@ extension BackendService {
             graphicsLayers: layers,
             shaderCache: DoctorShaderCacheSummary(
                 root: cache.cacheRoot,
-                exeCount: cache.entries.count,
+                exeCount: cache.totalEntryCount,
                 totalBytes: cache.totalBytes
             )
         )
     }
 
-    nonisolated static func scanShaderCacheNative() -> CacheStatusResponse {
-        let snap = ShaderCacheManager.scan()
-        let entries = snap.entries.map { ent in
-            CacheEntry(
-                name: ent.name,
-                path: ent.path,
-                dbFiles: ent.dbFiles.map { CacheFileItem(name: $0.name, size: $0.size) },
-                metallibs: ent.metallibs.map { CacheFileItem(name: $0.name, size: $0.size) },
-                staleFiles: ent.staleFiles.map { CacheFileItem(name: $0.name, size: $0.size) },
-                gpuarchiverDirs: ent.gpuarchiverDirs,
-                comAppleMetalBytes: ent.comAppleMetalBytes,
-                totalBytes: ent.totalBytes
-            )
+    nonisolated static func makeShaderCacheScanConfig(
+        supportDir: URL,
+        extraPrefixPaths: [String] = []
+    ) -> ShaderCacheScanConfig {
+        let fm = FileManager.default
+        let prefixesRoot = supportDir.appendingPathComponent("Prefixes", isDirectory: true)
+        let registryURL = ExternalPrefixRegistry.defaultRegistryURL(supportDir: supportDir)
+        let externalPaths = ExternalPrefixRegistry.load(from: registryURL)
+
+        var prefixURLs: [URL] = []
+        var seen = Set<String>()
+        if let entries = try? fm.contentsOfDirectory(
+            at: prefixesRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: entry.path, isDirectory: &isDir), isDir.boolValue {
+                    let std = entry.standardizedFileURL
+                    if seen.insert(std.path).inserted {
+                        prefixURLs.append(std)
+                    }
+                }
+            }
         }
+        for raw in extraPrefixPaths + externalPaths {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let url = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir),
+               isDir.boolValue,
+               seen.insert(url.path).inserted {
+                prefixURLs.append(url)
+            }
+        }
+        return ShaderCacheScanConfig(prefixRoots: prefixURLs)
+    }
+
+    nonisolated static func scanShaderCacheNative(
+        supportDir: URL = Port86Paths.supportDirectory(),
+        extraPrefixPaths: [String] = []
+    ) -> CacheStatusResponse {
+        let config = makeShaderCacheScanConfig(supportDir: supportDir, extraPrefixPaths: extraPrefixPaths)
+        let inventory = ShaderCacheManager.scanInventory(config: config)
         return CacheStatusResponse(
-            cacheRoot: snap.cacheRoot,
-            exists: snap.exists,
-            airconvVersion: snap.airconvVersion,
-            entries: entries,
-            totalBytes: snap.totalBytes
+            cacheRoot: ShaderCacheManager.defaultMesaCacheRoot().path,
+            exists: inventory.categories.contains(where: \.exists),
+            categories: inventory.categories,
+            totalBytes: inventory.totalBytes,
+            totalEntryCount: inventory.totalEntryCount,
+            totalFileCount: inventory.totalFileCount
         )
     }
 

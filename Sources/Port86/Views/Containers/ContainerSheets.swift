@@ -65,15 +65,11 @@ struct CreatePrefixSheet: View {
                         Text("192").tag(192)
                     }
                     Toggle(
-                        l10n.t("Retina 高清模式 (RetinaMode=Y + DPI 144)", "Retina HiDPI Mode (RetinaMode=Y + DPI 144)"),
+                        l10n.t("高分辨率模式（Retina）· 默认关闭", "High Resolution Mode (Retina) · Off by Default"),
                         isOn: $retinaMode
                     )
                     .onChange(of: retinaMode) { _, enabled in
-                        if enabled && dpi <= 96 {
-                            dpi = 144
-                        } else if !enabled && dpi == 144 {
-                            dpi = 96
-                        }
+                        dpi = ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: enabled, currentDPI: dpi)
                     }
                 }
 
@@ -124,11 +120,6 @@ struct CreatePrefixSheet: View {
             .padding(.vertical, 12)
         }
         .frame(width: 540, height: 430)
-        .onAppear {
-            let isRetinaDisplay = (NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0
-            retinaMode = isRetinaDisplay
-            dpi = isRetinaDisplay ? 144 : 96
-        }
     }
 }
 

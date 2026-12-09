@@ -281,16 +281,55 @@ struct CacheEntry: Codable, Identifiable, Hashable {
 struct CacheStatusResponse: Codable {
     let cacheRoot: String
     let exists: Bool
-    let airconvVersion: Int
-    let entries: [CacheEntry]
+    let categories: [ShaderCacheCategorySummary]
     let totalBytes: UInt64
+    let totalEntryCount: Int
+    let totalFileCount: Int
+
+    var isEmpty: Bool {
+        totalEntryCount == 0
+    }
+
+    func summary(for category: ShaderCacheCategory) -> ShaderCacheCategorySummary? {
+        categories.first(where: { $0.category == category })
+    }
 
     enum CodingKeys: String, CodingKey {
         case cacheRoot = "cache_root"
         case exists
-        case airconvVersion = "airconv_version"
-        case entries
+        case categories
         case totalBytes = "total_bytes"
+        case totalEntryCount = "total_entry_count"
+        case totalFileCount = "total_file_count"
+    }
+
+    init(
+        cacheRoot: String,
+        exists: Bool,
+        categories: [ShaderCacheCategorySummary],
+        totalBytes: UInt64,
+        totalEntryCount: Int,
+        totalFileCount: Int
+    ) {
+        self.cacheRoot = cacheRoot
+        self.exists = exists
+        self.categories = categories
+        self.totalBytes = totalBytes
+        self.totalEntryCount = totalEntryCount
+        self.totalFileCount = totalFileCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cacheRoot = try c.decodeIfPresent(String.self, forKey: .cacheRoot)
+            ?? ShaderCacheManager.defaultMesaCacheRoot().path
+        exists = try c.decodeIfPresent(Bool.self, forKey: .exists) ?? false
+        categories = try c.decodeIfPresent([ShaderCacheCategorySummary].self, forKey: .categories) ?? []
+        totalBytes = try c.decodeIfPresent(UInt64.self, forKey: .totalBytes) ?? 0
+        totalEntryCount = try c.decodeIfPresent(Int.self, forKey: .totalEntryCount)
+            ?? categories.reduce(0) { $0 + $1.entries.count }
+        totalFileCount = try c.decodeIfPresent(Int.self, forKey: .totalFileCount)
+            ?? categories.reduce(0) { $0 + $1.totalFileCount }
     }
 }
 

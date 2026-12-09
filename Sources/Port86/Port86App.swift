@@ -203,7 +203,14 @@ struct Port86App: App {
     @StateObject private var service = BackendService()
     @StateObject private var libraryStore = LibraryStore()
     @StateObject private var l10n = L10n()
-    @State private var selectedRoute: AppRoute? = .library
+    @State private var selectedRoute: AppRoute? = {
+        if let raw = ProcessInfo.processInfo.environment["PORT86_INITIAL_ROUTE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           let route = AppRoute(rawValue: raw) {
+            return route
+        }
+        return .library
+    }()
     @AppStorage("port86MenuBarEnabled") private var menuBarEnabled = true
 
     var body: some Scene {
@@ -285,7 +292,14 @@ private struct MainWindowView: View {
     @EnvironmentObject private var l10n: L10n
 
     @State private var routeMountState = RouteMountState<AppRoute>(initialRoute: .library)
-    @State private var settingsSection: SettingsSection = .general
+    @State private var settingsSection: SettingsSection = {
+        if let raw = ProcessInfo.processInfo.environment["PORT86_INITIAL_SETTINGS_SECTION"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           let section = SettingsSection(rawValue: raw) {
+            return section
+        }
+        return .general
+    }()
 
     private var activeRoute: AppRoute {
         selectedRoute ?? .library

@@ -86,6 +86,7 @@ public enum ShaderCacheError: LocalizedError, Equatable {
     case noCacheFilesToExport(String)
     case archiveNotFound(String)
     case unsafeArchiveMember(String)
+    case unsafeCleanTarget(String)
     case tarFailed(String)
 
     public var errorDescription: String? {
@@ -102,18 +103,249 @@ public enum ShaderCacheError: LocalizedError, Equatable {
             return "Shader cache archive not found: \(path)"
         case .unsafeArchiveMember(let member):
             return "Refusing unsafe or unexpected archive member: \(member)"
+        case .unsafeCleanTarget(let path):
+            return "Refusing to clean unsafe shader cache path: \(path)"
         case .tarFailed(let msg):
             return "tar operation failed: \(msg)"
         }
     }
 }
 
+/// Supported graphics shader / pipeline cache categories managed by Port86.
+public enum ShaderCacheCategory: String, Codable, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
+    case mesaRADV = "mesa_radv"
+    case vkd3dProton = "vkd3d_proton"
+    case dxvk = "dxvk"
+    case d3dMetal = "d3dmetal"
+
+    public var id: String { rawValue }
+
+    public var titleZH: String {
+        switch self {
+        case .mesaRADV: return "Mesa RADV (AccelVK)"
+        case .vkd3dProton: return "vkd3d-proton (DX12)"
+        case .dxvk: return "DXVK (DX9–11)"
+        case .d3dMetal: return "D3DMetal / AIRCONV"
+        }
+    }
+
+    public var titleEN: String {
+        switch self {
+        case .mesaRADV: return "Mesa RADV (AccelVK)"
+        case .vkd3dProton: return "vkd3d-proton (DX12)"
+        case .dxvk: return "DXVK (DX9–11)"
+        case .d3dMetal: return "D3DMetal / AIRCONV"
+        }
+    }
+
+    public var engineBadge: String {
+        switch self {
+        case .mesaRADV: return "Vulkan / RADV"
+        case .vkd3dProton: return "Direct3D 12"
+        case .dxvk: return "Direct3D 9–11"
+        case .d3dMetal: return "Metal / AIRCONV"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .mesaRADV: return "cpu"
+        case .vkd3dProton: return "square.stack.3d.up"
+        case .dxvk: return "cube.transparent"
+        case .d3dMetal: return "sparkles.rectangle.stack"
+        }
+    }
+
+    public var descriptionZH: String {
+        switch self {
+        case .mesaRADV:
+            return "AccelVK 使用 Mesa 上游默认多文件磁盘缓存（上限 12G），同时兼容扫描旧默认路径 ~/.cache/mesa_shader_cache 与 ~/.cache/radv_builtin_shaders。"
+        case .vkd3dProton:
+            return "vkd3d-proton Direct3D 12 着色器与管线状态缓存（VKD3D_SHADER_CACHE_PATH）。"
+        case .dxvk:
+            return "各 Wine 容器内生成的 DXVK state cache（*.dxvk-cache），用于加速 DX9–11 着色器加载。"
+        case .d3dMetal:
+            return "D3DMetal / AIRCONV SQLite 着色器与 Metal Binary Archive 缓存（仅目录存在且包含缓存时展示）。"
+        }
+    }
+
+    public var descriptionEN: String {
+        switch self {
+        case .mesaRADV:
+            return "AccelVK uses Mesa upstream default multi-file disk cache (12G cap) and also scans legacy ~/.cache/mesa_shader_cache and ~/.cache/radv_builtin_shaders."
+        case .vkd3dProton:
+            return "vkd3d-proton Direct3D 12 shader & pipeline caches stored under VKD3D_SHADER_CACHE_PATH."
+        case .dxvk:
+            return "DXVK state caches (*.dxvk-cache) stored inside Wine containers for Direct3D 9–11 games."
+        case .d3dMetal:
+            return "D3DMetal / AIRCONV SQLite shader caches and Metal binary archives (shown only when present)."
+        }
+    }
+}
+
+public struct ShaderCacheItem: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let category: ShaderCacheCategory
+    public let name: String
+    public let path: String
+    public let associatedPaths: [String]
+    public let isDirectory: Bool
+    public let isLegacy: Bool
+    public let containerName: String?
+    public let detailNote: String?
+    public let fileCount: Int
+    public let sizeBytes: UInt64
+    public let canExportArchive: Bool
+
+    public init(
+        id: String? = nil,
+        category: ShaderCacheCategory,
+        name: String,
+        path: String,
+        associatedPaths: [String]? = nil,
+        isDirectory: Bool,
+        isLegacy: Bool = false,
+        containerName: String? = nil,
+        detailNote: String? = nil,
+        fileCount: Int,
+        sizeBytes: UInt64,
+        canExportArchive: Bool = false
+    ) {
+        self.id = id ?? "\(category.rawValue):\(path)"
+        self.category = category
+        self.name = name
+        self.path = path
+        self.associatedPaths = associatedPaths ?? [path]
+        self.isDirectory = isDirectory
+        self.isLegacy = isLegacy
+        self.containerName = containerName
+        self.detailNote = detailNote
+        self.fileCount = fileCount
+        self.sizeBytes = sizeBytes
+        self.canExportArchive = canExportArchive
+    }
+}
+
+public struct ShaderCacheCategorySummary: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public let category: ShaderCacheCategory
+    public let primaryPath: String
+    public let scannedPaths: [String]
+    public let exists: Bool
+    public let entries: [ShaderCacheItem]
+    public let totalBytes: UInt64
+    public let totalFileCount: Int
+
+    public var id: ShaderCacheCategory { category }
+
+    public init(
+        category: ShaderCacheCategory,
+        primaryPath: String,
+        scannedPaths: [String],
+        exists: Bool,
+        entries: [ShaderCacheItem],
+        totalBytes: UInt64,
+        totalFileCount: Int
+    ) {
+        self.category = category
+        self.primaryPath = primaryPath
+        self.scannedPaths = scannedPaths
+        self.exists = exists
+        self.entries = entries
+        self.totalBytes = totalBytes
+        self.totalFileCount = totalFileCount
+    }
+}
+
+public struct ShaderCacheInventory: Codable, Equatable, Sendable {
+    public let categories: [ShaderCacheCategorySummary]
+    public let totalBytes: UInt64
+    public let totalEntryCount: Int
+    public let totalFileCount: Int
+
+    public init(
+        categories: [ShaderCacheCategorySummary],
+        totalBytes: UInt64,
+        totalEntryCount: Int,
+        totalFileCount: Int
+    ) {
+        self.categories = categories
+        self.totalBytes = totalBytes
+        self.totalEntryCount = totalEntryCount
+        self.totalFileCount = totalFileCount
+    }
+
+    public func summary(for category: ShaderCacheCategory) -> ShaderCacheCategorySummary? {
+        categories.first(where: { $0.category == category })
+    }
+}
+
+public struct ShaderCacheScanConfig: Equatable, Sendable {
+    public let mesaCacheRoot: URL
+    public let legacyMesaCacheRoots: [URL]
+    public let vkd3dCacheRoot: URL
+    public let prefixRoots: [URL]
+    public let extraDXVKCacheDirs: [URL]
+    public let d3dMetalCacheRoot: URL
+
+    public init(
+        mesaCacheRoot: URL = ShaderCacheManager.defaultMesaCacheRoot(),
+        legacyMesaCacheRoots: [URL] = ShaderCacheManager.legacyMesaCacheRoots(),
+        vkd3dCacheRoot: URL = ShaderCacheManager.defaultVKD3DCacheRoot(),
+        prefixRoots: [URL] = [],
+        extraDXVKCacheDirs: [URL] = [],
+        d3dMetalCacheRoot: URL = ShaderCacheManager.defaultD3DMetalCacheRoot()
+    ) {
+        self.mesaCacheRoot = mesaCacheRoot.standardizedFileURL
+        self.legacyMesaCacheRoots = legacyMesaCacheRoots.map(\.standardizedFileURL)
+        self.vkd3dCacheRoot = vkd3dCacheRoot.standardizedFileURL
+        self.prefixRoots = prefixRoots.map(\.standardizedFileURL)
+        self.extraDXVKCacheDirs = extraDXVKCacheDirs.map(\.standardizedFileURL)
+        self.d3dMetalCacheRoot = d3dMetalCacheRoot.standardizedFileURL
+    }
+}
+
 public enum ShaderCacheManager {
     public static let currentAirconvVersion = 138
 
-    public static func defaultCacheRoot() -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
+    public static func defaultMesaCacheRoot(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        homeDirectory
+            .appendingPathComponent("Library/Caches/Port86/mesa-shader-cache", isDirectory: true)
+            .standardizedFileURL
+    }
+
+    public static func legacyMesaCacheRoots(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        [
+            homeDirectory
+                .appendingPathComponent(".cache/mesa_shader_cache", isDirectory: true)
+                .standardizedFileURL,
+            homeDirectory
+                .appendingPathComponent(".cache/radv_builtin_shaders", isDirectory: true)
+                .standardizedFileURL,
+        ]
+    }
+
+    public static func defaultVKD3DCacheRoot(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        homeDirectory
+            .appendingPathComponent("Library/Caches/Port86/vkd3d-proton", isDirectory: true)
+            .standardizedFileURL
+    }
+
+    public static func defaultD3DMetalCacheRoot(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        homeDirectory
             .appendingPathComponent("Library/Caches/Port86/shaders", isDirectory: true)
+            .standardizedFileURL
+    }
+
+    public static func defaultCacheRoot() -> URL {
+        defaultD3DMetalCacheRoot()
     }
 
     public static func validateExeName(_ raw: String) throws -> String {
@@ -490,19 +722,612 @@ public enum ShaderCacheManager {
     }
 
     private static func directorySize(at url: URL) -> UInt64 {
+        directoryStats(at: url).totalBytes
+    }
+
+    // MARK: - Unified Multi-Engine Shader Cache Inventory & Cleanup
+
+    private static let skippedDXVKScanDirectoryNames: Set<String> = [
+        "dosdevices",
+        "node_modules",
+        ".git",
+        "__macosx",
+        "paks",
+        "movies",
+        "videos",
+        "audio",
+        "sounds",
+        "textures",
+        "streamingassets",
+        "logs",
+        "crashpad",
+        "temp",
+        "tmp",
+        "winsxs",
+        "installer",
+        "assembly",
+        "microsoft.net",
+    ]
+
+    private static let maxDXVKScanDepth = 10
+
+    public static func scanInventory(config: ShaderCacheScanConfig = ShaderCacheScanConfig()) -> ShaderCacheInventory {
+        let mesa = scanMesaRADVCache(config: config)
+        let vkd3d = scanVKD3DCache(config: config)
+        let dxvk = scanDXVKCaches(config: config)
+        let d3dMetal = scanD3DMetalCache(config: config)
+
+        var categories: [ShaderCacheCategorySummary] = [mesa, vkd3d, dxvk]
+        if let d3dMetal {
+            categories.append(d3dMetal)
+        }
+
+        let totalBytes = categories.reduce(UInt64(0)) { $0 + $1.totalBytes }
+        let totalEntries = categories.reduce(0) { $0 + $1.entries.count }
+        let totalFiles = categories.reduce(0) { $0 + $1.totalFileCount }
+        return ShaderCacheInventory(
+            categories: categories,
+            totalBytes: totalBytes,
+            totalEntryCount: totalEntries,
+            totalFileCount: totalFiles
+        )
+    }
+
+    @discardableResult
+    public static func cleanEntry(
+        _ item: ShaderCacheItem,
+        config: ShaderCacheScanConfig = ShaderCacheScanConfig()
+    ) throws -> ShaderCacheCleanResult {
+        let fm = FileManager.default
+        let allowedRoots = allowedCleanRoots(for: item.category, config: config)
+        let targets = item.associatedPaths.isEmpty ? [item.path] : item.associatedPaths
+
+        var removedCount = 0
+        var freedBytes: UInt64 = 0
+
+        for rawPath in targets {
+            let url = URL(fileURLWithPath: rawPath).standardizedFileURL
+            guard isSafeCleanTarget(url, allowedRoots: allowedRoots) else {
+                throw ShaderCacheError.unsafeCleanTarget(rawPath)
+            }
+            guard fm.fileExists(atPath: url.path) else { continue }
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
+            if vals?.isSymbolicLink == true {
+                throw ShaderCacheError.unsafeCleanTarget(rawPath)
+            }
+
+            if item.isDirectory && vals?.isDirectory == true {
+                let result = try cleanDirectoryContents(
+                    at: url,
+                    preserveLockFiles: item.category == .d3dMetal,
+                    removeEmptyDirectory: item.isLegacy || item.category == .d3dMetal || url != config.mesaCacheRoot
+                )
+                removedCount += result.removedCount
+                freedBytes += result.freedBytes
+            } else if vals?.isDirectory == true {
+                let stats = directoryStats(at: url)
+                try fm.removeItem(at: url)
+                removedCount += max(1, stats.fileCount)
+                freedBytes += stats.totalBytes
+            } else {
+                let sz = UInt64(max(0, vals?.fileSize ?? 0))
+                try fm.removeItem(at: url)
+                removedCount += 1
+                freedBytes += sz
+            }
+        }
+
+        if item.category == .d3dMetal {
+            removeDirectoryIfEmpty(config.d3dMetalCacheRoot)
+        }
+        return ShaderCacheCleanResult(removedCount: removedCount, freedBytes: freedBytes)
+    }
+
+    @discardableResult
+    public static func cleanCategory(
+        _ category: ShaderCacheCategory,
+        config: ShaderCacheScanConfig = ShaderCacheScanConfig()
+    ) throws -> ShaderCacheCleanResult {
+        let inventory = scanInventory(config: config)
+        guard let summary = inventory.summary(for: category) else {
+            return ShaderCacheCleanResult(removedCount: 0, freedBytes: 0)
+        }
+        var removedCount = 0
+        var freedBytes: UInt64 = 0
+        for entry in summary.entries {
+            let res = try cleanEntry(entry, config: config)
+            removedCount += res.removedCount
+            freedBytes += res.freedBytes
+        }
+        if category == .d3dMetal {
+            removeDirectoryIfEmpty(config.d3dMetalCacheRoot)
+        }
+        return ShaderCacheCleanResult(removedCount: removedCount, freedBytes: freedBytes)
+    }
+
+    @discardableResult
+    public static func cleanAll(
+        config: ShaderCacheScanConfig = ShaderCacheScanConfig()
+    ) throws -> ShaderCacheCleanResult {
+        let inventory = scanInventory(config: config)
+        var removedCount = 0
+        var freedBytes: UInt64 = 0
+        for cat in inventory.categories {
+            for entry in cat.entries {
+                let res = try cleanEntry(entry, config: config)
+                removedCount += res.removedCount
+                freedBytes += res.freedBytes
+            }
+        }
+        removeDirectoryIfEmpty(config.d3dMetalCacheRoot)
+        return ShaderCacheCleanResult(removedCount: removedCount, freedBytes: freedBytes)
+    }
+
+    private static func scanMesaRADVCache(config: ShaderCacheScanConfig) -> ShaderCacheCategorySummary {
+        let fm = FileManager.default
+        var candidates: [(url: URL, isLegacy: Bool)] = [(config.mesaCacheRoot, false)]
+        var seen = Set<String>([config.mesaCacheRoot.path])
+        for legacy in config.legacyMesaCacheRoots {
+            let std = legacy.standardizedFileURL
+            if seen.insert(std.path).inserted {
+                candidates.append((std, true))
+            }
+        }
+
+        var entries: [ShaderCacheItem] = []
+        var anyExists = false
+        for candidate in candidates {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: candidate.url.path, isDirectory: &isDir),
+                  isDir.boolValue,
+                  !isSymbolicLink(at: candidate.url) else {
+                continue
+            }
+            anyExists = true
+            let stats = directoryStats(at: candidate.url)
+            guard stats.fileCount > 0 || stats.totalBytes > 0 else { continue }
+            let label: String
+            if !candidate.isLegacy {
+                label = "Port86 统一缓存 (mesa-shader-cache)"
+            } else if candidate.url.lastPathComponent == "radv_builtin_shaders" {
+                label = "RADV 内置着色器 (radv_builtin_shaders)"
+            } else {
+                label = "旧默认缓存 (\(candidate.url.lastPathComponent))"
+            }
+            entries.append(ShaderCacheItem(
+                category: .mesaRADV,
+                name: label,
+                path: candidate.url.path,
+                associatedPaths: [candidate.url.path],
+                isDirectory: true,
+                isLegacy: candidate.isLegacy,
+                detailNote: candidate.isLegacy ? "Legacy Mesa default path" : "MESA_SHADER_CACHE_DIR (12G)",
+                fileCount: stats.fileCount,
+                sizeBytes: stats.totalBytes
+            ))
+        }
+
+        let totalBytes = entries.reduce(UInt64(0)) { $0 + $1.sizeBytes }
+        let totalFiles = entries.reduce(0) { $0 + $1.fileCount }
+        return ShaderCacheCategorySummary(
+            category: .mesaRADV,
+            primaryPath: config.mesaCacheRoot.path,
+            scannedPaths: candidates.map(\.url.path),
+            exists: anyExists,
+            entries: entries,
+            totalBytes: totalBytes,
+            totalFileCount: totalFiles
+        )
+    }
+
+    private static func scanVKD3DCache(config: ShaderCacheScanConfig) -> ShaderCacheCategorySummary {
+        let fm = FileManager.default
+        let root = config.vkd3dCacheRoot
+        var isDir: ObjCBool = false
+        let exists = fm.fileExists(atPath: root.path, isDirectory: &isDir)
+            && isDir.boolValue
+            && !isSymbolicLink(at: root)
+
+        var entries: [ShaderCacheItem] = []
+        if exists,
+           let children = try? fm.contentsOfDirectory(
+               at: root,
+               includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+               options: [.skipsHiddenFiles]
+           ) {
+            struct GroupedFile {
+                var displayName: String
+                var primaryPath: String
+                var paths: [String]
+                var totalBytes: UInt64
+            }
+            var grouped: [String: GroupedFile] = [:]
+            var dirEntries: [ShaderCacheItem] = []
+
+            for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let vals = try? child.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                if vals?.isSymbolicLink == true { continue }
+                let name = child.lastPathComponent
+                if name == ".DS_Store" { continue }
+
+                if vals?.isDirectory == true {
+                    let stats = directoryStats(at: child)
+                    if stats.fileCount > 0 || stats.totalBytes > 0 {
+                        dirEntries.append(ShaderCacheItem(
+                            category: .vkd3dProton,
+                            name: name,
+                            path: child.path,
+                            associatedPaths: [child.path],
+                            isDirectory: true,
+                            fileCount: stats.fileCount,
+                            sizeBytes: stats.totalBytes
+                        ))
+                    }
+                    continue
+                }
+                guard vals?.isRegularFile == true else { continue }
+                let sz = UInt64(max(0, vals?.fileSize ?? 0))
+                let groupKey = vkd3dCacheGroupKey(for: name)
+                if var existing = grouped[groupKey] {
+                    existing.paths.append(child.path)
+                    existing.totalBytes += sz
+                    if name.lowercased().hasSuffix(".cache") && !existing.primaryPath.lowercased().hasSuffix(".cache") {
+                        existing.primaryPath = child.path
+                    }
+                    grouped[groupKey] = existing
+                } else {
+                    grouped[groupKey] = GroupedFile(
+                        displayName: groupKey,
+                        primaryPath: child.path,
+                        paths: [child.path],
+                        totalBytes: sz
+                    )
+                }
+            }
+
+            let fileEntries = grouped.values
+                .sorted { lhs, rhs in
+                    if lhs.totalBytes != rhs.totalBytes { return lhs.totalBytes > rhs.totalBytes }
+                    return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+                }
+                .map { group in
+                    ShaderCacheItem(
+                        category: .vkd3dProton,
+                        name: group.displayName,
+                        path: group.primaryPath,
+                        associatedPaths: group.paths.sorted(),
+                        isDirectory: false,
+                        fileCount: group.paths.count,
+                        sizeBytes: group.totalBytes
+                    )
+                }
+            entries = fileEntries + dirEntries
+        }
+
+        let totalBytes = entries.reduce(UInt64(0)) { $0 + $1.sizeBytes }
+        let totalFiles = entries.reduce(0) { $0 + $1.fileCount }
+        return ShaderCacheCategorySummary(
+            category: .vkd3dProton,
+            primaryPath: root.path,
+            scannedPaths: [root.path],
+            exists: exists,
+            entries: entries,
+            totalBytes: totalBytes,
+            totalFileCount: totalFiles
+        )
+    }
+
+    private static func vkd3dCacheGroupKey(for filename: String) -> String {
+        let lower = filename.lowercased()
+        var stem = filename
+        if lower.hasPrefix("vkd3d-proton.") {
+            stem = String(stem.dropFirst("vkd3d-proton.".count))
+        }
+        let lowerStem = stem.lowercased()
+        if lowerStem.hasSuffix(".cache.write") {
+            stem = String(stem.dropLast(".cache.write".count))
+        } else if lowerStem.hasSuffix(".vkd3d-proton.cache") {
+            stem = String(stem.dropLast(".vkd3d-proton.cache".count))
+        } else if lowerStem.hasSuffix(".cache") {
+            stem = String(stem.dropLast(".cache".count))
+        }
+        let trimmed = stem.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        return trimmed.isEmpty ? filename : trimmed
+    }
+
+    private static func scanDXVKCaches(config: ShaderCacheScanConfig) -> ShaderCacheCategorySummary {
+        let fm = FileManager.default
+        var roots: [(url: URL, containerName: String?)] = []
+        var seenRoots = Set<String>()
+
+        for prefix in config.prefixRoots {
+            let std = prefix.standardizedFileURL
+            guard !std.path.contains("/Applications/CrossOver.app") else { continue }
+            if seenRoots.insert(std.path).inserted {
+                roots.append((std, std.lastPathComponent))
+            }
+        }
+        for extra in config.extraDXVKCacheDirs {
+            let std = extra.standardizedFileURL
+            guard !std.path.contains("/Applications/CrossOver.app") else { continue }
+            if seenRoots.insert(std.path).inserted {
+                roots.append((std, nil))
+            }
+        }
+
+        var entries: [ShaderCacheItem] = []
+        var seenFiles = Set<String>()
+
+        for (rootURL, containerName) in roots {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir),
+                  isDir.boolValue,
+                  !isSymbolicLink(at: rootURL) else {
+                continue
+            }
+            let baseDepth = rootURL.pathComponents.count
+            guard let en = fm.enumerator(
+                at: rootURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+                options: [.skipsPackageDescendants]
+            ) else {
+                continue
+            }
+
+            for case let url as URL in en {
+                let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                if vals?.isSymbolicLink == true {
+                    en.skipDescendants()
+                    continue
+                }
+                let depth = url.pathComponents.count - baseDepth
+                if vals?.isDirectory == true {
+                    let lowName = url.lastPathComponent.lowercased()
+                    if depth >= maxDXVKScanDepth || skippedDXVKScanDirectoryNames.contains(lowName) {
+                        en.skipDescendants()
+                    }
+                    continue
+                }
+                guard vals?.isRegularFile == true else { continue }
+                let fname = url.lastPathComponent
+                guard fname.lowercased().hasSuffix(".dxvk-cache") else { continue }
+                let stdFile = url.standardizedFileURL
+                guard seenFiles.insert(stdFile.path).inserted else { continue }
+                let sz = UInt64(max(0, vals?.fileSize ?? 0))
+                entries.append(ShaderCacheItem(
+                    category: .dxvk,
+                    name: fname,
+                    path: stdFile.path,
+                    associatedPaths: [stdFile.path],
+                    isDirectory: false,
+                    containerName: containerName,
+                    fileCount: 1,
+                    sizeBytes: sz
+                ))
+            }
+        }
+
+        entries.sort { lhs, rhs in
+            if lhs.sizeBytes != rhs.sizeBytes { return lhs.sizeBytes > rhs.sizeBytes }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+
+        let totalBytes = entries.reduce(UInt64(0)) { $0 + $1.sizeBytes }
+        let totalFiles = entries.reduce(0) { $0 + $1.fileCount }
+        let primaryPath: String
+        if let firstPrefix = roots.first?.url {
+            primaryPath = firstPrefix.deletingLastPathComponent().path
+        } else {
+            primaryPath = Port86Paths.supportDirectory()
+                .appendingPathComponent("Prefixes", isDirectory: true)
+                .path
+        }
+
+        return ShaderCacheCategorySummary(
+            category: .dxvk,
+            primaryPath: primaryPath,
+            scannedPaths: roots.map(\.url.path),
+            exists: !roots.isEmpty,
+            entries: entries,
+            totalBytes: totalBytes,
+            totalFileCount: totalFiles
+        )
+    }
+
+    /// Scans D3DMetal / AIRCONV caches without hardcoding an AIRCONV version.
+    /// Returns `nil` when `d3dMetalCacheRoot` does not exist or contains no cache entries.
+    private static func scanD3DMetalCache(config: ShaderCacheScanConfig) -> ShaderCacheCategorySummary? {
+        let fm = FileManager.default
+        let root = config.d3dMetalCacheRoot
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: root.path, isDirectory: &isDir),
+              isDir.boolValue,
+              !isSymbolicLink(at: root) else {
+            return nil
+        }
+
+        var entries: [ShaderCacheItem] = []
+        if let children = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let vals = try? child.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                if vals?.isSymbolicLink == true { continue }
+                let name = child.lastPathComponent
+                if name == ".DS_Store" { continue }
+
+                if vals?.isDirectory == true {
+                    let stats = directoryStats(at: child, ignoreFileNames: ["mullion.lock"])
+                    guard stats.fileCount > 0 || stats.totalBytes > 0 else { continue }
+                    let hasExportable = ((try? fm.contentsOfDirectory(
+                        at: child,
+                        includingPropertiesForKeys: [.isRegularFileKey],
+                        options: [.skipsHiddenFiles]
+                    )) ?? []).contains { file in
+                        let fvals = try? file.resourceValues(forKeys: [.isRegularFileKey])
+                        return fvals?.isRegularFile == true && isAllowedCacheFileName(file.lastPathComponent)
+                    }
+                    entries.append(ShaderCacheItem(
+                        category: .d3dMetal,
+                        name: name,
+                        path: child.path,
+                        associatedPaths: [child.path],
+                        isDirectory: true,
+                        fileCount: stats.fileCount,
+                        sizeBytes: stats.totalBytes,
+                        canExportArchive: hasExportable
+                    ))
+                } else if vals?.isRegularFile == true && name != "mullion.lock" {
+                    let sz = UInt64(max(0, vals?.fileSize ?? 0))
+                    entries.append(ShaderCacheItem(
+                        category: .d3dMetal,
+                        name: name,
+                        path: child.path,
+                        associatedPaths: [child.path],
+                        isDirectory: false,
+                        fileCount: 1,
+                        sizeBytes: sz
+                    ))
+                }
+            }
+        }
+
+        guard !entries.isEmpty else {
+            return nil
+        }
+
+        entries.sort { lhs, rhs in
+            if lhs.sizeBytes != rhs.sizeBytes { return lhs.sizeBytes > rhs.sizeBytes }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+        let totalBytes = entries.reduce(UInt64(0)) { $0 + $1.sizeBytes }
+        let totalFiles = entries.reduce(0) { $0 + $1.fileCount }
+        return ShaderCacheCategorySummary(
+            category: .d3dMetal,
+            primaryPath: root.path,
+            scannedPaths: [root.path],
+            exists: true,
+            entries: entries,
+            totalBytes: totalBytes,
+            totalFileCount: totalFiles
+        )
+    }
+
+    private static func allowedCleanRoots(
+        for category: ShaderCacheCategory,
+        config: ShaderCacheScanConfig
+    ) -> [URL] {
+        switch category {
+        case .mesaRADV:
+            return [config.mesaCacheRoot] + config.legacyMesaCacheRoots
+        case .vkd3dProton:
+            return [config.vkd3dCacheRoot]
+        case .dxvk:
+            return config.prefixRoots + config.extraDXVKCacheDirs
+        case .d3dMetal:
+            return [config.d3dMetalCacheRoot]
+        }
+    }
+
+    private static func isSafeCleanTarget(_ target: URL, allowedRoots: [URL]) -> Bool {
+        let stdTarget = target.standardizedFileURL.path
+        guard !stdTarget.isEmpty,
+              stdTarget != "/",
+              !stdTarget.contains("/Applications/CrossOver.app") else {
+            return false
+        }
+        for root in allowedRoots {
+            let stdRoot = root.standardizedFileURL.path
+            guard !stdRoot.isEmpty, stdRoot != "/" else { continue }
+            if stdTarget == stdRoot || stdTarget.hasPrefix(stdRoot + "/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isSymbolicLink(at url: URL) -> Bool {
+        let vals = try? url.resourceValues(forKeys: [.isSymbolicLinkKey])
+        return vals?.isSymbolicLink == true
+    }
+
+    private static func cleanDirectoryContents(
+        at dirURL: URL,
+        preserveLockFiles: Bool,
+        removeEmptyDirectory: Bool
+    ) throws -> ShaderCacheCleanResult {
+        let fm = FileManager.default
+        var removedCount = 0
+        var freedBytes: UInt64 = 0
+
+        if let children = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil, options: []) {
+            for child in children {
+                if preserveLockFiles && child.lastPathComponent == "mullion.lock" {
+                    continue
+                }
+                let vals = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
+                if vals?.isSymbolicLink == true {
+                    try fm.removeItem(at: child)
+                    removedCount += 1
+                    continue
+                }
+                if vals?.isDirectory == true {
+                    let stats = directoryStats(at: child)
+                    try fm.removeItem(at: child)
+                    removedCount += max(1, stats.fileCount)
+                    freedBytes += stats.totalBytes
+                } else {
+                    let sz = UInt64(max(0, vals?.fileSize ?? 0))
+                    try fm.removeItem(at: child)
+                    removedCount += 1
+                    freedBytes += sz
+                }
+            }
+        }
+
+        if removeEmptyDirectory {
+            removeDirectoryIfEmpty(dirURL)
+        }
+        return ShaderCacheCleanResult(removedCount: removedCount, freedBytes: freedBytes)
+    }
+
+    private static func removeDirectoryIfEmpty(_ dirURL: URL) {
+        let fm = FileManager.default
+        if let remaining = try? fm.contentsOfDirectory(atPath: dirURL.path), remaining.isEmpty {
+            try? fm.removeItem(at: dirURL)
+        }
+    }
+
+    private static func directoryStats(
+        at url: URL,
+        ignoreFileNames: Set<String> = []
+    ) -> (fileCount: Int, totalBytes: UInt64) {
+        var fileCount = 0
         var sum: UInt64 = 0
         if let en = FileManager.default.enumerator(
             at: url,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
         ) {
             for case let file as URL in en {
-                let vals = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-                if vals?.isRegularFile == true && vals?.isSymbolicLink != true {
+                let vals = try? file.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                if vals?.isSymbolicLink == true {
+                    if vals?.isDirectory == true {
+                        en.skipDescendants()
+                    }
+                    continue
+                }
+                if vals?.isRegularFile == true {
+                    if ignoreFileNames.contains(file.lastPathComponent) {
+                        continue
+                    }
+                    fileCount += 1
                     sum += UInt64(max(0, vals?.fileSize ?? 0))
                 }
             }
         }
-        return sum
+        return (fileCount, sum)
     }
 
     private static func runTar(arguments: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {

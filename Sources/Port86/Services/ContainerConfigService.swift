@@ -130,19 +130,14 @@ extension BackendService {
                 return Self.parseRegLogPixels(ureg) ?? 96
             }.value
         }
-        let targetDPI: Int
-        if enabled {
-            targetDPI = currentDPI <= 96 ? 144 : currentDPI
-        } else {
-            targetDPI = currentDPI == 144 ? 96 : currentDPI
-        }
+        let targetDPI = ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: enabled, currentDPI: currentDPI)
         let isCrossOver = !(crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             || Self.isCrossOverBottlePath(targetRoot)
         let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
         let supportDir = port86SupportDir
         let operationID = operations.start(
             kind: .containerConfig,
-            title: enabled ? "开启 Retina 高清模式" : "关闭 Retina 高清模式",
+            title: enabled ? "开启高分辨率模式（Retina）" : "关闭高分辨率模式（Retina）",
             phase: "写入注册表 RetinaMode 与 LogPixels…",
             detail: "DPI \(targetDPI)",
             cancellable: false

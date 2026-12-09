@@ -7,6 +7,8 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
     public let prefixPath: String
     public let accelVKDir: String?
     public let vkd3dCacheDir: String?
+    public let mesaShaderCacheDir: String?
+    public let mesaShaderCacheMaxSize: String?
     public let d3dMetalRuntimeDir: String?
     public let locale: String
     public let userDLLOverrides: [String: String]
@@ -35,6 +37,8 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         prefixPath: String,
         accelVKDir: String? = nil,
         vkd3dCacheDir: String? = nil,
+        mesaShaderCacheDir: String? = nil,
+        mesaShaderCacheMaxSize: String? = nil,
         d3dMetalRuntimeDir: String? = nil,
         locale: String = "zh_CN.UTF-8",
         userDLLOverrides: [String: String] = [:],
@@ -62,6 +66,8 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         self.prefixPath = prefixPath
         self.accelVKDir = accelVKDir
         self.vkd3dCacheDir = vkd3dCacheDir
+        self.mesaShaderCacheDir = mesaShaderCacheDir
+        self.mesaShaderCacheMaxSize = mesaShaderCacheMaxSize
         self.d3dMetalRuntimeDir = d3dMetalRuntimeDir
         self.locale = locale
         self.userDLLOverrides = userDLLOverrides
@@ -130,6 +136,10 @@ public struct AppLocalProxyDiscoveryResult: Equatable, Sendable {
 }
 
 public enum WineLaunchEnvironment {
+    /// Default Mesa shader cache cap (prevents AAA titles from exhausting Mesa's 1G default and
+    /// triggering repeated shader eviction/recompilation). Follows Mesa upstream default multi-file mode.
+    public static let defaultMesaShaderCacheMaxSize: String = "12G"
+
     /// Standard Windows non-KnownDLL proxy DLL stems commonly shipped next to an app executable
     /// (UnityDoorstop/BepInEx/MelonLoader/UE4SS/ASI loaders, localization hooks, input/audio/legacy DX wrappers).
     /// Deliberately excludes Wine KnownDLLs and D3D9-D3D12 graphics backend DLLs.
@@ -227,6 +237,39 @@ public enum WineLaunchEnvironment {
         ("d3d10_1", "n"),
         ("d3d10core", "n"),
     ]
+
+    /// Detects `<accelVKDir>/drirc.d/00-radv-defaults.conf` inside an AccelVK package and returns the
+    /// unquoted `drirc.d` directory path suitable for `DRIRC_CONFIGDIR`, or `nil` if absent.
+    public static func resolveAccelVKDrircConfigDir(accelVKDir: String?) -> String? {
+        guard let rawDir = accelVKDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawDir.isEmpty else {
+            return nil
+        }
+        let baseURL = URL(fileURLWithPath: rawDir, isDirectory: true).standardizedFileURL
+        let drircDir = baseURL.appendingPathComponent("drirc.d", isDirectory: true)
+        let defaultsConf = drircDir.appendingPathComponent("00-radv-defaults.conf", isDirectory: false)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: defaultsConf.path, isDirectory: &isDir),
+              !isDir.boolValue else {
+            return nil
+        }
+        return drircDir.path
+    }
+
+    private static func injectDefaultEnvIfUnset(
+        key: String,
+        value: String,
+        into env: inout [String: String],
+        userEnv: [String: String]
+    ) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !trimmed.isEmpty else { return }
+        if userEnv[key] != nil { return }
+        if let existing = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+            return
+        }
+        env[key] = trimmed
+    }
 
     /// Resolves a Windows drive path (e.g. `C:\Port86Apps\App\app.exe`) or POSIX path to a host path
     /// using `<prefixPath>/dosdevices/<drive>:` (with `drive_c` fallback for `C:`).
@@ -940,8 +983,35 @@ public enum WineLaunchEnvironment {
                 env["VK_ICD_FILENAMES"] = icd
                 env["VK_DRIVER_FILES"] = icd
             }
-            if let cacheDir = input.vkd3dCacheDir, !cacheDir.isEmpty {
-                env["VKD3D_SHADER_CACHE_PATH"] = cacheDir
+            // Unified Mesa RADV + vkd3d-proton shader cache defaults (Mesa upstream multi-file default;
+            // intentionally do NOT inject MESA_DISK_CACHE_DATABASE=1). Never wrap values in quotes and
+            // never overwrite user-customized overrides.
+            let resolvedMesaCacheDir: String = {
+                if let raw = input.mesaShaderCacheDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !raw.isEmpty {
+                    return raw
+                }
+                return ShaderCacheManager.defaultMesaCacheRoot().path
+            }()
+            let resolvedMesaMaxSize: String = {
+                if let raw = input.mesaShaderCacheMaxSize?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !raw.isEmpty {
+                    return raw
+                }
+                return Self.defaultMesaShaderCacheMaxSize
+            }()
+            let resolvedVKD3DCacheDir: String = {
+                if let raw = input.vkd3dCacheDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !raw.isEmpty {
+                    return raw
+                }
+                return ShaderCacheManager.defaultVKD3DCacheRoot().path
+            }()
+            injectDefaultEnvIfUnset(key: "MESA_SHADER_CACHE_DIR", value: resolvedMesaCacheDir, into: &env, userEnv: input.userEnv)
+            injectDefaultEnvIfUnset(key: "MESA_SHADER_CACHE_MAX_SIZE", value: resolvedMesaMaxSize, into: &env, userEnv: input.userEnv)
+            injectDefaultEnvIfUnset(key: "VKD3D_SHADER_CACHE_PATH", value: resolvedVKD3DCacheDir, into: &env, userEnv: input.userEnv)
+            if let drircDir = resolveAccelVKDrircConfigDir(accelVKDir: input.accelVKDir) {
+                injectDefaultEnvIfUnset(key: "DRIRC_CONFIGDIR", value: drircDir, into: &env, userEnv: input.userEnv)
             }
             if input.hudEnabled {
                 env["ACCELVK_WSI_STATS"] = "1"

@@ -587,8 +587,8 @@ extension BackendService {
                         launchWineBin = isolated.wineBinary
                     }
 
-                    let vkd3dCache = fm.homeDirectoryForCurrentUser
-                        .appendingPathComponent("Library/Caches/Port86/vkd3d-proton", isDirectory: true).path
+                    let mesaCache = ShaderCacheManager.defaultMesaCacheRoot().path
+                    let vkd3dCache = ShaderCacheManager.defaultVKD3DCacheRoot().path
                     let fullEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
                         backend: backendKind,
                         wineRoot: launchWineRoot,
@@ -596,6 +596,7 @@ extension BackendService {
                         prefixPath: item.winePrefix,
                         accelVKDir: accelVKDir,
                         vkd3dCacheDir: backendKind == .accelvk ? vkd3dCache : nil,
+                        mesaShaderCacheDir: backendKind == .accelvk ? mesaCache : nil,
                         d3dMetalRuntimeDir: d3dMetalRT.isEmpty ? nil : d3dMetalRT,
                         locale: item.locale,
                         userDLLOverrides: item.dllOverrides,

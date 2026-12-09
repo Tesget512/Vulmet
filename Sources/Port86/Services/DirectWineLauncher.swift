@@ -331,12 +331,10 @@ extension BackendService {
                 }
             }
 
-            let vkd3dCache = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Caches/Port86/vkd3d-proton", isDirectory: true)
-            if backendKind == .accelvk {
-                try? FileManager.default.createDirectory(at: vkd3dCache, withIntermediateDirectories: true)
-            }
+            let mesaCache = ShaderCacheManager.defaultMesaCacheRoot()
+            let vkd3dCache = ShaderCacheManager.defaultVKD3DCacheRoot()
 
+            var displaySyncNote: String? = nil
             var steamInhibitClearedNote: String? = nil
             var steamGPUAccelNote: String? = nil
             var steamScaleNote: String? = nil
@@ -366,13 +364,38 @@ extension BackendService {
                 steamGameInstallDirName = nil
             }
 
-            if isSteamExe && !steamIPCHandoff {
-                if let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: item.winePrefix) {
+            // Synchronize container-level High Resolution Mode (`RetinaMode="N"` or `"Y"`) into
+            // `user.reg` on every non-IPC launch without ever modifying macOS system HiDPI.
+            if !steamIPCHandoff {
+                if let synced = try? ContainerDisplayPolicy.syncRetinaModeOnLaunch(
+                    prefixPath: item.winePrefix,
+                    fallbackRetinaMode: fallbackRetina,
+                    fallbackDPI: fallbackDPI,
+                    wineBinaryPath: baseEngine.runner,
+                    wineserverPath: baseWineserverPath,
+                    frameworksDir: baseEngine.frameworksDir
+                ) {
+                    prefixRetina = synced.retinaMode
+                    prefixDPI = synced.dpi
+                    if synced.didSyncRegistry {
+                        displaySyncNote = "[Port86 Display] Synced user.reg [Software\\Wine\\Mac Driver] RetinaMode=\(synced.retinaMode ? "Y" : "N") (DPI \(synced.dpi))"
+                    }
+                } else if let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: item.winePrefix) {
                     prefixRetina = liveDisplay.retinaMode
                     prefixDPI = liveDisplay.dpi
                 }
-                if let targetDPI = SteamCompat.targetDPI(for: steamUIScaleMode),
-                   targetDPI != prefixDPI {
+            }
+
+            if isSteamExe && !steamIPCHandoff {
+                // Only sync container-wide `LogPixels` when the container explicitly enabled
+                // High Resolution Mode (`RetinaMode="Y"`). When `RetinaMode="N"`, avoid forcing
+                // `LogPixels=144` into the game container (prevents Wine 10/11 DPI awareness
+                // conflicts while keeping Steam UI scaling controllable via env/CLI flags).
+                if let targetDPI = ContainerDisplayPolicy.resolvedSteamLaunchRegistryDPI(
+                    retinaEnabled: prefixRetina,
+                    scaleMode: steamUIScaleMode,
+                    currentPrefixDPI: prefixDPI
+                ) {
                     try? WineRegistryEditor.applyDPI(
                         prefixPath: item.winePrefix,
                         dpi: targetDPI,
@@ -439,6 +462,7 @@ extension BackendService {
                 prefixPath: item.winePrefix,
                 accelVKDir: accelVKDir,
                 vkd3dCacheDir: vkd3dCache.path,
+                mesaShaderCacheDir: mesaCache.path,
                 d3dMetalRuntimeDir: d3dMetalRT.isEmpty ? nil : d3dMetalRT,
                 locale: item.locale,
                 userDLLOverrides: item.dllOverrides,
@@ -461,6 +485,18 @@ extension BackendService {
             ))
             var env = builtLaunch.env
             let engineAdaptation = builtLaunch.adaptation
+
+            if backendKind == .accelvk {
+                for cacheKey in ["MESA_SHADER_CACHE_DIR", "VKD3D_SHADER_CACHE_PATH"] {
+                    if let dirPath = env[cacheKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !dirPath.isEmpty {
+                        try? FileManager.default.createDirectory(
+                            at: URL(fileURLWithPath: dirPath, isDirectory: true),
+                            withIntermediateDirectories: true
+                        )
+                    }
+                }
+            }
 
             var appArgs = ChromiumCompatibility.mergeLaunchArguments(
                 mode: item.chromiumCompatMode,
@@ -528,9 +564,13 @@ extension BackendService {
                 workDir.map { "[Port86 Direct] CWD=\($0)" } ?? "",
                 "[Port86 Direct] WINEDLLOVERRIDES=\(env["WINEDLLOVERRIDES"] ?? "")",
                 env["VK_ICD_FILENAMES"].map { "[Port86 Direct] VK_ICD_FILENAMES=\($0)" } ?? "",
+                env["MESA_SHADER_CACHE_DIR"].map { "[Port86 Direct] MESA_SHADER_CACHE_DIR=\($0) (max=\(env["MESA_SHADER_CACHE_MAX_SIZE"] ?? "default"))" } ?? "",
+                env["VKD3D_SHADER_CACHE_PATH"].map { "[Port86 Direct] VKD3D_SHADER_CACHE_PATH=\($0)" } ?? "",
+                env["DRIRC_CONFIGDIR"].map { "[Port86 Direct] DRIRC_CONFIGDIR=\($0)" } ?? "",
                 "[Port86 Direct] DYLD_FALLBACK_LIBRARY_PATH=\(env["DYLD_FALLBACK_LIBRARY_PATH"] ?? "")",
                 "[Port86 Direct] ARGS=\(wineArgs.joined(separator: " "))",
                 autoProxyNote,
+                displaySyncNote ?? "",
                 engineAdaptation.msyncDowngradeLogMessage ?? "",
                 engineAdaptation.d3dMetalAdvisoryEN.map { "[Port86 Engine] Note: \($0)" } ?? "",
                 gamepadOverrideNote ?? "",

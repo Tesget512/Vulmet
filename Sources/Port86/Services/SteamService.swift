@@ -118,13 +118,13 @@ extension BackendService {
         defer { isSteamBusy = false }
         lastError = nil
 
-        let defaultRetina = (NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0
+        let defaultRetina = ContainerDisplayPolicy.defaultRetinaMode
         let effectiveRequest = request ?? SteamInstallRequest(
             target: .newContainer(
                 name: "Steam",
                 wineRoot: preferredWineRoot,
                 retinaMode: defaultRetina,
-                dpi: defaultRetina ? 144 : 96
+                dpi: ContainerDisplayPolicy.defaultDPI
             )
         )
 
@@ -142,14 +142,16 @@ extension BackendService {
             steamPrefixURL = defaultPrefixesRoot.appendingPathComponent(safeFolder, isDirectory: true)
             requestedWineRoot = wineRoot
             targetRetinaMode = retinaMode
-            targetDPI = (retinaMode && dpi <= 96) ? 144 : dpi
+            targetDPI = retinaMode
+                ? ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: true, currentDPI: dpi)
+                : dpi
             isCreatingNewContainer = true
             applyPanCJKFonts = cjkFonts
         case .existingContainer(let prefixPath, let wineRoot):
             steamPrefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL
             requestedWineRoot = wineRoot ?? ""
             targetRetinaMode = defaultRetina
-            targetDPI = defaultRetina ? 144 : 96
+            targetDPI = ContainerDisplayPolicy.defaultDPI
             isCreatingNewContainer = false
             applyPanCJKFonts = false
         }
@@ -278,7 +280,7 @@ extension BackendService {
                         followGlobal: followGlobal,
                         pinnedWineRoot: followGlobal ? nil : engine.wineRoot,
                         lastBootedWineRoot: engine.wineRoot
-                    )
+                    ).merging([ContainerDisplayPolicy.metadataRetinaModeKey: targetRetinaMode]) { _, new in new }
                     WineFontManager.updatePrefixMetadata(
                         root: steamPrefixURL,
                         fields: slotFields

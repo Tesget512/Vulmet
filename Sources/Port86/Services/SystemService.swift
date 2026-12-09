@@ -140,8 +140,10 @@ extension BackendService {
     }
 
     func refreshCache() async {
+        let supportDir = port86SupportDir
+        let knownPrefixes = prefixes.map(\.path)
         let native = await Task.detached(priority: .utility) {
-            Self.scanShaderCacheNative()
+            Self.scanShaderCacheNative(supportDir: supportDir, extraPrefixPaths: knownPrefixes)
         }.value
         cacheResponse = native
         cacheState = .ready(native)
@@ -1168,18 +1170,21 @@ extension BackendService {
     }
 
 
-    func cleanCache(exe: String?, staleOnly: Bool, all: Bool) async {
+    func cleanCacheItem(_ item: ShaderCacheItem) async {
         lastError = nil
+        let supportDir = port86SupportDir
+        let knownPrefixes = prefixes.map(\.path)
         let operationID = operations.start(
             kind: .cacheMaintenance,
             title: "清理着色器缓存",
-            phase: staleOnly ? "清理旧版本缓存…" : (all ? "清理全部着色器缓存…" : "清理 \(exe ?? "") 缓存…"),
-            detail: exe ?? (staleOnly ? "stale-only" : "all"),
+            phase: "清理 \(item.name)…",
+            detail: item.category.titleZH,
             cancellable: false
         )
         let result: Result<ShaderCacheCleanResult, Error> = await Task.detached(priority: .userInitiated) {
             do {
-                let res = try ShaderCacheManager.clean(exe: exe, staleOnly: staleOnly, all: all)
+                let config = Self.makeShaderCacheScanConfig(supportDir: supportDir, extraPrefixPaths: knownPrefixes)
+                let res = try ShaderCacheManager.cleanEntry(item, config: config)
                 return .success(res)
             } catch {
                 return .failure(error)
@@ -1187,10 +1192,78 @@ extension BackendService {
         }.value
         switch result {
         case .success(let res):
-            let msg = "[cache] Cleaned \(res.removedCount) item(s), freed \(formatByteCount(res.freedBytes))"
+            let msg = "[cache] Cleaned entry '\(item.name)' (\(res.removedCount) file(s), freed \(formatByteCount(res.freedBytes)))"
             appendConsole(msg)
             operations.appendLog(id: operationID, text: msg)
             operations.update(id: operationID, phase: "清理完成", detail: "释放 \(formatByteCount(res.freedBytes))", progress: 1.0)
+            completeOperationWithAutoDismiss(id: operationID)
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+        }
+        await refreshCache()
+    }
+
+    func cleanCacheCategory(_ category: ShaderCacheCategory) async {
+        lastError = nil
+        let supportDir = port86SupportDir
+        let knownPrefixes = prefixes.map(\.path)
+        let operationID = operations.start(
+            kind: .cacheMaintenance,
+            title: "清理 \(category.titleZH)",
+            phase: "正在清理该类别全部着色器缓存…",
+            detail: category.engineBadge,
+            cancellable: false
+        )
+        let result: Result<ShaderCacheCleanResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let config = Self.makeShaderCacheScanConfig(supportDir: supportDir, extraPrefixPaths: knownPrefixes)
+                let res = try ShaderCacheManager.cleanCategory(category, config: config)
+                return .success(res)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let res):
+            let msg = "[cache] Cleaned category \(category.rawValue) (\(res.removedCount) file(s), freed \(formatByteCount(res.freedBytes)))"
+            appendConsole(msg)
+            operations.appendLog(id: operationID, text: msg)
+            operations.update(id: operationID, phase: "清理完成", detail: "释放 \(formatByteCount(res.freedBytes))", progress: 1.0)
+            completeOperationWithAutoDismiss(id: operationID)
+        case .failure(let err):
+            lastError = err.localizedDescription
+            operations.fail(id: operationID, error: err.localizedDescription)
+        }
+        await refreshCache()
+    }
+
+    func cleanAllCaches() async {
+        lastError = nil
+        let supportDir = port86SupportDir
+        let knownPrefixes = prefixes.map(\.path)
+        let operationID = operations.start(
+            kind: .cacheMaintenance,
+            title: "清理全部着色器缓存",
+            phase: "正在清理所有图形后端着色器缓存…",
+            detail: "Mesa RADV / vkd3d-proton / DXVK / D3DMetal",
+            cancellable: false
+        )
+        let result: Result<ShaderCacheCleanResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let config = Self.makeShaderCacheScanConfig(supportDir: supportDir, extraPrefixPaths: knownPrefixes)
+                let res = try ShaderCacheManager.cleanAll(config: config)
+                return .success(res)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let res):
+            let msg = "[cache] Cleaned all shader caches (\(res.removedCount) file(s), freed \(formatByteCount(res.freedBytes)))"
+            appendConsole(msg)
+            operations.appendLog(id: operationID, text: msg)
+            operations.update(id: operationID, phase: "全部清理完成", detail: "释放 \(formatByteCount(res.freedBytes))", progress: 1.0)
             completeOperationWithAutoDismiss(id: operationID)
         case .failure(let err):
             lastError = err.localizedDescription

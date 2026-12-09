@@ -586,6 +586,7 @@ public enum WineRegistryEditor {
             let plan = WineRegistryCommandPlan.retinaModePlan(enabled: enabled, dpi: dpi)
             let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
             if result.succeeded {
+                syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
                 return
             }
         }
@@ -602,6 +603,45 @@ public enum WineRegistryEditor {
         )
         try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
         try applyDPI(prefixPath: root.path, dpi: dpi)
+        syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
+    }
+
+    /// Synchronizes `[Software\\Wine\\Mac Driver] "RetinaMode"` (`"Y"` / `"N"`) in `user.reg`
+    /// without altering `LogPixels`. Persists `retina_mode` into `.port86-prefix.json`.
+    public static func syncRetinaModeOnly(
+        prefixPath: String,
+        enabled: Bool,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws {
+        let root = try validatePrefixRoot(prefixPath)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.retinaModeOnlyPlan(enabled: enabled)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
+                return
+            }
+        }
+
+        let retinaVal = enabled ? "Y" : "N"
+        let userRegURL = root.appendingPathComponent("user.reg")
+        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        userText = upsertRegValue(
+            in: userText,
+            section: "[Software\\\\Wine\\\\Mac Driver]",
+            key: "\"RetinaMode\"",
+            value: "\"\(retinaVal)\""
+        )
+        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
+        syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
     }
 
     @discardableResult
@@ -670,6 +710,13 @@ public enum WineRegistryEditor {
                 try? encoded.write(to: metaURL, options: .atomic)
             }
         }
+    }
+
+    private static func syncPrefixMetadataRetinaMode(prefixRoot: URL, enabled: Bool) {
+        WineFontManager.updatePrefixMetadata(
+            root: prefixRoot,
+            fields: [ContainerDisplayPolicy.metadataRetinaModeKey: enabled]
+        )
     }
 
     @discardableResult

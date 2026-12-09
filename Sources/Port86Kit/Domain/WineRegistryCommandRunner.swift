@@ -171,6 +171,16 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
         return WineRegistryCommandPlan(wineInvocations: invocations, flushWithWineserver: true)
     }
 
+    /// Updates ONLY `HKCU\Software\Wine\Mac Driver\RetinaMode` (`"Y"` / `"N"`) without mutating `LogPixels`.
+    public static func retinaModeOnlyPlan(enabled: Bool) -> WineRegistryCommandPlan {
+        WineRegistryCommandPlan(
+            wineInvocations: [
+                regAddArguments(key: macDriverKey, valueName: "RetinaMode", type: .sz, data: enabled ? "Y" : "N"),
+            ],
+            flushWithWineserver: true
+        )
+    }
+
     public static func dllOverridesPlan(
         specifications: String,
         key: String = dllOverridesKey
@@ -245,6 +255,9 @@ public enum WineRegistryCommandRunner {
         "MTL_HUD_ENABLED",
         "WINEDLLPATH",
         "VKD3D_SHADER_CACHE_PATH",
+        "MESA_SHADER_CACHE_DIR",
+        "MESA_SHADER_CACHE_MAX_SIZE",
+        "DRIRC_CONFIGDIR",
         "WINEMSYNC",
         "WINEESYNC",
     ]

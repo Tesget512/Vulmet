@@ -128,26 +128,32 @@ struct WineGraphicsDisplayCard: View {
             Divider()
 
             ContainerLabeledRow(
-                l10n.t("Retina 高清模式", "Retina HiDPI Mode"),
+                l10n.t("高分辨率模式（Retina）", "High Resolution Mode (Retina)"),
                 subtitle: l10n.t(
-                    "仅主动切换时写入 RetinaMode=Y 并同步 LogPixels",
-                    "Writes RetinaMode=Y & syncs LogPixels only when toggled"
+                    "默认关闭（RetinaMode=N），防止 3D 游戏在 2× 显示器上被拉升至 4K/5K；修改与启动容器时同步写入 user.reg，绝不动 macOS 系统 HiDPI。",
+                    "Off by default (RetinaMode=N) to keep 3D games from silently scaling to 4K/5K on 2x displays. Synced to user.reg on toggle & launch without touching macOS HiDPI."
                 )
             ) {
-                Toggle(
-                    "",
-                    isOn: Binding(
-                        get: { retinaDisplayValue },
-                        set: { enabled in
-                            onToggleRetina(enabled)
-                        }
+                HStack(spacing: 8) {
+                    BadgeChip(
+                        text: retinaDisplayValue ? "RetinaMode=Y" : "RetinaMode=N",
+                        tint: retinaDisplayValue ? .green : .secondary
                     )
-                )
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(isApplyingRetina || service.isBusy)
-                .accessibilityLabel(l10n.t("Retina 高清模式", "Retina HiDPI Mode"))
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { retinaDisplayValue },
+                            set: { enabled in
+                                onToggleRetina(enabled)
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(isApplyingRetina || service.isBusy)
+                    .accessibilityLabel(l10n.t("高分辨率模式（Retina）", "High Resolution Mode (Retina)"))
+                }
             }
         }
     }

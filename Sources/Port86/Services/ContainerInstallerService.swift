@@ -379,7 +379,7 @@ extension BackendService {
             if autoInit && !FileManager.default.fileExists(atPath: sysReg) {
                 operations.update(id: operationID, phase: "初始化 Wine 容器…", detail: stdPrefix.lastPathComponent, progress: 0.15)
                 let initDPI = dpi
-                let initRetina = (NSScreen.main?.backingScaleFactor ?? 1.0) >= 2.0
+                let initRetina = ContainerDisplayPolicy.defaultRetinaMode
                 let bootEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
                     backend: .wine,
                     wineRoot: engine.wineRoot,
@@ -409,7 +409,9 @@ extension BackendService {
                         try WineRegistryEditor.applyRetinaMode(
                             prefixPath: stdPrefix.path,
                             enabled: initRetina,
-                            dpi: initRetina && initDPI <= 96 ? 144 : initDPI
+                            dpi: initRetina
+                                ? ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: true, currentDPI: initDPI)
+                                : initDPI
                         )
                         return .success(())
                     } catch {
