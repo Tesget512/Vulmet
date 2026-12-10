@@ -861,7 +861,10 @@ extension BackendService {
     }
 
 
-    func prepareDefaultContainer(autoDownloadEngineIfMissing: Bool = false) async -> PrefixSummary? {
+    func prepareDefaultContainer(
+        autoDownloadEngineIfMissing: Bool = false,
+        installEngine: (() async -> Bool)? = nil
+    ) async -> PrefixSummary? {
         lastError = nil
 
         if usableStandaloneWineEngines.isEmpty {
@@ -882,10 +885,15 @@ extension BackendService {
             )
 
         case .downloadEngineFirst:
-            let downloaded = await downloadRecommendedWineEngine()
+            let downloaded: Bool
+            if let installEngine {
+                downloaded = await installEngine()
+            } else {
+                downloaded = await downloadRecommendedWineEngine()
+            }
             guard downloaded else {
                 if (lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    lastError = "推荐 Wine 引擎下载失败，请检查网络连接后重试，或点击「导入本地 Wine」手动选择本地 Wine 目录。"
+                    lastError = "所选 Wine 引擎下载失败，请检查网络连接后重试，或点击「导入本地 Wine」手动选择本地 Wine 目录。"
                 }
                 return nil
             }
@@ -917,8 +925,13 @@ extension BackendService {
         }
     }
 
-    func prepareDefaultEnvironmentOneClick() async -> PrefixSummary? {
-        await prepareDefaultContainer(autoDownloadEngineIfMissing: true)
+    func prepareDefaultEnvironmentOneClick(
+        installEngine: (() async -> Bool)? = nil
+    ) async -> PrefixSummary? {
+        await prepareDefaultContainer(
+            autoDownloadEngineIfMissing: true,
+            installEngine: installEngine
+        )
     }
 
 

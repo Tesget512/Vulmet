@@ -203,4 +203,102 @@ final class OnboardingStateTests: XCTestCase {
         )
         XCTAssertEqual(plan, .runWineboot(engine: winecx))
     }
+
+    func testOnboardingWineFamilySelectionAndLatestStableVersionBinding() {
+        var state = OnboardingWineSelectionState()
+        XCTAssertEqual(state.selectedFamily, .winecxFOSS)
+        let fossOptions = OnboardingWineSelectionState.winecxFOSSOptions()
+        XCTAssertFalse(fossOptions.isEmpty)
+        XCTAssertEqual(
+            state.selectedVersion(for: .winecxFOSS, options: fossOptions)?.id,
+            WineEngineCatalog.recommendedWineCX.id
+        )
+        XCTAssertTrue(
+            state.canTriggerDownloadAndPrepare(options: fossOptions, isFetchingList: false, isBusy: false)
+        )
+
+        // Switch to WineCX Rebased: prerelease listed first -> must default to latest stable
+        state.selectFamily(.winecxRebased)
+        XCTAssertFalse(
+            state.canTriggerDownloadAndPrepare(options: [], isFetchingList: true, isBusy: false)
+        )
+        let rebasedReleases: [WineCXRebasedRelease] = [
+            WineCXRebasedRelease(
+                tagName: "runtime-v5.0.0-beta1",
+                name: "Runtime v5.0.0 Beta 1",
+                prerelease: true,
+                publishedAt: "2026-12-09T00:00:00Z",
+                body: nil,
+                upstreamWineVersionHint: "11.20-rc1",
+                expectedSha256: nil,
+                assets: [
+                    WineCXRebasedReleaseAsset(
+                        name: "Libraries.tar.gz",
+                        size: 320_000_000,
+                        browserDownloadUrl: "https://github.com/dappermint/winecx-gptk/releases/download/runtime-v5.0.0-beta1/Libraries.tar.gz"
+                    ),
+                ]
+            ),
+            WineCXRebasedRelease(
+                tagName: "runtime-v4.9.0",
+                name: "Runtime v4.9.0",
+                prerelease: false,
+                publishedAt: "2026-12-01T00:00:00Z",
+                body: nil,
+                upstreamWineVersionHint: "11.19",
+                expectedSha256: nil,
+                assets: [
+                    WineCXRebasedReleaseAsset(
+                        name: "Libraries.tar.gz",
+                        size: 310_000_000,
+                        browserDownloadUrl: "https://github.com/dappermint/winecx-gptk/releases/download/runtime-v4.9.0/Libraries.tar.gz"
+                    ),
+                ]
+            ),
+        ]
+        let rebasedOpts = OnboardingWineSelectionState.rebasedOptions(from: rebasedReleases)
+        let chosenRebased = state.syncOptions(rebasedOpts, for: .winecxRebased)
+        XCTAssertEqual(chosenRebased, "runtime-v4.9.0", "Must default to latest non-prerelease stable version")
+        XCTAssertTrue(
+            state.canTriggerDownloadAndPrepare(options: rebasedOpts, isFetchingList: false, isBusy: false)
+        )
+
+        // Explicit user choice of beta must persist across re-syncs
+        state.selectVersion("runtime-v5.0.0-beta1", for: .winecxRebased)
+        XCTAssertEqual(state.syncOptions(rebasedOpts, for: .winecxRebased), "runtime-v5.0.0-beta1")
+
+        // Switch to Gcenx: all prereleases falls back cleanly to first item; stable preferred when present
+        state.selectFamily(.gcenx)
+        let gcenxInputs: [OnboardingGcenxReleaseInput] = [
+            OnboardingGcenxReleaseInput(
+                tagName: "wine-12.0-rc1",
+                name: "Wine 12.0 RC1",
+                prerelease: true,
+                assetName: "wine-12.0-rc1-macos-x64.tar.xz",
+                assetSize: 280_000_000
+            ),
+            OnboardingGcenxReleaseInput(
+                tagName: "wine-11.18-staging",
+                name: "Wine 11.18 Staging",
+                prerelease: false,
+                assetName: "wine-11.18-staging-macos-x64.tar.xz",
+                assetSize: 275_000_000
+            ),
+        ]
+        let gcenxOpts = OnboardingWineSelectionState.gcenxOptions(from: gcenxInputs)
+        XCTAssertEqual(state.syncOptions(gcenxOpts, for: .gcenx), "wine-11.18-staging")
+        XCTAssertTrue(
+            state.canTriggerDownloadAndPrepare(options: gcenxOpts, isFetchingList: false, isBusy: false)
+        )
+        XCTAssertFalse(
+            state.canTriggerDownloadAndPrepare(options: gcenxOpts, isFetchingList: false, isBusy: true)
+        )
+
+        // Switching back to WineCX Rebased keeps its bound version intact
+        state.selectFamily(.winecxRebased)
+        XCTAssertEqual(
+            state.selectedVersion(for: .winecxRebased, options: rebasedOpts)?.tagName,
+            "runtime-v5.0.0-beta1"
+        )
+    }
 }

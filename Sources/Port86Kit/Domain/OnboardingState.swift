@@ -1,5 +1,258 @@
 import Foundation
 
+public enum OnboardingWineEngineFamily: String, CaseIterable, Identifiable, Codable, Sendable {
+    case winecxFOSS = "winecx-foss"
+    case winecxRebased = "winecx-rebased"
+    case gcenx = "gcenx"
+
+    public var id: String { rawValue }
+
+    public var shortTitleZH: String {
+        switch self {
+        case .winecxFOSS: return "WineCX 26.3"
+        case .winecxRebased: return "WineCX Rebase"
+        case .gcenx: return "Gcenx"
+        }
+    }
+
+    public var shortTitleEN: String {
+        switch self {
+        case .winecxFOSS: return "WineCX 26.3"
+        case .winecxRebased: return "WineCX Rebase"
+        case .gcenx: return "Gcenx"
+        }
+    }
+
+    public var fullTitleZH: String {
+        switch self {
+        case .winecxFOSS: return "WineCX 26.3 (CrossOver-FOSS)"
+        case .winecxRebased: return "WineCX 上游 Rebase (dappermint/winecx-gptk)"
+        case .gcenx: return "Gcenx (macOS_Wine_builds)"
+        }
+    }
+
+    public var fullTitleEN: String {
+        switch self {
+        case .winecxFOSS: return "WineCX 26.3 (CrossOver-FOSS)"
+        case .winecxRebased: return "WineCX Upstream Rebase (dappermint/winecx-gptk)"
+        case .gcenx: return "Gcenx (macOS_Wine_builds)"
+        }
+    }
+
+    public var summaryZH: String {
+        switch self {
+        case .winecxFOSS:
+            return "官方推荐 · 内置 Frameworks 与 SHA-256 校验，兼容 AccelVK / D3DMetal / Steam"
+        case .winecxRebased:
+            return "上游 Wine 11+ Rebase 构建 · 自动附带 .sha256 校验，适合追求新特性的容器"
+        case .gcenx:
+            return "社区 Gcenx macOS Wine 构建 · 支持 Stable / Staging / Devel 多分支版本"
+        }
+    }
+
+    public var summaryEN: String {
+        switch self {
+        case .winecxFOSS:
+            return "Recommended · Self-contained Frameworks with SHA-256 verification for AccelVK, D3DMetal & Steam"
+        case .winecxRebased:
+            return "Upstream Wine 11+ rebased builds with SHA-256 verification from dappermint/winecx-gptk"
+        case .gcenx:
+            return "Community Gcenx macOS Wine builds across Stable, Staging, and Devel releases"
+        }
+    }
+
+    public var requiresOnlineReleaseList: Bool {
+        switch self {
+        case .winecxFOSS: return false
+        case .winecxRebased, .gcenx: return true
+        }
+    }
+}
+
+public struct OnboardingGcenxReleaseInput: Equatable, Sendable {
+    public let tagName: String
+    public let name: String
+    public let prerelease: Bool
+    public let publishedAt: String?
+    public let assetName: String
+    public let assetSize: UInt64
+
+    public init(
+        tagName: String,
+        name: String,
+        prerelease: Bool,
+        publishedAt: String? = nil,
+        assetName: String,
+        assetSize: UInt64
+    ) {
+        self.tagName = tagName
+        self.name = name
+        self.prerelease = prerelease
+        self.publishedAt = publishedAt
+        self.assetName = assetName
+        self.assetSize = assetSize
+    }
+}
+
+public struct OnboardingWineVersionOption: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let family: OnboardingWineEngineFamily
+    public let tagName: String
+    public let displayLabel: String
+    public let subtitle: String
+    public let isPrerelease: Bool
+    public let downloadSizeBytes: UInt64
+
+    public init(
+        id: String,
+        family: OnboardingWineEngineFamily,
+        tagName: String,
+        displayLabel: String,
+        subtitle: String,
+        isPrerelease: Bool,
+        downloadSizeBytes: UInt64
+    ) {
+        self.id = id
+        self.family = family
+        self.tagName = tagName
+        self.displayLabel = displayLabel
+        self.subtitle = subtitle
+        self.isPrerelease = isPrerelease
+        self.downloadSizeBytes = downloadSizeBytes
+    }
+}
+
+public struct OnboardingWineSelectionState: Equatable, Sendable {
+    public var selectedFamily: OnboardingWineEngineFamily
+    public var selectedVersionIDByFamily: [OnboardingWineEngineFamily: String]
+
+    public init(
+        selectedFamily: OnboardingWineEngineFamily = .winecxFOSS,
+        selectedVersionIDByFamily: [OnboardingWineEngineFamily: String] = [
+            .winecxFOSS: WineEngineCatalog.recommendedWineCX.id,
+        ]
+    ) {
+        self.selectedFamily = selectedFamily
+        self.selectedVersionIDByFamily = selectedVersionIDByFamily
+    }
+
+    public static func winecxFOSSOptions() -> [OnboardingWineVersionOption] {
+        WineEngineCatalog.curatedWineCX.map { release in
+            OnboardingWineVersionOption(
+                id: release.id,
+                family: .winecxFOSS,
+                tagName: release.tagName,
+                displayLabel: "v\(release.version) (\(release.id))",
+                subtitle: "SHA-256: \(release.archiveSha256.prefix(12))…",
+                isPrerelease: false,
+                downloadSizeBytes: release.totalDownloadSize
+            )
+        }
+    }
+
+    public static func rebasedOptions(from releases: [WineCXRebasedRelease]) -> [OnboardingWineVersionOption] {
+        releases.compactMap { release in
+            guard let asset = release.primaryAsset else { return nil }
+            let hint = release.upstreamWineVersionHint.map { " · Wine \($0)" } ?? ""
+            let preSuffix = release.prerelease ? " (Prerelease)" : ""
+            return OnboardingWineVersionOption(
+                id: release.tagName,
+                family: .winecxRebased,
+                tagName: release.tagName,
+                displayLabel: "\(release.tagName)\(hint)\(preSuffix)",
+                subtitle: asset.name,
+                isPrerelease: release.prerelease,
+                downloadSizeBytes: asset.size
+            )
+        }
+    }
+
+    public static func gcenxOptions(from releases: [OnboardingGcenxReleaseInput]) -> [OnboardingWineVersionOption] {
+        releases.map { release in
+            let rawTitle = release.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseLabel = rawTitle.isEmpty ? release.tagName : rawTitle
+            let preSuffix = release.prerelease && !baseLabel.lowercased().contains("rc") ? " (Prerelease)" : ""
+            return OnboardingWineVersionOption(
+                id: release.tagName,
+                family: .gcenx,
+                tagName: release.tagName,
+                displayLabel: "\(baseLabel)\(preSuffix)",
+                subtitle: release.assetName,
+                isPrerelease: release.prerelease,
+                downloadSizeBytes: release.assetSize
+            )
+        }
+    }
+
+    /// Resolves the best default version ID: preserves an existing valid selection,
+    /// otherwise selects the newest non-prerelease (latest stable), falling back to the first item.
+    public static func defaultSelectedVersionID(
+        in options: [OnboardingWineVersionOption],
+        currentSelection: String?
+    ) -> String? {
+        if let currentSelection,
+           options.contains(where: { $0.id == currentSelection }) {
+            return currentSelection
+        }
+        if let stable = options.first(where: { !$0.isPrerelease }) {
+            return stable.id
+        }
+        return options.first?.id
+    }
+
+    public mutating func selectFamily(_ family: OnboardingWineEngineFamily) {
+        selectedFamily = family
+    }
+
+    public mutating func selectVersion(_ versionID: String, for family: OnboardingWineEngineFamily) {
+        selectedVersionIDByFamily[family] = versionID
+    }
+
+    @discardableResult
+    public mutating func syncOptions(
+        _ options: [OnboardingWineVersionOption],
+        for family: OnboardingWineEngineFamily
+    ) -> String? {
+        let resolved = Self.defaultSelectedVersionID(
+            in: options,
+            currentSelection: selectedVersionIDByFamily[family]
+        )
+        if let resolved {
+            selectedVersionIDByFamily[family] = resolved
+        } else {
+            selectedVersionIDByFamily.removeValue(forKey: family)
+        }
+        return resolved
+    }
+
+    public func selectedVersion(
+        for family: OnboardingWineEngineFamily,
+        options: [OnboardingWineVersionOption]
+    ) -> OnboardingWineVersionOption? {
+        if let selectedID = selectedVersionIDByFamily[family],
+           let matched = options.first(where: { $0.id == selectedID }) {
+            return matched
+        }
+        if let fallbackID = Self.defaultSelectedVersionID(in: options, currentSelection: nil) {
+            return options.first(where: { $0.id == fallbackID })
+        }
+        return nil
+    }
+
+    public func canTriggerDownloadAndPrepare(
+        options: [OnboardingWineVersionOption],
+        isFetchingList: Bool,
+        isBusy: Bool
+    ) -> Bool {
+        guard !isBusy else { return false }
+        if !selectedFamily.requiresOnlineReleaseList {
+            return !options.isEmpty
+        }
+        guard !isFetchingList else { return false }
+        return selectedVersion(for: selectedFamily, options: options) != nil
+    }
+}
+
 public struct OnboardingEngineCandidate: Equatable, Sendable {
     public let name: String
     public let wineRoot: String
