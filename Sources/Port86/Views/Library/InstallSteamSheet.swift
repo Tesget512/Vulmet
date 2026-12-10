@@ -2,12 +2,7 @@ import AppKit
 import Port86Kit
 import SwiftUI
 
-enum SteamInstallDestinationMode: String, CaseIterable, Identifiable {
-    case newContainer
-    case existingContainer
-
-    var id: String { rawValue }
-}
+typealias SteamInstallDestinationMode = SteamInstallPolicy.DestinationMode
 
 struct SteamInstallRequest: Sendable {
     enum Target: Sendable {
@@ -20,10 +15,11 @@ struct SteamInstallRequest: Sendable {
 
 struct InstallSteamSheet: View {
     @ObservedObject var service: BackendService
+    @ObservedObject var store: LibraryStore
     @EnvironmentObject var l10n: L10n
     @Environment(\.dismiss) private var dismiss
 
-    @State private var mode: SteamInstallDestinationMode = .newContainer
+    @State private var mode: SteamInstallDestinationMode = .existingContainer
     @State private var containerName = "Steam"
     @State private var wineRoot = ""
     @State private var retinaMode = false
@@ -68,16 +64,16 @@ struct InstallSteamSheet: View {
             Form {
                 Section(l10n.t("安装目标", "Installation Target")) {
                     Picker(l10n.t("容器方式", "Container Mode"), selection: $mode) {
-                        Text(l10n.t("新建独立 Steam 专用容器", "Create Dedicated Steam Container"))
-                            .tag(SteamInstallDestinationMode.newContainer)
                         Text(l10n.t("安装到已有 Wine 容器", "Install into Existing Wine Container"))
                             .tag(SteamInstallDestinationMode.existingContainer)
+                        Text(l10n.t("新建独立容器", "Create New Standalone Container"))
+                            .tag(SteamInstallDestinationMode.newContainer)
                     }
                     .pickerStyle(.radioGroup)
                 }
 
                 if mode == .newContainer {
-                    Section(l10n.t("新建 Steam 容器配置", "New Steam Container")) {
+                    Section(l10n.t("新建容器配置", "New Container Configuration")) {
                         TextField(l10n.t("容器名称", "Container Name"), text: $containerName)
                         Picker(l10n.t("Wine 引擎", "Wine Engine"), selection: $wineRoot) {
                             ForEach(service.detectedWineEngines) { engine in
@@ -109,8 +105,8 @@ struct InstallSteamSheet: View {
                     Section(l10n.t("选择已有 Wine 容器", "Existing Wine Container")) {
                         if service.prefixes.isEmpty {
                             Text(l10n.t(
-                                "当前尚未创建任何 Vulmet Wine 容器，请切换为「新建独立 Steam 专用容器」。",
-                                "No Vulmet Wine containers exist yet. Switch to creating a dedicated Steam container."
+                                "当前尚未创建任何 Vulmet Wine 容器，请切换为「新建独立容器」。",
+                                "No Vulmet Wine containers exist yet. Switch to creating a new standalone container."
                             ))
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -177,7 +173,7 @@ struct InstallSteamSheet: View {
                     }
                     dismiss()
                     Task {
-                        _ = await service.installSteam(request: request)
+                        _ = await service.installSteam(request: request, store: store)
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -189,14 +185,18 @@ struct InstallSteamSheet: View {
         }
         .frame(width: 520, height: hasCrossOverSteamBottle ? 500 : 440)
         .onAppear {
+            let existingPaths = service.prefixes.map(\.path)
+            mode = SteamInstallPolicy.defaultDestinationMode(existingPrefixPaths: existingPaths)
+
             if wineRoot.isEmpty {
                 wineRoot = service.preferredWineRoot
             }
 
             if selectedExistingPrefixPath.isEmpty {
-                selectedExistingPrefixPath = service.selectedPrefixPath.isEmpty
-                    ? (service.prefixes.first?.path ?? "")
-                    : service.selectedPrefixPath
+                selectedExistingPrefixPath = SteamInstallPolicy.preferredExistingPrefixPath(
+                    selectedPrefixPath: service.selectedPrefixPath,
+                    existingPrefixPaths: existingPaths
+                )
             }
 
             let existingNames = Set(service.prefixes.map { $0.name.lowercased() })

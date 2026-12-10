@@ -390,17 +390,9 @@ private struct MainWindowView: View {
                                     Button(l10n.t("同步 Steam 游戏", "Sync Steam Games")) {
                                         Task { _ = await service.syncSteamLibrary(into: libraryStore) }
                                     }
-                                    Button(l10n.t("打开 Steam", "Open Steam")) {
-                                        Task {
-                                            _ = await service.launchManagedSteam(
-                                                language: l10n.language.steamLanguage
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    Button(l10n.t("安装 Steam", "Install Steam")) {
-                                        libraryToolbar.pendingAddAction = .installSteam
-                                    }
+                                }
+                                Button(l10n.t("安装 Steam…", "Install Steam…")) {
+                                    libraryToolbar.pendingAddAction = .installSteam
                                 }
                             } label: {
                                 Label(l10n.t("添加", "Add"), systemImage: "plus")
@@ -570,8 +562,15 @@ private struct MainWindowView: View {
     private func routeSubtitle(_ route: AppRoute) -> String {
         switch route {
         case .library:
-            let extraSteam = (service.steamStatus?.installed == true
-                && !libraryStore.items.contains(where: { $0.isManagedSteamClient })) ? 1 : 0
+            let steamPrefix = ContainerProcessMonitor.normalizePrefixPath(service.managedSteamPrefixURL.path)
+            let hasSteamCard = libraryStore.items.contains { item in
+                item.isManagedSteamClient
+                    || (!item.isSteamGame
+                        && item.runnerMode == .customWine
+                        && SteamCompat.isSteamExecutable(item.exePath)
+                        && ContainerProcessMonitor.normalizePrefixPath(item.winePrefix) == steamPrefix)
+            }
+            let extraSteam = (service.steamStatus?.installed == true && !hasSteamCard) ? 1 : 0
             let count = libraryStore.items.count + extraSteam
             return l10n.t("共 \(count) 项", "\(count) items")
         case .containers:

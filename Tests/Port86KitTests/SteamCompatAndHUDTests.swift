@@ -396,4 +396,39 @@ final class SteamCompatAndHUDTests: XCTestCase {
         XCTAssertEqual(env["NO_PROXY"], "localhost,127.0.0.1,[::1],*.local,<local>")
         XCTAssertEqual(env["no_proxy"], "localhost,127.0.0.1,[::1],*.local,<local>")
     }
+
+    func testSteamInstallPolicyDefaultsToExistingContainerAndInteractiveInstaller() {
+        let prefixes = [
+            "/Users/tester/Library/Application Support/Vulmet/Prefixes/Work",
+            "/Users/tester/Library/Application Support/Vulmet/Prefixes/DefaultApps",
+        ]
+        XCTAssertEqual(
+            SteamInstallPolicy.defaultDestinationMode(existingPrefixPaths: prefixes),
+            .existingContainer
+        )
+        XCTAssertEqual(
+            SteamInstallPolicy.defaultDestinationMode(existingPrefixPaths: []),
+            .newContainer
+        )
+        // Prefers DefaultApps when selectedPrefixPath is empty.
+        XCTAssertEqual(
+            SteamInstallPolicy.preferredExistingPrefixPath(
+                selectedPrefixPath: "",
+                existingPrefixPaths: prefixes
+            ),
+            "/Users/tester/Library/Application Support/Vulmet/Prefixes/DefaultApps"
+        )
+        // Respects explicit selectedPrefixPath when it matches an existing prefix.
+        XCTAssertEqual(
+            SteamInstallPolicy.preferredExistingPrefixPath(
+                selectedPrefixPath: "/Users/tester/Library/Application Support/Vulmet/Prefixes/Work/",
+                existingPrefixPaths: prefixes
+            ),
+            "/Users/tester/Library/Application Support/Vulmet/Prefixes/Work"
+        )
+        // Interactive SteamSetup.exe args must NEVER force /S silent install.
+        let args = SteamInstallPolicy.installerArguments(setupPath: "/tmp/SteamSetup.exe")
+        XCTAssertEqual(args, ["/tmp/SteamSetup.exe"])
+        XCTAssertFalse(args.contains("/S"))
+    }
 }

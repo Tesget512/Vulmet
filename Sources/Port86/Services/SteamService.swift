@@ -113,20 +113,37 @@ extension BackendService {
         steamState = .ready(nativeStatus)
     }
 
-    func installSteam(request: SteamInstallRequest? = nil) async -> Bool {
+    func installSteam(request: SteamInstallRequest? = nil, store: LibraryStore? = nil) async -> Bool {
         isSteamBusy = true
         defer { isSteamBusy = false }
         lastError = nil
 
         let defaultRetina = ContainerDisplayPolicy.defaultRetinaMode
-        let effectiveRequest = request ?? SteamInstallRequest(
-            target: .newContainer(
-                name: "Steam",
-                wineRoot: preferredWineRoot,
-                retinaMode: defaultRetina,
-                dpi: ContainerDisplayPolicy.defaultDPI
+        let effectiveRequest: SteamInstallRequest
+        if let request {
+            effectiveRequest = request
+        } else {
+            let existingPaths = prefixes.map(\.path)
+            let preferredExisting = SteamInstallPolicy.preferredExistingPrefixPath(
+                selectedPrefixPath: selectedPrefixPath,
+                existingPrefixPaths: existingPaths
             )
-        )
+            if !preferredExisting.isEmpty {
+                let matched = prefixes.first(where: { $0.path == preferredExisting })
+                effectiveRequest = SteamInstallRequest(
+                    target: .existingContainer(prefixPath: preferredExisting, wineRoot: matched?.wineRoot)
+                )
+            } else {
+                effectiveRequest = SteamInstallRequest(
+                    target: .newContainer(
+                        name: "Steam",
+                        wineRoot: preferredWineRoot,
+                        retinaMode: defaultRetina,
+                        dpi: ContainerDisplayPolicy.defaultDPI
+                    )
+                )
+            }
+        }
 
         let steamPrefixURL: URL
         let requestedWineRoot: String
@@ -189,10 +206,18 @@ extension BackendService {
         // 1. Reuse already-installed Steam container if present.
         if preflight.alreadyInstalled {
             let disableGPUAccel = globalSteamAntiFlicker
-            await Task.detached(priority: .utility) {
+            let existingSteamRoot = await Task.detached(priority: .utility) { () -> URL? in
                 _ = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(prefixPath: steamPrefixURL.path, disableGPUAccel: disableGPUAccel)
+                return SteamIsolationManager.findSteamRoot(in: steamPrefixURL.path)
             }.value
             setManagedSteamPrefixPath(steamPrefixURL.path)
+            if let store, let existingSteamRoot {
+                await registerSteamInLibraryIfNeeded(
+                    steamRoot: existingSteamRoot,
+                    prefixPath: steamPrefixURL.path,
+                    store: store
+                )
+            }
             operations.update(id: operationID, phase: "Steam 已安装", detail: steamPrefixURL.path, progress: 1.0)
             completeOperationWithAutoDismiss(id: operationID)
             await refreshPrefixes()
@@ -398,12 +423,12 @@ extension BackendService {
             return false
         }
 
-        // 4. Execute SteamSetup.exe silently inside MoltenVK-free .wine environment (with WINEDEBUG=-vulkan).
+        // 4. Execute SteamSetup.exe interactively (without forced /S silent flag) inside MoltenVK-free .wine environment.
         let installStartedAt = Date()
         operations.update(
             id: operationID,
-            phase: "静默安装 Steam 客户端…",
-            detail: "正在执行 SteamSetup.exe /S（已耗时 00:00）",
+            phase: "运行 Steam 安装向导…",
+            detail: "正在运行 SteamSetup.exe 安装向导（已耗时 00:00）",
             progress: 0.6
         )
         let systemProxy = await resolveSystemProxyAsync()
@@ -429,13 +454,14 @@ extension BackendService {
                 let elapsed = NativeRuntimeInstaller.formatElapsed(Date().timeIntervalSince(installStartedAt))
                 self.operations.update(
                     id: operationID,
-                    detail: "正在执行 SteamSetup.exe /S（已耗时 \(elapsed)）"
+                    detail: "正在运行 SteamSetup.exe 安装向导（已耗时 \(elapsed)）"
                 )
             }
         }
+        let installerArgs = SteamInstallPolicy.installerArguments(setupPath: setupURL.path)
         let installRes = await runExecutableStreaming(
             path: engine.runner,
-            arguments: [setupURL.path, "/S"],
+            arguments: installerArgs,
             environment: wineEnv,
             currentDirectory: steamPrefixURL.path,
             operationID: operationID
@@ -517,11 +543,86 @@ extension BackendService {
             )
         }
 
+        if let store {
+            await registerSteamInLibraryIfNeeded(
+                steamRoot: steamRootForPatch,
+                prefixPath: steamPrefixURL.path,
+                store: store
+            )
+        }
+
         operations.update(id: operationID, phase: "Steam 安装完成", progress: 1.0)
         completeOperationWithAutoDismiss(id: operationID)
         await refreshPrefixes()
         await refreshSteamStatus()
         return true
+    }
+
+    /// Registers an installed Steam client into `LibraryStore` as a normal Home item so it
+    /// participates equally in library management alongside any other Windows app.
+    private func registerSteamInLibraryIfNeeded(
+        steamRoot: URL,
+        prefixPath: String,
+        store: LibraryStore
+    ) async {
+        let normalizedPrefix = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+        let alreadyInLibrary = store.items.contains { item in
+            guard item.runnerMode == .customWine, !item.isSteamGame else { return false }
+            let itemPrefix = ContainerProcessMonitor.normalizePrefixPath(item.winePrefix)
+            guard itemPrefix == normalizedPrefix else { return false }
+            return item.isManagedSteamClient || SteamCompat.isSteamExecutable(item.exePath)
+        }
+        guard !alreadyInLibrary else { return }
+
+        let hostExeURL: URL = {
+            for candidate in ["Steam.exe", "steam.exe"] {
+                let url = steamRoot.appendingPathComponent(candidate)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    return url
+                }
+            }
+            return steamRoot.appendingPathComponent("Steam.exe")
+        }()
+
+        let windowsExePath: String
+        let windowsWorkDir: String
+        if steamRoot.path.contains("/Program Files (x86)/") {
+            windowsExePath = "C:\\Program Files (x86)\\Steam\\\(hostExeURL.lastPathComponent)"
+            windowsWorkDir = "C:\\Program Files (x86)\\Steam"
+        } else {
+            windowsExePath = "C:\\Program Files\\Steam\\\(hostExeURL.lastPathComponent)"
+            windowsWorkDir = "C:\\Program Files\\Steam"
+        }
+
+        let newID = UUID()
+        let iconDestPath = store.iconDestinationPath(for: newID)
+        let extractedIcon = await Task.detached(priority: .utility) { () -> String in
+            let ok = PEIconExtractor.extractIconPNG(
+                from: hostExeURL,
+                to: URL(fileURLWithPath: iconDestPath)
+            )
+            return ok ? iconDestPath : ""
+        }.value
+
+        let item = LibraryItem(
+            id: newID,
+            title: "Steam",
+            provider: .manual,
+            productID: ProductID.manual(path: windowsExePath),
+            productKind: .game,
+            containerID: ContainerID.wine(prefixPath).rawValue,
+            category: .app,
+            exePath: windowsExePath,
+            workingDir: windowsWorkDir,
+            arguments: "",
+            iconPath: extractedIcon,
+            runnerMode: .customWine,
+            wineRoot: "",
+            winePrefix: prefixPath,
+            graphicsBackend: recommendedDefaultBackend(isElectron: false),
+            steamAntiFlicker: globalSteamAntiFlicker
+        )
+        store.add(item)
     }
 
     func patchSteamWebHelper(mode: SteamCEFMode, resumeUpdates: Bool = false) async -> Bool {

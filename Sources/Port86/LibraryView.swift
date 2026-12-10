@@ -99,9 +99,22 @@ struct LibraryView: View {
 
     private var allProducts: [LibraryItem] {
         var products = store.items
-        if let steamProduct = service.steamProductItem,
-           !products.contains(where: { $0.resolvedProductID == steamProduct.resolvedProductID }) {
-            products.append(steamProduct)
+        if let steamProduct = service.steamProductItem {
+            let steamPrefix = ContainerProcessMonitor.normalizePrefixPath(steamProduct.winePrefix)
+            let alreadyRepresented = products.contains { existing in
+                if existing.resolvedProductID == steamProduct.resolvedProductID {
+                    return true
+                }
+                guard !existing.isSteamGame,
+                      SteamCompat.isSteamExecutable(existing.exePath),
+                      existing.runnerMode == .customWine else {
+                    return false
+                }
+                return ContainerProcessMonitor.normalizePrefixPath(existing.winePrefix) == steamPrefix
+            }
+            if !alreadyRepresented {
+                products.append(steamProduct)
+            }
         }
         return products
     }
@@ -235,7 +248,7 @@ struct LibraryView: View {
             BatchScanSheet(service: service, store: store)
         }
         .sheet(isPresented: $showInstallSteamSheet) {
-            InstallSteamSheet(service: service)
+            InstallSteamSheet(service: service, store: store)
         }
         .confirmationDialog(
             l10n.t("移除失效主页条目？", "Remove Broken Home Items?"),

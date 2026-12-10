@@ -204,6 +204,46 @@ public struct SteamHostsStatus: Equatable, Sendable {
     }
 }
 
+/// Egalitarian Steam installation defaults: prefer existing containers (such as `DefaultApps`)
+/// rather than silently forcing a dedicated `Steam` container, and run the normal interactive
+/// `SteamSetup.exe` wizard without `/S`.
+public enum SteamInstallPolicy {
+    public enum DestinationMode: String, CaseIterable, Identifiable, Equatable, Sendable {
+        case existingContainer
+        case newContainer
+
+        public var id: String { rawValue }
+    }
+
+    public static func defaultDestinationMode(existingPrefixPaths: [String]) -> DestinationMode {
+        existingPrefixPaths.isEmpty ? .newContainer : .existingContainer
+    }
+
+    public static func preferredExistingPrefixPath(
+        selectedPrefixPath: String,
+        existingPrefixPaths: [String]
+    ) -> String {
+        let trimmedSelected = selectedPrefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSelected.isEmpty,
+           let exact = existingPrefixPaths.first(where: {
+               ContainerProcessMonitor.normalizePrefixPath($0) == ContainerProcessMonitor.normalizePrefixPath(trimmedSelected)
+           }) {
+            return exact
+        }
+        if let defaultApps = existingPrefixPaths.first(where: {
+            URL(fileURLWithPath: $0).lastPathComponent.caseInsensitiveCompare("DefaultApps") == .orderedSame
+        }) {
+            return defaultApps
+        }
+        return existingPrefixPaths.first ?? ""
+    }
+
+    /// Builds the Wine launch arguments for `SteamSetup.exe` without silent `/S` flags.
+    public static func installerArguments(setupPath: String) -> [String] {
+        [setupPath]
+    }
+}
+
 public enum SteamCompat {
     public static let antiFlickerArguments: [String] = [
         "-cef-disable-gpu",
