@@ -553,7 +553,7 @@ final class Round2PureSwiftModulesTests: XCTestCase {
             baseEnv: ["https_proxy": "http://127.0.0.1:7890"]
         )
         XCTAssertEqual(launchCmd.executable, overlayRoot + "/bin/wine")
-        XCTAssertEqual(launchCmd.arguments, ["--bottle", "MockBottle", "explorer", "/desktop=Port86,1280x720", "C:\\game.exe", "-windowed"])
+        XCTAssertEqual(launchCmd.arguments, ["--bottle", "MockBottle", "explorer", "/desktop=Vulmet,1280x720", "C:\\game.exe", "-windowed"])
         XCTAssertEqual(launchCmd.environment["CX_BOTTLE"], "MockBottle")
         XCTAssertEqual(launchCmd.environment["MTL_HUD_ENABLED"], "1")
         XCTAssertNil(launchCmd.environment["https_proxy"])

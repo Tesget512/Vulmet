@@ -93,6 +93,7 @@ public enum ContainerProcessMonitor {
 
     private static let ignoredHostProcessNames: Set<String> = [
         "port86",
+        "vulmet",
         "zsh",
         "bash",
         "sh",

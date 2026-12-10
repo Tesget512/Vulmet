@@ -196,8 +196,8 @@ struct EngineSettingsView: View {
         } message: {
             if let engine = pendingRemoveEngine {
                 Text(l10n.t(
-                    "将删除 Port86 托管目录中的「\(engine.name)」，不会影响任何已创建的容器或游戏数据。",
-                    "This will delete \"\(engine.name)\" from Port86's managed Engines folder. Existing containers and game files will not be affected."
+                    "将删除 Vulmet 托管目录中的「\(engine.name)」，不会影响任何已创建的容器或游戏数据。",
+                    "This will delete \"\(engine.name)\" from Vulmet's managed Engines folder. Existing containers and game files will not be affected."
                 ))
             }
         }
@@ -390,7 +390,7 @@ struct EngineSettingsView: View {
                     }
                     .controlSize(.small)
                     .disabled(service.isDownloadingEngine)
-                    .help(l10n.t("从 Port86 移除此托管引擎", "Remove this managed engine from Port86"))
+                    .help(l10n.t("从 Vulmet 移除此托管引擎", "Remove this managed engine from Vulmet"))
                 } else {
                     HStack(spacing: 3) {
                         Image(systemName: "lock.fill")
@@ -402,8 +402,8 @@ struct EngineSettingsView: View {
                     .padding(.vertical, 3)
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                     .help(l10n.t(
-                        "只读外部引擎受保护，无法从 Port86 删除",
-                        "Read-only external engine is protected and cannot be removed from Port86"
+                        "只读外部引擎受保护，无法从 Vulmet 删除",
+                        "Read-only external engine is protected and cannot be removed from Vulmet"
                     ))
                 }
             }

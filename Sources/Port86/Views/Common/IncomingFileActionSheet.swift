@@ -60,7 +60,7 @@ struct IncomingFileActionSheet: View {
     private var header: some View {
         HStack(spacing: 10) {
             Label(
-                l10n.t("使用 Port86 打开 Windows 文件", "Open Windows File with Port86"),
+                l10n.t("使用 Vulmet 打开 Windows 文件", "Open Windows File with Vulmet"),
                 systemImage: "arrow.up.forward.app.fill"
             )
             .font(.headline)

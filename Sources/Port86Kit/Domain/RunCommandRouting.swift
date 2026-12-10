@@ -129,7 +129,7 @@ public enum WineCommandInvocation {
         if virtualDesktopEnabled {
             let res = virtualDesktopResolution.trimmingCharacters(in: .whitespacesAndNewlines)
             if !res.isEmpty {
-                wineArgs += ["explorer", "/desktop=Port86,\(res)"]
+                wineArgs += ["explorer", "/desktop=Vulmet,\(res)"]
             }
         }
 

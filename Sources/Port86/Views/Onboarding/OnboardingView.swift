@@ -14,7 +14,7 @@ struct OnboardingView: View {
                 .foregroundStyle(.tint)
 
             VStack(spacing: 6) {
-                Text(l10n.t("准备 Port86", "Set Up Port86"))
+                Text(l10n.t("准备 Vulmet", "Set Up Vulmet"))
                     .font(.title.bold())
                 Text(l10n.t(
                     "只需两步即可创建可直接运行 Windows 软件与游戏的标准环境。",
@@ -115,7 +115,7 @@ struct OnboardingView: View {
                 title: l10n.t("第 2 步：创建标准容器", "Step 2: Create the Standard Container"),
                 detail: l10n.t(
                     "将自动完成 wineboot、WoW64 自检、字体、运行库与 VC++ 检测键配置。",
-                    "Port86 will configure wineboot, WoW64, fonts, runtimes, and VC++ detection keys."
+                    "Vulmet will configure wineboot, WoW64, fonts, runtimes, and VC++ detection keys."
                 )
             ) {
                 VStack(alignment: .leading, spacing: 12) {

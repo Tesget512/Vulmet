@@ -4,6 +4,20 @@ import XCTest
 
 final class Port86PathsTests: XCTestCase {
     func testUsesExplicitDataDirectoryWhenPresent() {
+        let vulmetSupport = URL(fileURLWithPath: "/tmp/Vulmet E2E")
+        let legacySupport = URL(fileURLWithPath: "/tmp/Port86 E2E")
+        let vulmetResult = Port86Paths.supportDirectory(
+            environment: [
+                "VULMET_DATA_DIR": vulmetSupport.path,
+                "PORT86_DATA_DIR": legacySupport.path,
+            ],
+            applicationSupport: URL(fileURLWithPath: "/Users/example/Library/Application Support")
+        )
+        XCTAssertEqual(
+            vulmetResult.standardizedFileURL.path,
+            vulmetSupport.standardizedFileURL.path
+        )
+
         let support = URL(fileURLWithPath: "/tmp/Port86 E2E")
         let result = Port86Paths.supportDirectory(
             environment: ["PORT86_DATA_DIR": support.path],
@@ -15,7 +29,7 @@ final class Port86PathsTests: XCTestCase {
         )
     }
 
-    func testFallsBackToApplicationSupportPort86() {
+    func testFallsBackToApplicationSupportVulmet() {
         let appSupport = URL(fileURLWithPath: "/tmp/Application Support")
         let result = Port86Paths.supportDirectory(
             environment: [:],
@@ -23,19 +37,19 @@ final class Port86PathsTests: XCTestCase {
         )
         XCTAssertEqual(
             result.path,
-            appSupport.appendingPathComponent("Port86").path
+            appSupport.appendingPathComponent("Vulmet").path
         )
     }
 
     func testBlankOverrideDoesNotChangeDefaultRoot() {
         let appSupport = URL(fileURLWithPath: "/tmp/Application Support")
         let result = Port86Paths.supportDirectory(
-            environment: ["PORT86_DATA_DIR": "   "],
+            environment: ["VULMET_DATA_DIR": "   ", "PORT86_DATA_DIR": "   "],
             applicationSupport: appSupport
         )
         XCTAssertEqual(
             result.path,
-            appSupport.appendingPathComponent("Port86").path
+            appSupport.appendingPathComponent("Vulmet").path
         )
     }
 }

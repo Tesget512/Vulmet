@@ -696,19 +696,17 @@ public enum WineRegistryEditor {
         }
         try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
 
-        // Keep .port86-prefix.json metadata in sync if present.
+        // Keep .vulmet-prefix.json metadata in sync if present.
         syncPrefixMetadataWinver(prefixRoot: root, version: spec.id)
         return spec
     }
 
     private static func syncPrefixMetadataWinver(prefixRoot: URL, version: String) {
-        let metaURL = prefixRoot.appendingPathComponent(".port86-prefix.json")
-        if let data = try? Data(contentsOf: metaURL),
-           var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            obj["winver"] = version
-            if let encoded = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
-                try? encoded.write(to: metaURL, options: .atomic)
-            }
+        let fm = FileManager.default
+        let hasMeta = fm.fileExists(atPath: prefixRoot.appendingPathComponent(WineFontManager.prefixMetadataFileName).path)
+            || fm.fileExists(atPath: prefixRoot.appendingPathComponent(WineFontManager.legacyPrefixMetadataFileName).path)
+        if hasMeta {
+            WineFontManager.updatePrefixMetadata(root: prefixRoot, fields: ["winver": version])
         }
     }
 

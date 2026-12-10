@@ -645,7 +645,7 @@ public enum CrossOverBottleManager {
 
         var wineArgs: [String] = ["--bottle", bottleName]
         if let vres = virtualDesktopResolution?.trimmingCharacters(in: .whitespacesAndNewlines), !vres.isEmpty {
-            wineArgs += ["explorer", "/desktop=Port86,\(vres)"]
+            wineArgs += ["explorer", "/desktop=Vulmet,\(vres)"]
         }
         wineArgs.append(exePath)
         wineArgs.append(contentsOf: arguments)

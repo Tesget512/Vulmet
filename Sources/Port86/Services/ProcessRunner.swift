@@ -238,7 +238,7 @@ final class EngineDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unche
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            complete(.failure(NSError(domain: "Port86Download", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])))
+            complete(.failure(NSError(domain: "VulmetDownload", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])))
             return
         }
         let fm = FileManager.default
@@ -258,7 +258,7 @@ final class EngineDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unche
         if let error {
             complete(.failure(error))
         } else {
-            complete(.failure(NSError(domain: "Port86Download", code: -1, userInfo: [NSLocalizedDescriptionKey: "Download incomplete"])))
+            complete(.failure(NSError(domain: "VulmetDownload", code: -1, userInfo: [NSLocalizedDescriptionKey: "Download incomplete"])))
         }
     }
 }
@@ -494,7 +494,7 @@ extension BackendService {
             }
 
             let ioQueue = DispatchQueue(
-                label: "com.tesget512.port86.process.io.\(spawned.handle.pid)",
+                label: "com.tesget512.vulmet.process.io.\(spawned.handle.pid)",
                 qos: .userInitiated
             )
             let ioGroup = DispatchGroup()

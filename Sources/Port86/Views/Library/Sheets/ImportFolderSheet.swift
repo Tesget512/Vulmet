@@ -113,8 +113,8 @@ struct ImportFolderSheet: View {
                                     .foregroundStyle(.orange)
                                     .font(.caption)
                                 Text(l10n.t(
-                                    "安全提示：通过符号链接映射进容器（零拷贝），请勿在 Windows 卸载器中删除 C:\\Port86Apps 下的对应目录，否则会影响原文件夹。在 Port86 中删除容器会自动先解除软链并移入废纸篓，不会波及原文件夹。",
-                                    "Safety Note: Mapped into C:\\Port86Apps via symlink (zero-copy). Do not delete that folder inside a Windows uninstaller, as it affects the original folder. Deleting a Port86 prefix detaches symlinks first and moves only the prefix to Trash."
+                                    "安全提示：通过符号链接映射进容器（零拷贝），请勿在 Windows 卸载器中删除 C:\\VulmetApps 下的对应目录，否则会影响原文件夹。在 Vulmet 中删除容器会自动先解除软链并移入废纸篓，不会波及原文件夹。",
+                                    "Safety Note: Mapped into C:\\VulmetApps via symlink (zero-copy). Do not delete that folder inside a Windows uninstaller, as it affects the original folder. Deleting a Vulmet prefix detaches symlinks first and moves only the prefix to Trash."
                                 ))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)

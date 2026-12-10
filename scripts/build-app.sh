@@ -1,15 +1,15 @@
 #!/bin/sh
-# Standalone Port86 bundler (zero dependency on GPTK_For_x86 parent repo).
+# Standalone Vulmet bundler (zero dependency on GPTK_For_x86 parent repo).
 # Supports both:
-#   1) UI-only Port86.app (discovers gptk-x86 & D3DMetal-x86 at runtime)
-#   2) All-in-one Port86.app via --d3dmetal-dir <extracted-D3DMetal-x86-dir>
+#   1) UI-only Vulmet.app (discovers gptk-x86 & D3DMetal-x86 at runtime)
+#   2) All-in-one Vulmet.app via --d3dmetal-dir <extracted-D3DMetal-x86-dir>
 set -eu
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DIST_ROOT="$REPO_ROOT/dist"
 D3DMETAL_DIR="${D3DMETAL_DIR:-}"
-RUNTIME_DIR="${PORT86_RUNTIME_DIR:-}"
-CLI_DIR="${PORT86_CLI_DIR:-}"
+RUNTIME_DIR="${VULMET_RUNTIME_DIR:-${PORT86_RUNTIME_DIR:-}}"
+CLI_DIR="${VULMET_CLI_DIR:-${PORT86_CLI_DIR:-}}"
 CANDIDATE=""
 
 usage() {
@@ -100,16 +100,16 @@ VER_SAFE=$(printf "%s" "$VER" | tr '/' '_')
 SHORT_VER=$(printf "%s" "$VER" | sed 's/^v//' | cut -d'-' -f1)
 [ -n "$SHORT_VER" ] || SHORT_VER="0.1.0"
 
-APP_NAME="Port86"
+APP_NAME="Vulmet"
 APP_DISPLAY_NAME="$APP_NAME"
-BUNDLE_ID="com.tesget512.port86"
+BUNDLE_ID="com.tesget512.vulmet"
 if [ -n "$CANDIDATE" ]; then
   APP_DISPLAY_NAME="$APP_NAME ($CANDIDATE)"
   BUNDLE_ID="$BUNDLE_ID.candidate.$CANDIDATE"
   VER_SAFE="$VER_SAFE-$CANDIDATE"
 fi
 APP_BUNDLE="$DIST_ROOT/${APP_DISPLAY_NAME}.app"
-ZIP_NAME="Port86-${VER_SAFE}-macos-x86_64.zip"
+ZIP_NAME="Vulmet-${VER_SAFE}-macos-x86_64.zip"
 ZIP_PATH="$DIST_ROOT/$ZIP_NAME"
 
 BUNDLED_WINETRICKS="$REPO_ROOT/Resources/tools/winetricks"
@@ -117,7 +117,7 @@ if [ ! -f "$BUNDLED_WINETRICKS" ]; then
   echo "build-app: missing bundled winetricks script $BUNDLED_WINETRICKS" >&2
   exit 1
 fi
-BUNDLED_GFX_PROBE="$REPO_ROOT/Resources/tools/port86-gfx-probe.exe"
+BUNDLED_GFX_PROBE="$REPO_ROOT/Resources/tools/vulmet-probe.exe"
 if [ ! -f "$BUNDLED_GFX_PROBE" ] && [ -x "$REPO_ROOT/scripts/build-gfx-probe.sh" ]; then
   "$REPO_ROOT/scripts/build-gfx-probe.sh" "$BUNDLED_GFX_PROBE" || true
 fi
@@ -135,16 +135,16 @@ fi
 
 mkdir -p "$DIST_ROOT"
 
-echo "[1/5] Building Port86 SwiftUI release binary (x86_64)..."
+echo "[1/5] Building Vulmet SwiftUI release binary (x86_64)..."
 (
   cd "$REPO_ROOT"
   PATH="$SYS_PATH" xcrun -sdk macosx swift build -c release --arch x86_64
 )
-SWIFT_BIN=$(cd "$REPO_ROOT" && PATH="$SYS_PATH" xcrun -sdk macosx swift build -c release --arch x86_64 --show-bin-path)/Port86
+SWIFT_BIN=$(cd "$REPO_ROOT" && PATH="$SYS_PATH" xcrun -sdk macosx swift build -c release --arch x86_64 --show-bin-path)/Vulmet
 [ -x "$SWIFT_BIN" ] || { echo "build-app: missing built executable $SWIFT_BIN" >&2; exit 1; }
 
 echo "[2/5] Generating AppIcon.icns..."
-TMP_ICON=$(mktemp -d "${TMPDIR:-/tmp}/port86-icon.XXXXXX")
+TMP_ICON=$(mktemp -d "${TMPDIR:-/tmp}/vulmet-icon.XXXXXX")
 trap 'rm -rf "$TMP_ICON"' EXIT
 PATH="$SYS_PATH" xcrun -sdk macosx swift "$REPO_ROOT/scripts/make-app-icon.swift" "$TMP_ICON/AppIcon.icns"
 PATH="$SYS_PATH" "$REPO_ROOT/scripts/build-wine-app.sh" "$TMP_ICON/Wine.app"
@@ -159,11 +159,11 @@ cp -R "$TMP_ICON/Wine.app" "$APP_BUNDLE/Contents/Resources/Wine.app"
 cp -p "$BUNDLED_WINETRICKS" "$APP_BUNDLE/Contents/Resources/tools/winetricks"
 chmod 755 "$APP_BUNDLE/Contents/Resources/tools/winetricks"
 if [ -f "$BUNDLED_GFX_PROBE" ]; then
-  cp -p "$BUNDLED_GFX_PROBE" "$APP_BUNDLE/Contents/Resources/tools/port86-gfx-probe.exe"
-  chmod 755 "$APP_BUNDLE/Contents/Resources/tools/port86-gfx-probe.exe"
+  cp -p "$BUNDLED_GFX_PROBE" "$APP_BUNDLE/Contents/Resources/tools/vulmet-probe.exe"
+  chmod 755 "$APP_BUNDLE/Contents/Resources/tools/vulmet-probe.exe"
 fi
-cp -p "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/share/Port86-LICENSE"
-cp -p "$REPO_ROOT/README.md" "$APP_BUNDLE/Contents/Resources/share/Port86-README.md"
+cp -p "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/share/Vulmet-LICENSE"
+cp -p "$REPO_ROOT/README.md" "$APP_BUNDLE/Contents/Resources/share/Vulmet-README.md"
 
 EMBED_DOCTOR=""
 EMBED_WINEMETAL=""
@@ -349,7 +349,7 @@ ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
   shasum -a 256 "$ZIP_NAME" > "${ZIP_NAME}.sha256"
 )
 
-echo "Port86 App Ready:"
+echo "Vulmet App Ready:"
 echo "  App    : $APP_BUNDLE"
 echo "  Zip    : $ZIP_PATH"
 echo "  SHA256 : $(cat "${ZIP_PATH}.sha256")"

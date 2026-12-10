@@ -44,7 +44,7 @@ extension BackendService {
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         var runtimeCandidates: [String] = []
 
-        if let envRT = env["PORT86_RUNTIME_DIR"] ?? env["GPTK_X86_RUNTIME_DIR"], !envRT.isEmpty {
+        if let envRT = env["VULMET_RUNTIME_DIR"] ?? env["PORT86_RUNTIME_DIR"] ?? env["GPTK_X86_RUNTIME_DIR"], !envRT.isEmpty {
             runtimeCandidates.append(envRT)
         }
 
@@ -54,7 +54,7 @@ extension BackendService {
         }
 
         if let appSupport {
-            for folder in ["Port86", "GPTK-x86"] {
+            for folder in ["Vulmet", "Port86", "GPTK-x86"] {
                 let base = appSupport.appendingPathComponent(folder)
                 runtimeCandidates.append(base.appendingPathComponent("runtime").path)
                 runtimeCandidates.append(base.appendingPathComponent("lib").path)
@@ -517,7 +517,7 @@ extension BackendService {
         let wineRootURL = URL(fileURLWithPath: engine.wineRoot).standardizedFileURL
         let rootPrefix = enginesRoot.path.hasSuffix("/") ? enginesRoot.path : enginesRoot.path + "/"
         guard wineRootURL.path.hasPrefix(rootPrefix) else {
-            lastError = "仅允许移除 Port86 托管目录中的 Wine 引擎。"
+            lastError = "仅允许移除 Vulmet 托管目录中的 Wine 引擎。"
             appendConsole("[engine] blocked removal outside Engines directory: \(engine.wineRoot)")
             return false
         }
@@ -602,8 +602,8 @@ extension BackendService {
         appendConsole("[engine] installing open-source WineCX \(release.id) (proxy: \(preferredProxy?.url ?? "direct"))")
 
         let tmpDir = FileManager.default.temporaryDirectory
-        let tmpEngine = tmpDir.appendingPathComponent("port86-\(UUID().uuidString)-\(release.id).tar.gz")
-        let tmpFrameworks = tmpDir.appendingPathComponent("port86-\(UUID().uuidString)-\(release.id)-frameworks.tar.xz")
+        let tmpEngine = tmpDir.appendingPathComponent("vulmet-\(UUID().uuidString)-\(release.id).tar.gz")
+        let tmpFrameworks = tmpDir.appendingPathComponent("vulmet-\(UUID().uuidString)-\(release.id)-frameworks.tar.xz")
         let stagingDir = defaultEnginesRoot.appendingPathComponent(".staging-\(release.id)-\(UUID().uuidString)", isDirectory: true)
         defer {
             Task.detached(priority: .utility) {
@@ -759,7 +759,7 @@ extension BackendService {
         let metaData = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys])
         if let metaData {
             await Task.detached(priority: .userInitiated) {
-                try? metaData.write(to: stagingDir.appendingPathComponent("port86-engine.json"), options: .atomic)
+                try? metaData.write(to: stagingDir.appendingPathComponent("vulmet-engine.json"), options: .atomic)
             }.value
         }
         await stripQuarantineAttribute(at: stagingDir)
@@ -826,7 +826,7 @@ extension BackendService {
         let preferredProxy = await resolvePreferredProxyAsync()
         appendConsole("[engine] downloading \(asset.browserDownloadUrl) (proxy: \(preferredProxy?.url ?? "direct"))")
 
-        let tmpArchive = FileManager.default.temporaryDirectory.appendingPathComponent("port86-\(UUID().uuidString)-\(asset.name)")
+        let tmpArchive = FileManager.default.temporaryDirectory.appendingPathComponent("vulmet-\(UUID().uuidString)-\(asset.name)")
         defer {
             Task.detached(priority: .utility) {
                 try? FileManager.default.removeItem(at: tmpArchive)
@@ -1025,7 +1025,7 @@ extension BackendService {
         sourceURL: String? = nil,
         explicitFlavor: String? = nil
     ) async {
-        let metaURL = destDir.appendingPathComponent("port86-engine.json")
+        let metaURL = destDir.appendingPathComponent("vulmet-engine.json")
         let located = await Task.detached(priority: .userInitiated) {
             Self.locateWineRootSync(in: destDir)
         }.value

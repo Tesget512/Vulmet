@@ -87,6 +87,10 @@ public enum PrefixArchiveManager {
         "./dosdevices",
         "dosdevices/*",
         "./dosdevices/*",
+        "drive_c/VulmetApps",
+        "./drive_c/VulmetApps",
+        "drive_c/VulmetApps/*",
+        "./drive_c/VulmetApps/*",
         "drive_c/Port86Apps",
         "./drive_c/Port86Apps",
         "drive_c/Port86Apps/*",
@@ -198,7 +202,7 @@ public enum PrefixArchiveManager {
                 hasDriveC = true
             }
             if let last = lowerJoined.last,
-               last == "system.reg" || last == "user.reg" || last == ".port86-prefix.json" {
+               last == "system.reg" || last == "user.reg" || last == ".vulmet-prefix.json" || last == ".port86-prefix.json" {
                 hasRegistry = true
             }
         }
@@ -213,6 +217,7 @@ public enum PrefixArchiveManager {
            only.lowercased() != "drive_c",
            only.lowercased() != "dosdevices",
            !only.hasSuffix(".reg"),
+           only != ".vulmet-prefix.json",
            only != ".port86-prefix.json" {
             singleRoot = only
         } else {
@@ -266,7 +271,7 @@ public enum PrefixArchiveManager {
         }
 
         let stagingURL = destinationParent
-            .appendingPathComponent(".port86-restore-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            .appendingPathComponent(".vulmet-restore-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try fileManager.createDirectory(at: stagingURL, withIntermediateDirectories: true)
         defer {
             if fileManager.fileExists(atPath: stagingURL.path) {

@@ -128,9 +128,9 @@ final class WineRegistryCommandTests: XCTestCase {
         try FileManager.default.createDirectory(at: fwDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: prefixDir, withIntermediateDirectories: true)
 
-        // Seed .port86-prefix.json to verify winver metadata stays synchronized on runtime path.
-        let metaURL = prefixDir.appendingPathComponent(".port86-prefix.json")
-        try #"{"winver":"win10"}"#.write(to: metaURL, atomically: true, encoding: .utf8)
+        // Seed legacy .port86-prefix.json to verify dual-read + single-write (.vulmet-prefix.json) sync on runtime path.
+        let legacyMetaURL = prefixDir.appendingPathComponent(".port86-prefix.json")
+        try #"{"winver":"win10"}"#.write(to: legacyMetaURL, atomically: true, encoding: .utf8)
 
         let wineBin = binDir.appendingPathComponent("wine")
         let wineserverBin = binDir.appendingPathComponent("wineserver")
@@ -157,9 +157,11 @@ final class WineRegistryCommandTests: XCTestCase {
             frameworksDir: fwDir.path
         )
         XCTAssertEqual(spec.id, "win11")
-        let metaData = try Data(contentsOf: metaURL)
+        let vulmetMetaURL = prefixDir.appendingPathComponent(".vulmet-prefix.json")
+        let metaData = try Data(contentsOf: vulmetMetaURL)
         let metaJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: metaData) as? [String: Any])
         XCTAssertEqual(metaJSON["winver"] as? String, "win11")
+        XCTAssertEqual(WineFontManager.readPrefixMetadata(root: prefixDir)["winver"] as? String, "win11")
 
         try WineRegistryEditor.applyDPI(
             prefixPath: prefixDir.path,

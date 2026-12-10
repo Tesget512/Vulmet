@@ -50,7 +50,7 @@ struct GeneralSettingsView: View {
                         l10n.t("界面语言", "Interface Language"),
                         subtitle: l10n.t(
                             "切换界面语言会立即生效，并在启动 Steam 时自动同步客户端显示语言。",
-                            "Applies immediately across Port86 and synchronizes Steam client language on launch."
+                            "Applies immediately across Vulmet and synchronizes Steam client language on launch."
                         )
                     ) {
                         Picker("", selection: $l10n.language) {
@@ -68,8 +68,8 @@ struct GeneralSettingsView: View {
                     ContainerLabeledRow(
                         l10n.t("菜单栏常驻快捷控制", "Menu Bar Quick Controls"),
                         subtitle: l10n.t(
-                            "在 macOS 顶部菜单栏显示 Port86 图标，一键启动最近 5 个游戏、停止运行中程序或切换性能浮层。",
-                            "Show a lightweight Port86 icon in the macOS menu bar to launch recent games, stop running apps, or switch HUD mode."
+                            "在 macOS 顶部菜单栏显示 Vulmet 图标，一键启动最近 5 个游戏、停止运行中程序或切换性能浮层。",
+                            "Show a lightweight Vulmet icon in the macOS menu bar to launch recent games, stop running apps, or switch HUD mode."
                         )
                     ) {
                         Toggle("", isOn: $menuBarEnabled)
@@ -217,7 +217,7 @@ struct GeneralSettingsView: View {
                     title: l10n.t("数据目录", "Data Storage"),
                     systemImage: "folder"
                 ) {
-                    ContainerLabeledRow(l10n.t("Port86 数据根", "Port86 Data Root")) {
+                    ContainerLabeledRow(l10n.t("Vulmet 数据根", "Vulmet Data Root")) {
                         HStack(spacing: 8) {
                             Text(supportPath)
                                 .font(.caption2.monospaced())

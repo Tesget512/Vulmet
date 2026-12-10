@@ -219,7 +219,7 @@ extension BackendService {
         sessionLogStore.startSession(
             id: itemID,
             title: item.title,
-            initialLog: "[Port86 CrossOver] Preparing \(bottleName)...\n",
+            initialLog: "[Vulmet CrossOver] Preparing \(bottleName)...\n",
             insertAtFront: true
         )
         lastLaunchedItem = item
@@ -280,7 +280,7 @@ extension BackendService {
 
             let command = prepared.command
             let workDir = prepared.workDir
-            let header = "[Port86 CrossOver] \(command.executable) \(command.arguments.joined(separator: " "))\n"
+            let header = "[Vulmet CrossOver] \(command.executable) \(command.arguments.joined(separator: " "))\n"
             self.appendSessionLog(itemID: itemID, text: header)
             if !prepared.proxyDiscovery.overrides.isEmpty {
                 let pairs = prepared.proxyDiscovery.overrides.keys.sorted().map { "\($0)=\(prepared.proxyDiscovery.overrides[$0] ?? "n,b")" }
@@ -289,7 +289,7 @@ extension BackendService {
                     : " (mod loaders: \(prepared.proxyDiscovery.modHints.joined(separator: ", ")))"
                 self.appendSessionLog(
                     itemID: itemID,
-                    text: "[Port86 CrossOver] App-local proxy DLL overrides: \(pairs.joined(separator: ";"))\(hintSuffix)\n"
+                    text: "[Vulmet CrossOver] App-local proxy DLL overrides: \(pairs.joined(separator: ";"))\(hintSuffix)\n"
                 )
             }
             self.appendLiveLog("\n=== [\(item.title)] ===\n\(header)")
@@ -512,7 +512,7 @@ extension BackendService {
     func exportAppShortcut(for item: LibraryItem, destinationAppURL: URL) async -> Result<URL, Error> {
         let exe = item.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !exe.isEmpty else {
-            return .failure(NSError(domain: "Port86Export", code: 1, userInfo: [NSLocalizedDescriptionKey: "Executable path is empty."]))
+            return .failure(NSError(domain: "VulmetExport", code: 1, userInfo: [NSLocalizedDescriptionKey: "Executable path is empty."]))
         }
         let targetURL = destinationAppURL.pathExtension.lowercased() == "app"
             ? destinationAppURL
@@ -568,10 +568,10 @@ extension BackendService {
                 switch item.runnerMode {
                 case .customWine:
                     guard !item.winePrefix.isEmpty else {
-                        throw NSError(domain: "Port86Export", code: 2, userInfo: [NSLocalizedDescriptionKey: "Wine container path is empty."])
+                        throw NSError(domain: "VulmetExport", code: 2, userInfo: [NSLocalizedDescriptionKey: "Wine container path is empty."])
                     }
                     guard let baseEngine else {
-                        throw NSError(domain: "Port86Export", code: 3, userInfo: [NSLocalizedDescriptionKey: "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"])
+                        throw NSError(domain: "VulmetExport", code: 3, userInfo: [NSLocalizedDescriptionKey: "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"])
                     }
 
                     let workDir = WineLaunchEnvironment.resolveLaunchWorkingDirectory(
@@ -653,7 +653,7 @@ extension BackendService {
 
                 case .crossoverBottle:
                     guard !bottleName.isEmpty else {
-                        throw NSError(domain: "Port86Export", code: 4, userInfo: [NSLocalizedDescriptionKey: "CrossOver bottle name is empty."])
+                        throw NSError(domain: "VulmetExport", code: 4, userInfo: [NSLocalizedDescriptionKey: "CrossOver bottle name is empty."])
                     }
                     let bottlePath = resolvedBottlePath
                         ?? fm.homeDirectoryForCurrentUser
@@ -718,12 +718,12 @@ extension BackendService {
                     .replacingOccurrences(of: "\r", with: " ")
                     .replacingOccurrences(of: "\n", with: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                let bundleTitle = cleanTitle.isEmpty ? "Port86App" : cleanTitle
+                let bundleTitle = cleanTitle.isEmpty ? "VulmetApp" : cleanTitle
                 let plist: [String: Any] = [
                     "CFBundleDevelopmentRegion": "en",
                     "CFBundleExecutable": "launcher",
                     "CFBundleIconFile": "AppIcon",
-                    "CFBundleIdentifier": "com.tesget512.port86.shortcut.\(shortID)",
+                    "CFBundleIdentifier": "com.tesget512.vulmet.shortcut.\(shortID)",
                     "CFBundleInfoDictionaryVersion": "6.0",
                     "CFBundleName": bundleTitle,
                     "CFBundleDisplayName": bundleTitle,
@@ -772,7 +772,7 @@ extension BackendService {
             try? fm.copyItem(atPath: trimmed, toPath: icnsURL.path)
             return
         }
-        let tmpDir = fm.temporaryDirectory.appendingPathComponent("port86-iconset-\(UUID().uuidString)", isDirectory: true)
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("vulmet-iconset-\(UUID().uuidString)", isDirectory: true)
         let iconsetDir = tmpDir.appendingPathComponent("AppIcon.iconset", isDirectory: true)
         defer { try? fm.removeItem(at: tmpDir) }
         try? fm.createDirectory(at: iconsetDir, withIntermediateDirectories: true)
@@ -858,21 +858,23 @@ extension BackendService {
             return "C:\\" + rel.replacingOccurrences(of: "/", with: "\\")
         }
 
-        // Also check symlinked folders under drive_c/Port86Apps/<name>
-        let port86Apps = driveC.appendingPathComponent("Port86Apps", isDirectory: true)
-        if let entries = try? FileManager.default.contentsOfDirectory(
-            at: port86Apps,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) {
-            for entry in entries {
-                let targetResolved = entry.resolvingSymlinksInPath().path
-                if let rel = relativePath(of: resHost, inside: targetResolved) {
-                    let baseWin = "C:\\Port86Apps\\\(entry.lastPathComponent)"
-                    if rel.isEmpty {
-                        return baseWin
+        // Also check symlinked folders under drive_c/VulmetApps/<name> (and legacy Port86Apps)
+        for appsFolderName in ["VulmetApps", "Port86Apps"] {
+            let appsDir = driveC.appendingPathComponent(appsFolderName, isDirectory: true)
+            if let entries = try? FileManager.default.contentsOfDirectory(
+                at: appsDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) {
+                for entry in entries {
+                    let targetResolved = entry.resolvingSymlinksInPath().path
+                    if let rel = relativePath(of: resHost, inside: targetResolved) {
+                        let baseWin = "C:\\\(appsFolderName)\\\(entry.lastPathComponent)"
+                        if rel.isEmpty {
+                            return baseWin
+                        }
+                        return baseWin + "\\" + rel.replacingOccurrences(of: "/", with: "\\")
                     }
-                    return baseWin + "\\" + rel.replacingOccurrences(of: "/", with: "\\")
                 }
             }
         }

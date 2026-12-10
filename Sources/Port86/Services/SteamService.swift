@@ -264,7 +264,7 @@ extension BackendService {
                     ? "Steam 容器初始化失败（exit \(bootRes.exitCode)）"
                     : "Steam 容器初始化失败（exit \(bootRes.exitCode)）：\(filteredErr)"
                 lastError = msg
-                operations.appendLog(id: operationID, text: "[Port86] \(msg)")
+                operations.appendLog(id: operationID, text: "[Vulmet] \(msg)")
                 operations.fail(id: operationID, error: msg)
                 return false
             }
@@ -328,7 +328,7 @@ extension BackendService {
                 if !fontsOK {
                     operations.appendLog(
                         id: operationID,
-                        text: "[Port86] Warning: Pan-CJK font setup did not complete (\(lastError ?? "unknown")); continuing Steam installation."
+                        text: "[Vulmet] Warning: Pan-CJK font setup did not complete (\(lastError ?? "unknown")); continuing Steam installation."
                     )
                     lastError = nil
                 }
@@ -369,7 +369,7 @@ extension BackendService {
                     return false
                 }
                 lastError = "下载 Steam 安装包失败：\(error.localizedDescription)"
-                operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
+                operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
                 operations.fail(id: operationID, error: lastError ?? error.localizedDescription)
                 return false
             }
@@ -387,7 +387,7 @@ extension BackendService {
             }.value
             let msg = "SteamSetup.exe 校验失败：\(reason)"
             lastError = msg
-            operations.appendLog(id: operationID, text: "[Port86] \(msg)")
+            operations.appendLog(id: operationID, text: "[Vulmet] \(msg)")
             operations.fail(id: operationID, error: msg)
             return false
         }
@@ -463,7 +463,7 @@ extension BackendService {
             }
             let fullError = "Steam 安装失败（退出码 \(installRes.exitCode)）：\(coreReason)"
             lastError = fullError
-            operations.appendLog(id: operationID, text: "[Port86] \(fullError)")
+            operations.appendLog(id: operationID, text: "[Vulmet] \(fullError)")
             operations.fail(id: operationID, error: fullError)
             await refreshPrefixes()
             return false
@@ -506,7 +506,7 @@ extension BackendService {
         if !patchOutcome.bootstrapReady {
             operations.appendLog(
                 id: operationID,
-                text: "[Port86 Steam] steamui.dll / bin/cef not yet present; leaving Steam self-update enabled so first launch can complete bootstrap."
+                text: "[Vulmet Steam] steamui.dll / bin/cef not yet present; leaving Steam self-update enabled so first launch can complete bootstrap."
             )
         }
 
@@ -605,7 +605,7 @@ extension BackendService {
             return false
         }
         if launchCheck.2 {
-            let note = "[Port86 Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
+            let note = "[Vulmet Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
             appendConsole(note)
             appendLiveLog(note + "\n")
         }
@@ -660,14 +660,14 @@ extension BackendService {
         let combinedArgs = userArgs + filteredBaseArgs
 
         var customEnv = config?.customEnv ?? [:]
-        if customEnv["PORT86_PROVIDER"] == nil {
-            customEnv["PORT86_PROVIDER"] = ProductProvider.steam.rawValue
+        if customEnv["VULMET_PROVIDER"] == nil && customEnv["PORT86_PROVIDER"] == nil {
+            customEnv["VULMET_PROVIDER"] = ProductProvider.steam.rawValue
         }
-        if !dxvkIsolated && backendKind != .accelvk && backendKind != .dxvk && customEnv["PORT86_CEF_MODE"] == nil {
-            customEnv["PORT86_CEF_MODE"] = steamMode.rawValue
+        if !dxvkIsolated && backendKind != .accelvk && backendKind != .dxvk && customEnv["VULMET_CEF_MODE"] == nil && customEnv["PORT86_CEF_MODE"] == nil {
+            customEnv["VULMET_CEF_MODE"] = steamMode.rawValue
         }
         if let activeAppID {
-            customEnv["PORT86_STEAM_APPID"] = activeAppID
+            customEnv["VULMET_STEAM_APPID"] = activeAppID
         }
 
         let scaled = SteamCompat.resolveSteamScalingEnvironment(
@@ -766,7 +766,7 @@ extension BackendService {
             return false
         }
         if prep.clearedInhibit {
-            let note = "[Port86 Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing."
+            let note = "[Vulmet Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing."
             appendConsole(note)
             appendLiveLog(note + "\n")
         }
@@ -817,12 +817,12 @@ extension BackendService {
         }
 
         var mergedEnv = gameItem.customEnv
-        if mergedEnv["PORT86_PROVIDER"] == nil {
-            mergedEnv["PORT86_PROVIDER"] = ProductProvider.steam.rawValue
+        if mergedEnv["VULMET_PROVIDER"] == nil && mergedEnv["PORT86_PROVIDER"] == nil {
+            mergedEnv["VULMET_PROVIDER"] = ProductProvider.steam.rawValue
         }
-        mergedEnv["PORT86_STEAM_APPID"] = appID
-        if !prep.dxvkIsolated && backendKind != .accelvk && backendKind != .dxvk && mergedEnv["PORT86_CEF_MODE"] == nil {
-            mergedEnv["PORT86_CEF_MODE"] = steamMode.rawValue
+        mergedEnv["VULMET_STEAM_APPID"] = appID
+        if !prep.dxvkIsolated && backendKind != .accelvk && backendKind != .dxvk && mergedEnv["VULMET_CEF_MODE"] == nil && mergedEnv["PORT86_CEF_MODE"] == nil {
+            mergedEnv["VULMET_CEF_MODE"] = steamMode.rawValue
         }
 
         let finalArgs: [String]
@@ -903,7 +903,10 @@ extension BackendService {
         let defaultBackendKind = GraphicsBackendKind(rawValue: defaultBackend.rawValue) ?? .wine
         let existing = Set(
             store.items.flatMap {
-                [$0.resolvedProductID, $0.customEnv["PORT86_STEAM_APPID"].map(ProductID.steamGame) ?? ""]
+                [
+                    $0.resolvedProductID,
+                    ($0.customEnv["VULMET_STEAM_APPID"] ?? $0.customEnv["PORT86_STEAM_APPID"]).map(ProductID.steamGame) ?? "",
+                ]
                     .filter { !$0.isEmpty }
             }
         )
@@ -912,10 +915,10 @@ extension BackendService {
             && !SteamLibraryMerger.isNonGameTool(game)
             && !existing.contains(ProductID.steamGame(game.appid)) {
             var gameEnv: [String: String] = [
-                "PORT86_STEAM_APPID": game.appid,
+                "VULMET_STEAM_APPID": game.appid,
             ]
             if defaultBackendKind != .accelvk && defaultBackendKind != .dxvk {
-                gameEnv["PORT86_CEF_MODE"] = steamMode.rawValue
+                gameEnv["VULMET_CEF_MODE"] = steamMode.rawValue
             }
             store.add(LibraryItem(
                 title: game.name,

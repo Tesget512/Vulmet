@@ -18,7 +18,7 @@
 #include <stdarg.h>
 
 /* ============================================================================
- * Port86 Win64 Graphics & Runtime Capability Probe (port86-gfx-probe.exe)
+ * Vulmet Win64 Graphics & Runtime Capability Probe (vulmet-probe.exe)
  *
  * Dynamically loads D3D12, DXGI, D3D11, Vulkan (winevulkan), OpenGL, and
  * Windows audio APIs inside the live Wine prefix to break the black box.
@@ -958,9 +958,9 @@ static void probe_vulkan(VulkanProbe *vk, HMODULE *out_vk_mod) {
         P86_VkApplicationInfo app;
         memset(&app, 0, sizeof(app));
         app.sType = 0; /* VK_STRUCTURE_TYPE_APPLICATION_INFO */
-        app.pApplicationName = "port86-gfx-probe";
+        app.pApplicationName = "vulmet-probe";
         app.applicationVersion = 1;
-        app.pEngineName = "Port86";
+        app.pEngineName = "Vulmet";
         app.engineVersion = 1;
         app.apiVersion = api_versions[i];
 
@@ -1249,10 +1249,10 @@ static void probe_opengl(OpenGLProbe *out) {
     wc.style = CS_OWNDC;
     wc.lpfnWndProc = DefWindowProcA;
     wc.hInstance = GetModuleHandleA(NULL);
-    wc.lpszClassName = "Port86GfxProbeGL";
+    wc.lpszClassName = "VulmetProbeGL";
     RegisterClassA(&wc);
 
-    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "Port86GL", WS_POPUP,
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "VulmetGL", WS_POPUP,
                                 0, 0, 32, 32, NULL, NULL, wc.hInstance, NULL);
     if (!hwnd) {
         snprintf(out->error, sizeof(out->error), "CreateWindowExA failed (err=%lu)",
@@ -1599,7 +1599,7 @@ static void build_human_summary(
     const OpenGLProbe *gl,
     const AudioProbe *audio
 ) {
-    sb_append(sb, "=== Port86 Win64 Graphics & Runtime Capability Probe ===\n");
+    sb_append(sb, "=== Vulmet Win64 Graphics & Runtime Capability Probe ===\n");
     sb_printf(sb, "Windows (RtlGetVersion): %lu.%lu.%lu (%s)\n",
               (unsigned long)osv->major, (unsigned long)osv->minor,
               (unsigned long)osv->build, osv->csd_version[0] ? osv->csd_version : "no CSD");
@@ -1798,9 +1798,9 @@ int main(int argc, char **argv) {
         fwrite(sum_sb.data, 1, sum_sb.len, stdout);
     } else {
         fwrite(sum_sb.data, 1, sum_sb.len, stdout);
-        fputs("\n---PORT86-GFX-PROBE-JSON-BEGIN---\n", stdout);
+        fputs("\n---VULMET-PROBE-JSON-BEGIN---\n", stdout);
         fwrite(json_sb.data, 1, json_sb.len, stdout);
-        fputs("---PORT86-GFX-PROBE-JSON-END---\n", stdout);
+        fputs("---VULMET-PROBE-JSON-END---\n", stdout);
     }
     fflush(stdout);
 

@@ -173,7 +173,7 @@ public enum WindowsAppDiscovery {
         if let mapped = relativeToWindowsC(path: resolvedHost, base: resolvedDriveC) {
             return mapped
         }
-        // Lexical match for symlinked folders under drive_c/Port86Apps/<app>/...
+        // Lexical match for symlinked folders under drive_c/VulmetApps/<app>/... (or legacy Port86Apps)
         let lexHost = hostPath.standardizedFileURL.path
         let lexDriveC = driveC.standardizedFileURL.path
         return relativeToWindowsC(path: lexHost, base: lexDriveC)
@@ -240,7 +240,7 @@ public enum WindowsAppDiscovery {
         }
 
         let driveC = prefixURL.appendingPathComponent("drive_c", isDirectory: true)
-        let appsRoot = driveC.appendingPathComponent("Port86Apps", isDirectory: true)
+        let appsRoot = driveC.appendingPathComponent("VulmetApps", isDirectory: true)
         try fm.createDirectory(at: appsRoot, withIntermediateDirectories: true)
 
         let rawBaseName = (customName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
@@ -737,7 +737,10 @@ public enum WindowsAppDiscovery {
                 return NativeInstallDiscoveryResult(discoveredApps: allShortcuts, newLnkCount: 0, isFallback: true)
             }
             var fallbackApps: [NativeDiscoveredShortcut] = []
-            for parentDir in pfDirs + [driveC.appendingPathComponent("Port86Apps", isDirectory: true)] {
+            for parentDir in pfDirs + [
+                driveC.appendingPathComponent("VulmetApps", isDirectory: true),
+                driveC.appendingPathComponent("Port86Apps", isDirectory: true),
+            ] {
                 guard let children = try? fm.contentsOfDirectory(at: parentDir, includingPropertiesForKeys: [.isDirectoryKey], options: []) else {
                     continue
                 }

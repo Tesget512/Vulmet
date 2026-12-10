@@ -96,13 +96,13 @@ struct Port86MenuBarView: View {
         Button {
             bringMainWindowToFront()
         } label: {
-            Label(l10n.t("显示 Port86 主窗口", "Show Port86 Window"), systemImage: "macwindow")
+            Label(l10n.t("显示 Vulmet 主窗口", "Show Vulmet Window"), systemImage: "macwindow")
         }
 
         Button(role: .destructive) {
             NSApplication.shared.terminate(nil)
         } label: {
-            Label(l10n.t("退出 Port86", "Quit Port86"), systemImage: "power")
+            Label(l10n.t("退出 Vulmet", "Quit Vulmet"), systemImage: "power")
         }
     }
 

@@ -264,6 +264,9 @@ public struct WineEngineCapabilities: Codable, Equatable, Sendable {
     private static func readMetadataProbe(near wineRootURL: URL) -> EngineMetadataProbe? {
         let parentURL = wineRootURL.deletingLastPathComponent()
         let candidates = [
+            wineRootURL.appendingPathComponent("vulmet-engine.json"),
+            parentURL.appendingPathComponent("vulmet-engine.json"),
+            parentURL.deletingLastPathComponent().appendingPathComponent("vulmet-engine.json"),
             wineRootURL.appendingPathComponent("port86-engine.json"),
             parentURL.appendingPathComponent("port86-engine.json"),
             parentURL.deletingLastPathComponent().appendingPathComponent("port86-engine.json"),
@@ -490,7 +493,7 @@ public struct WineEngineCapabilities: Codable, Equatable, Sendable {
         if wantsMsync && !capabilities.supportsMsync {
             effectiveSyncMode = .esync
             downgraded = true
-            downgradeLog = "[Port86 Engine] Engine \(engineLabel) does not support msync; gracefully downgraded sync mode from msync to esync."
+            downgradeLog = "[Vulmet Engine] Engine \(engineLabel) does not support msync; gracefully downgraded sync mode from msync to esync."
         } else {
             effectiveSyncMode = requestedSyncMode
             downgraded = false
@@ -733,7 +736,7 @@ public enum WineEngineCatalog {
         if stdRoot.hasPrefix("/Applications/") || stdRoot == "/Applications" {
             return false
         }
-        return normalizedSource == "port86" || normalizedSource == "imported"
+        return normalizedSource == "vulmet" || normalizedSource == "port86" || normalizedSource == "imported"
     }
 
     public static func classifyFlavor(

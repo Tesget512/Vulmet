@@ -201,8 +201,8 @@ struct SaveBackupsSheet: View {
         } message: {
             if let record = pendingRestore {
                 Text(l10n.t(
-                    "还原「\(record.id)」前，Port86 会先自动把当前存档备份为 pre-restore-*.zip，避免误操作丢失进度。",
-                    "Before restoring \"\(record.id)\", Port86 will automatically save your current files to pre-restore-*.zip."
+                    "还原「\(record.id)」前，Vulmet 会先自动把当前存档备份为 pre-restore-*.zip，避免误操作丢失进度。",
+                    "Before restoring \"\(record.id)\", Vulmet will automatically save your current files to pre-restore-*.zip."
                 ))
             }
         }

@@ -88,9 +88,10 @@ struct AppKitRouteDeck<Route: Hashable, Content: View>: NSViewRepresentable {
 
 @MainActor
 private enum RouteSwitchPerfLogger {
-    private static let log = OSLog(subsystem: "com.tesget512.port86", category: "PageSwitch")
+    private static let log = OSLog(subsystem: "com.tesget512.vulmet", category: "PageSwitch")
     private static let logTarget: String? = {
-        guard let raw = ProcessInfo.processInfo.environment["PORT86_PERF_LOG"]?
+        let env = ProcessInfo.processInfo.environment
+        guard let raw = (env["VULMET_PERF_LOG"] ?? env["PORT86_PERF_LOG"])?
             .trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               raw != "0",
@@ -129,7 +130,7 @@ private enum RouteSwitchPerfLogger {
                 )
                 guard let target = logTarget else { return }
                 let line = String(
-                    format: "[Port86Perf] route_switch from=%@ to=%@ cold=%@ elapsed_ms=%.2f\n",
+                    format: "[VulmetPerf] route_switch from=%@ to=%@ cold=%@ elapsed_ms=%.2f\n",
                     oldRoute.rawValue,
                     newRoute.rawValue,
                     isColdMount ? "true" : "false",
@@ -204,7 +205,8 @@ struct Port86App: App {
     @StateObject private var libraryStore = LibraryStore()
     @StateObject private var l10n = L10n()
     @State private var selectedRoute: AppRoute? = {
-        if let raw = ProcessInfo.processInfo.environment["PORT86_INITIAL_ROUTE"]?
+        let env = ProcessInfo.processInfo.environment
+        if let raw = (env["VULMET_INITIAL_ROUTE"] ?? env["PORT86_INITIAL_ROUTE"])?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            let route = AppRoute(rawValue: raw) {
             return route
@@ -214,7 +216,7 @@ struct Port86App: App {
     @AppStorage("port86MenuBarEnabled") private var menuBarEnabled = true
 
     var body: some Scene {
-        WindowGroup("Port86", id: "main") {
+        WindowGroup("Vulmet", id: "main") {
             MainWindowView(
                 service: service,
                 libraryStore: libraryStore,
@@ -272,7 +274,7 @@ struct Port86App: App {
             }
         }
 
-        MenuBarExtra("Port86", systemImage: "gamecontroller.fill", isInserted: $menuBarEnabled) {
+        MenuBarExtra("Vulmet", systemImage: "gamecontroller.fill", isInserted: $menuBarEnabled) {
             Port86MenuBarView(
                 service: service,
                 store: libraryStore,
@@ -295,7 +297,8 @@ private struct MainWindowView: View {
     @StateObject private var libraryToolbar = LibraryToolbarCoordinator()
     @AppStorage("libraryViewMode") private var libraryViewModeRaw: String = LibraryViewMode.grid.rawValue
     @State private var settingsSection: SettingsSection = {
-        if let raw = ProcessInfo.processInfo.environment["PORT86_INITIAL_SETTINGS_SECTION"]?
+        let env = ProcessInfo.processInfo.environment
+        if let raw = (env["VULMET_INITIAL_SETTINGS_SECTION"] ?? env["PORT86_INITIAL_SETTINGS_SECTION"])?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            let section = SettingsSection(rawValue: raw) {
             return section

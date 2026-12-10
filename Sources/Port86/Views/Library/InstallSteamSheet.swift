@@ -109,8 +109,8 @@ struct InstallSteamSheet: View {
                     Section(l10n.t("选择已有 Wine 容器", "Existing Wine Container")) {
                         if service.prefixes.isEmpty {
                             Text(l10n.t(
-                                "当前尚未创建任何 Port86 Wine 容器，请切换为「新建独立 Steam 专用容器」。",
-                                "No Port86 Wine containers exist yet. Switch to creating a dedicated Steam container."
+                                "当前尚未创建任何 Vulmet Wine 容器，请切换为「新建独立 Steam 专用容器」。",
+                                "No Vulmet Wine containers exist yet. Switch to creating a dedicated Steam container."
                             ))
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -130,8 +130,8 @@ struct InstallSteamSheet: View {
                             Image(systemName: "info.circle.fill")
                                 .foregroundStyle(.blue)
                             Text(l10n.t(
-                                "已检测到 CrossOver Steam 容器（Port86 不会修改它），如需独立运行请在上方选择或新建 Wine 容器。",
-                                "An existing CrossOver Steam bottle was detected (Port86 will not modify it). Choose or create a Wine container above to run Steam independently."
+                                "已检测到 CrossOver Steam 容器（Vulmet 不会修改它），如需独立运行请在上方选择或新建 Wine 容器。",
+                                "An existing CrossOver Steam bottle was detected (Vulmet will not modify it). Choose or create a Wine container above to run Steam independently."
                             ))
                             .font(.caption)
                             .foregroundStyle(.secondary)

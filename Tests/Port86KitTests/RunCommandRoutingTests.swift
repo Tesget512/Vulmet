@@ -50,7 +50,7 @@ final class RunCommandRoutingTests: XCTestCase {
                 virtualDesktopEnabled: true,
                 virtualDesktopResolution: "1920x1080"
             ),
-            ["explorer", "/desktop=Port86,1920x1080", "cmd", "/c", "/scripts/helper.cmd"]
+            ["explorer", "/desktop=Vulmet,1920x1080", "cmd", "/c", "/scripts/helper.cmd"]
         )
     }
 

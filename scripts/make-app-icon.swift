@@ -1,5 +1,5 @@
 #!/usr/bin/env swift
-// Generates Port86 AppIcon (.iconset or .icns).
+// Generates Vulmet AppIcon (.iconset or .icns).
 // Usage: swift tools/make-app-icon.swift <output_path.{iconset|icns}>
 import AppKit
 import Foundation
@@ -11,7 +11,7 @@ guard CommandLine.arguments.count > 1 else {
 
 let outputURL = URL(fileURLWithPath: CommandLine.arguments[1])
 let wantsIcns = outputURL.pathExtension.lowercased() == "icns"
-let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("port86-icon-\(UUID().uuidString)")
+let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("vulmet-icon-\(UUID().uuidString)")
 let iconsetURL = wantsIcns ? tmpRoot.appendingPathComponent("AppIcon.iconset") : outputURL
 
 defer {
@@ -94,7 +94,7 @@ func renderIcon(px: Int) -> Data {
     NSColor.white.withAlphaComponent(0.96).setStroke()
     bolt.stroke()
 
-    // Crisp "Port86" badge bar at bottom for clear utility identity
+    // Crisp "Vulmet" badge bar at bottom for clear utility identity
     if px >= 32 {
         let badgeW = s * 0.56
         let badgeH = s * 0.165
@@ -106,7 +106,7 @@ func renderIcon(px: Int) -> Data {
         badgePath.lineWidth = max(1.0, s * 0.01)
         badgePath.stroke()
 
-        let text = "Port86" as NSString
+        let text = "Vulmet" as NSString
         let font = NSFont.systemFont(ofSize: s * 0.095, weight: .bold)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,

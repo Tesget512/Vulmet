@@ -266,12 +266,12 @@ final class PureSwiftCoreDecouplingTests: XCTestCase {
         try mzHeader.write(to: binDir.appendingPathComponent("HelperTool.exe"))
         try Data("not-a-pe".utf8).write(to: gameSrc.appendingPathComponent("Fake.exe"))
 
-        // First link creates Port86Apps/MyAwesomeGame
+        // First link creates VulmetApps/MyAwesomeGame
         let linked = try WindowsAppDiscovery.linkGreenFolder(prefixPath: prefix.path, sourceURL: gameSrc)
         XCTAssertTrue(linked.ok)
-        XCTAssertEqual(linked.windowsDir, "C:\\Port86Apps\\MyAwesomeGame")
+        XCTAssertEqual(linked.windowsDir, "C:\\VulmetApps\\MyAwesomeGame")
         XCTAssertEqual(linked.recommended?.name, "MyAwesomeGame.exe")
-        XCTAssertEqual(linked.recommended?.windowsPath, "C:\\Port86Apps\\MyAwesomeGame\\MyAwesomeGame.exe")
+        XCTAssertEqual(linked.recommended?.windowsPath, "C:\\VulmetApps\\MyAwesomeGame\\MyAwesomeGame.exe")
         XCTAssertTrue(linked.autoSelect)
         // Noise / non-PE / pruned executables must be excluded.
         let names = Set(linked.candidates.map(\.name))
@@ -286,7 +286,7 @@ final class PureSwiftCoreDecouplingTests: XCTestCase {
             sourceURL: gameSrc2,
             customName: "MyAwesomeGame"
         )
-        XCTAssertTrue(linked2.linkPath.hasSuffix("Port86Apps/MyAwesomeGame-2"))
+        XCTAssertTrue(linked2.linkPath.hasSuffix("VulmetApps/MyAwesomeGame-2"))
     }
 
     func testBinaryLnkParserAndShortcutScanner() throws {

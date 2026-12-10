@@ -343,7 +343,7 @@ public enum SteamArtworkResolver {
                 return suffix
             }
         }
-        if let envID = customEnv["PORT86_STEAM_APPID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if let envID = (customEnv["VULMET_STEAM_APPID"] ?? customEnv["PORT86_STEAM_APPID"])?.trimmingCharacters(in: .whitespacesAndNewlines),
            isValidAppID(envID) {
             return envID
         }

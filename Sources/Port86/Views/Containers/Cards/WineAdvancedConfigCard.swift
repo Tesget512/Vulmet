@@ -247,8 +247,8 @@ struct WineDangerZoneCard: View {
                 : l10n.t("危险操作", "Danger Zone"),
             subtitle: isExternal
                 ? l10n.t(
-                    "此容器位于外置路径，解除挂载仅从 Port86 移除托管记录，绝不会删除原盘目录。",
-                    "This container lives at an external path. Unmounting removes it from Port86 without deleting your files."
+                    "此容器位于外置路径，解除挂载仅从 Vulmet 移除托管记录，绝不会删除原盘目录。",
+                    "This container lives at an external path. Unmounting removes it from Vulmet without deleting your files."
                 )
                 : l10n.t(
                     "删除容器将永久移除该 Wine 前缀目录及内部配置，操作前需二次确认。",

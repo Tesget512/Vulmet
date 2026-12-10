@@ -163,7 +163,7 @@ public enum Win64GraphicsProbeError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .missingProbeBinary(let searched):
-            return "未找到 port86-gfx-probe.exe（已查找：\(searched.joined(separator: ", "))）"
+            return "未找到 vulmet-probe.exe（已查找：\(searched.joined(separator: ", "))）"
         case .missingJSONPayload:
             return "探针输出中未包含有效的 JSON 能力报告"
         case .invalidJSON(let detail):
@@ -175,9 +175,12 @@ public enum Win64GraphicsProbeError: LocalizedError, Equatable {
 // MARK: - Probe Binary Locator & Output Parser
 
 public enum GraphicsProbeLocator {
-    public static let binaryFileName = "port86-gfx-probe.exe"
-    public static let jsonBeginMarker = "---PORT86-GFX-PROBE-JSON-BEGIN---"
-    public static let jsonEndMarker = "---PORT86-GFX-PROBE-JSON-END---"
+    public static let binaryFileName = "vulmet-probe.exe"
+    public static let legacyBinaryFileName = "port86-gfx-probe.exe"
+    public static let jsonBeginMarker = "---VULMET-PROBE-JSON-BEGIN---"
+    public static let jsonEndMarker = "---VULMET-PROBE-JSON-END---"
+    public static let legacyJSONBeginMarker = "---PORT86-GFX-PROBE-JSON-BEGIN---"
+    public static let legacyJSONEndMarker = "---PORT86-GFX-PROBE-JSON-END---"
 
     public static func bundledProbeURL(bundleResourceURL: URL? = Bundle.main.resourceURL) -> URL? {
         bundleResourceURL?
@@ -198,16 +201,20 @@ public enum GraphicsProbeLocator {
             candidates.append(trimmed)
         }
 
-        if let bundled = bundledProbeURL(bundleResourceURL: bundleResourceURL) {
-            add(bundled.path)
+        for name in [binaryFileName, legacyBinaryFileName] {
+            if let bundled = bundleResourceURL?
+                .appendingPathComponent("tools", isDirectory: true)
+                .appendingPathComponent(name) {
+                add(bundled.path)
+            }
+            add(supportDir.appendingPathComponent("Tools/\(name)").path)
+            for dir in extraDirectories {
+                add(URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent(name).path)
+            }
+            let cwd = FileManager.default.currentDirectoryPath
+            add(URL(fileURLWithPath: cwd, isDirectory: true)
+                .appendingPathComponent("Resources/tools/\(name)").path)
         }
-        add(supportDir.appendingPathComponent("Tools/\(binaryFileName)").path)
-        for dir in extraDirectories {
-            add(URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent(binaryFileName).path)
-        }
-        let cwd = FileManager.default.currentDirectoryPath
-        add(URL(fileURLWithPath: cwd, isDirectory: true)
-            .appendingPathComponent("Resources/tools/\(binaryFileName)").path)
         return candidates
     }
 
@@ -235,6 +242,11 @@ public enum GraphicsProbeLocator {
 
         if let beginRange = normalized.range(of: jsonBeginMarker),
            let endRange = normalized.range(of: jsonEndMarker, range: beginRange.upperBound..<normalized.endIndex) {
+            summaryText = String(normalized[..<beginRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            jsonText = String(normalized[beginRange.upperBound..<endRange.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let beginRange = normalized.range(of: legacyJSONBeginMarker),
+                  let endRange = normalized.range(of: legacyJSONEndMarker, range: beginRange.upperBound..<normalized.endIndex) {
             summaryText = String(normalized[..<beginRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
             jsonText = String(normalized[beginRange.upperBound..<endRange.lowerBound])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -307,7 +319,9 @@ public enum AccelVKDeploymentSyncPolicy {
 
         let fm = FileManager.default
         let prefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
-        let markerURL = prefixURL.appendingPathComponent(".port86-accelvk.json")
+        let newMarkerURL = prefixURL.appendingPathComponent(".vulmet-accelvk.json")
+        let legacyMarkerURL = prefixURL.appendingPathComponent(".port86-accelvk.json")
+        let markerURL = fm.fileExists(atPath: newMarkerURL.path) ? newMarkerURL : legacyMarkerURL
 
         guard fm.fileExists(atPath: markerURL.path),
               let data = try? Data(contentsOf: markerURL),

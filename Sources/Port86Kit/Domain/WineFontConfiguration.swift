@@ -564,17 +564,22 @@ extension WineFontManager {
 
     // MARK: - Prefix Metadata Helper
 
+    public static let prefixMetadataFileName = ".vulmet-prefix.json"
+    public static let legacyPrefixMetadataFileName = ".port86-prefix.json"
+
     public static func readPrefixMetadata(root: URL) -> [String: Any] {
-        let metaURL = root.appendingPathComponent(".port86-prefix.json")
-        guard let data = try? Data(contentsOf: metaURL),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [:]
+        for name in [prefixMetadataFileName, legacyPrefixMetadataFileName] {
+            let metaURL = root.appendingPathComponent(name)
+            if let data = try? Data(contentsOf: metaURL),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return obj
+            }
         }
-        return obj
+        return [:]
     }
 
     public static func updatePrefixMetadata(root: URL, fields: [String: Any]) {
-        let metaURL = root.appendingPathComponent(".port86-prefix.json")
+        let metaURL = root.appendingPathComponent(prefixMetadataFileName)
         var obj = readPrefixMetadata(root: root)
         for (k, v) in fields {
             obj[k] = v

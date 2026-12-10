@@ -89,7 +89,7 @@ public struct TerminalLaunchScript: Equatable, Sendable {
         \(exports.joined(separator: "\n"))
         cd \(Self.shellQuote(driveC)) 2>/dev/null || cd \(Self.shellQuote(prefixPath))
         clear
-        printf '%s\n' \(Self.shellQuote("=== Port86 Container: \(containerName) ==="))
+        printf '%s\n' \(Self.shellQuote("=== Vulmet Container: \(containerName) ==="))
         printf 'WINEPREFIX=%s\n' "$WINEPREFIX"
         printf 'Wine: %s\n' "$(command -v wine || echo not found)"
         printf '%s\n' 'Wine tools: winecfg | regedit | taskmgr | winetricks | wineconsole cmd'

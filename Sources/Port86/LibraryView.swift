@@ -215,7 +215,7 @@ struct LibraryView: View {
             isPresented: $confirmBrokenRemoval,
             titleVisibility: .visible
         ) {
-            Button(l10n.t("仅移除 Port86 记录", "Remove Port86 Records Only"), role: .destructive) {
+            Button(l10n.t("仅移除 Vulmet 记录", "Remove Vulmet Records Only"), role: .destructive) {
                 store.deleteItems(ids: Set(brokenItems.map(\.id)))
             }
             Button(l10n.t("取消", "Cancel"), role: .cancel) {}
@@ -914,7 +914,7 @@ private struct UninstallSoftwareSheet: View {
                 }
             case let .crossoverManaged(bottleName):
                 safetyNote(l10n.t(
-                    "该项目属于 CrossOver 容器「\(bottleName.isEmpty ? "CrossOver" : bottleName)」，Port86 不会直接删除 CrossOver 容器内的文件。",
+                    "该项目属于 CrossOver 容器「\(bottleName.isEmpty ? "CrossOver" : bottleName)」，Vulmet 不会直接删除 CrossOver 容器内的文件。",
                     "This item belongs to CrossOver bottle '\(bottleName.isEmpty ? "CrossOver" : bottleName)'. Direct file deletion is disabled to avoid modifying CrossOver bottles."
                 ))
             case let .externalOrUnsupported(reason):

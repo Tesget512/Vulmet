@@ -172,7 +172,7 @@ extension BackendService {
 
     func fetchGitHubReleasesNative(repo: String, perPage: Int = 8) async throws -> [GcenxRelease] {
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=\(perPage)") else {
-            throw NSError(domain: "Port86GitHub", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid GitHub repo URL"])
+            throw NSError(domain: "VulmetGitHub", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid GitHub repo URL"])
         }
         let proxy = await resolvePreferredProxyAsync()
         let data = try await fetchDataWithProxyFallback(url: url, preferredProxy: proxy)
@@ -189,7 +189,7 @@ extension BackendService {
             cfg.timeoutIntervalForResource = 60
             cfg.httpAdditionalHeaders = [
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "Port86/1.0",
+                "User-Agent": "Vulmet/1.0",
             ]
             if let proxy {
                 cfg.connectionProxyDictionary = [
@@ -210,7 +210,7 @@ extension BackendService {
             let (data, response) = try await session.data(from: url)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 throw NSError(
-                    domain: "Port86HTTP",
+                    domain: "VulmetHTTP",
                     code: http.statusCode,
                     userInfo: [NSLocalizedDescriptionKey: "GitHub API HTTP \(http.statusCode)"]
                 )
@@ -330,7 +330,7 @@ extension BackendService {
             }
         }
 
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("port86-layer-\(UUID().uuidString)", isDirectory: true)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("vulmet-layer-\(UUID().uuidString)", isDirectory: true)
         await Task.detached(priority: .userInitiated) {
             try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         }.value
@@ -703,7 +703,7 @@ extension BackendService {
         if lower.hasSuffix(".tar.zst") || lower.hasSuffix(".zst") {
             let zstdCandidates = ["/usr/local/bin/zstd", "/opt/homebrew/bin/zstd", "/usr/bin/zstd"]
             guard let zstdBin = zstdCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) else {
-                throw NSError(domain: "Port86Extract", code: 127, userInfo: [
+                throw NSError(domain: "VulmetExtract", code: 127, userInfo: [
                     NSLocalizedDescriptionKey: "未找到 zstd 解压工具，请运行 brew install zstd 后重试。"
                 ])
             }
@@ -731,7 +731,7 @@ extension BackendService {
             zstdProc.waitUntilExit()
             if tarProc.terminationStatus != 0 || zstdProc.terminationStatus != 0 {
                 let errText = String(data: tarErr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                throw NSError(domain: "Port86Extract", code: Int(tarProc.terminationStatus), userInfo: [
+                throw NSError(domain: "VulmetExtract", code: Int(tarProc.terminationStatus), userInfo: [
                     NSLocalizedDescriptionKey: errText.isEmpty ? "zstd/tar 解压失败" : errText
                 ])
             }
@@ -745,7 +745,7 @@ extension BackendService {
             currentDirectory: nil
         )
         if res.exitCode != 0 {
-            throw NSError(domain: "Port86Extract", code: Int(res.exitCode), userInfo: [
+            throw NSError(domain: "VulmetExtract", code: Int(res.exitCode), userInfo: [
                 NSLocalizedDescriptionKey: res.stderr.isEmpty ? "tar 解压失败 (exit \(res.exitCode))" : res.stderr
             ])
         }
@@ -778,7 +778,7 @@ extension BackendService {
         supportDir: URL
     ) throws -> String {
         let fm = FileManager.default
-        let stageDir = fm.temporaryDirectory.appendingPathComponent("port86-extract-\(UUID().uuidString)", isDirectory: true)
+        let stageDir = fm.temporaryDirectory.appendingPathComponent("vulmet-extract-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: stageDir) }
         try extractArchiveSync(archiveURL: archiveURL, to: stageDir)
         let payloadRoot = unwrapSingleTopDirectory(in: stageDir)
@@ -814,7 +814,7 @@ extension BackendService {
             } else if fm.fileExists(atPath: payloadRoot.appendingPathComponent("x86_64-windows").path) {
                 srcLib = payloadRoot
             } else {
-                throw NSError(domain: "Port86D3DMetal", code: 2, userInfo: [
+                throw NSError(domain: "VulmetD3DMetal", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "压缩包中未找到 x86_64-windows / x86_64-unix 运行时目录。"
                 ])
             }
@@ -945,7 +945,7 @@ extension BackendService {
         )
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try enc.encode(marker).write(to: prefixURL.appendingPathComponent(".port86-accelvk.json"), options: .atomic)
+        try enc.encode(marker).write(to: prefixURL.appendingPathComponent(".vulmet-accelvk.json"), options: .atomic)
         return copiedCount
     }
 }

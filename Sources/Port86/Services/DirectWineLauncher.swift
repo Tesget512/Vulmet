@@ -239,7 +239,7 @@ extension BackendService {
             startedAt: sessionStartedAt,
             endedAt: nil,
             exitCode: nil,
-            log: "[Port86 Direct] Preparing \(effectiveBackend.rawValue) runtime...\n"
+            log: "[Vulmet Direct] Preparing \(effectiveBackend.rawValue) runtime...\n"
         )
         sessionOrder.removeAll { $0 == itemID }
         sessionOrder.append(itemID)
@@ -333,7 +333,7 @@ extension BackendService {
                     Task { @MainActor [weak self] in
                         self?.appendSessionLog(
                             itemID: itemID,
-                            text: "[Port86 AccelVK] Auto-synced prefix DLLs (\(reason)): vkd3d=\(vkd3dVer ?? "-") dxvk=\(dxvkVer ?? "-") accelvk=\(accelVer ?? "-")\n"
+                            text: "[Vulmet AccelVK] Auto-synced prefix DLLs (\(reason)): vkd3d=\(vkd3dVer ?? "-") dxvk=\(dxvkVer ?? "-") accelvk=\(accelVer ?? "-")\n"
                         )
                     }
                 }
@@ -348,7 +348,7 @@ extension BackendService {
                     launchWineBin = isolated.wineBinary
                 } catch {
                     await MainActor.run {
-                        self.appendSessionLog(itemID: itemID, text: "[Port86] ERROR: \(error.localizedDescription)\n")
+                        self.appendSessionLog(itemID: itemID, text: "[Vulmet] ERROR: \(error.localizedDescription)\n")
                         self.lastError = error.localizedDescription
                         if var s = self.appSessions[itemID] {
                             s.isRunning = false
@@ -408,7 +408,7 @@ extension BackendService {
                     if audioRepair.resetAudioDriverKey {
                         parts.append("reset invalid Wine Audio driver key to CoreAudio default")
                     }
-                    audioRepairNote = "[Port86 Audio] Auto-repaired prefix audio: \(parts.joined(separator: "; "))"
+                    audioRepairNote = "[Vulmet Audio] Auto-repaired prefix audio: \(parts.joined(separator: "; "))"
                 }
                 if let synced = try? ContainerDisplayPolicy.syncRetinaModeOnLaunch(
                     prefixPath: item.winePrefix,
@@ -421,7 +421,7 @@ extension BackendService {
                     prefixRetina = synced.retinaMode
                     prefixDPI = synced.dpi
                     if synced.didSyncRegistry {
-                        displaySyncNote = "[Port86 Display] Synced user.reg [Software\\Wine\\Mac Driver] RetinaMode=\(synced.retinaMode ? "Y" : "N") (DPI \(synced.dpi))"
+                        displaySyncNote = "[Vulmet Display] Synced user.reg [Software\\Wine\\Mac Driver] RetinaMode=\(synced.retinaMode ? "Y" : "N") (DPI \(synced.dpi))"
                     }
                 } else if let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: item.winePrefix) {
                     prefixRetina = liveDisplay.retinaMode
@@ -450,7 +450,7 @@ extension BackendService {
                 }
                 if let steamRoot = SteamIsolationManager.findSteamRoot(in: item.winePrefix),
                    (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: steamRoot)) == true {
-                    steamInhibitClearedNote = "[Port86 Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
+                    steamInhibitClearedNote = "[Vulmet Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
                 }
                 if let applied = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(
                     prefixPath: item.winePrefix,
@@ -459,7 +459,7 @@ extension BackendService {
                     wineserverPath: baseWineserverPath,
                     frameworksDir: baseEngine.frameworksDir
                 ) {
-                    steamGPUAccelNote = "[Port86 Steam] Applied HKCU\\Software\\Valve\\Steam\\GPUAccelWebViews=\(applied ? 0 : 1)"
+                    steamGPUAccelNote = "[Vulmet Steam] Applied HKCU\\Software\\Valve\\Steam\\GPUAccelWebViews=\(applied ? 0 : 1)"
                 }
             }
 
@@ -492,9 +492,9 @@ extension BackendService {
                         wineserverPath: baseWineserverPath,
                         frameworksDir: baseEngine.frameworksDir
                     )
-                    gamepadOverrideNote = "[Port86 Input] Applied per-game WineBus gamepad mode=\(overrideMode.rawValue)"
+                    gamepadOverrideNote = "[Vulmet Input] Applied per-game WineBus gamepad mode=\(overrideMode.rawValue)"
                 } catch {
-                    gamepadOverrideNote = "[Port86 Input] Note: could not write WineBus gamepad mode (\(error.localizedDescription))"
+                    gamepadOverrideNote = "[Vulmet Input] Note: could not write WineBus gamepad mode (\(error.localizedDescription))"
                 }
             }
 
@@ -572,7 +572,7 @@ extension BackendService {
                     resolvedFactor: scaled.resolvedFactor
                 )
                 let highDPIOff = appArgs.contains(where: { $0.lowercased() == "-disablehighdpi" })
-                steamScaleNote = "[Port86 Steam] UI scale mode=\(steamUIScaleMode.rawValue) retina=\(prefixRetina) dpi=\(prefixDPI) factor=\(scaled.resolvedFactor ?? "unset") disableHighDPI=\(highDPIOff) STEAM_FORCE_DESKTOPUI_SCALING=\(env["STEAM_FORCE_DESKTOPUI_SCALING"] ?? "<unset>")"
+                steamScaleNote = "[Vulmet Steam] UI scale mode=\(steamUIScaleMode.rawValue) retina=\(prefixRetina) dpi=\(prefixDPI) factor=\(scaled.resolvedFactor ?? "unset") disableHighDPI=\(highDPIOff) STEAM_FORCE_DESKTOPUI_SCALING=\(env["STEAM_FORCE_DESKTOPUI_SCALING"] ?? "<unset>")"
             }
             if effectiveSteamAntiFlicker && !steamIPCHandoff {
                 appArgs = SteamCompat.mergeSteamLaunchArguments(
@@ -600,34 +600,34 @@ extension BackendService {
                 let hintSuffix = proxyDiscovery.modHints.isEmpty
                     ? ""
                     : " (mod loaders: \(proxyDiscovery.modHints.joined(separator: ", ")))"
-                autoProxyNote = "[Port86 Direct] App-local proxy DLL overrides: \(pairs.joined(separator: ";"))\(hintSuffix)"
+                autoProxyNote = "[Vulmet Direct] App-local proxy DLL overrides: \(pairs.joined(separator: ";"))\(hintSuffix)"
             }
 
             var summaryParts: [String] = [
-                "[Port86 Direct] backend=\(backendKind.rawValue) wine=\(launchWineBin)",
-                "[Port86 Direct] WINEPREFIX=\(item.winePrefix)",
-                workDir.map { "[Port86 Direct] CWD=\($0)" } ?? "",
-                "[Port86 Direct] WINEDLLOVERRIDES=\(env["WINEDLLOVERRIDES"] ?? "")",
-                env["VK_ICD_FILENAMES"].map { "[Port86 Direct] VK_ICD_FILENAMES=\($0)" } ?? "",
-                env["MESA_SHADER_CACHE_DIR"].map { "[Port86 Direct] MESA_SHADER_CACHE_DIR=\($0) (max=\(env["MESA_SHADER_CACHE_MAX_SIZE"] ?? "default"))" } ?? "",
-                env["VKD3D_SHADER_CACHE_PATH"].map { "[Port86 Direct] VKD3D_SHADER_CACHE_PATH=\($0)" } ?? "",
-                env["VKD3D_CONFIG"].map { "[Port86 Direct] VKD3D_CONFIG=\($0)" } ?? "",
-                env["DRIRC_CONFIGDIR"].map { "[Port86 Direct] DRIRC_CONFIGDIR=\($0)" } ?? "",
-                "[Port86 Direct] DYLD_FALLBACK_LIBRARY_PATH=\(env["DYLD_FALLBACK_LIBRARY_PATH"] ?? "")",
-                "[Port86 Direct] ARGS=\(wineArgs.joined(separator: " "))",
+                "[Vulmet Direct] backend=\(backendKind.rawValue) wine=\(launchWineBin)",
+                "[Vulmet Direct] WINEPREFIX=\(item.winePrefix)",
+                workDir.map { "[Vulmet Direct] CWD=\($0)" } ?? "",
+                "[Vulmet Direct] WINEDLLOVERRIDES=\(env["WINEDLLOVERRIDES"] ?? "")",
+                env["VK_ICD_FILENAMES"].map { "[Vulmet Direct] VK_ICD_FILENAMES=\($0)" } ?? "",
+                env["MESA_SHADER_CACHE_DIR"].map { "[Vulmet Direct] MESA_SHADER_CACHE_DIR=\($0) (max=\(env["MESA_SHADER_CACHE_MAX_SIZE"] ?? "default"))" } ?? "",
+                env["VKD3D_SHADER_CACHE_PATH"].map { "[Vulmet Direct] VKD3D_SHADER_CACHE_PATH=\($0)" } ?? "",
+                env["VKD3D_CONFIG"].map { "[Vulmet Direct] VKD3D_CONFIG=\($0)" } ?? "",
+                env["DRIRC_CONFIGDIR"].map { "[Vulmet Direct] DRIRC_CONFIGDIR=\($0)" } ?? "",
+                "[Vulmet Direct] DYLD_FALLBACK_LIBRARY_PATH=\(env["DYLD_FALLBACK_LIBRARY_PATH"] ?? "")",
+                "[Vulmet Direct] ARGS=\(wineArgs.joined(separator: " "))",
                 autoProxyNote,
             ]
             summaryParts.append(contentsOf: [
                 displaySyncNote ?? "",
                 audioRepairNote ?? "",
                 engineAdaptation.msyncDowngradeLogMessage ?? "",
-                engineAdaptation.d3dMetalAdvisoryEN.map { "[Port86 Engine] Note: \($0)" } ?? "",
+                engineAdaptation.d3dMetalAdvisoryEN.map { "[Vulmet Engine] Note: \($0)" } ?? "",
                 gamepadOverrideNote ?? "",
                 steamInhibitClearedNote ?? "",
                 steamGPUAccelNote ?? "",
                 steamScaleNote ?? "",
-                steamIPCHandoff ? "[Port86 Steam] Steam already running in prefix; forwarding -applaunch \(steamGameAppID ?? "") via IPC" : "",
-                isElectronApp ? "[Port86 Direct] Electron/Chromium mode: stdout -> /dev/null, stderr -> event-driven log file, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
+                steamIPCHandoff ? "[Vulmet Steam] Steam already running in prefix; forwarding -applaunch \(steamGameAppID ?? "") via IPC" : "",
+                isElectronApp ? "[Vulmet Direct] Electron/Chromium mode: stdout -> /dev/null, stderr -> event-driven log file, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
             ])
             let summaryLines = summaryParts.filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
 
@@ -665,7 +665,7 @@ extension BackendService {
             var electronErrLogURL: URL? = nil
             if isElectronApp {
                 let tempURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("port86-electron-\(itemID.uuidString)-\(UUID().uuidString.prefix(8)).log")
+                    .appendingPathComponent("vulmet-electron-\(itemID.uuidString)-\(UUID().uuidString.prefix(8)).log")
                 if FileManager.default.createFile(atPath: tempURL.path, contents: nil),
                    let handle = try? FileHandle(forWritingTo: tempURL) {
                     electronErrWriteHandle = handle
@@ -676,7 +676,7 @@ extension BackendService {
             proc.standardError = errPipe ?? electronErrWriteHandle ?? FileHandle.nullDevice
             let lineState = StreamingLineState()
             let drainQueue = DispatchQueue(
-                label: "com.port86.direct-wine.pipe.\(itemID.uuidString)",
+                label: "com.tesget512.vulmet.direct-wine.pipe.\(itemID.uuidString)",
                 qos: .utility
             )
 
@@ -753,7 +753,7 @@ extension BackendService {
                                 if steamStillAlive || gameAlreadyRunning {
                                     self.appendSessionLog(
                                         itemID: itemID,
-                                        text: "[Port86 Steam] Launch handed off to Steam for AppID \(steamGameAppID); tracking game process...\n"
+                                        text: "[Vulmet Steam] Launch handed off to Steam for AppID \(steamGameAppID); tracking game process...\n"
                                     )
                                     SteamGameSessionTracker.shared.startTracking(
                                         itemID: itemID,

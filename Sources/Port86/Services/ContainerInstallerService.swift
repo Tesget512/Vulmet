@@ -136,7 +136,7 @@ extension BackendService {
                 let attrs = try bgFM.attributesOfItem(atPath: symlinkURL.path)
                 guard (attrs[.type] as? FileAttributeType) == .typeSymbolicLink else {
                     throw NSError(
-                        domain: "Port86.SoftwareUninstall",
+                        domain: "Vulmet.SoftwareUninstall",
                         code: 1,
                         userInfo: [NSLocalizedDescriptionKey: "Refused to remove '\(symlinkURL.path)' because it is no longer a symbolic link."]
                     )
@@ -265,7 +265,7 @@ extension BackendService {
         lastInstallStartedAt = startedAt
 
         operations.update(id: operationID, phase: "正在运行安装程序…", detail: installerURL.lastPathComponent, progress: 0.35)
-        liveLog = "[Port86 Installer] \(ctx.executablePath) \(ctx.launchArgs.joined(separator: " "))\n[Port86 Installer] WINEPREFIX=\(ctx.targetRoot)\n"
+        liveLog = "[Vulmet Installer] \(ctx.executablePath) \(ctx.launchArgs.joined(separator: " "))\n[Vulmet Installer] WINEPREFIX=\(ctx.targetRoot)\n"
         let workDir = installerURL.deletingLastPathComponent()
 
         let result = await executeInstallerProcess(
@@ -394,7 +394,7 @@ extension BackendService {
                             currentDirectory: stdPrefix.path
                         )
                         if boot.exitCode != 0 && !FileManager.default.fileExists(atPath: sysReg) {
-                            throw NSError(domain: "Port86Installer", code: Int(boot.exitCode), userInfo: [
+                            throw NSError(domain: "VulmetInstaller", code: Int(boot.exitCode), userInfo: [
                                 NSLocalizedDescriptionKey: boot.stderr.isEmpty ? "wineboot --init failed (exit \(boot.exitCode))" : boot.stderr
                             ])
                         }
@@ -593,14 +593,14 @@ extension BackendService {
         if let installerOperationID {
             operations.appendLog(
                 id: installerOperationID,
-                text: "[Port86] Installer cancelled by user."
+                text: "[Vulmet] Installer cancelled by user."
             )
             operations.cancel(id: installerOperationID)
             self.installerOperationID = nil
         }
         appendLiveLog(killPrefix
-            ? "\n[Port86] Force stopping installer and wineserver...\n"
-            : "\n[Port86] Stopped waiting on installer process.\n"
+            ? "\n[Vulmet] Force stopping installer and wineserver...\n"
+            : "\n[Vulmet] Stopped waiting on installer process.\n"
         )
         if killPrefix {
             await launchPrefixTool(prefixPath: prefixPath, wineRoot: wineRoot, crossoverBottle: crossoverBottle, tool: "kill")
@@ -634,7 +634,7 @@ extension BackendService {
         let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
         let supportDir = port86SupportDir
 
-        appendLiveLog("\n[Port86] Checking for stuck redistributable processes in \(targetRoot)...\n")
+        appendLiveLog("\n[Vulmet] Checking for stuck redistributable processes in \(targetRoot)...\n")
         let summary = await Task.detached(priority: .userInitiated) { () -> String in
             let marker = isCrossOver ? "CX_BOTTLE=\(trimmedBottle)" : "WINEPREFIX=\(targetRoot)"
             let redistTokens = ["vc_redist", "vcredist", "dxsetup", "dxwebsetup", "msiexec", "ndp4", "dotnetfx"]
@@ -692,7 +692,7 @@ extension BackendService {
                 )
                 taskkillNote = ", taskkill exit=\(tk.exitCode)"
             }
-            return "[Port86] Terminated \(killedPIDs.count) stuck redistributable host process(es)\(taskkillNote).\n"
+            return "[Vulmet] Terminated \(killedPIDs.count) stuck redistributable host process(es)\(taskkillNote).\n"
         }.value
         appendLiveLog(summary)
         return true
@@ -707,7 +707,7 @@ extension BackendService {
         let beforePF = hasMatchingSnap ? lastInstallBeforePF : []
         let startedAt = hasMatchingSnap ? lastInstallStartedAt : nil
 
-        appendLiveLog("\n[Port86] Scanning installed shortcuts & applications in \(targetRoot)...\n")
+        appendLiveLog("\n[Vulmet] Scanning installed shortcuts & applications in \(targetRoot)...\n")
         let discovered = await Task.detached(priority: .userInitiated) {
             WindowsAppDiscovery.discoverInstallApps(
                 prefixPath: targetRoot,

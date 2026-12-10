@@ -311,7 +311,7 @@ public enum ShaderCacheManager {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> URL {
         homeDirectory
-            .appendingPathComponent("Library/Caches/Port86/mesa-shader-cache", isDirectory: true)
+            .appendingPathComponent("Library/Caches/Vulmet/mesa-shader-cache", isDirectory: true)
             .standardizedFileURL
     }
 
@@ -332,7 +332,7 @@ public enum ShaderCacheManager {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> URL {
         homeDirectory
-            .appendingPathComponent("Library/Caches/Port86/vkd3d-proton", isDirectory: true)
+            .appendingPathComponent("Library/Caches/Vulmet/vkd3d-proton", isDirectory: true)
             .standardizedFileURL
     }
 
@@ -340,7 +340,7 @@ public enum ShaderCacheManager {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> URL {
         homeDirectory
-            .appendingPathComponent("Library/Caches/Port86/shaders", isDirectory: true)
+            .appendingPathComponent("Library/Caches/Vulmet/shaders", isDirectory: true)
             .standardizedFileURL
     }
 

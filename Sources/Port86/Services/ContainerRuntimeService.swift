@@ -361,7 +361,7 @@ extension BackendService {
                 force: force
             )
             appendConsole("$ /bin/sh " + shArgs.joined(separator: " "))
-            operations.appendLog(id: operationID, text: "[Port86] Executing managed winetricks verb: \(verb)")
+            operations.appendLog(id: operationID, text: "[Vulmet] Executing managed winetricks verb: \(verb)")
 
             let res = await runExecutableStreaming(
                 path: "/bin/sh",
@@ -388,7 +388,7 @@ extension BackendService {
                 let errSummary = LogNoiseFilter.errorSummary(res.stderr)
                 let outSummary = LogNoiseFilter.errorSummary(res.stdout)
                 lastError = !errSummary.isEmpty ? errSummary : (!outSummary.isEmpty ? outSummary : "Winetricks 安装 \(verb) 失败 (exit \(res.exitCode))")
-                operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
+                operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
                 if ownsOperation { await refreshPrefixes() }
                 return false
             }
@@ -455,7 +455,7 @@ extension BackendService {
                     detail: "正在连接微软官方 CDN 下载 \(artifact.displayName)…",
                     progress: artBase
                 )
-                operations.appendLog(id: operationID, text: "[Port86] Downloading native runtime \(artifact.displayName) from \(artifact.downloadURL.absoluteString)")
+                operations.appendLog(id: operationID, text: "[Vulmet] Downloading native runtime \(artifact.displayName) from \(artifact.downloadURL.absoluteString)")
                 do {
                     let preferredProxy = await resolvePreferredProxyAsync()
                     try await downloadFileWithProxyFallback(
@@ -474,11 +474,11 @@ extension BackendService {
                         return false
                     }
                     lastError = "下载 \(artifact.displayName) 失败：\(error.localizedDescription)"
-                    operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
+                    operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
                     return false
                 }
             } else {
-                operations.appendLog(id: operationID, text: "[Port86] Using verified cached \(artifact.displayName): \(cachedURL.path)")
+                operations.appendLog(id: operationID, text: "[Vulmet] Using verified cached \(artifact.displayName): \(cachedURL.path)")
             }
 
             let validation = await Task.detached(priority: .userInitiated) {
@@ -492,7 +492,7 @@ extension BackendService {
                     try? FileManager.default.removeItem(at: cachedURL)
                 }.value
                 lastError = "\(artifact.displayName) PE 校验失败：\(reason)"
-                operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
+                operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
                 return false
             }
 
@@ -510,7 +510,7 @@ extension BackendService {
             )
             operations.appendLog(
                 id: operationID,
-                text: "[Port86] Installing \(artifact.displayName) \(artifact.silentArguments.joined(separator: " "))"
+                text: "[Vulmet] Installing \(artifact.displayName) \(artifact.silentArguments.joined(separator: " "))"
             )
 
             let heartbeatTask = Task { @MainActor [weak self] in
@@ -562,17 +562,17 @@ extension BackendService {
                 let outSummary = LogNoiseFilter.errorSummary(res.stdout)
                 let detail = !errSummary.isEmpty ? errSummary : (!outSummary.isEmpty ? outSummary : "退出码 \(res.exitCode)")
                 lastError = "安装 \(artifact.displayName) 失败：\(detail)"
-                operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
+                operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
                 return false
             }
             if !missingForArtifact.isEmpty {
                 lastError = "安装 \(artifact.displayName) 后缺少关键 DLL：\(missingForArtifact.joined(separator: ", "))"
-                operations.appendLog(id: operationID, text: "[Port86] \(lastError ?? "")")
+                operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
                 return false
             }
             operations.appendLog(
                 id: operationID,
-                text: "[Port86] Verified \(artifact.displayName) (exit \(res.exitCode)): \(artifact.verifyRelativePaths.joined(separator: ", "))"
+                text: "[Vulmet] Verified \(artifact.displayName) (exit \(res.exitCode)): \(artifact.verifyRelativePaths.joined(separator: ", "))"
             )
         }
         return true
@@ -588,11 +588,11 @@ extension BackendService {
             return
         }
         let wine = item?.wineRoot.isEmpty == false ? item?.wineRoot : nil
-        appendLiveLog("\n[Port86] Running winetricks auto-fix: \(verbs.joined(separator: ", "))\n")
+        appendLiveLog("\n[Vulmet] Running winetricks auto-fix: \(verbs.joined(separator: ", "))\n")
         let ok = await runWinetricks(prefixPath: targetPrefix, wineRoot: wine, preset: nil, verbs: verbs, force: false)
         if ok {
             detectedMissingVerbs.removeAll()
-            appendLiveLog("[Port86] Winetricks auto-fix completed.\n")
+            appendLiveLog("[Vulmet] Winetricks auto-fix completed.\n")
         }
     }
 
@@ -625,12 +625,12 @@ extension BackendService {
             wine = (prefixRoot?.isEmpty == false) ? prefixRoot : nil
         }
 
-        appendLiveLog("\n[Port86] Installing detected missing runtime: \(trimmedVerb)\n")
+        appendLiveLog("\n[Vulmet] Installing detected missing runtime: \(trimmedVerb)\n")
         let ok = await runWinetricks(prefixPath: targetPrefix, wineRoot: wine, preset: nil, verbs: [trimmedVerb], force: false)
         if ok {
             let key = trimmedVerb.lowercased()
             detectedMissingVerbs.removeAll { $0.verb.lowercased() == key }
-            appendLiveLog("[Port86] Runtime \(trimmedVerb) installed successfully.\n")
+            appendLiveLog("[Vulmet] Runtime \(trimmedVerb) installed successfully.\n")
         }
     }
 

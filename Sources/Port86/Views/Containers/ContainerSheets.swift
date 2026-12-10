@@ -210,8 +210,8 @@ struct DeletePrefixConfirmSheet: View {
                 .foregroundStyle(.secondary)
             if isExternal {
                 Text(l10n.t(
-                    "仅解除 Port86 托管关联，绝不会删除或修改您外置盘上的原目录与文件。",
-                    "Only removes this container from Port86's list. Your files on disk will NEVER be deleted."
+                    "仅解除 Vulmet 托管关联，绝不会删除或修改您外置盘上的原目录与文件。",
+                    "Only removes this container from Vulmet's list. Your files on disk will NEVER be deleted."
                 ))
                 .font(.caption)
                 .foregroundStyle(.secondary)

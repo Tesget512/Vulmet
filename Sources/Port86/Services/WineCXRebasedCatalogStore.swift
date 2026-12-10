@@ -123,7 +123,7 @@ final class WineCXRebasedCatalogStore: ObservableObject {
         )
 
         let tmpArchive = FileManager.default.temporaryDirectory
-            .appendingPathComponent("port86-\(UUID().uuidString)-\(asset.name)")
+            .appendingPathComponent("vulmet-\(UUID().uuidString)-\(asset.name)")
         let enginesRoot = backend.defaultEnginesRoot
         let stagingDir = enginesRoot
             .appendingPathComponent(".staging-\(engineID)-\(UUID().uuidString)", isDirectory: true)
@@ -264,7 +264,7 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             let writeResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try metaData.write(
-                        to: stagingDir.appendingPathComponent("port86-engine.json"),
+                        to: stagingDir.appendingPathComponent("vulmet-engine.json"),
                         options: .atomic
                     )
                     return .success(())
@@ -273,7 +273,7 @@ final class WineCXRebasedCatalogStore: ObservableObject {
                 }
             }.value
             if case .failure(let error) = writeResult {
-                return failInstall("写入 port86-engine.json 失败：\(error.localizedDescription)")
+                return failInstall("写入 vulmet-engine.json 失败：\(error.localizedDescription)")
             }
         }
 

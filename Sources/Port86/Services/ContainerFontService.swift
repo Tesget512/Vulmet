@@ -368,7 +368,7 @@ extension BackendService {
             )
             guard proc.exitCode == 0 else {
                 throw NSError(
-                    domain: "Port86Fonts",
+                    domain: "VulmetFonts",
                     code: Int(proc.exitCode),
                     userInfo: [NSLocalizedDescriptionKey: "解压 \(asset.filename) 失败（exit \(proc.exitCode)）"]
                 )
@@ -377,14 +377,14 @@ extension BackendService {
                 let extracted = tempExtractDir.appendingPathComponent(URL(fileURLWithPath: entry.entryName).lastPathComponent)
                 guard fm.fileExists(atPath: extracted.path) else {
                     throw NSError(
-                        domain: "Port86Fonts",
+                        domain: "VulmetFonts",
                         code: 2,
                         userInfo: [NSLocalizedDescriptionKey: "压缩包中未找到 \(entry.entryName)"]
                     )
                 }
                 if case .invalid(let reason) = FontCatalog.validateStaticTrueTypeFile(at: extracted) {
                     throw NSError(
-                        domain: "Port86Fonts",
+                        domain: "VulmetFonts",
                         code: 3,
                         userInfo: [NSLocalizedDescriptionKey: reason]
                     )

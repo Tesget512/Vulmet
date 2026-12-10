@@ -96,6 +96,8 @@ public enum SoftwareUninstallGuard {
         "program files (x86)",
         "programdata",
         "users",
+        "vulmetapps",
+        "vulmet",
         "port86apps",
         "port86",
         "system32",
@@ -215,11 +217,12 @@ public enum SoftwareUninstallGuard {
             )
         }
 
-        // 1. Check green symlink under <prefix>/drive_c/Port86Apps/<entryName>
-        if relFromDriveC.count >= 2 && relFromDriveC[0].lowercased() == "port86apps" {
+        // 1. Check green symlink under <prefix>/drive_c/VulmetApps/<entryName> (or legacy Port86Apps)
+        let appsFolderLower = relFromDriveC.first?.lowercased()
+        if relFromDriveC.count >= 2 && (appsFolderLower == "vulmetapps" || appsFolderLower == "port86apps") {
             let entryName = relFromDriveC[1]
             let symlinkURL = realDriveC
-                .appendingPathComponent("Port86Apps", isDirectory: true)
+                .appendingPathComponent(relFromDriveC[0], isDirectory: true)
                 .appendingPathComponent(entryName)
 
             if isSymbolicLink(symlinkURL) {
@@ -385,7 +388,7 @@ public enum SoftwareUninstallGuard {
             return (true, nil)
         }
 
-        if lower[0] == "port86apps" || lower[0] == "port86" {
+        if lower[0] == "vulmetapps" || lower[0] == "vulmet" || lower[0] == "port86apps" || lower[0] == "port86" {
             if lower.count == 1 {
                 return (false, "Cannot trash protected container folder '\(relComponents[0])'.")
             }

@@ -34,7 +34,7 @@ extension BackendService {
             let rtOK = !runtimePath.isEmpty
             let rt = RuntimeSummary(ok: rtOK, runtimeDir: rtOK ? runtimePath : nil, error: nil, missing: nil, badArch: nil)
             let response = BottlesResponse(
-                toolVersion: "Port86 Native",
+                toolVersion: "Vulmet Native",
                 airconvVersion: 137,
                 bottlesDir: bottlesDir,
                 crossover: cxInfo,
@@ -697,7 +697,7 @@ extension BackendService {
 
     func deletePrefixDirectory(path: String) async -> Bool {
         if isExternalPrefix(path) {
-            lastError = "外置挂载容器受保护，请使用「解除外置挂载」，Port86 不会删除您的外置盘目录。"
+            lastError = "外置挂载容器受保护，请使用「解除外置挂载」，Vulmet 不会删除您的外置盘目录。"
             return false
         }
         let allowedRoot = defaultPrefixesRoot.standardizedFileURL.resolvingSymlinksInPath()
@@ -705,7 +705,7 @@ extension BackendService {
         let validation: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
             if let vals = try? rawTarget.resourceValues(forKeys: [.isSymbolicLinkKey]),
                vals.isSymbolicLink == true {
-                return .failure(NSError(domain: "Port86Delete", code: 1, userInfo: [
+                return .failure(NSError(domain: "VulmetDelete", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: "Refusing to delete symbolic link prefix path: \(rawTarget.path)"
                 ]))
             }
@@ -714,8 +714,8 @@ extension BackendService {
             guard resolvedTarget.path.hasPrefix(allowedBase),
                   resolvedTarget.path != allowedRoot.path,
                   !resolvedTarget.path.contains("/Applications/CrossOver.app") else {
-                return .failure(NSError(domain: "Port86Delete", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "Refusing to delete directory outside Port86 Prefixes: \(resolvedTarget.path)"
+                return .failure(NSError(domain: "VulmetDelete", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Refusing to delete directory outside Vulmet Prefixes: \(resolvedTarget.path)"
                 ]))
             }
             return .success(resolvedTarget)
@@ -733,9 +733,9 @@ extension BackendService {
 
         let trashResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
             let bgFM = FileManager.default
-            // Detach symlinks under drive_c/Port86Apps (and Program Files*) by unlinking ONLY the symlink entry itself.
+            // Detach symlinks under drive_c/VulmetApps (and legacy Port86Apps / Program Files*) by unlinking ONLY the symlink entry itself.
             let driveC = resolvedTarget.appendingPathComponent("drive_c", isDirectory: true)
-            for sub in ["Port86Apps", "Program Files", "Program Files (x86)"] {
+            for sub in ["VulmetApps", "Port86Apps", "Program Files", "Program Files (x86)"] {
                 let parentDir = driveC.appendingPathComponent(sub, isDirectory: true)
                 if let children = try? bgFM.contentsOfDirectory(at: parentDir, includingPropertiesForKeys: [.isSymbolicLinkKey], options: []) {
                     for child in children {

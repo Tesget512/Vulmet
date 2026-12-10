@@ -11,7 +11,7 @@ OUT_DIR="/tmp/port86_vkd3d_fl/release"
 BUILD_X86=1
 INSTALL_LAYER=0
 DEPLOY_PREFIX=""
-SUPPORT_DIR="$HOME/Library/Application Support/Port86"
+SUPPORT_DIR="$HOME/Library/Application Support/Vulmet"
 DRY_RUN=0
 
 usage() {
@@ -31,7 +31,7 @@ Options:
   --x64-only               Skip x86 (32-bit) DLL build
   --install-layer          Install built layer into Port86 Layers/vkd3d-proton/<version> and update current.json
   --deploy-prefix <dir>    Also copy built DLLs into <dir>/drive_c/windows/{system32,syswow64}
-  --support-dir <dir>      Port86 Application Support directory (default: ~/Library/Application Support/Port86)
+  --support-dir <dir>      Vulmet Application Support directory (default: ~/Library/Application Support/Vulmet)
   --dry-run                Print resolved toolchain & actions without building or writing files
   -h, --help               Show this help
 
@@ -283,7 +283,7 @@ if [[ -n "$DEPLOY_PREFIX" ]]; then
     cp -p "$STAGE_DIR/x86/d3d12.dll" "$SYSWOW64/d3d12.dll"
     cp -p "$STAGE_DIR/x86/d3d12core.dll" "$SYSWOW64/d3d12core.dll"
   fi
-  MARKER="$DEPLOY_PREFIX/.port86-accelvk.json"
+  MARKER="$DEPLOY_PREFIX/.vulmet-accelvk.json"
   if [[ -f "$MARKER" ]]; then
     python3 - "$MARKER" "$BUILD_VERSION" "$(date +%s)" <<'PY'
 import json, sys

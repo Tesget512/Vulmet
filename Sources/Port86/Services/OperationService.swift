@@ -10,7 +10,7 @@ extension BackendService {
             cancelledOperationIDs.insert(operation.id)
             operations.appendLog(
                 id: operation.id,
-                text: "[Port86] 已由用户取消后台任务。"
+                text: "[Vulmet] 已由用户取消后台任务。"
             )
             if installerOperationID == operation.id {
                 Task { @MainActor [weak self] in
@@ -26,8 +26,9 @@ extension BackendService {
     func handleStreamingProgressLine(_ line: String, operationID: UUID) {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if trimmed.hasPrefix("PORT86_PROGRESS:") {
-            let payload = String(trimmed.dropFirst("PORT86_PROGRESS:".count))
+        if trimmed.hasPrefix("VULMET_PROGRESS:") || trimmed.hasPrefix("PORT86_PROGRESS:") {
+            let prefix = trimmed.hasPrefix("VULMET_PROGRESS:") ? "VULMET_PROGRESS:" : "PORT86_PROGRESS:"
+            let payload = String(trimmed.dropFirst(prefix.count))
             let parts = payload.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
             if parts.count == 2 {
                 let nums = parts[0].split(separator: "/")

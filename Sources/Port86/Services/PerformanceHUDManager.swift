@@ -601,7 +601,7 @@ final class PerformanceHUDManager: ObservableObject {
     private var panel: NSPanel?
     private let resources = HUDRuntimeResources()
     private let poller = SystemMetricsPoller()
-    private let metricsQueue = DispatchQueue(label: "com.tesget512.port86.hud.metrics", qos: .utility)
+    private let metricsQueue = DispatchQueue(label: "com.tesget512.vulmet.hud.metrics", qos: .utility)
 
     private var anchoredWindowBoundsCG: CGRect?
     private var isAnchoredTargetForeground = false
@@ -1125,7 +1125,7 @@ private struct PerformanceHUDOverlayView: View {
     private var fullCardView: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(manager.currentSample.gpuName.isEmpty ? "Port86 HUD" : manager.currentSample.gpuName)
+                Text(manager.currentSample.gpuName.isEmpty ? "Vulmet HUD" : manager.currentSample.gpuName)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.85))
                     .lineLimit(1)

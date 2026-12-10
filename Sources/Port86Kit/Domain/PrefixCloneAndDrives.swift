@@ -161,20 +161,22 @@ public enum PrefixCloneAndDrives {
             }
         }
 
-        // Rewrite any Port86Apps symlink whose destination accidentally points inside the old source prefix.
-        let appsDir = destination.appendingPathComponent("drive_c/Port86Apps", isDirectory: true)
+        // Rewrite any VulmetApps / legacy Port86Apps symlink whose destination accidentally points inside the old source prefix.
         let srcPath = source.standardizedFileURL.path
         let dstPath = destination.standardizedFileURL.path
-        if let entries = try? fm.contentsOfDirectory(at: appsDir, includingPropertiesForKeys: nil) {
-            for entry in entries {
-                guard let rawTarget = try? fm.destinationOfSymbolicLink(atPath: entry.path) else {
-                    continue
-                }
-                if rawTarget == srcPath || rawTarget.hasPrefix(srcPath + "/") {
-                    let suffix = String(rawTarget.dropFirst(srcPath.count))
-                    let updated = dstPath + suffix
-                    try? fm.removeItem(at: entry)
-                    try? fm.createSymbolicLink(atPath: entry.path, withDestinationPath: updated)
+        for appsSubdir in ["drive_c/VulmetApps", "drive_c/Port86Apps"] {
+            let appsDir = destination.appendingPathComponent(appsSubdir, isDirectory: true)
+            if let entries = try? fm.contentsOfDirectory(at: appsDir, includingPropertiesForKeys: nil) {
+                for entry in entries {
+                    guard let rawTarget = try? fm.destinationOfSymbolicLink(atPath: entry.path) else {
+                        continue
+                    }
+                    if rawTarget == srcPath || rawTarget.hasPrefix(srcPath + "/") {
+                        let suffix = String(rawTarget.dropFirst(srcPath.count))
+                        let updated = dstPath + suffix
+                        try? fm.removeItem(at: entry)
+                        try? fm.createSymbolicLink(atPath: entry.path, withDestinationPath: updated)
+                    }
                 }
             }
         }

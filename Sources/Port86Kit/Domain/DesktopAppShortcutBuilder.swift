@@ -94,7 +94,7 @@ public enum DesktopAppShortcutBuilder {
             "unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY",
             "WINE_BIN=\(shellQuote(input.wineBinary))",
             "if [ ! -x \"$WINE_BIN\" ]; then",
-            "  /usr/bin/osascript -e 'display alert \"Port86 快捷方式错误\" message \"未找到可用的 Wine 引擎可执行文件。请打开 Port86 重新检查 Wine 引擎设置。\" as critical'",
+            "  /usr/bin/osascript -e 'display alert \"Vulmet 快捷方式错误\" message \"未找到可用的 Wine 引擎可执行文件。请打开 Vulmet 重新检查 Wine 引擎设置。\" as critical'",
             "  exit 1",
             "fi",
         ]
@@ -118,7 +118,7 @@ public enum DesktopAppShortcutBuilder {
             wineArgs += ["--bottle", bottle]
         }
         if let vres = input.virtualDesktopResolution?.trimmingCharacters(in: .whitespacesAndNewlines), !vres.isEmpty {
-            wineArgs += ["explorer", "/desktop=Port86,\(vres)"]
+            wineArgs += ["explorer", "/desktop=Vulmet,\(vres)"]
         }
         wineArgs.append(input.exePath)
         wineArgs.append(contentsOf: input.arguments)

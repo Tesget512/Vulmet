@@ -78,25 +78,25 @@ final class SteamGameSessionTracker {
 
                     for proc in candidateGames where !reportedPIDs.contains(proc.pid) {
                         reportedPIDs.insert(proc.pid)
-                        onLog("[Port86 Steam] Detected game process for AppID \(appID): \(proc.windowsExecutableName) (PID \(proc.pid))\n")
+                        onLog("[Vulmet Steam] Detected game process for AppID \(appID): \(proc.windowsExecutableName) (PID \(proc.pid))\n")
                         onDetectedGameProcess(proc.pid, proc.windowsExecutableName)
                     }
                 } else if sawGameProcess {
                     consecutiveEmptyAfterLaunch += 1
                     // Wait two consecutive polls (~3s) to cover launcher -> game sub-process handoff.
                     if consecutiveEmptyAfterLaunch >= 2 {
-                        onLog("[Port86 Steam] Game process for AppID \(appID) exited.\n")
+                        onLog("[Vulmet Steam] Game process for AppID \(appID) exited.\n")
                         self?.sessions.removeValue(forKey: itemID)
                         onFinished(0)
                         return
                     }
                 } else if !steamAlive {
-                    onLog("[Port86 Steam] Steam exited before a game process appeared for AppID \(appID).\n")
+                    onLog("[Vulmet Steam] Steam exited before a game process appeared for AppID \(appID).\n")
                     self?.sessions.removeValue(forKey: itemID)
                     onFinished(0)
                     return
                 } else if Date() >= startupDeadline {
-                    onLog("[Port86 Steam] Launch handoff for AppID \(appID) completed (no active game process detected within 60s).\n")
+                    onLog("[Vulmet Steam] Launch handoff for AppID \(appID) completed (no active game process detected within 60s).\n")
                     self?.sessions.removeValue(forKey: itemID)
                     onFinished(0)
                     return

@@ -125,7 +125,7 @@ extension BackendService {
             ))
         }
 
-        // 1. Port86 managed Engines directory
+        // 1. Vulmet managed Engines directory
         let enginesDir = supportDir.appendingPathComponent("Engines", isDirectory: true)
         if let entries = try? fm.contentsOfDirectory(
             at: enginesDir,
@@ -133,7 +133,9 @@ extension BackendService {
             options: [.skipsHiddenFiles]
         ) {
             for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let metaFile = entry.appendingPathComponent("port86-engine.json")
+                let newMetaFile = entry.appendingPathComponent("vulmet-engine.json")
+                let legacyMetaFile = entry.appendingPathComponent("port86-engine.json")
+                let metaFile = fm.fileExists(atPath: newMetaFile.path) ? newMetaFile : legacyMetaFile
                 if let data = try? Data(contentsOf: metaFile),
                    let meta = try? JSONDecoder().decode(NativeWineEngineMeta.self, from: data) {
                     let wineSub = meta.wineSubdir ?? "engine"
@@ -147,7 +149,7 @@ extension BackendService {
                         appPath: nil,
                         wineRoot: wineRoot,
                         version: meta.version ?? entry.lastPathComponent,
-                        source: "port86",
+                        source: "vulmet",
                         explicitFlavor: meta.flavor,
                         frameworksDir: resolvedFW,
                         license: meta.license,
@@ -173,7 +175,7 @@ extension BackendService {
                             appPath: entry.pathExtension.lowercased() == "app" ? entry.path : nil,
                             wineRoot: candRoot,
                             version: entry.lastPathComponent,
-                            source: "port86",
+                            source: "vulmet",
                             explicitFlavor: nil,
                             frameworksDir: fw,
                             license: nil,
@@ -197,7 +199,7 @@ extension BackendService {
                                 appPath: sub.path,
                                 wineRoot: nestedWineRoot,
                                 version: entry.lastPathComponent,
-                                source: "port86",
+                                source: "vulmet",
                                 explicitFlavor: nil,
                                 frameworksDir: nil,
                                 license: "LGPL-2.1+",
@@ -475,7 +477,9 @@ extension BackendService {
 
         // Inspect AccelVK deployment state
         let sys32 = driveC.appendingPathComponent("windows/system32", isDirectory: true)
-        let markerURL = dir.appendingPathComponent(".port86-accelvk.json")
+        let newMarkerURL = dir.appendingPathComponent(".vulmet-accelvk.json")
+        let legacyMarkerURL = dir.appendingPathComponent(".port86-accelvk.json")
+        let markerURL = fm.fileExists(atPath: newMarkerURL.path) ? newMarkerURL : legacyMarkerURL
         var accelvkVersion: String? = nil
         var accelvkDeployed = false
         if let data = try? Data(contentsOf: markerURL),
@@ -665,7 +669,7 @@ extension BackendService {
             sevenzip: DoctorHostToolStatus(
                 name: "7z",
                 found: true,
-                path: "Port86 Native (not required for core runtimes)",
+                path: "Vulmet Native (not required for core runtimes)",
                 installHint: ""
             ),
             winetricks: DoctorHostToolStatus(
@@ -677,7 +681,7 @@ extension BackendService {
         )
 
         return DoctorResponse(
-            toolVersion: "Port86 Native",
+            toolVersion: "Vulmet Native",
             airconvVersion: 137,
             hardware: hardware,
             runtime: runtime,
@@ -890,7 +894,7 @@ extension BackendService {
                     currentDirectory: targetURL.path
                 )
                 if res.exitCode != 0 && !FileManager.default.fileExists(atPath: targetURL.appendingPathComponent("system.reg").path) {
-                    throw NSError(domain: "Port86Prefix", code: Int(res.exitCode), userInfo: [
+                    throw NSError(domain: "VulmetPrefix", code: Int(res.exitCode), userInfo: [
                         NSLocalizedDescriptionKey: res.stderr.isEmpty ? "wineboot --init failed (exit \(res.exitCode))" : res.stderr
                     ])
                 }

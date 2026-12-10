@@ -2,12 +2,12 @@
 import PackageDescription
 
 let package = Package(
-    name: "Port86",
+    name: "Vulmet",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "Port86", targets: ["Port86"]),
+        .executable(name: "Vulmet", targets: ["Vulmet"]),
         .executable(name: "WineActivator", targets: ["WineActivator"])
     ],
     targets: [
@@ -16,7 +16,7 @@ let package = Package(
             path: "Sources/Port86Kit"
         ),
         .executableTarget(
-            name: "Port86",
+            name: "Vulmet",
             dependencies: ["Port86Kit"],
             path: "Sources/Port86"
         ),

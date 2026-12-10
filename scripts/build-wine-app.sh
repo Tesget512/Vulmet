@@ -24,7 +24,7 @@ cat > "$OUT_APP/Contents/Info.plist" <<'EOF'
 <dict>
     <key>CFBundleName</key><string>Wine</string>
     <key>CFBundleDisplayName</key><string>Wine</string>
-    <key>CFBundleIdentifier</key><string>com.tesget512.port86.wine-activator</string>
+    <key>CFBundleIdentifier</key><string>com.tesget512.vulmet.wine-activator</string>
     <key>CFBundleExecutable</key><string>WineActivator</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>

@@ -16,7 +16,7 @@ func promptAndExportAppShortcut(for item: LibraryItem, service: BackendService, 
         .replacingOccurrences(of: "\r", with: " ")
         .replacingOccurrences(of: "\0", with: "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
-    panel.nameFieldStringValue = "\(safeTitle.isEmpty ? "Port86App" : safeTitle).app"
+    panel.nameFieldStringValue = "\(safeTitle.isEmpty ? "VulmetApp" : safeTitle).app"
     panel.message = l10n.t(
         "选择 .app 快捷方式导出位置（默认桌面，双击直接拉起程序）",
         "Choose where to save the standalone macOS .app shortcut"
@@ -84,8 +84,8 @@ struct GraphicsBackendPickerView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                     Text(l10n.t(
-                        "CrossOver 容器保留瓶子自身后端；Port86 的 D3DMetal/DXVK/DXMT 覆盖仅适用于独立 Wine 容器。",
-                        "CrossOver bottles keep their own backend; Port86 D3DMetal/DXVK/DXMT overlays apply only to standalone Wine containers."
+                        "CrossOver 容器保留瓶子自身后端；Vulmet 的 D3DMetal/DXVK/DXMT 覆盖仅适用于独立 Wine 容器。",
+                        "CrossOver bottles keep their own backend; Vulmet D3DMetal/DXVK/DXMT overlays apply only to standalone Wine containers."
                     ))
                     .font(.caption2)
                     .fixedSize(horizontal: false, vertical: true)

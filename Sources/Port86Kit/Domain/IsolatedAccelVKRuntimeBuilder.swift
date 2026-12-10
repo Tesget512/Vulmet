@@ -36,7 +36,7 @@ public enum IsolatedAccelVKRuntimeBuilder {
         let fm = FileManager.default
         let accelLib = URL(fileURLWithPath: accelVKDir).appendingPathComponent("libvulkan.1.dylib")
         guard fm.fileExists(atPath: accelLib.path) else {
-            throw NSError(domain: "Port86AccelVK", code: 2, userInfo: [
+            throw NSError(domain: "VulmetAccelVK", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "AccelVK 缺少 libvulkan.1.dylib：\(accelLib.path)"
             ])
         }
@@ -49,7 +49,9 @@ public enum IsolatedAccelVKRuntimeBuilder {
         let keyStr = "\(sourceWineRoot)|\(sourceFrameworksDir ?? "")|\(accelVKDir)|v2"
         let keyHash = SHA256.hash(data: Data(keyStr.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
         let cacheRoot = cacheBaseDir.appendingPathComponent("AccelVK-\(keyHash)", isDirectory: true)
-        let stampURL = cacheRoot.appendingPathComponent(".port86-accelvk-runtime.json")
+        let newStampURL = cacheRoot.appendingPathComponent(".vulmet-accelvk-runtime.json")
+        let legacyStampURL = cacheRoot.appendingPathComponent(".port86-accelvk-runtime.json")
+        let stampURL = fm.fileExists(atPath: newStampURL.path) ? newStampURL : legacyStampURL
 
         let desiredStamp = IsolatedRuntimeStampV2(
             sourceWineRoot: sourceWineRoot,
@@ -139,7 +141,7 @@ public enum IsolatedAccelVKRuntimeBuilder {
                 code = runCP(["-R", src.path, dst.path])
             }
             if code != 0 {
-                throw NSError(domain: "Port86AccelVK", code: Int(code), userInfo: [
+                throw NSError(domain: "VulmetAccelVK", code: Int(code), userInfo: [
                     NSLocalizedDescriptionKey: "克隆隔离 Wine 运行时失败 (cp exit \(code))"
                 ])
             }
@@ -207,7 +209,7 @@ public enum IsolatedAccelVKRuntimeBuilder {
         }
 
         let stampData = try JSONEncoder().encode(desiredStamp)
-        try stampData.write(to: tmpStage.appendingPathComponent(".port86-accelvk-runtime.json"), options: .atomic)
+        try stampData.write(to: tmpStage.appendingPathComponent(".vulmet-accelvk-runtime.json"), options: .atomic)
 
         try? fm.removeItem(at: cacheRoot)
         try fm.moveItem(at: tmpStage, to: cacheRoot)

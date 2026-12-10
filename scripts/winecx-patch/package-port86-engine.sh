@@ -16,10 +16,10 @@ usage() {
   cat <<'EOF'
 Usage: package-port86-engine.sh --wine-tree <dir> --tag <tag> [options]
 
-Package a compiled macOS Wine tree into a Port86 one-click importable archive:
+Package a compiled macOS Wine tree into a Vulmet one-click importable archive:
   winecx-patched-<tag>-macos-x64.tar.xz
   winecx-patched-<tag>-macos-x64.tar.xz.sha256
-  port86-engine.json
+  vulmet-engine.json
 
 Options:
   --wine-tree <dir>            Compiled Wine prefix tree containing bin/wine or bin/wine64 (required)
@@ -106,7 +106,7 @@ SAFE_TAG="$(echo "$TAG" | tr '/ ' '__')"
 ARCHIVE_NAME="winecx-patched-${SAFE_TAG}-macos-x64.tar.xz"
 ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_NAME}"
 SHA_PATH="${ARCHIVE_PATH}.sha256"
-META_PATH="${OUT_DIR}/port86-engine.json"
+META_PATH="${OUT_DIR}/vulmet-engine.json"
 
 if [[ -z "$DISPLAY_NAME" ]]; then
   DISPLAY_NAME="WineCX Patched (${TAG})"
@@ -115,7 +115,7 @@ fi
 echo "[package-port86-engine] wine_tree=$WINE_TREE tag=$TAG out=$ARCHIVE_PATH dry_run=$DRY_RUN"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "[dry-run] Would stage engine/ (+ optional frameworks/) and port86-engine.json (channel=$CHANNEL, msync=$SUPPORTS_MSYNC, d3dmetal=$SUPPORTS_D3DMETAL, gstreamer=$HAS_GSTREAMER)"
+  echo "[dry-run] Would stage engine/ (+ optional frameworks/) and vulmet-engine.json (channel=$CHANNEL, msync=$SUPPORTS_MSYNC, d3dmetal=$SUPPORTS_D3DMETAL, gstreamer=$HAS_GSTREAMER)"
   echo "[dry-run] Would emit:"
   echo "  - $ARCHIVE_PATH"
   echo "  - $SHA_PATH"
@@ -147,7 +147,7 @@ if [[ -z "$DETECTED_VERSION" ]]; then
 fi
 
 mkdir -p "$OUT_DIR"
-STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/port86-winecx-pkg.XXXXXX")"
+STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vulmet-winecx-pkg.XXXXXX")"
 trap 'rm -rf "$STAGING_DIR"' EXIT
 
 cp -R "$WINE_TREE" "$STAGING_DIR/engine"
@@ -162,7 +162,7 @@ if [[ -n "$FRAMEWORKS_DIR" ]]; then
 fi
 
 INSTALLED_AT="$(date +%s)"
-cat > "$STAGING_DIR/port86-engine.json" <<EOF
+cat > "$STAGING_DIR/vulmet-engine.json" <<EOF
 {
   "channel": "${CHANNEL}",
   "display_name": "${DISPLAY_NAME}",
@@ -183,7 +183,7 @@ EOF
 /usr/bin/tar -cJf "$ARCHIVE_PATH" -C "$STAGING_DIR" .
 SHA256="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print $1}')"
 echo "${SHA256}  ${ARCHIVE_NAME}" > "$SHA_PATH"
-cp "$STAGING_DIR/port86-engine.json" "$META_PATH"
+cp "$STAGING_DIR/vulmet-engine.json" "$META_PATH"
 
 echo "[package-port86-engine] Created: $ARCHIVE_PATH"
 echo "[package-port86-engine] SHA-256: $SHA256"

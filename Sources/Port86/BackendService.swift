@@ -526,8 +526,8 @@ final class BackendService: ObservableObject {
             winePrefix: managedSteamPrefixURL.path,
             graphicsBackend: recommendedDefaultBackend(isElectron: false),
             customEnv: [
-                "PORT86_CEF_MODE": steamMode.rawValue,
-                "PORT86_PROVIDER": ProductProvider.steam.rawValue,
+                "VULMET_CEF_MODE": steamMode.rawValue,
+                "VULMET_PROVIDER": ProductProvider.steam.rawValue,
             ]
         )
         return applySteamClientConfig(to: base)

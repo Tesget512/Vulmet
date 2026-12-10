@@ -21,7 +21,7 @@ public enum ExternalPrefixError: LocalizedError, Equatable {
         case .protectedPath(let path):
             return "Refusing to mount or modify protected path: \(path)"
         case .alreadyManaged(let path):
-            return "This container is already inside Port86's managed Prefixes directory: \(path)"
+            return "This container is already inside Vulmet's managed Prefixes directory: \(path)"
         case .invalidRenameName(let name):
             return "Invalid container name: '\(name)'"
         case .destinationAlreadyExists(let path):
@@ -90,13 +90,15 @@ public enum ExternalPrefixRegistry {
         let driveC = resolved.appendingPathComponent("drive_c", isDirectory: true)
         let sysReg = resolved.appendingPathComponent("system.reg")
         let userReg = resolved.appendingPathComponent("user.reg")
-        let meta = resolved.appendingPathComponent(".port86-prefix.json")
+        let meta = resolved.appendingPathComponent(".vulmet-prefix.json")
+        let legacyMeta = resolved.appendingPathComponent(".port86-prefix.json")
 
         var driveCIsDir: ObjCBool = false
         let hasDriveC = fileManager.fileExists(atPath: driveC.path, isDirectory: &driveCIsDir) && driveCIsDir.boolValue
         let hasRegistry = fileManager.fileExists(atPath: sysReg.path)
             || fileManager.fileExists(atPath: userReg.path)
             || fileManager.fileExists(atPath: meta.path)
+            || fileManager.fileExists(atPath: legacyMeta.path)
         guard hasDriveC || hasRegistry else {
             throw ExternalPrefixError.notAValidWinePrefix(resolved.path)
         }

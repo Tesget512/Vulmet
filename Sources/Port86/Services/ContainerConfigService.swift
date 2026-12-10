@@ -587,7 +587,7 @@ extension BackendService {
         }
 
         let containerName = prefixURL.lastPathComponent
-        onLog?("[Port86 Engine] Container '\(containerName)' switched engine -> running wineboot -u (preserving prefix data)...")
+        onLog?("[Vulmet Engine] Container '\(containerName)' switched engine -> running wineboot -u (preserving prefix data)...")
 
         let fm = FileManager.default
         let hostEnv = buildHostEnvironmentSync()
@@ -709,7 +709,7 @@ extension BackendService {
             normalizedCount = normalizeContainerItemsToInheritEngine(prefixPath: prefixURL.path, store: store)
         }
 
-        let summaryNote = "[Port86 Engine] Container '\(containerName)' engine policy -> \(followGlobal ? "follow_global" : "pinned") (\(effectiveEngine.name)), winebootUpdate=\(didBootUpdate), normalizedItems=\(normalizedCount)"
+        let summaryNote = "[Vulmet Engine] Container '\(containerName)' engine policy -> \(followGlobal ? "follow_global" : "pinned") (\(effectiveEngine.name)), winebootUpdate=\(didBootUpdate), normalizedItems=\(normalizedCount)"
         appendConsole(summaryNote)
         operations.appendLog(id: opID, text: summaryNote)
         operations.update(

@@ -7,7 +7,7 @@ enum ContainerTerminalLauncher {
     static func open(_ launchScript: TerminalLaunchScript) async throws {
         let scriptURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(
-                "port86-shell-\(UUID().uuidString.prefix(8)).command"
+                "vulmet-shell-\(UUID().uuidString.prefix(8)).command"
             )
         try launchScript.script.write(
             to: scriptURL,
