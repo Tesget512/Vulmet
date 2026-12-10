@@ -11,6 +11,9 @@ D3DMETAL_DIR="${D3DMETAL_DIR:-}"
 RUNTIME_DIR="${VULMET_RUNTIME_DIR:-${PORT86_RUNTIME_DIR:-}}"
 CLI_DIR="${VULMET_CLI_DIR:-${PORT86_CLI_DIR:-}}"
 CANDIDATE=""
+INSTALL_APP=0
+INSTALL_DIR="/Applications"
+KEEP_DIST_APP=0
 
 usage() {
   cat >&2 <<'EOF'
@@ -21,6 +24,9 @@ Options:
   --cli-dir <dir>        Explicit CLI dir containing gptk-x86, gameportingtoolkit-x86, gptk-x86-doctor
   --out-dir <dir>        Output directory (default: ./dist)
   --candidate <label>    Optional lowercase candidate label
+  --install              Install signed .app to /Applications (or --install-dir) and clean up dist/*.app
+  --install-dir <dir>    Target directory for --install (default: /Applications)
+  --keep-dist-app        Keep dist/Vulmet.app after --install (default: remove to prevent duplicate icons)
   -h, --help             Show this help
 EOF
   exit 2
@@ -58,6 +64,19 @@ while [ $# -gt 0 ]; do
       esac
       CANDIDATE="$2"
       shift 2
+      ;;
+    --install)
+      INSTALL_APP=1
+      shift
+      ;;
+    --install-dir)
+      [ $# -ge 2 ] || usage
+      INSTALL_DIR="$2"
+      shift 2
+      ;;
+    --keep-dist-app)
+      KEEP_DIST_APP=1
+      shift
       ;;
     -h|--help)
       usage
@@ -359,7 +378,31 @@ ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
   shasum -a 256 "$ZIP_NAME" > "${ZIP_NAME}.sha256"
 )
 
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+INSTALLED_APP=""
+if [ "$INSTALL_APP" -eq 1 ]; then
+  mkdir -p "$INSTALL_DIR"
+  INSTALLED_APP="${INSTALL_DIR}/${APP_DISPLAY_NAME}.app"
+  echo "[6/6] Installing to $INSTALLED_APP and deduplicating LaunchServices..."
+  rm -rf "$INSTALLED_APP"
+  ditto "$APP_BUNDLE" "$INSTALLED_APP"
+  PATH="$SYS_PATH" codesign --verify --deep --strict "$INSTALLED_APP"
+  if [ "$KEEP_DIST_APP" -eq 0 ]; then
+    [ -x "$LSREGISTER" ] && "$LSREGISTER" -u "$APP_BUNDLE" >/dev/null 2>&1 || true
+    [ -x "$LSREGISTER" ] && "$LSREGISTER" -u "$DIST_ROOT/Port86.app" >/dev/null 2>&1 || true
+    rm -rf "$APP_BUNDLE"
+  fi
+  if [ -x "$LSREGISTER" ]; then
+    "$LSREGISTER" -gc >/dev/null 2>&1 || true
+    "$LSREGISTER" -f "$INSTALLED_APP" >/dev/null 2>&1 || true
+  fi
+fi
+
 echo "Vulmet App Ready:"
-echo "  App    : $APP_BUNDLE"
+if [ -n "$INSTALLED_APP" ]; then
+  echo "  App    : $INSTALLED_APP"
+else
+  echo "  App    : $APP_BUNDLE"
+fi
 echo "  Zip    : $ZIP_PATH"
 echo "  SHA256 : $(cat "${ZIP_PATH}.sha256")"
