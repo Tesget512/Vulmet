@@ -553,27 +553,35 @@ public enum SteamCompat {
         return out
     }
 
-    public static func ensureLoopbackNoProxy(in env: inout [String: String]) {
+    public static func ensureLoopbackNoProxy(
+        in env: inout [String: String],
+        extraExceptions: [String] = []
+    ) {
         let hasProxy = proxyEnvironmentKeys.contains { key in
             guard let val = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
             return !val.isEmpty
         }
         guard hasProxy else { return }
 
-        let merged = mergeNoProxyList(existing: env["NO_PROXY"] ?? env["no_proxy"] ?? "")
+        let merged = mergeNoProxyList(
+            existing: env["NO_PROXY"] ?? env["no_proxy"] ?? "",
+            extraExceptions: extraExceptions
+        )
         env["NO_PROXY"] = merged
         env["no_proxy"] = merged
     }
 
-    public static func mergeNoProxyList(existing: String) -> String {
+    public static func mergeNoProxyList(existing: String, extraExceptions: [String] = []) -> String {
         var entries = existing
-            .split(separator: ",")
+            .split(whereSeparator: { $0 == "," || $0 == ";" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         var seen = Set(entries.map { $0.lowercased() })
-        for host in loopbackNoProxyEntries where !seen.contains(host.lowercased()) {
-            entries.append(host)
-            seen.insert(host.lowercased())
+        for host in loopbackNoProxyEntries + extraExceptions {
+            let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !seen.contains(trimmed.lowercased()) else { continue }
+            entries.append(trimmed)
+            seen.insert(trimmed.lowercased())
         }
         return entries.joined(separator: ",")
     }

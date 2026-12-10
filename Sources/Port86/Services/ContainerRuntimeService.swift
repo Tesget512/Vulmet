@@ -313,13 +313,13 @@ extension BackendService {
             return false
         }
 
-        let wtProxyURL = await resolvePreferredProxyAsync()?.url
+        let systemProxy = await resolveSystemProxyAsync()
         let wtEnv = WinetricksRunner.buildEnvironment(
             wineEnv: baseWineEnv,
             wineBinary: engine.runner,
             wineRoot: engine.wineRoot,
             supportDir: supportDir,
-            proxyURL: wtProxyURL
+            systemProxy: systemProxy
         )
 
         for verb in verbs {

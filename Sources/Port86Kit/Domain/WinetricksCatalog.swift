@@ -93,6 +93,13 @@ public struct WinetricksScenePreset: Identifiable, Hashable, Codable, Sendable {
 }
 
 public enum WinetricksCatalog {
+    /// Default preset when creating a new Wine container: pure offline `wineboot --init`
+    /// with zero automatic `winetricks` or `web.archive.org` requests.
+    public static let defaultContainerCreationPresetID = "none"
+
+    /// Verbs excluded from all default one-click presets (only available as explicit opt-in components).
+    public static let excludedFromDefaultPresets: Set<String> = ["riched20", "corefonts"]
+
     public static let items: [WinetricksVerbItem] = [
         // C++ Runtimes
         WinetricksVerbItem(verb: "vcrun2022", title: "VC++ 2015–2022", zhSummary: "现代游戏与桌面应用必备运行库", enSummary: "Required by most modern games and apps", category: .cpp, recommended: true),
@@ -122,8 +129,8 @@ public enum WinetricksCatalog {
         WinetricksVerbItem(verb: "dotnetdesktop8", title: ".NET 8 Desktop", zhSummary: "最新 .NET 8 桌面应用与模组管理器", enSummary: "Latest .NET 8 apps and mod managers", category: .dotnet),
 
         // Fonts & Text
-        WinetricksVerbItem(verb: "corefonts", title: "Core Fonts", zhSummary: "Arial/Times/Verdana 等基础西文字体", enSummary: "Standard Latin fonts (Arial/Times/Verdana)", category: .fonts, recommended: true),
-        WinetricksVerbItem(verb: "riched20", title: "RichEdit 2.0", zhSummary: "安装器与聊天窗口富文本控件", enSummary: "Rich text controls for installers and UI", category: .fonts),
+        WinetricksVerbItem(verb: "corefonts", title: "Core Fonts", zhSummary: "可选西文字体（需经 Winetricks 外部源按需安装）", enSummary: "Optional Latin fonts (on-demand via Winetricks)", category: .fonts, recommended: false),
+        WinetricksVerbItem(verb: "riched20", title: "RichEdit 2.0", zhSummary: "可选传统富文本控件（按需经 Winetricks 安装）", enSummary: "Optional legacy rich text control (on-demand via Winetricks)", category: .fonts, recommended: false),
         WinetricksVerbItem(verb: "gdiplus", title: "GDI+", zhSummary: "传统 2D 矢量与图片渲染组件", enSummary: "Legacy 2D graphics and image rendering", category: .fonts),
         WinetricksVerbItem(verb: "cjkfonts", title: "CJK Fonts (全套)", zhSummary: "通过 Winetricks 补齐中日韩全语种字库", enSummary: "Install full CJK fonts via Winetricks", category: .fonts),
     ]
@@ -133,9 +140,9 @@ public enum WinetricksCatalog {
             id: "standard",
             zhTitle: "标准基础运行库",
             enTitle: "Standard Base",
-            zhSummary: "corefonts + vcrun2022 + d3dcompiler_47/43 + d3dx11_43（使用 Wine 内置 FAudio）",
-            enSummary: "corefonts + vcrun2022 + d3dcompiler_47/43 + d3dx11_43 (uses Wine built-in FAudio)",
-            verbs: ["corefonts", "vcrun2022", "d3dcompiler_47", "d3dcompiler_43", "d3dx11_43"]
+            zhSummary: "vcrun2022 + d3dcompiler_47/43 + d3dx11_43（使用 Wine 内置 FAudio）",
+            enSummary: "vcrun2022 + d3dcompiler_47/43 + d3dx11_43 (uses Wine built-in FAudio)",
+            verbs: ["vcrun2022", "d3dcompiler_47", "d3dcompiler_43", "d3dx11_43"]
         ),
         WinetricksScenePreset(
             id: "game",
@@ -157,9 +164,9 @@ public enum WinetricksCatalog {
             id: "app",
             zhTitle: "办公与桌面软件",
             enTitle: "Desktop Apps",
-            zhSummary: "VC++ 2022 + RichEdit 2.0 + GDI+ + Core Fonts",
-            enSummary: "VC++ 2022 + RichEdit 2.0 + GDI+ + Core Fonts",
-            verbs: ["vcrun2022", "riched20", "gdiplus", "corefonts"]
+            zhSummary: "VC++ 2022 + GDI+（零 web.archive.org 依赖）",
+            enSummary: "VC++ 2022 + GDI+ (no web.archive.org dependency)",
+            verbs: ["vcrun2022", "gdiplus"]
         ),
         WinetricksScenePreset(
             id: "media",

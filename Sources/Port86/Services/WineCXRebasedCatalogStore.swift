@@ -26,59 +26,22 @@ final class WineCXRebasedCatalogStore: ObservableObject {
     func fetchReleases(using backend: BackendService) async {
         guard !isFetching else { return }
         isFetching = true
+        defer { isFetching = false }
         lastError = nil
 
-        let url = WineCXRebasedCatalog.releasesAPIURL
-        let preferredProxy = await backend.resolvePreferredProxyAsync()
-        var res: ProcessResult
-        if let preferredProxy {
-            res = await backend.runExecutableDirect(
-                path: "/usr/bin/curl",
-                arguments: [
-                    "-fsSL", "--max-time", "20",
-                    "-x", preferredProxy.url,
-                    "-H", "Accept: application/vnd.github+json",
-                    url,
-                ]
-            )
-            if res.exitCode != 0 {
-                res = await backend.runExecutableDirect(
-                    path: "/usr/bin/curl",
-                    arguments: [
-                        "-fsSL", "--max-time", "15",
-                        "-H", "Accept: application/vnd.github+json",
-                        url,
-                    ]
-                )
-            }
-        } else {
-            res = await backend.runExecutableDirect(
-                path: "/usr/bin/curl",
-                arguments: [
-                    "-fsSL", "--max-time", "15",
-                    "-H", "Accept: application/vnd.github+json",
-                    url,
-                ]
-            )
-        }
-
-        isFetching = false
-        guard res.exitCode == 0 else {
-            let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            lastError = "拉取 \(WineCXRebasedCatalog.repository) 发行版列表失败：\(detail.isEmpty ? "exit \(res.exitCode)" : detail)"
-            backend.appendConsole("[engine] failed to fetch \(WineCXRebasedCatalog.repository): \(detail)")
-            return
-        }
-        guard let data = res.stdout.data(using: .utf8) else {
-            lastError = "无法解析 GitHub Releases 响应编码。"
+        guard let url = URL(string: WineCXRebasedCatalog.releasesAPIURL) else {
+            lastError = "无效的发行版 API 地址。"
             return
         }
         do {
+            let preferredProxy = await backend.resolvePreferredProxyAsync()
+            let data = try await backend.fetchDataWithProxyFallback(url: url, preferredProxy: preferredProxy)
             let parsed = try WineCXRebasedCatalog.parseReleases(from: data)
             releases = parsed
             backend.appendConsole("[engine] fetched \(parsed.count) release(s) from \(WineCXRebasedCatalog.repository)")
         } catch {
-            lastError = "解析 \(WineCXRebasedCatalog.repository) 发行版 JSON 失败：\(error.localizedDescription)"
+            lastError = "拉取 \(WineCXRebasedCatalog.repository) 发行版列表失败：\(error.localizedDescription)"
+            backend.appendConsole("[engine] failed to fetch \(WineCXRebasedCatalog.repository): \(error.localizedDescription)")
         }
     }
 
@@ -186,6 +149,9 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             )
         }
         if let expectedSha256, computedSha256.lowercased() != expectedSha256.lowercased() {
+            await Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: tmpArchive)
+            }.value
             return failInstall(
                 "\(displayTitle) SHA-256 校验失败（期望 \(expectedSha256.prefix(16))…，实际 \(computedSha256.prefix(16))…）"
             )
@@ -310,8 +276,14 @@ final class WineCXRebasedCatalogStore: ObservableObject {
         backend.activeDownloadOperationID = nil
         backend.downloadPhase = ""
         backend.downloadStatusText = ""
+        backend.downloadProgress = 1.0
         installingTag = nil
-        backend.completeOperationWithAutoDismiss(id: operationID)
+        backend.finishOperation(
+            id: operationID,
+            phase: "安装完成",
+            detail: displayTitle,
+            autoDismissDelay: 2.0
+        )
         await backend.refreshBottles()
         await backend.refreshDoctor()
         return true
@@ -322,17 +294,12 @@ final class WineCXRebasedCatalogStore: ObservableObject {
         preferredProxy: (url: String, host: String, port: Int)?,
         backend: BackendService
     ) async -> String? {
-        var args = ["-fsSL", "--max-time", "15"]
-        if let preferredProxy {
-            args += ["-x", preferredProxy.url]
+        guard let sidecarURL = URL(string: url),
+              let data = try? await backend.fetchDataWithProxyFallback(url: sidecarURL, preferredProxy: preferredProxy),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
         }
-        args.append(url)
-        var res = await backend.runExecutableDirect(path: "/usr/bin/curl", arguments: args)
-        if res.exitCode != 0 && preferredProxy != nil {
-            res = await backend.runExecutableDirect(path: "/usr/bin/curl", arguments: ["-fsSL", "--max-time", "15", url])
-        }
-        guard res.exitCode == 0 else { return nil }
-        return WineCXRebasedCatalog.parseSha256SidecarText(res.stdout)
+        return WineCXRebasedCatalog.parseSha256SidecarText(text)
     }
 
     private nonisolated static func probeWineVersionClean(binaryURL: URL) async -> String? {

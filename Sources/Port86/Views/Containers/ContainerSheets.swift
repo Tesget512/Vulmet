@@ -10,11 +10,11 @@ struct CreatePrefixSheet: View {
 
     @State private var name = "DailyApps"
     @State private var wineRoot = ""
-    @State private var cjkFonts = true
+    @State private var cjkFonts = false
     @State private var fontSmooth: FontSmoothMode = .rgb
     @State private var dpi = 96
     @State private var retinaMode = false
-    @State private var preset = "app"
+    @State private var preset = WinetricksCatalog.defaultContainerCreationPresetID
 
     var body: some View {
         VStack(spacing: 0) {
@@ -42,9 +42,9 @@ struct CreatePrefixSheet: View {
                         }
                     }
                     Picker(l10n.t("运行库预设", "Runtime Preset"), selection: $preset) {
-                        Text(l10n.t("日常软件", "Daily Apps")).tag("app")
-                        Text(l10n.t("3D 游戏", "3D Games")).tag("game")
-                        Text(l10n.t("不安装附加运行库", "No Additional Runtimes")).tag("none")
+                        Text(l10n.t("不安装附加运行库（纯净离线）", "No Additional Runtimes (Clean Offline)")).tag("none")
+                        Text(l10n.t("日常软件 (VC++ 2022 + GDI+)", "Daily Apps (VC++ 2022 + GDI+)")).tag("app")
+                        Text(l10n.t("3D 游戏 (VC++ 2022 + D3DCompiler + XInput)", "3D Games (VC++ 2022 + D3DCompiler + XInput)")).tag("game")
                     }
                 }
 

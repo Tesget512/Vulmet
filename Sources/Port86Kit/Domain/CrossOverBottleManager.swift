@@ -634,7 +634,8 @@ public enum CrossOverBottleManager {
         locale: String = "",
         hudEnabled: Bool = false,
         customEnv: [String: String] = [:],
-        baseEnv: [String: String] = ProcessInfo.processInfo.environment
+        baseEnv: [String: String] = ProcessInfo.processInfo.environment,
+        systemProxy: SystemProxyConfiguration? = nil
     ) -> CrossOverLaunchCommand {
         let effectiveCXRoot = (cxRoot?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? cxRoot!.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -652,6 +653,12 @@ public enum CrossOverBottleManager {
 
         var env = baseEnv
         SteamCompat.stripInheritedProxyEnvironment(from: &env)
+        if let systemProxy, systemProxy.isEnabled {
+            systemProxy.applyProxyEnvironment(to: &env)
+        } else {
+            env.removeValue(forKey: "NO_PROXY")
+            env.removeValue(forKey: "no_proxy")
+        }
         env["CX_BOTTLE"] = bottleName
         if let bottlePath, !bottlePath.isEmpty {
             env["WINEPREFIX"] = bottlePath
@@ -671,10 +678,27 @@ public enum CrossOverBottleManager {
         if hudEnabled {
             env["MTL_HUD_ENABLED"] = "1"
         }
+        let proxyKeySet = Set(SteamCompat.proxyEnvironmentKeys)
         for (k, v) in customEnv where !k.isEmpty {
-            env[k] = v
+            if proxyKeySet.contains(k) && v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                env.removeValue(forKey: k)
+            } else {
+                env[k] = v
+            }
         }
-        SteamCompat.ensureLoopbackNoProxy(in: &env)
+        let hasActiveProxy = SteamCompat.proxyEnvironmentKeys.contains { key in
+            guard let val = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+            return !val.isEmpty
+        }
+        if hasActiveProxy {
+            SteamCompat.ensureLoopbackNoProxy(
+                in: &env,
+                extraExceptions: systemProxy?.exceptionsList ?? []
+            )
+        } else if customEnv["NO_PROXY"] == nil && customEnv["no_proxy"] == nil {
+            env.removeValue(forKey: "NO_PROXY")
+            env.removeValue(forKey: "no_proxy")
+        }
 
         return CrossOverLaunchCommand(
             executable: wineBinary,

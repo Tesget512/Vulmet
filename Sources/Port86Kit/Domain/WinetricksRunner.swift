@@ -189,13 +189,14 @@ public enum WinetricksRunner {
     }
 
     /// Builds a MoltenVK-free Winetricks execution environment with Homebrew/local tool PATH,
-    /// `WINE`/`WINESERVER`, shared Winetricks cache, and optional HTTP proxy.
+    /// `WINE`/`WINESERVER`, shared Winetricks cache, and macOS system proxy (with loopback NO_PROXY).
     public static func buildEnvironment(
         wineEnv: [String: String],
         wineBinary: String,
         wineRoot: String,
         supportDir: URL,
-        proxyURL: String? = nil
+        proxyURL: String? = nil,
+        systemProxy: SystemProxyConfiguration? = nil
     ) -> [String: String] {
         var env = wineEnv
         let cacheDir = cacheDirectoryURL(supportDir: supportDir)
@@ -222,15 +223,20 @@ public enum WinetricksRunner {
         env.removeValue(forKey: "WINETRICKS_DIR")
         env["WINETRICKS_GUI"] = "none"
 
-        if let proxyURL, !proxyURL.isEmpty {
+        if let systemProxy {
+            systemProxy.applyProxyEnvironment(to: &env)
+        } else if let proxyURL, !proxyURL.isEmpty {
+            SteamCompat.stripInheritedProxyEnvironment(from: &env)
             env["http_proxy"] = proxyURL
             env["https_proxy"] = proxyURL
             env["all_proxy"] = proxyURL
             env["HTTP_PROXY"] = proxyURL
             env["HTTPS_PROXY"] = proxyURL
             env["ALL_PROXY"] = proxyURL
+            SteamCompat.ensureLoopbackNoProxy(in: &env)
+        } else {
+            SteamCompat.stripInheritedProxyEnvironment(from: &env)
         }
-        SteamCompat.ensureLoopbackNoProxy(in: &env)
         return env
     }
 }

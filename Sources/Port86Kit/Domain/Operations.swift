@@ -132,9 +132,11 @@ public final class OperationCenter: ObservableObject {
         )
     }
 
-    public func complete(id: UUID) {
+    public func complete(id: UUID, phase: String? = nil, detail: String? = nil) {
         guard let index = operations.firstIndex(where: { $0.id == id }) else { return }
         guard operations[index].status == .running else { return }
+        if let phase { operations[index].phase = phase }
+        if let detail { operations[index].detail = detail }
         operations[index].status = .completed
         operations[index].progress = 1
         operations[index].isCancellable = false

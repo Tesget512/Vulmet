@@ -4,6 +4,15 @@ import Darwin
 import Foundation
 import Port86Kit
 
+enum URLSessionProxyMode: Equatable, Sendable {
+    /// Uses macOS CFNetwork system proxy settings & `ExceptionsList` natively.
+    case system
+    /// Explicitly bypasses system proxies for a direct connection attempt.
+    case direct
+    /// Applies a specific `SystemProxyConfiguration` (or bypasses when disabled).
+    case explicit(SystemProxyConfiguration)
+}
+
 private func readAllPipeSafely(_ handle: FileHandle) -> Data {
     let fd = handle.fileDescriptor
     guard fd >= 0 else { return Data() }
@@ -267,77 +276,27 @@ final class EngineDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unche
 
 @MainActor
 extension BackendService {
-    nonisolated static func isLocalPortReachableSync(host: String, port: UInt16, timeoutMs: Int32 = 150) -> Bool {
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
-
-        let flags = Darwin.fcntl(fd, F_GETFL, 0)
-        _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        guard host.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else {
-            return false
-        }
-
-        let res = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        if res == 0 { return true }
-        guard errno == EINPROGRESS else { return false }
-
-        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-        let pollRes = Darwin.poll(&pfd, 1, timeoutMs)
-        guard pollRes > 0 else { return false }
-        var soError: Int32 = 0
-        var len = socklen_t(MemoryLayout<Int32>.size)
-        guard Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else {
-            return false
-        }
-        return soError == 0
+    /// Reads the live macOS `SystemConfiguration` proxy settings via `CFNetworkCopySystemProxySettings()`.
+    /// Never sniffs hardcoded local ports (e.g. `127.0.0.1:7890`).
+    nonisolated static func resolveSystemProxySync() -> SystemProxyConfiguration {
+        SystemProxyConfiguration.current()
     }
 
-    func isLocalPortReachable(host: String, port: UInt16, timeoutMs: Int32 = 150) -> Bool {
-        Self.isLocalPortReachableSync(host: host, port: port, timeoutMs: timeoutMs)
+    func resolveSystemProxy() -> SystemProxyConfiguration {
+        Self.resolveSystemProxySync()
+    }
+
+    func resolveSystemProxyAsync() async -> SystemProxyConfiguration {
+        await Task.detached(priority: .utility) {
+            Self.resolveSystemProxySync()
+        }.value
     }
 
     nonisolated static func resolvePreferredProxySync() -> (url: String, host: String, port: Int)? {
-        let env = ProcessInfo.processInfo.environment
-        for key in ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "ALL_PROXY", "all_proxy"] {
-            if let raw = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
-               let parsed = URL(string: raw.contains("://") ? raw : "http://\(raw)"),
-               let host = parsed.host, !host.isEmpty {
-                let port = parsed.port ?? 7890
-                return (raw, host, port)
-            }
+        guard let endpoint = Self.resolveSystemProxySync().preferredEndpoint else {
+            return nil
         }
-        if let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] {
-            for (enableKey, hostKey, portKey) in [
-                ("HTTPSEnable", "HTTPSProxy", "HTTPSPort"),
-                ("HTTPEnable", "HTTPProxy", "HTTPPort"),
-            ] {
-                if let enabled = settings[enableKey] as? Int, enabled == 1,
-                   let host = settings[hostKey] as? String, !host.isEmpty,
-                   let port = settings[portKey] as? Int, port > 0 {
-                    if host == "127.0.0.1" || host == "localhost" {
-                        if isLocalPortReachableSync(host: "127.0.0.1", port: UInt16(port)) {
-                            return ("http://\(host):\(port)", host, port)
-                        }
-                    } else {
-                        return ("http://\(host):\(port)", host, port)
-                    }
-                }
-            }
-        }
-        if isLocalPortReachableSync(host: "127.0.0.1", port: 7890) {
-            return ("http://127.0.0.1:7890", "127.0.0.1", 7890)
-        }
-        return nil
+        return (endpoint.urlString, endpoint.host, endpoint.port)
     }
 
     func resolvePreferredProxy() -> (url: String, host: String, port: Int)? {
@@ -576,7 +535,10 @@ extension BackendService {
         progressBase: Double,
         progressSpan: Double,
         label: String,
-        operationID: UUID
+        operationID: UUID,
+        preferDirectFirst: Bool = false,
+        expectedSha256: String? = nil,
+        customProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws {
         try await downloadFileWithProxyFallback(
             url: url,
@@ -586,7 +548,10 @@ extension BackendService {
             progressBase: progressBase,
             progressSpan: progressSpan,
             label: label,
-            operationID: operationID
+            operationID: operationID,
+            preferDirectFirst: preferDirectFirst,
+            expectedSha256: expectedSha256,
+            customProgress: customProgress
         )
     }
 
@@ -599,7 +564,9 @@ extension BackendService {
         progressSpan: Double,
         label: String,
         operationID: UUID,
-        preferDirectFirst: Bool = false
+        preferDirectFirst: Bool = false,
+        expectedSha256: String? = nil,
+        customProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws {
         let previousDownloadOp = activeDownloadOperationID
         activeDownloadOperationID = operationID
@@ -611,7 +578,7 @@ extension BackendService {
 
         let speedTracker = DownloadSpeedTracker()
         let throttle = ProgressThrottle(interval: 0.1)
-        let progressHandler: @Sendable (Int64, Int64) -> Void = { [weak self] written, total in
+        let progressHandler: @Sendable (Int64, Int64) -> Void = customProgress ?? { [weak self] written, total in
             let isComplete = total > 0 && written >= total
             guard throttle.shouldEmit(force: isComplete) else { return }
             let speed = speedTracker.record(totalBytesWritten: written)
@@ -638,43 +605,89 @@ extension BackendService {
             }
         }
 
-        let firstProxy: (host: String, port: Int)? = preferDirectFirst
-            ? nil
-            : preferredProxy.map { ($0.host, $0.port) }
-        let secondProxy: (host: String, port: Int)? = preferDirectFirst
-            ? preferredProxy.map { ($0.host, $0.port) }
-            : nil
-        let canRetry = preferredProxy != nil
+        let systemProxy = await resolveSystemProxyAsync()
+        let hasSystemProxy = systemProxy.isEnabled || preferredProxy != nil
+        let candidates = DownloadSourceResolver.candidateURLs(for: url)
+        var lastErr: Error?
 
-        do {
-            try await downloadFileWithProgress(
-                url: url,
-                to: destURL,
-                expectedHint: expectedHint,
-                proxy: firstProxy,
-                onProgress: progressHandler
-            )
-        } catch {
+        for (idx, candidate) in candidates.enumerated() {
             if cancelledOperationIDs.contains(operationID) {
-                throw error
+                throw CancellationError()
             }
-            if canRetry {
-                let fallbackMsg = preferDirectFirst
-                    ? "\(label) · 直连失败，正在通过代理重试…"
-                    : "\(label) · 代理失败，尝试直连…"
-                downloadStatusText = fallbackMsg
-                operations.update(id: operationID, phase: "下载 \(label)", detail: fallbackMsg)
-                try await downloadFileWithProgress(
-                    url: url,
-                    to: destURL,
-                    expectedHint: expectedHint,
-                    proxy: secondProxy,
-                    onProgress: progressHandler
-                )
+
+            let attempts: [(mode: URLSessionProxyMode, note: String?)]
+            if idx == 0 {
+                if hasSystemProxy {
+                    if preferDirectFirst {
+                        attempts = [
+                            (.direct, nil),
+                            (.system, "\(label) · 直连失败，正在通过系统代理重试…"),
+                        ]
+                    } else {
+                        attempts = [
+                            (.system, nil),
+                            (.direct, "\(label) · 代理连接失败，正在尝试直连…"),
+                        ]
+                    }
+                } else {
+                    attempts = [(.direct, nil)]
+                }
             } else {
-                throw error
+                let mirrorNote = candidate.isMirror
+                    ? "\(label) · 官方源受阻，切换国内 CDN 镜像（\(candidate.label)）…"
+                    : "\(label) · 切换备用官方 CDN（\(candidate.label)）…"
+                if hasSystemProxy {
+                    attempts = [
+                        (.direct, mirrorNote),
+                        (.system, "\(label) · 正在通过系统代理尝试 \(candidate.label)…"),
+                    ]
+                } else {
+                    attempts = [(.direct, mirrorNote)]
+                }
+            }
+
+            for attempt in attempts {
+                if cancelledOperationIDs.contains(operationID) {
+                    throw CancellationError()
+                }
+                if let note = attempt.note {
+                    downloadStatusText = note
+                    operations.update(id: operationID, phase: "下载 \(label)", detail: note)
+                    appendConsole("[download] \(note)")
+                }
+                do {
+                    try await downloadFileWithProgress(
+                        url: candidate.url,
+                        to: destURL,
+                        expectedHint: expectedHint,
+                        proxyMode: attempt.mode,
+                        onProgress: progressHandler
+                    )
+                    if let expectedSha256, !expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        _ = try await Task.detached(priority: .userInitiated) {
+                            try DownloadSourceResolver.verifyFileSHA256(
+                                at: destURL,
+                                expectedHex: expectedSha256,
+                                removeOnMismatch: true
+                            )
+                        }.value
+                    }
+                    return
+                } catch {
+                    lastErr = error
+                    if cancelledOperationIDs.contains(operationID) {
+                        throw error
+                    }
+                    appendConsole("[download] attempt failed (\(candidate.label), \(attempt.mode)): \(error.localizedDescription)")
+                }
             }
         }
+
+        throw lastErr ?? NSError(
+            domain: "VulmetDownload",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "所有下载源均失败：\(url.lastPathComponent)"]
+        )
     }
 
     func downloadFileWithProgress(
@@ -684,18 +697,44 @@ extension BackendService {
         proxy: (host: String, port: Int)?,
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 1200
+        let mode: URLSessionProxyMode
         if let proxy {
-            cfg.connectionProxyDictionary = [
-                "HTTPEnable": 1,
-                "HTTPProxy": proxy.host,
-                "HTTPPort": proxy.port,
-                "HTTPSEnable": 1,
-                "HTTPSProxy": proxy.host,
-                "HTTPSPort": proxy.port,
-            ]
+            let ep = ProxyEndpoint(scheme: "http", host: proxy.host, port: proxy.port)
+            mode = .explicit(SystemProxyConfiguration(httpProxy: ep, httpsProxy: ep))
+        } else {
+            mode = .direct
+        }
+        try await downloadFileWithProgress(
+            url: url,
+            to: destURL,
+            expectedHint: expectedHint,
+            proxyMode: mode,
+            onProgress: onProgress
+        )
+    }
+
+    func downloadFileWithProgress(
+        url: URL,
+        to destURL: URL,
+        expectedHint: Int64,
+        proxyMode: URLSessionProxyMode,
+        onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
+    ) async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 1200
+        switch proxyMode {
+        case .system:
+            // Default CFNetwork configuration natively follows macOS system proxy & ExceptionsList.
+            break
+        case .direct:
+            cfg.connectionProxyDictionary = [:]
+        case .explicit(let config):
+            if let dict = config.urlSessionProxyDictionary() {
+                cfg.connectionProxyDictionary = dict
+            } else {
+                cfg.connectionProxyDictionary = [:]
+            }
         }
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in

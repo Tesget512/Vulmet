@@ -19,7 +19,7 @@ struct ImportFolderSheet: View {
     @State private var createNewPrefix: Bool = false
     @State private var newPrefixName: String = "DefaultApps"
     @State private var wineRoot: String = ""
-    @State private var preset: String = "game"
+    @State private var preset: String = WinetricksCatalog.defaultContainerCreationPresetID
     @State private var category: AppCategory = .game
     @State private var backend: GraphicsBackend = .d3dmetal
     @State private var chromiumCompatMode: ChromiumCompatMode = .off
@@ -349,7 +349,7 @@ struct ImportFolderSheet: View {
             guard let created = await service.createPrefix(
                 name: newPrefixName,
                 wineRoot: wineRoot,
-                cjkFonts: true,
+                cjkFonts: false,
                 dpi: 96,
                 preset: preset,
                 noWinetricks: (preset == "none")

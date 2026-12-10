@@ -104,6 +104,7 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
     public static let macDriverKey = #"HKCU\Software\Wine\Mac Driver"#
     public static let dllOverridesKey = #"HKCU\Software\Wine\DllOverrides"#
     public static let valveSteamKey = #"HKCU\Software\Valve\Steam"#
+    public static let internetSettingsKey = #"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"#
 
     public let wineInvocations: [[String]]
     public let flushWithWineserver: Bool
@@ -212,6 +213,35 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
                     type: .dword,
                     data: disableGPUAccel ? "0" : "1"
                 ),
+            ],
+            flushWithWineserver: true
+        )
+    }
+
+    public static func internetSettingsProxyPlan(
+        proxy: SystemProxyConfiguration
+    ) -> WineRegistryCommandPlan {
+        if proxy.isEnabled {
+            var invocations: [[String]] = [
+                regAddArguments(key: internetSettingsKey, valueName: "ProxyEnable", type: .dword, data: "1"),
+                regAddArguments(
+                    key: internetSettingsKey,
+                    valueName: "ProxyOverride",
+                    type: .sz,
+                    data: proxy.windowsProxyOverrideValue()
+                ),
+            ]
+            if let server = proxy.windowsProxyServerValue(), !server.isEmpty {
+                invocations.append(
+                    regAddArguments(key: internetSettingsKey, valueName: "ProxyServer", type: .sz, data: server)
+                )
+            }
+            return WineRegistryCommandPlan(wineInvocations: invocations, flushWithWineserver: true)
+        }
+        return WineRegistryCommandPlan(
+            wineInvocations: [
+                regAddArguments(key: internetSettingsKey, valueName: "ProxyEnable", type: .dword, data: "0"),
+                regAddArguments(key: internetSettingsKey, valueName: "ProxyServer", type: .sz, data: ""),
             ],
             flushWithWineserver: true
         )

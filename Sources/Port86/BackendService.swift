@@ -542,12 +542,23 @@ final class BackendService: ObservableObject {
         )
     }
 
-    func completeOperationWithAutoDismiss(id: UUID, delaySeconds: Double = 3.0) {
+    func finishOperation(
+        id: UUID,
+        phase: String? = nil,
+        detail: String? = nil,
+        dismissImmediately: Bool = false,
+        autoDismissDelay: Double = 3.0
+    ) {
         cancelledOperationIDs.remove(id)
-        operations.complete(id: id)
+        operations.complete(id: id, phase: phase, detail: detail)
         autoDismissTasks[id]?.cancel()
+        autoDismissTasks.removeValue(forKey: id)
+        if dismissImmediately {
+            operations.dismiss(id: id)
+            return
+        }
         autoDismissTasks[id] = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(autoDismissDelay * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
             if let op = self.operations.operations.first(where: { $0.id == id }),
                op.status == .completed {
@@ -555,6 +566,10 @@ final class BackendService: ObservableObject {
             }
             self.autoDismissTasks.removeValue(forKey: id)
         }
+    }
+
+    func completeOperationWithAutoDismiss(id: UUID, delaySeconds: Double = 3.0) {
+        finishOperation(id: id, autoDismissDelay: delaySeconds)
     }
 
     var port86SupportDir: URL {

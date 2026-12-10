@@ -282,12 +282,12 @@ extension BackendService {
         name: String,
         wineRoot: String,
         followGlobalEngine: Bool? = nil,
-        cjkFonts: Bool,
+        cjkFonts: Bool = false,
         fontMode: String = "noto",
         fontSmooth: String = "rgb",
         dpi: Int,
-        preset: String,
-        noWinetricks: Bool = false,
+        preset: String = WinetricksCatalog.defaultContainerCreationPresetID,
+        noWinetricks: Bool = true,
         retinaMode: Bool? = nil
     ) async -> PrefixSummary? {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -874,10 +874,10 @@ extension BackendService {
                 name: "DefaultApps",
                 wineRoot: readyEngine.wineRoot,
                 followGlobalEngine: true,
-                cjkFonts: true,
+                cjkFonts: false,
                 dpi: ContainerDisplayPolicy.defaultDPI,
-                preset: "app",
-                noWinetricks: false,
+                preset: WinetricksCatalog.defaultContainerCreationPresetID,
+                noWinetricks: true,
                 retinaMode: ContainerDisplayPolicy.defaultRetinaMode
             )
 
@@ -888,6 +888,9 @@ extension BackendService {
                     lastError = "推荐 Wine 引擎下载失败，请检查网络连接后重试，或点击「导入本地 Wine」手动选择本地 Wine 目录。"
                 }
                 return nil
+            }
+            for op in operations.active where op.kind == .engineInstall {
+                finishOperation(id: op.id, phase: "安装完成", autoDismissDelay: 1.5)
             }
             if usableStandaloneWineEngines.isEmpty {
                 await refreshBottles()
@@ -901,10 +904,10 @@ extension BackendService {
                 name: "DefaultApps",
                 wineRoot: readyEngine.wineRoot,
                 followGlobalEngine: true,
-                cjkFonts: true,
+                cjkFonts: false,
                 dpi: ContainerDisplayPolicy.defaultDPI,
-                preset: "app",
-                noWinetricks: false,
+                preset: WinetricksCatalog.defaultContainerCreationPresetID,
+                noWinetricks: true,
                 retinaMode: ContainerDisplayPolicy.defaultRetinaMode
             )
 

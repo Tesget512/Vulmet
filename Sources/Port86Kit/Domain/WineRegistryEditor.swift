@@ -47,6 +47,9 @@ public enum WineRegistryError: LocalizedError, Equatable {
 
 /// Pure-Swift Wine registry (`user.reg` / `system.reg`) reader & atomic editor.
 public enum WineRegistryEditor {
+    public static let internetSettingsSection =
+        "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings]"
+
     public static let winverSpecs: [String: WinverSpec] = [
         "win11": WinverSpec(
             id: "win11",
@@ -830,6 +833,93 @@ public enum WineRegistryEditor {
             ]
         )
         try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
+    }
+
+    /// Pure string transform syncing `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+    /// to the macOS system proxy state:
+    /// - Enabled: sets `ProxyEnable=dword:00000001`, `ProxyServer`, and Windows semicolon `ProxyOverride`
+    ///   guaranteed to include `localhost;127.0.0.1;[::1];*.local;<local>` + system `ExceptionsList`.
+    /// - Disabled: resets `ProxyEnable=dword:00000000` and removes stale `ProxyServer`.
+    public static func applyInternetSettingsProxy(
+        in userRegText: String,
+        proxy: SystemProxyConfiguration
+    ) -> String {
+        if proxy.isEnabled {
+            var updates: [(key: String, value: String)] = [
+                ("\"ProxyEnable\"", "dword:00000001"),
+                ("\"ProxyOverride\"", "\"\(escapeRegString(proxy.windowsProxyOverrideValue()))\""),
+            ]
+            if let server = proxy.windowsProxyServerValue(), !server.isEmpty {
+                updates.append(("\"ProxyServer\"", "\"\(escapeRegString(server))\""))
+            }
+            return applySectionMutations(
+                in: userRegText,
+                section: internetSettingsSection,
+                updates: updates
+            )
+        }
+        return applySectionMutations(
+            in: userRegText,
+            section: internetSettingsSection,
+            updates: [
+                ("\"ProxyEnable\"", "dword:00000000"),
+            ],
+            removals: ["\"ProxyServer\""]
+        )
+    }
+
+    /// Synchronizes `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` in a standalone
+    /// Wine prefix to match `proxy`. No-ops cleanly if already up to date. Returns `true` if updated.
+    @discardableResult
+    public static func syncInternetSettingsProxy(
+        prefixPath: String,
+        proxy: SystemProxyConfiguration,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> Bool {
+        let root = try validatePrefixRoot(prefixPath)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let userRegURL = root.appendingPathComponent("user.reg")
+        let existingText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+
+        let currentEnable = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyEnable\"")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let currentServer = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyServer\"")
+        let currentOverride = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyOverride\"")
+
+        let desiredEnable = proxy.isEnabled ? "dword:00000001" : "dword:00000000"
+        let desiredServer = proxy.windowsProxyServerValue().map { "\"\(escapeRegString($0))\"" }
+        let desiredOverride = proxy.isEnabled ? "\"\(escapeRegString(proxy.windowsProxyOverrideValue()))\"" : nil
+
+        let alreadyInSync: Bool
+        if proxy.isEnabled {
+            alreadyInSync = (currentEnable == desiredEnable)
+                && (currentServer == desiredServer)
+                && (currentOverride == desiredOverride)
+        } else {
+            alreadyInSync = (currentEnable == desiredEnable) && (currentServer == nil || currentServer == "\"\"")
+        }
+        if alreadyInSync {
+            return false
+        }
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.internetSettingsProxyPlan(proxy: proxy)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return true
+            }
+        }
+
+        let updated = applyInternetSettingsProxy(in: existingText, proxy: proxy)
+        try updated.write(to: userRegURL, atomically: true, encoding: .utf8)
+        return true
     }
 
     public static func parseWinver(userReg: String, systemReg: String) -> String {

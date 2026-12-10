@@ -370,6 +370,9 @@ extension BackendService {
             var steamInhibitClearedNote: String? = nil
             var steamGPUAccelNote: String? = nil
             var steamScaleNote: String? = nil
+            var proxySyncNote: String? = nil
+            let systemProxy = Self.resolveSystemProxySync()
+            let effectiveAppProxy = systemProxy.effective(forUserEnv: item.customEnv)
             var prefixRetina = fallbackRetina
             var prefixDPI = fallbackDPI
             let isSteamExe = SteamCompat.isSteamExecutable(exe)
@@ -399,6 +402,17 @@ extension BackendService {
             // Synchronize container-level High Resolution Mode (`RetinaMode="N"` or `"Y"`) into
             // `user.reg` on every non-IPC launch without ever modifying macOS system HiDPI.
             if !steamIPCHandoff {
+                if let didSyncProxy = try? WineRegistryEditor.syncInternetSettingsProxy(
+                    prefixPath: item.winePrefix,
+                    proxy: effectiveAppProxy,
+                    wineBinaryPath: baseEngine.runner,
+                    wineserverPath: baseWineserverPath,
+                    frameworksDir: baseEngine.frameworksDir
+                ), didSyncProxy {
+                    proxySyncNote = effectiveAppProxy.isEnabled
+                        ? "[Vulmet Proxy] Synced Internet Settings ProxyEnable=1 ProxyServer=\(effectiveAppProxy.windowsProxyServerValue() ?? "") ProxyOverride=\(effectiveAppProxy.windowsProxyOverrideValue())"
+                        : "[Vulmet Proxy] Reset Internet Settings ProxyEnable=0 (macOS system proxy disabled)"
+                }
                 if let audioRepair = try? PrefixAudioHealthInspector.repair(prefixPath: item.winePrefix),
                    audioRepair.didChange {
                     var parts: [String] = []
@@ -524,7 +538,8 @@ extension BackendService {
                 workingDir: workDir,
                 engineCapabilities: baseEngine.resolvedCapabilities,
                 gamepadMode: item.gamepadMode,
-                sdlGameControllerConfig: item.sdlGameControllerConfig
+                sdlGameControllerConfig: item.sdlGameControllerConfig,
+                systemProxy: systemProxy
             ))
             var env = builtLaunch.env
             let engineAdaptation = builtLaunch.adaptation
@@ -619,6 +634,7 @@ extension BackendService {
             ]
             summaryParts.append(contentsOf: [
                 displaySyncNote ?? "",
+                proxySyncNote ?? "",
                 audioRepairNote ?? "",
                 engineAdaptation.msyncDowngradeLogMessage ?? "",
                 engineAdaptation.d3dMetalAdvisoryEN.map { "[Vulmet Engine] Note: \($0)" } ?? "",

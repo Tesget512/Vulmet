@@ -362,14 +362,17 @@ extension BackendService {
                 SteamCompat.stripInheritedProxyEnvironment(from: &e)
                 return e
             }()
+            let systemProxy = Self.resolveSystemProxySync()
             let resolvedEnv = await Task.detached(priority: .userInitiated) {
-                Self.prepareMoltenVKFreeWineEnvironmentSync(
+                var env = Self.prepareMoltenVKFreeWineEnvironmentSync(
                     engine: engine,
                     prefixPath: stdPrefix.path,
                     supportDir: supportDir,
                     locale: locale.isEmpty ? "zh_CN.UTF-8" : locale,
                     baseEnv: cleanBaseEnv
                 )
+                systemProxy.applyProxyEnvironment(to: &env)
+                return env
             }.value
 
             if autoInit && !FileManager.default.fileExists(atPath: sysReg) {
@@ -420,6 +423,12 @@ extension BackendService {
                     return nil
                 }
             }
+            _ = await Task.detached(priority: .userInitiated) {
+                try? WineRegistryEditor.syncInternetSettingsProxy(
+                    prefixPath: stdPrefix.path,
+                    proxy: systemProxy
+                )
+            }.value
 
             targetRoot = stdPrefix.path
             executablePath = engine.runner

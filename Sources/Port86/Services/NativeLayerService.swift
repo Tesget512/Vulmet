@@ -183,49 +183,64 @@ extension BackendService {
         url: URL,
         preferredProxy: (url: String, host: String, port: Int)?
     ) async throws -> Data {
-        func makeSession(proxy: (host: String, port: Int)?) -> URLSession {
+        let systemProxy = await resolveSystemProxyAsync()
+        let hasSystemProxy = systemProxy.isEnabled || preferredProxy != nil
+
+        func makeSession(mode: URLSessionProxyMode) -> URLSession {
             let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 20
+            cfg.timeoutIntervalForRequest = 15
             cfg.timeoutIntervalForResource = 60
             cfg.httpAdditionalHeaders = [
                 "Accept": "application/vnd.github+json",
                 "User-Agent": "Vulmet/1.0",
             ]
-            if let proxy {
-                cfg.connectionProxyDictionary = [
-                    kCFNetworkProxiesHTTPEnable as String: 1,
-                    kCFNetworkProxiesHTTPProxy as String: proxy.host,
-                    kCFNetworkProxiesHTTPPort as String: proxy.port,
-                    kCFNetworkProxiesHTTPSEnable as String: 1,
-                    kCFNetworkProxiesHTTPSProxy as String: proxy.host,
-                    kCFNetworkProxiesHTTPSPort as String: proxy.port,
-                ]
+            switch mode {
+            case .system:
+                break
+            case .direct:
+                cfg.connectionProxyDictionary = [:]
+            case .explicit(let config):
+                cfg.connectionProxyDictionary = config.urlSessionProxyDictionary() ?? [:]
             }
             return URLSession(configuration: cfg)
         }
 
-        func fetchOnce(proxy: (host: String, port: Int)?) async throws -> Data {
-            let session = makeSession(proxy: proxy)
+        func fetchOnce(targetURL: URL, mode: URLSessionProxyMode) async throws -> Data {
+            let session = makeSession(mode: mode)
             defer { session.invalidateAndCancel() }
-            let (data, response) = try await session.data(from: url)
+            let (data, response) = try await session.data(from: targetURL)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 throw NSError(
                     domain: "VulmetHTTP",
                     code: http.statusCode,
-                    userInfo: [NSLocalizedDescriptionKey: "GitHub API HTTP \(http.statusCode)"]
+                    userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
                 )
             }
             return data
         }
 
-        if let preferredProxy {
-            do {
-                return try await fetchOnce(proxy: (preferredProxy.host, preferredProxy.port))
-            } catch {
-                return try await fetchOnce(proxy: nil)
+        let candidates = DownloadSourceResolver.candidateURLs(for: url)
+        var lastError: Error?
+        for (idx, candidate) in candidates.enumerated() {
+            let modes: [URLSessionProxyMode]
+            if idx == 0 {
+                modes = hasSystemProxy ? [.system, .direct] : [.direct]
+            } else {
+                modes = hasSystemProxy ? [.direct, .system] : [.direct]
+            }
+            for mode in modes {
+                do {
+                    return try await fetchOnce(targetURL: candidate.url, mode: mode)
+                } catch {
+                    lastError = error
+                }
             }
         }
-        return try await fetchOnce(proxy: nil)
+        throw lastError ?? NSError(
+            domain: "VulmetHTTP",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "请求失败：\(url.absoluteString)"]
+        )
     }
 
     func checkForAppUpdates() async {
@@ -373,34 +388,17 @@ extension BackendService {
         }
 
         do {
-            if let preferredProxy {
-                do {
-                    try await downloadFileWithProgress(
-                        url: archiveURL,
-                        to: tmpArchive,
-                        expectedHint: Int64(primary.size),
-                        proxy: (preferredProxy.host, preferredProxy.port),
-                        onProgress: progressHandler
-                    )
-                } catch {
-                    if cancelledOperationIDs.contains(opID) { throw error }
-                    try await downloadFileWithProgress(
-                        url: archiveURL,
-                        to: tmpArchive,
-                        expectedHint: Int64(primary.size),
-                        proxy: nil,
-                        onProgress: progressHandler
-                    )
-                }
-            } else {
-                try await downloadFileWithProgress(
-                    url: archiveURL,
-                    to: tmpArchive,
-                    expectedHint: Int64(primary.size),
-                    proxy: nil,
-                    onProgress: progressHandler
-                )
-            }
+            try await downloadArchiveWithFallback(
+                url: archiveURL,
+                to: tmpArchive,
+                expectedHint: Int64(primary.size),
+                preferredProxy: preferredProxy,
+                progressBase: progressBase,
+                progressSpan: dlSpan,
+                label: "\(kind.displayLabel) \(release.tagName)",
+                operationID: opID,
+                customProgress: progressHandler
+            )
         } catch {
             if cancelledOperationIDs.contains(opID) { return false }
             let msg = "下载 \(kind.displayLabel) 失败：\(error.localizedDescription)"
@@ -449,6 +447,9 @@ extension BackendService {
         }
 
         if let expectedSha256, actualSha.lowercased() != expectedSha256.lowercased() {
+            await Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: tmpArchive)
+            }.value
             let msg = "\(kind.displayLabel) SHA-256 校验不匹配！期望 \(expectedSha256.prefix(12))…，实际 \(actualSha.prefix(12))…"
             lastError = msg
             if ownsOp { operations.fail(id: opID, error: msg) }

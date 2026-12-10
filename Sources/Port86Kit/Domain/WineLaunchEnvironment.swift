@@ -29,6 +29,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
     public let engineCapabilities: WineEngineCapabilities?
     public let gamepadMode: GamepadInputMode?
     public let sdlGameControllerConfig: String
+    public let systemProxy: SystemProxyConfiguration?
 
     public init(
         backend: GraphicsBackendKind,
@@ -58,7 +59,8 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         workingDir: String? = nil,
         engineCapabilities: WineEngineCapabilities? = nil,
         gamepadMode: GamepadInputMode? = nil,
-        sdlGameControllerConfig: String = ""
+        sdlGameControllerConfig: String = "",
+        systemProxy: SystemProxyConfiguration? = nil
     ) {
         self.backend = backend
         self.wineRoot = wineRoot
@@ -88,6 +90,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         self.engineCapabilities = engineCapabilities
         self.gamepadMode = gamepadMode
         self.sdlGameControllerConfig = sdlGameControllerConfig
+        self.systemProxy = systemProxy
     }
 }
 
@@ -900,9 +903,16 @@ public enum WineLaunchEnvironment {
 
     public static func buildWithAdaptation(_ input: WineDirectLaunchInput) -> (env: [String: String], adaptation: EngineLaunchAdaptation) {
         var env = input.baseEnv
-        // Never inherit host proxy variables into Wine child processes by default; only explicit
-        // per-item `userEnv` proxy settings (applied below) may opt in, paired with standard NO_PROXY.
+        // Never inherit arbitrary shell proxy variables from `baseEnv`.
+        // Instead, synchronize strictly from macOS SystemConfiguration (`systemProxy`) when enabled,
+        // while preserving per-app `userEnv` as highest priority below.
         SteamCompat.stripInheritedProxyEnvironment(from: &env)
+        if let systemProxy = input.systemProxy, systemProxy.isEnabled {
+            systemProxy.applyProxyEnvironment(to: &env)
+        } else {
+            env.removeValue(forKey: "NO_PROXY")
+            env.removeValue(forKey: "no_proxy")
+        }
         env["WINEPREFIX"] = input.prefixPath
         env["WINEARCH"] = env["WINEARCH"] ?? "win64"
 
@@ -1064,8 +1074,14 @@ public enum WineLaunchEnvironment {
         }
 
         // Apply user custom environment variables (except WINEDLLOVERRIDES which is merged below).
+        // Per-app `userEnv` has highest priority: setting a proxy key to empty string explicitly disables it.
+        let proxyKeySet = Set(SteamCompat.proxyEnvironmentKeys)
         for (k, v) in input.userEnv where k != "WINEDLLOVERRIDES" && !k.isEmpty {
-            env[k] = v
+            if proxyKeySet.contains(k) && v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                env.removeValue(forKey: k)
+            } else {
+                env[k] = v
+            }
         }
 
         if input.backend == .wine {
@@ -1100,8 +1116,21 @@ public enum WineLaunchEnvironment {
             existingFallback: env["DYLD_FALLBACK_LIBRARY_PATH"]
         )
 
-        // Ensure Steam302 / loopback reverse-proxy domains bypass HTTP proxies.
-        SteamCompat.ensureLoopbackNoProxy(in: &env)
+        // Ensure loopback & system ExceptionsList always bypass HTTP proxies whenever any proxy is active,
+        // and leave NO_PROXY clean if userEnv disabled all proxies and did not specify NO_PROXY explicitly.
+        let hasActiveProxy = SteamCompat.proxyEnvironmentKeys.contains { key in
+            guard let val = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+            return !val.isEmpty
+        }
+        if hasActiveProxy {
+            SteamCompat.ensureLoopbackNoProxy(
+                in: &env,
+                extraExceptions: input.systemProxy?.exceptionsList ?? []
+            )
+        } else if input.userEnv["NO_PROXY"] == nil && input.userEnv["no_proxy"] == nil {
+            env.removeValue(forKey: "NO_PROXY")
+            env.removeValue(forKey: "no_proxy")
+        }
 
         return (env, resolvedAdaptation)
     }

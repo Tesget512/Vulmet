@@ -55,9 +55,10 @@ public enum SteamIsolationError: LocalizedError, Equatable {
 /// Pure-Swift Steam CEF isolation (`steamwebhelper.exe` DXVK + `AppDefaults\DllOverrides`),
 /// `Steam.cfg` update toggle, and Steam launch argument composition.
 public enum SteamIsolationManager {
-    public static let steamSetupURL = URL(
-        string: "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe"
-    )!
+    public static let steamSetupURL = DownloadSourceResolver.steamSetupCDNURLs[0]
+    public static let steamSetupFallbackURLs: [URL] = Array(
+        DownloadSourceResolver.steamSetupCDNURLs.dropFirst()
+    )
     public static let steamSetupMinValidBytes: Int64 = 1_000_000
     public static let manifestRelativePath = "drive_c/Port86/steam-dxvk.json"
     public static let wineBuiltinSignature = Data("Wine builtin DLL".utf8)

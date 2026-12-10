@@ -360,7 +360,7 @@ extension BackendService {
                     progressSpan: 0.35,
                     label: "SteamSetup.exe",
                     operationID: operationID,
-                    preferDirectFirst: false
+                    preferDirectFirst: true
                 )
             } catch {
                 if cancelledOperationIDs.remove(operationID) != nil {
@@ -406,14 +406,21 @@ extension BackendService {
             detail: "正在执行 SteamSetup.exe /S（已耗时 00:00）",
             progress: 0.6
         )
+        let systemProxy = await resolveSystemProxyAsync()
         let wineEnv = await Task.detached(priority: .userInitiated) {
-            Self.prepareMoltenVKFreeWineEnvironmentSync(
+            _ = try? WineRegistryEditor.syncInternetSettingsProxy(
+                prefixPath: steamPrefixURL.path,
+                proxy: systemProxy
+            )
+            var env = Self.prepareMoltenVKFreeWineEnvironmentSync(
                 engine: engine,
                 prefixPath: steamPrefixURL.path,
                 supportDir: supportDir,
                 userDLLOverrides: ["mscoree": "", "mshtml": ""],
                 baseEnv: Self.buildHostEnvironmentSync()
             )
+            systemProxy.applyProxyEnvironment(to: &env)
+            return env
         }.value
         let heartbeatTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {

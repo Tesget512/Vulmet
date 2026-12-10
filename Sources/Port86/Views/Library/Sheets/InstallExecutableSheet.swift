@@ -19,9 +19,9 @@ struct InstallExecutableSheet: View {
     @State private var createNewPrefix: Bool = false
     @State private var newPrefixName: String = "DefaultApps"
     @State private var wineRoot: String = ""
-    @State private var cjkFonts: Bool = true
+    @State private var cjkFonts: Bool = false
     @State private var dpi: Int = 96
-    @State private var preset: String = "app"
+    @State private var preset: String = WinetricksCatalog.defaultContainerCreationPresetID
     @State private var category: AppCategory = .app
     @State private var backend: GraphicsBackend = .wineNative
     @State private var chromiumCompatMode: ChromiumCompatMode = .off
@@ -220,9 +220,9 @@ struct InstallExecutableSheet: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Picker(l10n.t("运行库预设：", "Preset:"), selection: $preset) {
-                            Text(l10n.t("日常软件预设 (vcrun2022+riched20+gdiplus+corefonts)", "Daily App Preset")).tag("app")
-                            Text(l10n.t("3D 游戏预设 (vcrun2022+d3dcompiler_47+d3dcompiler_43)", "3D Game Preset")).tag("game")
-                            Text(l10n.t("仅中/日文字库（首次下载缓存，不运行 winetricks）", "Fonts Only (download/cache on first use, no Winetricks)")).tag("none")
+                            Text(l10n.t("不安装附加运行库（纯净离线秒建）", "No Additional Runtimes (Clean Offline)")).tag("none")
+                            Text(l10n.t("日常软件预设 (vcrun2022+gdiplus)", "Daily App Preset (vcrun2022+gdiplus)")).tag("app")
+                            Text(l10n.t("3D 游戏预设 (vcrun2022+d3dcompiler_47+d3dcompiler_43+xinput)", "3D Game Preset")).tag("game")
                         }
                     } else {
                         Picker(l10n.t("已有容器：", "Existing Prefix:"), selection: $selectedPrefixPath) {
@@ -300,11 +300,9 @@ struct InstallExecutableSheet: View {
         if low.contains("setup") || low.contains("install") || url.pathExtension.lowercased() == "msi" {
             category = .app
             backend = .wineNative
-            preset = "app"
         } else {
             category = .game
             backend = service.recommendedDefaultBackend(isElectron: false)
-            preset = "game"
         }
         let detection = ChromiumCompatibility.detectElectronOrChromium(forExecutable: url)
         detectedElectronMarkers = detection.markers

@@ -345,34 +345,12 @@ extension BackendService {
 
     func fetchGcenxReleases() async {
         isFetchingReleases = true
+        defer { isFetchingReleases = false }
         lastError = nil
-        let url = "https://api.github.com/repos/Gcenx/macOS_Wine_builds/releases?per_page=20"
-        let preferredProxy = await resolvePreferredProxyAsync()
-        var res: ProcessResult
-        if let preferredProxy {
-            res = await runExecutableDirect(
-                path: "/usr/bin/curl",
-                arguments: ["-fsSL", "--max-time", "20", "-x", preferredProxy.url, "-H", "Accept: application/vnd.github+json", url]
-            )
-            if res.exitCode != 0 {
-                res = await runExecutableDirect(
-                    path: "/usr/bin/curl",
-                    arguments: ["-fsSL", "--max-time", "15", "-H", "Accept: application/vnd.github+json", url]
-                )
-            }
-        } else {
-            res = await runExecutableDirect(
-                path: "/usr/bin/curl",
-                arguments: ["-fsSL", "--max-time", "15", "-H", "Accept: application/vnd.github+json", url]
-            )
-        }
-        isFetchingReleases = false
-        if res.exitCode != 0 {
-            lastError = "Failed to fetch Gcenx releases: \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
-            return
-        }
-        guard let data = res.stdout.data(using: .utf8) else { return }
+        guard let url = URL(string: "https://api.github.com/repos/Gcenx/macOS_Wine_builds/releases?per_page=20") else { return }
         do {
+            let preferredProxy = await resolvePreferredProxyAsync()
+            let data = try await fetchDataWithProxyFallback(url: url, preferredProxy: preferredProxy)
             let decoded = try JSONDecoder().decode([GcenxRelease].self, from: data)
             gcenxReleases = decoded.map { rel in
                 let filtered = rel.assets.filter { a in
@@ -381,7 +359,7 @@ extension BackendService {
                 return GcenxRelease(tagName: rel.tagName, name: rel.name, prerelease: rel.prerelease, publishedAt: rel.publishedAt, assets: filtered)
             }.filter { !$0.assets.isEmpty }
         } catch {
-            lastError = "Failed to decode Gcenx releases: \(error.localizedDescription)"
+            lastError = "获取 Gcenx 发行版列表失败：\(error.localizedDescription)"
         }
     }
 
@@ -646,13 +624,14 @@ extension BackendService {
         let engineSha: String
         do {
             engineSha = try await Task.detached(priority: .userInitiated) {
-                try Self.computeFileSHA256(at: tmpEngine)
+                try DownloadSourceResolver.verifyFileSHA256(
+                    at: tmpEngine,
+                    expectedHex: release.archiveSha256,
+                    removeOnMismatch: true
+                )
             }.value
         } catch {
-            return failInstall("无法计算 WineCX SHA-256：\(error.localizedDescription)")
-        }
-        guard engineSha.lowercased() == release.archiveSha256.lowercased() else {
-            return failInstall("WineCX SHA-256 校验失败（期望 \(release.archiveSha256.prefix(16))…，实际 \(engineSha.prefix(16))…）")
+            return failInstall("WineCX SHA-256 校验失败：\(error.localizedDescription)")
         }
 
         var verifiedFrameworksSha: String? = nil
@@ -680,14 +659,15 @@ extension BackendService {
             operations.update(id: operationID, phase: "校验 SHA-256", detail: "Frameworks", progress: 0.90)
             do {
                 let gotFwSha = try await Task.detached(priority: .userInitiated) {
-                    try Self.computeFileSHA256(at: tmpFrameworks)
+                    try DownloadSourceResolver.verifyFileSHA256(
+                        at: tmpFrameworks,
+                        expectedHex: expectedFwSha,
+                        removeOnMismatch: true
+                    )
                 }.value
-                guard gotFwSha.lowercased() == expectedFwSha.lowercased() else {
-                    return failInstall("Frameworks SHA-256 校验失败（期望 \(expectedFwSha.prefix(16))…，实际 \(gotFwSha.prefix(16))…）")
-                }
                 verifiedFrameworksSha = gotFwSha
             } catch {
-                return failInstall("无法计算 Frameworks SHA-256：\(error.localizedDescription)")
+                return failInstall("Frameworks SHA-256 校验失败：\(error.localizedDescription)")
             }
         }
 
@@ -794,15 +774,25 @@ extension BackendService {
         activeDownloadOperationID = nil
         downloadPhase = ""
         downloadStatusText = ""
-        completeOperationWithAutoDismiss(id: operationID)
+        downloadProgress = 1.0
+        finishOperation(
+            id: operationID,
+            phase: "安装完成",
+            detail: release.name,
+            autoDismissDelay: 2.0
+        )
         await refreshBottles()
         await refreshDoctor()
         return true
     }
 
     @discardableResult
-
-    func downloadAndInstallGcenxAsset(_ asset: GcenxReleaseAsset, tagName: String) async -> Bool {
+    func downloadAndInstallGcenxAsset(
+        _ asset: GcenxReleaseAsset,
+        tagName: String,
+        setAsDefault: Bool = false,
+        expectedSha256: String? = nil
+    ) async -> Bool {
         guard let url = URL(string: asset.browserDownloadUrl) else {
             lastError = "Invalid download URL."
             return false
@@ -812,7 +802,7 @@ extension BackendService {
         lastError = nil
         let operationID = operations.start(
             kind: .engineInstall,
-            title: "安装 Wine 引擎",
+            title: "安装 Gcenx Wine (\(tagName))",
             phase: "下载",
             detail: asset.name,
             cancellable: true
@@ -833,37 +823,63 @@ extension BackendService {
             }
         }
 
+        func failGcenx(_ message: String) -> Bool {
+            lastError = message
+            operations.fail(id: operationID, error: message)
+            activeDownloadOperationID = nil
+            isDownloadingEngine = false
+            downloadPhase = ""
+            downloadStatusText = ""
+            return false
+        }
+
         do {
-            try await downloadFileWithProgress(
+            try await downloadArchiveWithFallback(
                 url: url,
                 to: tmpArchive,
                 expectedHint: Int64(asset.size),
-                proxy: preferredProxy.map { ($0.host, $0.port) }
+                preferredProxy: preferredProxy,
+                progressBase: 0.0,
+                progressSpan: 0.85,
+                label: asset.name,
+                operationID: operationID
             )
         } catch {
-            if preferredProxy != nil {
-                downloadStatusText = "Proxy failed, retrying direct..."
-                downloadedBytes = 0
-                downloadProgress = 0.0
-                do {
-                    try await downloadFileWithProgress(url: url, to: tmpArchive, expectedHint: Int64(asset.size), proxy: nil)
-                } catch {
-                    lastError = "Download failed: \(error.localizedDescription)"
-                    operations.fail(id: operationID, error: lastError ?? "Download failed.")
-                    activeDownloadOperationID = nil
-                    isDownloadingEngine = false
-                    downloadPhase = ""
-                    downloadStatusText = ""
-                    return false
-                }
-            } else {
-                lastError = "Download failed: \(error.localizedDescription)"
-                operations.fail(id: operationID, error: lastError ?? "Download failed.")
-                activeDownloadOperationID = nil
-                isDownloadingEngine = false
-                downloadPhase = ""
-                downloadStatusText = ""
-                return false
+            return failGcenx("Gcenx Wine 下载失败：\(error.localizedDescription)")
+        }
+
+        downloadPhase = "verifying"
+        operations.update(id: operationID, phase: "校验 SHA-256", detail: asset.name, progress: 0.87)
+        let resolvedExpectedSha: String?
+        if let expectedSha256, !expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedExpectedSha = expectedSha256
+        } else if let sidecarURL = URL(string: asset.browserDownloadUrl + ".sha256"),
+                  let sidecarData = try? await fetchDataWithProxyFallback(url: sidecarURL, preferredProxy: preferredProxy),
+                  let sidecarText = String(data: sidecarData, encoding: .utf8) {
+            resolvedExpectedSha = WineCXRebasedCatalog.parseSha256SidecarText(sidecarText)
+        } else {
+            resolvedExpectedSha = nil
+        }
+
+        if let resolvedExpectedSha {
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try DownloadSourceResolver.verifyFileSHA256(
+                        at: tmpArchive,
+                        expectedHex: resolvedExpectedSha,
+                        removeOnMismatch: true
+                    )
+                }.value
+            } catch {
+                return failGcenx("Gcenx Wine SHA-256 校验失败：\(error.localizedDescription)")
+            }
+        } else {
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try DownloadSourceResolver.computeFileSHA256(at: tmpArchive)
+                }.value
+            } catch {
+                return failGcenx("无法读取下载的 Gcenx 归档：\(error.localizedDescription)")
             }
         }
 
@@ -892,6 +908,19 @@ extension BackendService {
                 sourceURL: asset.browserDownloadUrl,
                 explicitFlavor: WineEngineFlavor.gcenx.rawValue
             )
+            if setAsDefault || defaultWineEngineRoot == nil {
+                let supportDir = port86SupportDir
+                let scannedRoot = await Task.detached(priority: .userInitiated) { () -> String? in
+                    let engines = Self.scanWineEnginesNative(supportDir: supportDir)
+                    return engines.first(where: { $0.wineRoot.contains("/\(safeTag)/") || $0.wineRoot.hasSuffix("/\(safeTag)") })?.wineRoot
+                }.value
+                if let scannedRoot {
+                    let saved = await Task.detached(priority: .userInitiated) {
+                        try? DefaultEngineConfigStore.writeDefaultWineRoot(scannedRoot, supportDir: supportDir)
+                    }.value
+                    defaultWineEngineRoot = saved ?? scannedRoot
+                }
+            }
         }
         isDownloadingEngine = false
         activeDownloadOperationID = nil
@@ -902,7 +931,12 @@ extension BackendService {
             operations.fail(id: operationID, error: lastError ?? "Extraction failed.")
             return false
         }
-        completeOperationWithAutoDismiss(id: operationID)
+        finishOperation(
+            id: operationID,
+            phase: "安装完成",
+            detail: asset.name,
+            autoDismissDelay: 2.0
+        )
         await refreshBottles()
         await refreshDoctor()
         return true

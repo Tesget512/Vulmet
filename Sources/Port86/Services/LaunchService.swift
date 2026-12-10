@@ -230,6 +230,7 @@ extension BackendService {
             guard let self else { return }
             let prepared = await Task.detached(priority: .userInitiated) { () -> (command: CrossOverLaunchCommand, isExec: Bool, workDir: String?, proxyDiscovery: AppLocalProxyDiscoveryResult) in
                 let hostEnv = Self.buildHostEnvironmentSync()
+                let systemProxy = Self.resolveSystemProxySync()
                 let resolvedPrefix = bottlePath ?? ""
                 let resolvedWorkDir = WineLaunchEnvironment.resolveLaunchWorkingDirectory(
                     workingDir: rawCwd.isEmpty ? nil : rawCwd,
@@ -264,7 +265,8 @@ extension BackendService {
                     locale: itemLocale,
                     hudEnabled: effectiveHUD,
                     customEnv: effectiveCustomEnv,
-                    baseEnv: hostEnv
+                    baseEnv: hostEnv,
+                    systemProxy: systemProxy
                 )
                 let fm = FileManager.default
                 let isExec = fm.isExecutableFile(atPath: cmd.executable)
