@@ -2,6 +2,20 @@ import XCTest
 @testable import Port86Kit
 
 final class OnboardingStateTests: XCTestCase {
+    private func makeTempDir(_ label: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("port86-onboarding-\(label)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func makeExecutableBinary(at url: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: url)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
     func testLoadingTakesPrecedence() {
         XCTAssertEqual(
             OnboardingState.derive(
@@ -64,5 +78,129 @@ final class OnboardingStateTests: XCTestCase {
             ),
             .failed("gptk-x86 missing")
         )
+    }
+
+    func testReadOnlyCrossOverAloneStillRequiresStandaloneEngineStep() throws {
+        let tmp = try makeTempDir("crossover-only")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let cxWineRoot = tmp.appendingPathComponent("CrossOver.app/Contents/SharedSupport/CrossOver", isDirectory: true)
+        let cxRunner = cxWineRoot.appendingPathComponent("bin/wine")
+        try makeExecutableBinary(at: cxRunner)
+
+        let cxCandidate = OnboardingEngineCandidate(
+            name: "CrossOver 26.3",
+            wineRoot: cxWineRoot.path,
+            runner: cxRunner.path,
+            flavor: .crossoverReadOnly,
+            isReadOnly: true,
+            isDefault: true
+        )
+
+        let state = OnboardingState.deriveForColdStart(
+            loading: false,
+            engines: [cxCandidate],
+            containerCount: 0,
+            hasCachedSnapshot: false,
+            libraryItemCount: 0,
+            hasLocalContainersOnDisk: false
+        )
+        XCTAssertEqual(state, .needsEngine)
+
+        let preflight = WineEngineReadiness.validateForWinebootInit(
+            selectedEngine: cxCandidate,
+            availableEngines: [cxCandidate]
+        )
+        XCTAssertFalse(preflight.isReady)
+        if case let .incompatibleEngine(reasonZH, reasonEN) = preflight {
+            XCTAssertTrue(reasonZH.contains("CrossOver"))
+            XCTAssertTrue(reasonEN.contains("CrossOver"))
+        } else {
+            XCTFail("Expected incompatibleEngine for read-only CrossOver bundle, got \(preflight)")
+        }
+    }
+
+    func testPrepareDefaultContainerWithoutUsableEngineNeverRunsWineboot() throws {
+        let tmp = try makeTempDir("missing-engine")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // Non-existent runner should also be rejected cleanly.
+        let brokenEngine = OnboardingEngineCandidate(
+            name: "Broken Wine",
+            wineRoot: tmp.appendingPathComponent("missing-engine").path,
+            runner: tmp.appendingPathComponent("missing-engine/bin/wine").path,
+            flavor: .winecx
+        )
+
+        let manualAction = WineEngineReadiness.planDefaultContainerPreparation(
+            availableEngines: [brokenEngine],
+            savedDefault: nil,
+            autoDownloadEngineIfMissing: false
+        )
+        if case let .requireUserAction(reasonZH, reasonEN) = manualAction {
+            XCTAssertFalse(reasonZH.isEmpty)
+            XCTAssertFalse(reasonEN.isEmpty)
+        } else {
+            XCTFail("Expected requireUserAction without a usable Wine binary, got \(manualAction)")
+        }
+
+        let chainedAction = WineEngineReadiness.planDefaultContainerPreparation(
+            availableEngines: [],
+            savedDefault: nil,
+            autoDownloadEngineIfMissing: true
+        )
+        if case let .downloadEngineFirst(reasonZH, reasonEN) = chainedAction {
+            XCTAssertFalse(reasonZH.isEmpty)
+            XCTAssertFalse(reasonEN.isEmpty)
+        } else {
+            XCTFail("Expected downloadEngineFirst when auto-download is enabled, got \(chainedAction)")
+        }
+
+        let preflight = WineEngineReadiness.validateForWinebootInit(
+            selectedEngine: brokenEngine,
+            availableEngines: [brokenEngine]
+        )
+        XCTAssertFalse(preflight.isReady)
+    }
+
+    func testUsableLocalStandaloneEngineProceedsDirectlyToContainerStepAndWineboot() throws {
+        let tmp = try makeTempDir("usable-engine")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let wineRoot = tmp.appendingPathComponent("WineCX/engine", isDirectory: true)
+        let runner = wineRoot.appendingPathComponent("bin/wine")
+        try makeExecutableBinary(at: runner)
+
+        let winecx = OnboardingEngineCandidate(
+            name: "WineCX 26.3",
+            wineRoot: wineRoot.path,
+            runner: runner.path,
+            flavor: .winecx,
+            isReadOnly: false,
+            isDefault: true
+        )
+
+        let state = OnboardingState.deriveForColdStart(
+            loading: false,
+            engines: [winecx],
+            containerCount: 0,
+            hasCachedSnapshot: false,
+            libraryItemCount: 0,
+            hasLocalContainersOnDisk: false
+        )
+        XCTAssertEqual(state, .needsContainer)
+
+        let preflight = WineEngineReadiness.validateForWinebootInit(
+            selectedEngine: winecx,
+            availableEngines: [winecx]
+        )
+        XCTAssertEqual(preflight, .ready(engine: winecx))
+
+        let plan = WineEngineReadiness.planDefaultContainerPreparation(
+            availableEngines: [winecx],
+            savedDefault: nil,
+            autoDownloadEngineIfMissing: true
+        )
+        XCTAssertEqual(plan, .runWineboot(engine: winecx))
     }
 }

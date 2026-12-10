@@ -853,9 +853,9 @@ extension BackendService {
             lastError = "Prefix name is required."
             return nil
         }
-        let resolvedEngine = resolveWineEngine(forRoot: wineRoot)
-        guard let engine = resolvedEngine else {
-            lastError = "未检测到已安装的 Wine 引擎，请先下载或导入 Wine 引擎。"
+        let validation = validateStandaloneEngineForWinebootInit(requestedRoot: wineRoot)
+        guard let engine = validation.engine else {
+            lastError = validation.preflight.errorMessageZH ?? WineEngineReadiness.missingEngineReasonZH
             return nil
         }
 

@@ -254,6 +254,71 @@ final class BackendService: ObservableObject {
         WineEngineCatalog.curatedWineCX
     }
 
+    private static func onboardingCandidate(for engine: WineEngineInfo) -> OnboardingEngineCandidate {
+        OnboardingEngineCandidate(
+            name: engine.name,
+            wineRoot: engine.wineRoot,
+            runner: engine.runner,
+            flavor: engine.engineFlavor,
+            isReadOnly: engine.isReadOnly,
+            isDefault: engine.isDefault
+        )
+    }
+
+    var usableStandaloneWineEngines: [WineEngineInfo] {
+        detectedWineEngines.filter {
+            WineEngineReadiness.isUsableForStandaloneContainerInit(Self.onboardingCandidate(for: $0))
+        }
+    }
+
+    var hasReadOnlyCrossOverOnly: Bool {
+        usableStandaloneWineEngines.isEmpty && detectedWineEngines.contains(where: \.isReadOnlyCrossOver)
+    }
+
+    var preferredStandaloneWineEngine: WineEngineInfo? {
+        let candidates = detectedWineEngines.map(Self.onboardingCandidate)
+        guard let chosen = WineEngineReadiness.selectPreferredStandaloneEngine(
+            from: candidates,
+            savedDefault: defaultWineEngineRoot
+        ) else {
+            return nil
+        }
+        return detectedWineEngines.first(where: { $0.wineRoot == chosen.wineRoot })
+    }
+
+    func validateStandaloneEngineForWinebootInit(
+        requestedRoot: String
+    ) -> (engine: WineEngineInfo?, preflight: ContainerInitPreflightResult) {
+        let trimmed = requestedRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected: WineEngineInfo?
+        if !trimmed.isEmpty && trimmed.lowercased() != "auto" {
+            selected = resolveWineEngine(forRoot: trimmed)
+        } else {
+            selected = preferredStandaloneWineEngine
+        }
+        let availableCandidates = detectedWineEngines.map(Self.onboardingCandidate)
+        let preflight = WineEngineReadiness.validateForWinebootInit(
+            selectedEngine: selected.map(Self.onboardingCandidate),
+            availableEngines: availableCandidates
+        )
+        switch preflight {
+        case .ready:
+            return (selected, preflight)
+        case .missingEngine, .incompatibleEngine:
+            return (nil, preflight)
+        }
+    }
+
+    func defaultContainerPreparationAction(
+        autoDownloadEngineIfMissing: Bool
+    ) -> DefaultContainerPreparationAction {
+        WineEngineReadiness.planDefaultContainerPreparation(
+            availableEngines: detectedWineEngines.map(Self.onboardingCandidate),
+            savedDefault: defaultWineEngineRoot,
+            autoDownloadEngineIfMissing: autoDownloadEngineIfMissing
+        )
+    }
+
     var preferredWineEngine: WineEngineInfo? {
         let engines = detectedWineEngines
         guard !engines.isEmpty else { return nil }
@@ -289,7 +354,7 @@ final class BackendService: ObservableObject {
     var onboardingState: OnboardingState {
         return OnboardingState.deriveForColdStart(
             loading: coreResourceLoading,
-            engineCount: detectedWineEngines.count,
+            engines: detectedWineEngines.map(Self.onboardingCandidate),
             containerCount: prefixes.count,
             hasCachedSnapshot: hasCachedStartupSnapshot,
             libraryItemCount: 0,
@@ -301,7 +366,7 @@ final class BackendService: ObservableObject {
     func onboardingState(libraryItemCount: Int) -> OnboardingState {
         return OnboardingState.deriveForColdStart(
             loading: coreResourceLoading,
-            engineCount: detectedWineEngines.count,
+            engines: detectedWineEngines.map(Self.onboardingCandidate),
             containerCount: prefixes.count,
             hasCachedSnapshot: hasCachedStartupSnapshot,
             libraryItemCount: libraryItemCount,

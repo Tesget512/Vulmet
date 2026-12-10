@@ -156,8 +156,9 @@ extension BackendService {
             applyPanCJKFonts = false
         }
 
-        guard let engine = resolveWineEngine(forRoot: requestedWineRoot) else {
-            lastError = "未检测到已安装的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
+        let engineValidation = validateStandaloneEngineForWinebootInit(requestedRoot: requestedWineRoot)
+        guard let engine = engineValidation.engine else {
+            lastError = engineValidation.preflight.errorMessageZH ?? WineEngineReadiness.missingEngineReasonZH
             return false
         }
 

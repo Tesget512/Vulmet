@@ -56,19 +56,34 @@ struct OnboardingView: View {
 
         case .needsEngine:
             setupPanel(
-                title: l10n.t("第 1 步：准备 Wine 引擎", "Step 1: Prepare a Wine Engine"),
+                title: l10n.t("第 1 步：下载并安装推荐 Wine 引擎", "Step 1: Download & Install Recommended Wine Engine"),
                 detail: l10n.t(
-                    "推荐一键下载开源 WineCX 26.3（CrossOver-FOSS LGPL，原生支持 Steam 跨进程渲染与 Denuvo 正版游戏，内置 SHA-256 校验），或导入本机已有 Wine / Gcenx 引擎。",
-                    "Download the recommended open-source WineCX 26.3 (CrossOver-FOSS LGPL with SHA-256 verification, native Steam & Denuvo support) or import an existing local Wine / Gcenx build."
+                    "当前未检测到可用的独立 Wine 引擎。点击「一键下载并准备」将先拉取开源 WineCX 26.3（内置 SHA-256 校验），就绪后自动创建标准容器 DefaultApps；也可手动导入本地 Wine 目录。",
+                    "No usable standalone Wine engine was detected. Click Download & Prepare to install open-source WineCX 26.3 (SHA-256 verified) and automatically create the DefaultApps container, or import a local Wine directory."
                 )
             ) {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if service.hasReadOnlyCrossOverOnly {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 1)
+                            Text(l10n.t(
+                                "已检测到本机 CrossOver.app（只读商业版），其内置启动器仅限 CrossOver Bottle 使用，独立容器需先安装开源 Wine 引擎。",
+                                "Detected local CrossOver.app (read-only). Its launcher only runs CrossOver bottles, so an open-source Wine engine is needed for standalone containers."
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
                     HStack(spacing: 10) {
                         Button {
-                            Task { _ = await service.downloadRecommendedWineEngine() }
+                            Task { _ = await service.prepareDefaultEnvironmentOneClick() }
                         } label: {
                             Label(
-                                l10n.t("下载开源 WineCX（推荐）", "Download WineCX (Recommended)"),
+                                l10n.t("一键下载并准备", "Download & Prepare"),
                                 systemImage: "arrow.down.circle.fill"
                             )
                         }
@@ -80,18 +95,18 @@ struct OnboardingView: View {
                             Label(l10n.t("导入本地 Wine", "Import Local Wine"), systemImage: "folder.badge.plus")
                         }
                         .buttonStyle(.bordered)
+
+                        Button {
+                            Task { await service.refreshAll() }
+                        } label: {
+                            Label(l10n.t("重新检测", "Rescan"), systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
                     }
                     .controlSize(.large)
                     .disabled(service.isDownloadingEngine || service.isBusy)
 
-                    if service.isDownloadingEngine {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(service.downloadStatusText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            ProgressView(value: service.downloadProgress, total: 1)
-                        }
-                    }
+                    progressSection
                 }
             }
 
@@ -103,14 +118,47 @@ struct OnboardingView: View {
                     "Port86 will configure wineboot, WoW64, fonts, runtimes, and VC++ detection keys."
                 )
             ) {
-                Button {
-                    Task { _ = await service.prepareDefaultContainer() }
-                } label: {
-                    Label(l10n.t("一键准备", "Prepare Automatically"), systemImage: "bolt.fill")
+                VStack(alignment: .leading, spacing: 12) {
+                    if let engine = service.preferredStandaloneWineEngine {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text(l10n.t(
+                                "已识别可用 Wine 引擎：\(engine.name)",
+                                "Detected usable Wine engine: \(engine.name)"
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { _ = await service.prepareDefaultContainer(autoDownloadEngineIfMissing: false) }
+                        } label: {
+                            Label(l10n.t("一键准备", "Prepare Automatically"), systemImage: "bolt.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button {
+                            importWineEngine()
+                        } label: {
+                            Label(l10n.t("导入本地 Wine", "Import Local Wine"), systemImage: "folder.badge.plus")
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            Task { await service.refreshAll() }
+                        } label: {
+                            Label(l10n.t("重新检测", "Rescan"), systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .controlSize(.large)
+                    .disabled(service.isDownloadingEngine || service.isBusy)
+
+                    progressSection
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(service.isBusy)
             }
 
         case .ready:
@@ -121,13 +169,45 @@ struct OnboardingView: View {
                 title: l10n.t("检测未完成", "Setup Check Failed"),
                 detail: message
             ) {
-                Button {
-                    Task { await service.refreshAll() }
-                } label: {
-                    Label(l10n.t("重新检测", "Retry"), systemImage: "arrow.clockwise")
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await service.refreshAll() }
+                    } label: {
+                        Label(l10n.t("重新检测", "Retry"), systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        importWineEngine()
+                    } label: {
+                        Label(l10n.t("导入本地 Wine", "Import Local Wine"), systemImage: "folder.badge.plus")
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.borderedProminent)
                 .controlSize(.large)
+                .disabled(service.isDownloadingEngine || service.isBusy)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var progressSection: some View {
+        if service.isDownloadingEngine {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(service.downloadStatusText.isEmpty
+                     ? l10n.t("正在下载推荐 Wine 引擎…", "Downloading recommended Wine engine…")
+                     : service.downloadStatusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ProgressView(value: service.downloadProgress, total: 1)
+            }
+        } else if let op = service.activeOperation {
+            VStack(alignment: .leading, spacing: 4) {
+                let line = op.detail.isEmpty ? op.phase : "\(op.phase) · \(op.detail)"
+                Text(line.isEmpty ? op.title : line)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ProgressView(value: op.progress, total: 1)
             }
         }
     }

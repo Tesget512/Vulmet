@@ -297,8 +297,9 @@ extension BackendService {
         }
         let trimmedRequestedRoot = wineRoot.trimmingCharacters(in: .whitespacesAndNewlines)
         let shouldFollowGlobal = followGlobalEngine ?? trimmedRequestedRoot.isEmpty
-        guard let engine = resolveWineEngine(forRoot: wineRoot) else {
-            lastError = "未检测到已安装的 Wine 引擎，请先下载或导入 Wine 引擎。"
+        let validation = validateStandaloneEngineForWinebootInit(requestedRoot: wineRoot)
+        guard let engine = validation.engine else {
+            lastError = validation.preflight.errorMessageZH ?? WineEngineReadiness.missingEngineReasonZH
             return nil
         }
 
@@ -860,17 +861,61 @@ extension BackendService {
     }
 
 
-    func prepareDefaultContainer() async -> PrefixSummary? {
-        return await createPrefix(
-            name: "DefaultApps",
-            wineRoot: "",
-            followGlobalEngine: true,
-            cjkFonts: true,
-            dpi: ContainerDisplayPolicy.defaultDPI,
-            preset: "app",
-            noWinetricks: false,
-            retinaMode: ContainerDisplayPolicy.defaultRetinaMode
-        )
+    func prepareDefaultContainer(autoDownloadEngineIfMissing: Bool = false) async -> PrefixSummary? {
+        lastError = nil
+
+        if usableStandaloneWineEngines.isEmpty {
+            await refreshBottles()
+        }
+
+        switch defaultContainerPreparationAction(autoDownloadEngineIfMissing: autoDownloadEngineIfMissing) {
+        case let .runWineboot(readyEngine):
+            return await createPrefix(
+                name: "DefaultApps",
+                wineRoot: readyEngine.wineRoot,
+                followGlobalEngine: true,
+                cjkFonts: true,
+                dpi: ContainerDisplayPolicy.defaultDPI,
+                preset: "app",
+                noWinetricks: false,
+                retinaMode: ContainerDisplayPolicy.defaultRetinaMode
+            )
+
+        case .downloadEngineFirst:
+            let downloaded = await downloadRecommendedWineEngine()
+            guard downloaded else {
+                if (lastError ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lastError = "推荐 Wine 引擎下载失败，请检查网络连接后重试，或点击「导入本地 Wine」手动选择本地 Wine 目录。"
+                }
+                return nil
+            }
+            if usableStandaloneWineEngines.isEmpty {
+                await refreshBottles()
+            }
+            let postDownloadCheck = validateStandaloneEngineForWinebootInit(requestedRoot: "")
+            guard let readyEngine = postDownloadCheck.engine else {
+                lastError = postDownloadCheck.preflight.errorMessageZH ?? WineEngineReadiness.missingEngineReasonZH
+                return nil
+            }
+            return await createPrefix(
+                name: "DefaultApps",
+                wineRoot: readyEngine.wineRoot,
+                followGlobalEngine: true,
+                cjkFonts: true,
+                dpi: ContainerDisplayPolicy.defaultDPI,
+                preset: "app",
+                noWinetricks: false,
+                retinaMode: ContainerDisplayPolicy.defaultRetinaMode
+            )
+
+        case let .requireUserAction(reasonZH, _):
+            lastError = reasonZH
+            return nil
+        }
+    }
+
+    func prepareDefaultEnvironmentOneClick() async -> PrefixSummary? {
+        await prepareDefaultContainer(autoDownloadEngineIfMissing: true)
     }
 
 

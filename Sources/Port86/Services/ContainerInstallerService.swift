@@ -347,9 +347,11 @@ extension BackendService {
                 operations.fail(id: operationID, error: lastError ?? "Invalid prefix.")
                 return nil
             }
-            guard let engine = resolveWineEngine(forRoot: wineRoot) else {
-                lastError = "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"
-                operations.fail(id: operationID, error: lastError ?? "No Wine engine.")
+            let engineValidation = validateStandaloneEngineForWinebootInit(requestedRoot: wineRoot)
+            guard let engine = engineValidation.engine else {
+                let err = engineValidation.preflight.errorMessageZH ?? WineEngineReadiness.missingEngineReasonZH
+                lastError = err
+                operations.fail(id: operationID, error: err)
                 return nil
             }
             let stdPrefix = URL(fileURLWithPath: trimmedPrefix, isDirectory: true).standardizedFileURL
