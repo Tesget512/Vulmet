@@ -66,6 +66,7 @@ public final class SessionLogStore: ObservableObject {
     @Published public var activeLogFilterID: UUID? = nil
     @Published public var liveLog: String = ""
     @Published public var consoleLog: String = ""
+    public private(set) var liveDetectedRunningItemIDs: Set<UUID> = []
 
     public init() {}
 
@@ -185,8 +186,22 @@ public final class SessionLogStore: ObservableObject {
         }
     }
 
+    /// Merges live prefix process detection results into `SessionStatusStore.runningItemIDs`
+    /// without mutating `@Published appSessions` on every polling tick.
+    public func syncLiveRunningItemIDs(_ ids: Set<UUID>) {
+        guard liveDetectedRunningItemIDs != ids else { return }
+        liveDetectedRunningItemIDs = ids
+        syncRunningStatus()
+    }
+
+    public func clearLiveRunningItemID(_ id: UUID) {
+        guard liveDetectedRunningItemIDs.remove(id) != nil else { return }
+        syncRunningStatus()
+    }
+
     private func syncRunningStatus() {
-        let running = Set(appSessions.values.lazy.filter(\.isRunning).map(\.id))
+        let sessionRunning = Set(appSessions.values.lazy.filter(\.isRunning).map(\.id))
+        let running = sessionRunning.union(liveDetectedRunningItemIDs)
         status.sync(runningIDs: running)
     }
 }

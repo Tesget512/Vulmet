@@ -430,6 +430,7 @@ private struct MainWindowView: View {
                 $0.runnerMode == .customWine && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
             }))
             await service.refreshAll(extraPrefixes: extra)
+            LiveProcessSyncService.shared.startMonitoring(service: service, store: libraryStore)
         }
         .onChange(of: activeRoute) { oldRoute, newRoute in
             guard oldRoute != newRoute else { return }

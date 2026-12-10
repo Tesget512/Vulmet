@@ -259,4 +259,24 @@ final class SessionLogStoreTests: XCTestCase {
         XCTAssertTrue(store.sessionOrder.isEmpty)
         XCTAssertNil(store.activeLogFilterID)
     }
+
+    func testSessionLogStoreMergesLiveDetectedRunningItemIDs() {
+        let store = SessionLogStore()
+        let steamID = UUID()
+        let gameID = UUID()
+
+        store.syncLiveRunningItemIDs([steamID])
+        XCTAssertTrue(store.isItemRunning(steamID))
+        XCTAssertEqual(store.runningSessionCount, 1)
+
+        store.startSession(id: gameID, title: "Game")
+        XCTAssertTrue(store.isItemRunning(steamID))
+        XCTAssertTrue(store.isItemRunning(gameID))
+        XCTAssertEqual(store.runningSessionCount, 2)
+
+        store.syncLiveRunningItemIDs([])
+        XCTAssertFalse(store.isItemRunning(steamID))
+        XCTAssertTrue(store.isItemRunning(gameID))
+        XCTAssertEqual(store.runningSessionCount, 1)
+    }
 }

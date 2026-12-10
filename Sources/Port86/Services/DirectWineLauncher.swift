@@ -881,6 +881,68 @@ extension BackendService {
                             let detected = MissingRuntimeDetector.detectOnAbnormalExit(log: combinedLog, exitCode: code)
                             self.mergeDetectedMissingRuntimes(detected)
                         }
+
+                        if !item.winePrefix.isEmpty {
+                            let prefixPath = item.winePrefix
+                            let matchInput = LibraryItemProcessMatchInput(
+                                id: itemID,
+                                prefixPath: prefixPath,
+                                exePath: exe,
+                                workingDir: item.workingDir,
+                                isSteamClient: item.isManagedSteamClient || (!item.isSteamGame && isSteamExe),
+                                isSteamGame: false
+                            )
+                            let shouldGracePoll = (code == 0 || isSteamExe)
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                var matchedProcs: [WineRunningProcess] = []
+                                let attempts = shouldGracePoll ? 3 : 1
+                                for attempt in 0..<attempts {
+                                    let procs = await Task.detached(priority: .utility) {
+                                        ContainerProcessMonitor.runningProcesses(forPrefix: prefixPath)
+                                    }.value
+                                    matchedProcs = LibraryItemProcessMatcher.matchProcesses(
+                                        for: matchInput,
+                                        in: procs
+                                    )
+                                    if !matchedProcs.isEmpty { break }
+                                    if attempt + 1 < attempts {
+                                        try? await Task.sleep(nanoseconds: 450_000_000)
+                                    }
+                                }
+                                if let primary = matchedProcs.first {
+                                    self.appendSessionLog(
+                                        itemID: itemID,
+                                        text: "[Vulmet Lifecycle] Initial launcher exited (code \(code)); continuing to track live process \(primary.windowsExecutableName) (PID \(primary.pid)).\n"
+                                    )
+                                    self.hudManager.updateSessionTarget(
+                                        id: itemID,
+                                        pid: primary.pid,
+                                        prefixPath: prefixPath,
+                                        executableName: primary.windowsExecutableName
+                                    )
+                                    LiveProcessSyncService.shared.registerHandoffSession(
+                                        item: item,
+                                        startedAt: sessionStartedAt,
+                                        store: store
+                                    )
+                                    await LiveProcessSyncService.shared.reconcileNow()
+                                    return
+                                }
+                                let endedAt = Date()
+                                if var s = self.appSessions[itemID] {
+                                    s.isRunning = false
+                                    s.exitCode = code
+                                    s.endedAt = endedAt
+                                    self.appSessions[itemID] = s
+                                }
+                                store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
+                                self.hudManager.sessionEnded(id: itemID)
+                                await LiveProcessSyncService.shared.reconcileNow()
+                            }
+                            return
+                        }
+
                         let endedAt = Date()
                         if var s = self.appSessions[itemID] {
                             s.isRunning = false

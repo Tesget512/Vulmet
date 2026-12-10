@@ -467,6 +467,10 @@ extension BackendService {
 
     func forceStopLibraryItem(_ item: LibraryItem?, killWineserver: Bool = false) async {
         let targetID = item?.id
+        if let targetID {
+            LiveProcessSyncService.shared.cancelHandoffSession(itemID: targetID)
+            sessionLogStore.clearLiveRunningItemID(targetID)
+        }
         let isSteamClientItem: Bool = {
             guard let item, item.runnerMode == .customWine else { return false }
             return item.isManagedSteamClient || (!item.isSteamGame && SteamCompat.isSteamExecutable(item.exePath))
@@ -482,6 +486,7 @@ extension BackendService {
             if killWineserver {
                 await launchPrefixTool(prefixPath: item.winePrefix, wineRoot: resolvedRoot, crossoverBottle: nil, tool: "kill")
             }
+            await LiveProcessSyncService.shared.reconcileNow()
             return
         }
         if let targetID, let proc = sessionProcesses[targetID] {
@@ -512,6 +517,43 @@ extension BackendService {
             sessionProcesses.removeAll()
         }
 
+        if let item, item.runnerMode == .customWine, !item.winePrefix.isEmpty, !isSteamClientItem {
+            let normPrefix = ContainerProcessMonitor.normalizePrefixPath(item.winePrefix)
+            var installDirName: String? = nil
+            if item.isSteamGame,
+               let steamRoot = SteamIsolationManager.findSteamRoot(in: normPrefix),
+               let dir = SteamArtworkResolver.resolveGameInstallDirectory(
+                   appID: item.resolvedSteamAppID,
+                   steamRoot: steamRoot
+               ) {
+                installDirName = dir.lastPathComponent
+            }
+            let matchInput = LibraryItemProcessMatchInput(
+                id: item.id,
+                prefixPath: normPrefix,
+                exePath: item.exePath,
+                workingDir: item.workingDir,
+                isSteamClient: false,
+                isSteamGame: item.isSteamGame,
+                steamGameInstallDirName: installDirName
+            )
+            let matchedProcs = await Task.detached(priority: .userInitiated) {
+                let live = ContainerProcessMonitor.runningProcesses(forPrefix: normPrefix)
+                return LibraryItemProcessMatcher.matchProcesses(for: matchInput, in: live)
+            }.value
+            for proc in matchedProcs {
+                _ = await ContainerProcessMonitor.terminateSingleProcess(
+                    pid: proc.pid,
+                    expectedPrefixPath: normPrefix,
+                    gracePeriodMs: 1200
+                )
+            }
+            if let targetID {
+                sessionLogStore.finishSession(id: targetID)
+                hudManager.sessionEnded(id: targetID)
+            }
+        }
+
         if killWineserver, let item {
             switch item.runnerMode {
             case .crossoverBottle:
@@ -521,6 +563,7 @@ extension BackendService {
                 await launchPrefixTool(prefixPath: item.winePrefix, wineRoot: resolvedRoot, crossoverBottle: nil, tool: "kill")
             }
         }
+        await LiveProcessSyncService.shared.reconcileNow()
     }
 
     func shellQuote(_ arg: String) -> String {

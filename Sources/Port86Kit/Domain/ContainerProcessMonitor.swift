@@ -456,6 +456,22 @@ public enum ContainerProcessMonitor {
         return filterProcesses(from: records, prefixPath: prefixPath, now: now)
     }
 
+    /// Scans own processes once and groups matching Wine/Windows processes by normalized prefix path.
+    public static func runningProcessesByPrefix(
+        forPrefixes prefixPaths: [String],
+        now: Date = Date()
+    ) -> [String: [WineRunningProcess]] {
+        let uniquePrefixes = Array(Set(prefixPaths.map(normalizePrefixPath).filter { !$0.isEmpty }))
+        guard !uniquePrefixes.isEmpty else { return [:] }
+        let records = listOwnProcessRecords()
+        var grouped: [String: [WineRunningProcess]] = [:]
+        grouped.reserveCapacity(uniquePrefixes.count)
+        for prefix in uniquePrefixes {
+            grouped[prefix] = filterProcesses(from: records, prefixPath: prefix, now: now)
+        }
+        return grouped
+    }
+
     /// Safely terminates a single process inside `expectedPrefixPath` (SIGTERM -> optional SIGKILL)
     /// without killing sibling processes such as Steam in the same container.
     public static func terminateSingleProcess(
@@ -502,5 +518,196 @@ public enum ContainerProcessMonitor {
             return .failed(errnoCode: err)
         }
         return .forceKilled
+    }
+}
+
+public struct LibraryItemProcessMatchInput: Equatable, Sendable {
+    public let id: UUID
+    public let prefixPath: String
+    public let exePath: String
+    public let workingDir: String
+    public let isSteamClient: Bool
+    public let isSteamGame: Bool
+    public let steamGameInstallDirName: String?
+
+    public init(
+        id: UUID,
+        prefixPath: String,
+        exePath: String,
+        workingDir: String = "",
+        isSteamClient: Bool = false,
+        isSteamGame: Bool = false,
+        steamGameInstallDirName: String? = nil
+    ) {
+        self.id = id
+        self.prefixPath = prefixPath
+        self.exePath = exePath
+        self.workingDir = workingDir
+        self.isSteamClient = isSteamClient
+        self.isSteamGame = isSteamGame
+        self.steamGameInstallDirName = steamGameInstallDirName
+    }
+}
+
+/// Matches live Wine/Windows processes inside a prefix back to Home library items so that
+/// Steam self-relaunch, launcher -> child game handoff, and external relaunches stay accurately
+/// reflected without ever false-matching unrelated sibling apps in the same container.
+public enum LibraryItemProcessMatcher {
+    private static let genericDirectoryTokens: Set<String> = [
+        "c:",
+        "c:/program files",
+        "c:/program files (x86)",
+        "c:/windows",
+        "c:/windows/system32",
+        "c:/windows/syswow64",
+        "c:/users",
+        "c:/users/crossover",
+        "c:/users/public",
+        "c:/programdata",
+        "c:/vulmetapps",
+        "c:/port86apps",
+    ]
+
+    private static let genericSubfolderNames: Set<String> = [
+        "bin",
+        "bin64",
+        "win64",
+        "win32",
+        "x64",
+        "x86",
+        "binaries",
+        "launcher",
+        "client",
+    ]
+
+    private static func normalizeWindowsPath(_ raw: String, prefixPath: String) -> String {
+        var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        guard !path.isEmpty else { return "" }
+
+        let normPrefix = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+        if !normPrefix.isEmpty {
+            let driveC = (normPrefix + "/drive_c").lowercased()
+            if path.lowercased().hasPrefix(driveC + "/") {
+                let suffix = path.dropFirst(driveC.count)
+                path = "c:" + suffix
+            } else if path.lowercased() == driveC {
+                path = "c:"
+            }
+        }
+        while path.count > 2 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path.lowercased()
+    }
+
+    private static func parentDirectory(of normalizedPath: String) -> String {
+        guard let idx = normalizedPath.lastIndex(of: "/") else { return "" }
+        return String(normalizedPath[..<idx])
+    }
+
+    /// Extracts safe, specific app-directory prefixes (never generic system/container roots)
+    /// so launcher -> child `.exe` processes in the same app folder stay bound to the item.
+    public static func appDirectoryTokens(
+        exePath: String,
+        workingDir: String,
+        prefixPath: String
+    ) -> [String] {
+        var candidates: [String] = []
+        let normExe = normalizeWindowsPath(exePath, prefixPath: prefixPath)
+        if !normExe.isEmpty {
+            let dir = parentDirectory(of: normExe)
+            if !dir.isEmpty {
+                candidates.append(dir)
+                let lastComponent = dir.split(separator: "/").last.map(String.init) ?? ""
+                if genericSubfolderNames.contains(lastComponent) {
+                    let parent = parentDirectory(of: dir)
+                    if !parent.isEmpty {
+                        candidates.append(parent)
+                    }
+                }
+            }
+        }
+        let normWork = normalizeWindowsPath(workingDir, prefixPath: prefixPath)
+        if !normWork.isEmpty {
+            candidates.append(normWork)
+        }
+
+        var out: [String] = []
+        var seen = Set<String>()
+        for dir in candidates {
+            guard !dir.isEmpty,
+                  !genericDirectoryTokens.contains(dir),
+                  dir.contains("/"),
+                  seen.insert(dir).inserted else {
+                continue
+            }
+            out.append(dir)
+        }
+        return out
+    }
+
+    /// Matches live processes in `prefixProcesses` belonging to `item`.
+    public static func matchProcesses(
+        for item: LibraryItemProcessMatchInput,
+        in prefixProcesses: [WineRunningProcess]
+    ) -> [WineRunningProcess] {
+        let normPrefix = ContainerProcessMonitor.normalizePrefixPath(item.prefixPath)
+        guard !normPrefix.isEmpty else { return [] }
+
+        let samePrefix = prefixProcesses.filter {
+            !$0.isWineService && ContainerProcessMonitor.normalizePrefixPath($0.winePrefix) == normPrefix
+        }
+        guard !samePrefix.isEmpty else { return [] }
+
+        let isSteamClient = item.isSteamClient
+            || (!item.isSteamGame && SteamCompat.isSteamExecutable(item.exePath))
+        if isSteamClient {
+            let steamProcs = samePrefix.filter(\.isSteamProcess)
+            let hasPrimarySteam = steamProcs.contains { proc in
+                let lower = proc.windowsExecutableName.lowercased()
+                return lower == "steam.exe" || lower == "steamwebhelper.exe"
+            }
+            return hasPrimarySteam ? steamProcs : []
+        }
+
+        if item.isSteamGame {
+            guard let rawDir = item.steamGameInstallDirName?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawDir.isEmpty else {
+                return []
+            }
+            let token = rawDir.replacingOccurrences(of: "\\", with: "/").lowercased()
+            return samePrefix.filter { proc in
+                guard !proc.isSteamProcess else { return false }
+                let cmd = proc.fullCommandLine.replacingOccurrences(of: "\\", with: "/").lowercased()
+                return cmd.contains("/\(token)/") || cmd.contains("/\(token)")
+            }
+        }
+
+        let normExe = normalizeWindowsPath(item.exePath, prefixPath: normPrefix)
+        let targetExeName = normExe.split(separator: "/").last.map(String.init) ?? ""
+        let dirTokens = appDirectoryTokens(
+            exePath: item.exePath,
+            workingDir: item.workingDir,
+            prefixPath: normPrefix
+        )
+
+        return samePrefix.filter { proc in
+            guard !proc.isSteamProcess else { return false }
+            if !targetExeName.isEmpty,
+               proc.windowsExecutableName.lowercased() == targetExeName {
+                return true
+            }
+            if !dirTokens.isEmpty {
+                let normCmd = normalizeWindowsPath(proc.fullCommandLine, prefixPath: normPrefix)
+                for dir in dirTokens {
+                    if normCmd.contains(dir + "/") {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
     }
 }

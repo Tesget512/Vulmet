@@ -125,4 +125,110 @@ final class ContainerProcessMonitorTests: XCTestCase {
         )
         XCTAssertEqual(result, .prefixMismatch)
     }
+
+    func testMainSteamWebHelperIdentificationAndStartCountParsing() {
+        let prefix = "/Users/tester/Prefixes/DefaultApps"
+        let mainBrowser = WineRunningProcess(
+            pid: 501,
+            windowsExecutableName: "steamwebhelper.exe",
+            commandSummary: "steamwebhelper.exe -nocrashdialog -steampid=32 -startcount=2",
+            fullCommandLine: #"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe -nocrashdialog -steampid=32 -startcount=2"#,
+            winePrefix: prefix,
+            elapsedSeconds: 10,
+            isWineService: false,
+            isSteamProcess: true
+        )
+        let gpuChild = WineRunningProcess(
+            pid: 502,
+            windowsExecutableName: "steamwebhelper.exe",
+            commandSummary: "steamwebhelper.exe --type=gpu-process",
+            fullCommandLine: #"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe --type=gpu-process --enable-chrome-runtime"#,
+            winePrefix: prefix,
+            elapsedSeconds: 10,
+            isWineService: false,
+            isSteamProcess: true
+        )
+        XCTAssertTrue(ContainerProcessMonitor.isMainSteamWebHelperProcess(mainBrowser))
+        XCTAssertEqual(ContainerProcessMonitor.steamWebHelperStartCount(mainBrowser), 2)
+        XCTAssertFalse(ContainerProcessMonitor.isMainSteamWebHelperProcess(gpuChild))
+        XCTAssertNil(ContainerProcessMonitor.steamWebHelperStartCount(gpuChild))
+    }
+
+    func testLibraryItemProcessMatcherHandlesSteamSelfRelaunchAndLauncherChildIsolation() {
+        let prefix = "/Users/tester/Prefixes/DefaultApps"
+        let procs: [WineRunningProcess] = [
+            WineRunningProcess(
+                pid: 601,
+                windowsExecutableName: "Steam.exe",
+                commandSummary: "Steam.exe",
+                fullCommandLine: #"C:\Program Files (x86)\Steam\Steam.exe -forcedesktopscaling 1.5"#,
+                winePrefix: prefix,
+                elapsedSeconds: 45,
+                isWineService: false,
+                isSteamProcess: true
+            ),
+            WineRunningProcess(
+                pid: 602,
+                windowsExecutableName: "steamwebhelper.exe",
+                commandSummary: "steamwebhelper.exe",
+                fullCommandLine: #"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe -nocrashdialog -steampid=32 -startcount=0"#,
+                winePrefix: prefix,
+                elapsedSeconds: 40,
+                isWineService: false,
+                isSteamProcess: true
+            ),
+            WineRunningProcess(
+                pid: 603,
+                windowsExecutableName: "GravityMark.exe",
+                commandSummary: "GravityMark.exe",
+                fullCommandLine: #"C:\Program Files\GravityMark\bin\GravityMark.exe -d3d12"#,
+                winePrefix: prefix,
+                elapsedSeconds: 20,
+                isWineService: false,
+                isSteamProcess: false
+            ),
+            WineRunningProcess(
+                pid: 604,
+                windowsExecutableName: "OtherApp.exe",
+                commandSummary: "OtherApp.exe",
+                fullCommandLine: #"C:\Program Files\OtherApp\OtherApp.exe"#,
+                winePrefix: prefix,
+                elapsedSeconds: 15,
+                isWineService: false,
+                isSteamProcess: false
+            ),
+        ]
+
+        let steamItem = LibraryItemProcessMatchInput(
+            id: UUID(),
+            prefixPath: prefix,
+            exePath: #"C:\Program Files (x86)\Steam\Steam.exe"#,
+            workingDir: #"C:\Program Files (x86)\Steam"#
+        )
+        let gravityItem = LibraryItemProcessMatchInput(
+            id: UUID(),
+            prefixPath: prefix,
+            exePath: #"C:\Program Files\GravityMark\bin\Browser.exe"#,
+            workingDir: #"C:\Program Files\GravityMark\bin\"#
+        )
+        let genericRootApp = LibraryItemProcessMatchInput(
+            id: UUID(),
+            prefixPath: prefix,
+            exePath: #"C:\Program Files\StoppedTool.exe"#,
+            workingDir: #"C:\Program Files"#
+        )
+
+        XCTAssertEqual(
+            LibraryItemProcessMatcher.matchProcesses(for: steamItem, in: procs).map(\.pid),
+            [601, 602]
+        )
+        XCTAssertEqual(
+            LibraryItemProcessMatcher.matchProcesses(for: gravityItem, in: procs).map(\.pid),
+            [603]
+        )
+        XCTAssertEqual(
+            LibraryItemProcessMatcher.matchProcesses(for: genericRootApp, in: procs).map(\.pid),
+            []
+        )
+    }
 }
