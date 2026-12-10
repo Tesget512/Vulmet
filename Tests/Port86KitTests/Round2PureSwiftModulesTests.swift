@@ -556,7 +556,21 @@ final class Round2PureSwiftModulesTests: XCTestCase {
         XCTAssertEqual(launchCmd.arguments, ["--bottle", "MockBottle", "explorer", "/desktop=Port86,1280x720", "C:\\game.exe", "-windowed"])
         XCTAssertEqual(launchCmd.environment["CX_BOTTLE"], "MockBottle")
         XCTAssertEqual(launchCmd.environment["MTL_HUD_ENABLED"], "1")
-        XCTAssertTrue(launchCmd.environment["NO_PROXY"]?.contains("127.0.0.1") == true)
+        XCTAssertNil(launchCmd.environment["https_proxy"])
+        XCTAssertNil(launchCmd.environment["NO_PROXY"])
+
+        let explicitProxyCmd = CrossOverBottleManager.buildLaunchCommand(
+            bottleName: "MockBottle",
+            bottlePath: bottleURL.path,
+            cxRoot: overlayRoot,
+            exePath: "C:\\game.exe",
+            customEnv: ["http_proxy": "http://127.0.0.1:7890"],
+            baseEnv: ["HTTPS_PROXY": "http://127.0.0.1:9999"]
+        )
+        XCTAssertEqual(explicitProxyCmd.environment["http_proxy"], "http://127.0.0.1:7890")
+        XCTAssertNil(explicitProxyCmd.environment["HTTPS_PROXY"])
+        XCTAssertEqual(explicitProxyCmd.environment["NO_PROXY"], "localhost,127.0.0.1,[::1],*.local,<local>")
+        XCTAssertEqual(explicitProxyCmd.environment["no_proxy"], "localhost,127.0.0.1,[::1],*.local,<local>")
 
         // Restore bottle
         let restored = try CrossOverBottleManager.restoreBottle(at: bottleURL)

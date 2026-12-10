@@ -9,7 +9,14 @@ final class WineLaunchEnvironmentTests: XCTestCase {
             frameworksDir: "/opt/winecx/frameworks",
             prefixPath: "/tmp/test-prefix",
             userDLLOverrides: ["d3d9": "n", "customdll": "n,b"],
-            baseEnv: ["https_proxy": "http://127.0.0.1:7890"]
+            baseEnv: [
+                "http_proxy": "http://127.0.0.1:7890",
+                "https_proxy": "http://127.0.0.1:7890",
+                "all_proxy": "socks5://127.0.0.1:7890",
+                "HTTP_PROXY": "http://127.0.0.1:7890",
+                "HTTPS_PROXY": "http://127.0.0.1:7890",
+                "ALL_PROXY": "socks5://127.0.0.1:7890",
+            ]
         ))
 
         let overrides = env["WINEDLLOVERRIDES"] ?? ""
@@ -44,9 +51,26 @@ final class WineLaunchEnvironmentTests: XCTestCase {
         XCTAssertTrue(dyld.contains("/opt/winecx/frameworks"))
         XCTAssertFalse(dyld.contains("moltenvkcx"))
 
-        XCTAssertTrue((env["NO_PROXY"] ?? "").contains("127.0.0.1"))
-        XCTAssertTrue((env["no_proxy"] ?? "").contains("localhost"))
-        XCTAssertTrue((env["NO_PROXY"] ?? "").contains("::1"))
+        for key in SteamCompat.proxyEnvironmentKeys {
+            XCTAssertNil(env[key], "Inherited host proxy \(key) must be stripped from Wine child env")
+        }
+        XCTAssertNil(env["NO_PROXY"])
+        XCTAssertNil(env["no_proxy"])
+    }
+
+    func testExplicitUserProxySetsStandardLoopbackNoProxy() {
+        let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/tmp/isolated/engine",
+            frameworksDir: "/tmp/isolated/frameworks",
+            prefixPath: "/tmp/test-prefix",
+            userEnv: ["http_proxy": "http://127.0.0.1:7890"],
+            baseEnv: ["HTTPS_PROXY": "http://127.0.0.1:9999"]
+        ))
+        XCTAssertEqual(env["http_proxy"], "http://127.0.0.1:7890")
+        XCTAssertNil(env["HTTPS_PROXY"], "Inherited host proxy must still be stripped")
+        XCTAssertEqual(env["NO_PROXY"], "localhost,127.0.0.1,[::1],*.local,<local>")
+        XCTAssertEqual(env["no_proxy"], "localhost,127.0.0.1,[::1],*.local,<local>")
     }
 
     func testAccelVKModeSetsNativeOverridesICDAndFullDYLDPaths() {

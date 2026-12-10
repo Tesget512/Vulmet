@@ -900,6 +900,9 @@ public enum WineLaunchEnvironment {
 
     public static func buildWithAdaptation(_ input: WineDirectLaunchInput) -> (env: [String: String], adaptation: EngineLaunchAdaptation) {
         var env = input.baseEnv
+        // Never inherit host proxy variables into Wine child processes by default; only explicit
+        // per-item `userEnv` proxy settings (applied below) may opt in, paired with standard NO_PROXY.
+        SteamCompat.stripInheritedProxyEnvironment(from: &env)
         env["WINEPREFIX"] = input.prefixPath
         env["WINEARCH"] = env["WINEARCH"] ?? "win64"
 

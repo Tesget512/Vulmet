@@ -651,6 +651,7 @@ public enum CrossOverBottleManager {
         wineArgs.append(contentsOf: arguments)
 
         var env = baseEnv
+        SteamCompat.stripInheritedProxyEnvironment(from: &env)
         env["CX_BOTTLE"] = bottleName
         if let bottlePath, !bottlePath.isEmpty {
             env["WINEPREFIX"] = bottlePath

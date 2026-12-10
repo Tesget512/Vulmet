@@ -374,4 +374,26 @@ final class SteamCompatAndHUDTests: XCTestCase {
             SteamPrefixDisplaySettings(retinaMode: true, dpi: 144)
         )
     }
+
+    func testStripInheritedProxyAndStandardLoopbackNoProxy() {
+        var env: [String: String] = [
+            "PATH": "/usr/bin",
+            "http_proxy": "http://127.0.0.1:7890",
+            "https_proxy": "http://127.0.0.1:7890",
+            "all_proxy": "socks5://127.0.0.1:7890",
+            "HTTP_PROXY": "http://127.0.0.1:7890",
+            "HTTPS_PROXY": "http://127.0.0.1:7890",
+            "ALL_PROXY": "socks5://127.0.0.1:7890",
+        ]
+        SteamCompat.stripInheritedProxyEnvironment(from: &env)
+        for key in SteamCompat.proxyEnvironmentKeys {
+            XCTAssertNil(env[key])
+        }
+        XCTAssertEqual(env["PATH"], "/usr/bin")
+
+        env["http_proxy"] = "http://127.0.0.1:7890"
+        SteamCompat.ensureLoopbackNoProxy(in: &env)
+        XCTAssertEqual(env["NO_PROXY"], "localhost,127.0.0.1,[::1],*.local,<local>")
+        XCTAssertEqual(env["no_proxy"], "localhost,127.0.0.1,[::1],*.local,<local>")
+    }
 }

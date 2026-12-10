@@ -272,15 +272,8 @@ extension BackendService {
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            // Resolve proxy into baseEnv off @MainActor to avoid blocking socket poll().
             var baseEnv = ProcessInfo.processInfo.environment
-            if baseEnv["https_proxy"] == nil && baseEnv["HTTPS_PROXY"] == nil,
-               let proxy = Self.resolvePreferredProxySync() {
-                baseEnv["http_proxy"] = proxy.url
-                baseEnv["https_proxy"] = proxy.url
-                baseEnv["HTTP_PROXY"] = proxy.url
-                baseEnv["HTTPS_PROXY"] = proxy.url
-            }
+            SteamCompat.stripInheritedProxyEnvironment(from: &baseEnv)
 
             var launchWineRoot = baseEngine.wineRoot
             var launchFWDir = baseEngine.frameworksDir

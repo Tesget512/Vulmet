@@ -211,10 +211,29 @@ public enum SteamCompat {
     ]
 
     private static let loopbackNoProxyEntries: [String] = [
-        "127.0.0.1",
         "localhost",
-        "::1",
+        "127.0.0.1",
+        "[::1]",
+        "*.local",
+        "<local>",
     ]
+
+    public static let proxyEnvironmentKeys: [String] = [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ]
+
+    /// Actively strips inherited host proxy variables from Wine child process environments so
+    /// local loopback services (e.g. `http://localhost:<port>`) are never hijacked by a host proxy.
+    public static func stripInheritedProxyEnvironment(from env: inout [String: String]) {
+        for key in proxyEnvironmentKeys {
+            env.removeValue(forKey: key)
+        }
+    }
 
     private static let steamHostSuffixes: [String] = [
         "steampowered.com",
@@ -535,8 +554,7 @@ public enum SteamCompat {
     }
 
     public static func ensureLoopbackNoProxy(in env: inout [String: String]) {
-        let proxyKeys = ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
-        let hasProxy = proxyKeys.contains { key in
+        let hasProxy = proxyEnvironmentKeys.contains { key in
             guard let val = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
             return !val.isEmpty
         }

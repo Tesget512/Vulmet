@@ -355,15 +355,9 @@ extension BackendService {
             let stdPrefix = URL(fileURLWithPath: trimmedPrefix, isDirectory: true).standardizedFileURL
             let sysReg = stdPrefix.appendingPathComponent("system.reg").path
             let supportDir = port86SupportDir
-            let preferredProxy = await resolvePreferredProxyAsync()
-            let baseEnvWithProxy: [String: String] = {
+            let cleanBaseEnv: [String: String] = {
                 var e = ProcessInfo.processInfo.environment
-                if e["https_proxy"] == nil && e["HTTPS_PROXY"] == nil, let proxy = preferredProxy {
-                    e["http_proxy"] = proxy.url
-                    e["https_proxy"] = proxy.url
-                    e["HTTP_PROXY"] = proxy.url
-                    e["HTTPS_PROXY"] = proxy.url
-                }
+                SteamCompat.stripInheritedProxyEnvironment(from: &e)
                 return e
             }()
             let resolvedEnv = await Task.detached(priority: .userInitiated) {
@@ -372,7 +366,7 @@ extension BackendService {
                     prefixPath: stdPrefix.path,
                     supportDir: supportDir,
                     locale: locale.isEmpty ? "zh_CN.UTF-8" : locale,
-                    baseEnv: baseEnvWithProxy
+                    baseEnv: cleanBaseEnv
                 )
             }.value
 
@@ -386,7 +380,7 @@ extension BackendService {
                     frameworksDir: engine.frameworksDir,
                     prefixPath: stdPrefix.path,
                     locale: locale.isEmpty ? "zh_CN.UTF-8" : locale,
-                    baseEnv: baseEnvWithProxy
+                    baseEnv: cleanBaseEnv
                 ))
                 let initRes: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                     do {

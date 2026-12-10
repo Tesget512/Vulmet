@@ -356,13 +356,9 @@ extension BackendService {
         if !basePath.contains("/usr/bin") {
             env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:" + basePath
         }
-        if env["https_proxy"] == nil && env["HTTPS_PROXY"] == nil, let proxy = resolvePreferredProxySync() {
-            env["http_proxy"] = proxy.url
-            env["https_proxy"] = proxy.url
-            env["HTTP_PROXY"] = proxy.url
-            env["HTTPS_PROXY"] = proxy.url
-        }
-        SteamCompat.ensureLoopbackNoProxy(in: &env)
+        // Decouple subprocesses (Wine, wineboot, tools) from host proxy sniffing/inheritance.
+        // App-level Swift URLSession downloads continue using `resolvePreferredProxyAsync()` directly.
+        SteamCompat.stripInheritedProxyEnvironment(from: &env)
         return env
     }
 
