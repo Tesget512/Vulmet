@@ -70,11 +70,17 @@ final class WineRegistryCommandTests: XCTestCase {
 
         XCTAssertEqual(
             WineRegistryCommandPlan.gpuAccelWebViewsPlan(disableGPUAccel: true).wineInvocations,
-            [["reg", "add", #"HKCU\Software\Valve\Steam"#, "/v", "GPUAccelWebViews", "/t", "REG_DWORD", "/d", "0", "/f"]]
+            [
+                ["reg", "add", #"HKCU\Software\Valve\Steam"#, "/v", "GPUAccelWebViews", "/t", "REG_DWORD", "/d", "0", "/f"],
+                ["reg", "add", #"HKCU\Software\Valve\Steam"#, "/v", "GPUAccelWebViewsV3", "/t", "REG_DWORD", "/d", "0", "/f"],
+            ]
         )
         XCTAssertEqual(
             WineRegistryCommandPlan.gpuAccelWebViewsPlan(disableGPUAccel: false).wineInvocations,
-            [["reg", "add", #"HKCU\Software\Valve\Steam"#, "/v", "GPUAccelWebViews", "/t", "REG_DWORD", "/d", "1", "/f"]]
+            [
+                ["reg", "add", #"HKCU\Software\Valve\Steam"#, "/v", "GPUAccelWebViews", "/t", "REG_DWORD", "/d", "1", "/f"],
+                ["reg", "add", #"HKCU\Software\Valve\Steam"#, "/v", "GPUAccelWebViewsV3", "/t", "REG_DWORD", "/d", "1", "/f"],
+            ]
         )
     }
 

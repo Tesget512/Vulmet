@@ -205,7 +205,11 @@ extension BackendService {
 
         // 1. Reuse already-installed Steam container if present.
         if preflight.alreadyInstalled {
-            let disableGPUAccel = globalSteamAntiFlicker
+            let defaultBackendKind = GraphicsBackendKind(rawValue: recommendedDefaultBackend(isElectron: false).rawValue) ?? .wine
+            let disableGPUAccel = SteamCompat.shouldDisableGPUAccelWebViews(
+                forBackend: defaultBackendKind,
+                antiFlickerEnabled: globalSteamAntiFlicker
+            )
             let existingSteamRoot = await Task.detached(priority: .utility) { () -> URL? in
                 _ = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(prefixPath: steamPrefixURL.path, disableGPUAccel: disableGPUAccel)
                 return SteamIsolationManager.findSteamRoot(in: steamPrefixURL.path)
@@ -510,7 +514,11 @@ extension BackendService {
         let layersRoot = defaultLayersRoot
         let mode = steamMode
         let wineRoot = engine.wineRoot
-        let disableGPUAccel = globalSteamAntiFlicker
+        let defaultBackendKind = GraphicsBackendKind(rawValue: recommendedDefaultBackend(isElectron: false).rawValue) ?? .wine
+        let disableGPUAccel = SteamCompat.shouldDisableGPUAccelWebViews(
+            forBackend: defaultBackendKind,
+            antiFlickerEnabled: globalSteamAntiFlicker
+        )
         let patchOutcome = await Task.detached(priority: .utility) { () -> (bootstrapReady: Bool, result: SteamIsolationResult?) in
             let bootstrapReady = SteamIsolationManager.isBootstrapComplete(steamRoot: steamRootForPatch)
             if !bootstrapReady {
@@ -635,7 +643,11 @@ extension BackendService {
         let dxvkLayer = installedLayerPath(for: .dxvk) ?? installedLayerPath(for: .dxvkUpstream)
         let wineRoot = preferredWineRoot
         let layersRoot = defaultLayersRoot
-        let disableGPUAccel = globalSteamAntiFlicker
+        let defaultBackendKind = GraphicsBackendKind(rawValue: recommendedDefaultBackend(isElectron: false).rawValue) ?? .wine
+        let disableGPUAccel = SteamCompat.shouldDisableGPUAccelWebViews(
+            forBackend: defaultBackendKind,
+            antiFlickerEnabled: globalSteamAntiFlicker
+        )
         let operationID = operations.start(
             kind: .graphicsLayer,
             title: "配置 Steam WebHelper 兼容补丁",
@@ -693,7 +705,21 @@ extension BackendService {
 
         let prefixURL = managedSteamPrefixURL
         let config = loadSteamClientConfig()
-        let disableGPUAccel = config?.steamAntiFlicker ?? globalSteamAntiFlicker
+        let configuredBackendRaw = config?.graphicsBackend ?? recommendedDefaultBackend(isElectron: false).rawValue
+        let configuredBackendKind = GraphicsBackendKind(rawValue: configuredBackendRaw) ?? .wine
+        let effectiveBackendKind = SteamCompat.resolveEffectiveSteamBackend(
+            requested: configuredBackendKind,
+            hasAMDRDNA: rdnaDetection.isAMDRDNA,
+            accelVKInstalled: installedLayerPath(for: .accelvk) != nil,
+            dxvkUpstreamInstalled: installedLayerPath(for: .dxvkUpstream) != nil,
+            d3dMetalAvailable: isD3DMetalAvailable,
+            dxvkInstalled: installedLayerPath(for: .dxvk) != nil,
+            dxmtInstalled: installedLayerPath(for: .dxmt) != nil
+        ).effective
+        let disableGPUAccel = SteamCompat.shouldDisableGPUAccelWebViews(
+            forBackend: effectiveBackendKind,
+            antiFlickerEnabled: config?.steamAntiFlicker ?? globalSteamAntiFlicker
+        )
         let launchCheck = await Task.detached(priority: .userInitiated) { () -> (URL?, Bool, Bool, SteamPrefixDisplaySettings?) in
             let root = SteamIsolationManager.findSteamRoot(in: prefixURL.path)
             var clearedInhibit = false
@@ -1064,6 +1090,93 @@ extension BackendService {
         )
         completeOperationWithAutoDismiss(id: operationID)
         return added
+    }
+
+    /// Cleanly shuts down all Steam processes inside `prefixPath` by first issuing `steam.exe -shutdown`
+    /// and waiting up to 6 seconds, then falling back to terminating ONLY lingering `isSteamProcess` PIDs
+    /// inside `prefixPath` (never killing `wineserver` or unrelated sibling apps in the same container).
+    @discardableResult
+    func gracefulShutdownSteam(prefixPath: String, wineRoot: String? = nil) async -> Bool {
+        let normPrefix = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+        guard !normPrefix.isEmpty else { return false }
+
+        SteamLifecycleGuard.shared.markShuttingDown(prefixPath: normPrefix)
+
+        let initialProcs = await Task.detached(priority: .userInitiated) {
+            ContainerProcessMonitor.runningProcesses(forPrefix: normPrefix)
+                .filter { $0.isSteamProcess }
+        }.value
+        guard !initialProcs.isEmpty else { return true }
+
+        let engine = resolveWineEngine(forRoot: wineRoot ?? "")
+            ?? resolveWineEngine(forRoot: preferredWineRoot)
+            ?? detectedWineEngines.first
+        let steamRoot = await Task.detached(priority: .userInitiated) {
+            SteamIsolationManager.findSteamRoot(in: normPrefix)
+        }.value
+
+        if let engine, let steamRoot {
+            let steamExeURL: URL = {
+                for name in ["Steam.exe", "steam.exe"] {
+                    let url = steamRoot.appendingPathComponent(name)
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        return url
+                    }
+                }
+                return steamRoot.appendingPathComponent("Steam.exe")
+            }()
+            let supportDir = port86SupportDir
+            await Task.detached(priority: .userInitiated) {
+                let env = Self.prepareMoltenVKFreeWineEnvironmentSync(
+                    engine: engine,
+                    prefixPath: normPrefix,
+                    supportDir: supportDir,
+                    userDLLOverrides: ["mscoree": "", "mshtml": ""],
+                    baseEnv: Self.buildHostEnvironmentSync()
+                )
+                _ = Self.runProcessSync(
+                    executable: engine.runner,
+                    arguments: [steamExeURL.path, "-shutdown"],
+                    environment: env,
+                    currentDirectory: steamRoot.path
+                )
+            }.value
+        }
+
+        let deadline = Date().addingTimeInterval(6.0)
+        while Date() < deadline {
+            let remaining = await Task.detached(priority: .utility) {
+                ContainerProcessMonitor.runningProcesses(forPrefix: normPrefix)
+                    .filter { $0.isSteamProcess }
+            }.value
+            if remaining.isEmpty {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+
+        let lingering = await Task.detached(priority: .userInitiated) {
+            ContainerProcessMonitor.runningProcesses(forPrefix: normPrefix)
+                .filter { $0.isSteamProcess }
+                .sorted { lhs, rhs in
+                    let lhsIsMain = lhs.windowsExecutableName.lowercased() == "steam.exe"
+                    let rhsIsMain = rhs.windowsExecutableName.lowercased() == "steam.exe"
+                    if lhsIsMain != rhsIsMain { return lhsIsMain }
+                    return lhs.pid < rhs.pid
+                }
+        }.value
+        for proc in lingering {
+            _ = await ContainerProcessMonitor.terminateSingleProcess(
+                pid: proc.pid,
+                expectedPrefixPath: normPrefix,
+                gracePeriodMs: 1000
+            )
+        }
+        let finalRemaining = await Task.detached(priority: .utility) {
+            ContainerProcessMonitor.runningProcesses(forPrefix: normPrefix)
+                .filter { $0.isSteamProcess }
+        }.value
+        return finalRemaining.isEmpty
     }
 
 }

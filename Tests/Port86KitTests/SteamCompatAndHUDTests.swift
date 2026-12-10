@@ -431,4 +431,48 @@ final class SteamCompatAndHUDTests: XCTestCase {
         XCTAssertEqual(args, ["/tmp/SteamSetup.exe"])
         XCTAssertFalse(args.contains("/S"))
     }
+
+    func testSteamCEFBackendPromotionAndGPUAccelPolicyPreventBlackScreen() {
+        XCTAssertFalse(SteamCompat.shouldDisableGPUAccelWebViews(forBackend: .accelvk, antiFlickerEnabled: true))
+        XCTAssertFalse(SteamCompat.shouldDisableGPUAccelWebViews(forBackend: .dxvk, antiFlickerEnabled: true))
+        XCTAssertFalse(SteamCompat.shouldDisableGPUAccelWebViews(forBackend: .d3dmetal, antiFlickerEnabled: true))
+        XCTAssertFalse(SteamCompat.shouldDisableGPUAccelWebViews(forBackend: .dxmt, antiFlickerEnabled: true))
+        XCTAssertTrue(SteamCompat.shouldDisableGPUAccelWebViews(forBackend: .wine, antiFlickerEnabled: true))
+
+        let promoRDNA = SteamCompat.resolveEffectiveSteamBackend(
+            requested: .wine,
+            hasAMDRDNA: true,
+            accelVKInstalled: true,
+            dxvkUpstreamInstalled: true,
+            d3dMetalAvailable: false,
+            dxvkInstalled: false,
+            dxmtInstalled: false
+        )
+        XCTAssertEqual(promoRDNA.effective, .accelvk)
+        XCTAssertNotNil(promoRDNA.promotionReason)
+
+        let promoD3DMetal = SteamCompat.resolveEffectiveSteamBackend(
+            requested: .wine,
+            hasAMDRDNA: false,
+            accelVKInstalled: false,
+            dxvkUpstreamInstalled: false,
+            d3dMetalAvailable: true,
+            dxvkInstalled: false,
+            dxmtInstalled: false
+        )
+        XCTAssertEqual(promoD3DMetal.effective, .d3dmetal)
+        XCTAssertNotNil(promoD3DMetal.promotionReason)
+
+        let alreadyAccelVK = SteamCompat.resolveEffectiveSteamBackend(
+            requested: .accelvk,
+            hasAMDRDNA: true,
+            accelVKInstalled: true,
+            dxvkUpstreamInstalled: true,
+            d3dMetalAvailable: false,
+            dxvkInstalled: false,
+            dxmtInstalled: false
+        )
+        XCTAssertEqual(alreadyAccelVK.effective, .accelvk)
+        XCTAssertNil(alreadyAccelVK.promotionReason)
+    }
 }

@@ -67,6 +67,7 @@ public enum SteamIsolationManager {
     public static let appDefaultsSection = "[Software\\\\Wine\\\\AppDefaults\\\\steamwebhelper.exe\\\\DllOverrides]"
     public static let valveSteamSection = "[Software\\\\Valve\\\\Steam]"
     public static let gpuAccelWebViewsKey = "\"GPUAccelWebViews\""
+    public static let gpuAccelWebViewsV3Key = "\"GPUAccelWebViewsV3\""
 
     /// Zeroes Wine's 16-byte DOS-stub `"Wine builtin DLL"` marker at PE offset `0x40`
     /// so Wine loads the app-local DLL copy in `Steam/bin/cef/cef.win*` as native instead
@@ -437,18 +438,32 @@ public enum SteamIsolationManager {
         let userRegURL = root.appendingPathComponent("user.reg")
         let existing = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
         let value = disableGPUAccel ? "dword:00000000" : "dword:00000001"
-        let updated = WineRegistryEditor.upsertRegValue(
+        var updated = WineRegistryEditor.upsertRegValue(
             in: existing,
             section: valveSteamSection,
             key: gpuAccelWebViewsKey,
+            value: value
+        )
+        updated = WineRegistryEditor.upsertRegValue(
+            in: updated,
+            section: valveSteamSection,
+            key: gpuAccelWebViewsV3Key,
             value: value
         )
         try updated.write(to: userRegURL, atomically: true, encoding: .utf8)
         return disableGPUAccel
     }
 
-    /// Returns `true` iff `[Software\\Valve\\Steam]` sets `"GPUAccelWebViews"=dword:00000000`.
+    /// Returns `true` iff `[Software\\Valve\\Steam]` sets `"GPUAccelWebViewsV3"=dword:00000000`
+    /// (falling back to `"GPUAccelWebViews"=dword:00000000` when `V3` is absent).
     public static func parseGPUAccelWebViewsDisabled(userReg: String) -> Bool {
+        if let rawV3 = WineRegistryEditor.readRegValue(
+            in: userReg,
+            section: valveSteamSection,
+            key: gpuAccelWebViewsV3Key
+        ) {
+            return rawV3.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "dword:00000000"
+        }
         guard let raw = WineRegistryEditor.readRegValue(
             in: userReg,
             section: valveSteamSection,
@@ -572,6 +587,12 @@ public enum SteamIsolationManager {
             in: userText,
             section: valveSteamSection,
             key: gpuAccelWebViewsKey,
+            value: disableGPUAccelWebViews ? "dword:00000000" : "dword:00000001"
+        )
+        userText = WineRegistryEditor.upsertRegValue(
+            in: userText,
+            section: valveSteamSection,
+            key: gpuAccelWebViewsV3Key,
             value: disableGPUAccelWebViews ? "dword:00000000" : "dword:00000001"
         )
         try userText.write(to: userRegURL, atomically: true, encoding: .utf8)

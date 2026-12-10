@@ -365,6 +365,28 @@ public enum ContainerProcessMonitor {
         return String(format: "%02d:%02d", minutes, secs)
     }
 
+    /// Returns `true` iff `proc` is the main `steamwebhelper.exe` browser process (owns the visible
+    /// Steam windows and macOS Dock/menu bar app) rather than a child `--type=gpu-process`/`renderer`/`utility`.
+    public static func isMainSteamWebHelperProcess(_ proc: WineRunningProcess) -> Bool {
+        guard proc.windowsExecutableName.lowercased() == "steamwebhelper.exe" else {
+            return false
+        }
+        let lower = proc.fullCommandLine.lowercased()
+        if lower.contains("--type=") {
+            return false
+        }
+        return lower.contains("-steampid=") || lower.contains("-nocrashdialog")
+    }
+
+    /// Parses `-startcount=<N>` from a main `steamwebhelper.exe` command line, if present.
+    public static func steamWebHelperStartCount(_ proc: WineRunningProcess) -> Int? {
+        let lower = proc.fullCommandLine.lowercased()
+        guard let range = lower.range(of: "-startcount=") else { return nil }
+        let tail = lower[range.upperBound...]
+        let digits = tail.prefix(while: { $0.isNumber })
+        return digits.isEmpty ? nil : Int(digits)
+    }
+
     // MARK: - Live macOS Process Inspection (Read-Only)
 
     public static func inspectProcess(pid: Int32) -> RawProcessRecord? {

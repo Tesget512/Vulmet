@@ -618,6 +618,10 @@ final class BackendService: ObservableObject {
                 }
                 self.pruneCancelledOperationIDs(for: ops)
             }
+        SteamLifecycleGuard.shared.configureShutdownHandler { [weak self] prefixPath, wineRoot in
+            guard let self else { return }
+            _ = await self.gracefulShutdownSteam(prefixPath: prefixPath, wineRoot: wineRoot)
+        }
         hydrateFromStartupSnapshot()
 
         let supportDir = port86SupportDir

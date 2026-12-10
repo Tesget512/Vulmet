@@ -301,6 +301,56 @@ public enum SteamCompat {
         return false
     }
 
+    /// Resolves whether `HKCU\Software\Valve\Steam\GPUAccelWebViews` / `GPUAccelWebViewsV3`
+    /// should be disabled (`0`) or enabled (`1`).
+    /// On D3D11 FL11+ hardware backends (AccelVK/DXVK/D3DMetal/DXMT), disabling GPU acceleration
+    /// forces CEF 126 into `--disable-gpu-compositing` software compositing, which renders a solid
+    /// black window under `wine-11.23` `winemac.drv`, so GPU acceleration must remain enabled (`false`).
+    public static func shouldDisableGPUAccelWebViews(
+        forBackend backend: GraphicsBackendKind,
+        antiFlickerEnabled: Bool
+    ) -> Bool {
+        switch backend {
+        case .accelvk, .dxvk, .d3dmetal, .dxmt:
+            return false
+        case .wine:
+            return antiFlickerEnabled
+        }
+    }
+
+    /// Resolves the effective graphics backend for `steam.exe`.
+    /// WineD3D OpenGL (`backend == .wine`) fails ANGLE D3D11 `CreateQuery` (`HRESULT 0x8876086A`)
+    /// and CEF 126 software compositing renders solid black under `winemac.drv`, so when `steam.exe`
+    /// requests `.wine` and a working D3D11 FL11+ layer is installed, promote the launch backend
+    /// automatically to prevent black windows and GPU crash loops.
+    public static func resolveEffectiveSteamBackend(
+        requested: GraphicsBackendKind,
+        hasAMDRDNA: Bool,
+        accelVKInstalled: Bool,
+        dxvkUpstreamInstalled: Bool,
+        d3dMetalAvailable: Bool,
+        dxvkInstalled: Bool,
+        dxmtInstalled: Bool
+    ) -> (effective: GraphicsBackendKind, promotionReason: String?) {
+        guard requested == .wine else {
+            return (requested, nil)
+        }
+        let reason = "WineD3D GL triggers ANGLE D3D11 CreateQuery (0x8876086A) crash and CEF 126 software compositing renders solid black under winemac.drv"
+        if hasAMDRDNA && accelVKInstalled && dxvkUpstreamInstalled {
+            return (.accelvk, reason)
+        }
+        if d3dMetalAvailable {
+            return (.d3dmetal, reason)
+        }
+        if dxmtInstalled {
+            return (.dxmt, reason)
+        }
+        if dxvkInstalled {
+            return (.dxvk, reason)
+        }
+        return (.wine, nil)
+    }
+
     public static func desktopScalingFactor(forDPI dpi: Int) -> String {
         let effectiveDPI = max(96, dpi)
         let raw = max(1.0, min(4.0, Double(effectiveDPI) / 96.0))

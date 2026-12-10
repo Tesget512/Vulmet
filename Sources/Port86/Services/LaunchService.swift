@@ -467,6 +467,23 @@ extension BackendService {
 
     func forceStopLibraryItem(_ item: LibraryItem?, killWineserver: Bool = false) async {
         let targetID = item?.id
+        let isSteamClientItem: Bool = {
+            guard let item, item.runnerMode == .customWine else { return false }
+            return item.isManagedSteamClient || (!item.isSteamGame && SteamCompat.isSteamExecutable(item.exePath))
+        }()
+        if isSteamClientItem, let item, !item.winePrefix.isEmpty {
+            let resolvedRoot = resolveEffectiveEngine(for: item).resolution.wineRoot
+            _ = await gracefulShutdownSteam(prefixPath: item.winePrefix, wineRoot: resolvedRoot)
+            if let targetID {
+                sessionProcesses.removeValue(forKey: targetID)
+                sessionLogStore.finishSession(id: targetID)
+                hudManager.sessionEnded(id: targetID)
+            }
+            if killWineserver {
+                await launchPrefixTool(prefixPath: item.winePrefix, wineRoot: resolvedRoot, crossoverBottle: nil, tool: "kill")
+            }
+            return
+        }
         if let targetID, let proc = sessionProcesses[targetID] {
             await SteamGameSessionTracker.shared.stopTracking(itemID: targetID, terminateProcesses: true)
             let pid = proc.processIdentifier

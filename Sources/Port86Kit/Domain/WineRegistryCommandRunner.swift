@@ -205,13 +205,20 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
     }
 
     public static func gpuAccelWebViewsPlan(disableGPUAccel: Bool) -> WineRegistryCommandPlan {
-        WineRegistryCommandPlan(
+        let data = disableGPUAccel ? "0" : "1"
+        return WineRegistryCommandPlan(
             wineInvocations: [
                 regAddArguments(
                     key: valveSteamKey,
                     valueName: "GPUAccelWebViews",
                     type: .dword,
-                    data: disableGPUAccel ? "0" : "1"
+                    data: data
+                ),
+                regAddArguments(
+                    key: valveSteamKey,
+                    valueName: "GPUAccelWebViewsV3",
+                    type: .dword,
+                    data: data
                 ),
             ],
             flushWithWineserver: true

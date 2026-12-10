@@ -268,8 +268,35 @@ extension BackendService {
         let d3dMetalRT = resolvedRuntimePath
         let preCmd = item.preLaunchCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         let splitArgs = splitShellArgs(item.arguments)
-        let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
+        let requestedBackendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
         let steamGameAppID: String? = item.isSteamGame ? item.resolvedSteamAppID : nil
+        let isSteamLaunch = SteamCompat.isSteamExecutable(exe)
+        let hasAMDRDNA = rdnaDetection.isAMDRDNA
+        let hasD3DMetal = isD3DMetalAvailable
+        let hasDXVKMacOS = installedLayerPath(for: .dxvk) != nil
+        let hasDXMT = installedLayerPath(for: .dxmt) != nil
+        let steamBackendDecision: (effective: GraphicsBackendKind, promotionReason: String?) = isSteamLaunch
+            ? SteamCompat.resolveEffectiveSteamBackend(
+                requested: requestedBackendKind,
+                hasAMDRDNA: hasAMDRDNA,
+                accelVKInstalled: accelVKDir != nil,
+                dxvkUpstreamInstalled: dxvkUpstreamDir != nil,
+                d3dMetalAvailable: hasD3DMetal,
+                dxvkInstalled: hasDXVKMacOS,
+                dxmtInstalled: hasDXMT
+            )
+            : (requestedBackendKind, nil)
+        let backendKind = steamBackendDecision.effective
+        let steamBackendPromotionNote: String? = steamBackendDecision.promotionReason.map { reason in
+            "[Vulmet Steam] Auto-promoted Steam CEF runtime backend: \(requestedBackendKind.rawValue) -> \(backendKind.rawValue) (\(reason))"
+        }
+        if isSteamLaunch {
+            SteamLifecycleGuard.shared.registerSteamPrefix(
+                prefixPath: item.winePrefix,
+                wineRoot: baseEngine.wineRoot,
+                frameworksDir: baseEngine.frameworksDir
+            )
+        }
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
@@ -490,14 +517,19 @@ extension BackendService {
                    (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: steamRoot)) == true {
                     steamInhibitClearedNote = "[Vulmet Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
                 }
+                let effectiveDisableGPUAccel = SteamCompat.shouldDisableGPUAccelWebViews(
+                    forBackend: backendKind,
+                    antiFlickerEnabled: steamAntiFlickerOn
+                )
                 if let applied = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(
                     prefixPath: item.winePrefix,
-                    disableGPUAccel: steamAntiFlickerOn,
+                    disableGPUAccel: effectiveDisableGPUAccel,
                     wineBinaryPath: baseEngine.runner,
                     wineserverPath: baseWineserverPath,
                     frameworksDir: baseEngine.frameworksDir
                 ) {
-                    steamGPUAccelNote = "[Vulmet Steam] Applied HKCU\\Software\\Valve\\Steam\\GPUAccelWebViews=\(applied ? 0 : 1)"
+                    let flag = applied ? 0 : 1
+                    steamGPUAccelNote = "[Vulmet Steam] Applied HKCU\\Software\\Valve\\Steam\\GPUAccelWebViews=\(flag) & GPUAccelWebViewsV3=\(flag)"
                 }
             }
 
@@ -663,6 +695,7 @@ extension BackendService {
                 engineAdaptation.msyncDowngradeLogMessage ?? "",
                 engineAdaptation.d3dMetalAdvisoryEN.map { "[Vulmet Engine] Note: \($0)" } ?? "",
                 gamepadOverrideNote ?? "",
+                steamBackendPromotionNote ?? "",
                 steamInhibitClearedNote ?? "",
                 steamGPUAccelNote ?? "",
                 steamScaleNote ?? "",
