@@ -64,6 +64,66 @@ struct LibraryCoverBanner: View {
     }
 }
 
+private struct LibraryCardMediaHeader: View {
+    let item: LibraryItem
+    let coverPath: String?
+    @State private var loadedImage: NSImage?
+
+    init(item: LibraryItem, coverPath: String?) {
+        self.item = item
+        self.coverPath = coverPath
+        let path = coverPath ?? ""
+        _loadedImage = State(initialValue: path.isEmpty ? nil : AppIconCache.shared.cachedImage(forPath: path))
+    }
+
+    var body: some View {
+        Color.primary.opacity(0.04)
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .overlay {
+                if let image = loadedImage {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                } else {
+                    ZStack {
+                        LinearGradient(
+                            colors: [
+                                Color.primary.opacity(0.025),
+                                Color.primary.opacity(0.065),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        LibraryItemIcon(item: item, size: 54)
+                            .shadow(color: Color.black.opacity(0.08), radius: 5, y: 2)
+                    }
+                }
+            }
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+            .task(id: coverPath ?? "") {
+                let path = coverPath ?? ""
+                guard !path.isEmpty else {
+                    loadedImage = nil
+                    return
+                }
+                if let cached = AppIconCache.shared.cachedImage(forPath: path) {
+                    loadedImage = cached
+                    return
+                }
+                let decoded = await AppIconCache.shared.loadImage(forPath: path)
+                if !Task.isCancelled {
+                    loadedImage = decoded
+                }
+            }
+    }
+}
+
 struct LibraryItemIcon: View {
     let item: LibraryItem
     let size: CGFloat
@@ -182,44 +242,43 @@ struct LibraryItemCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let coverPath {
-                LibraryCoverBanner(coverPath: coverPath, height: 92)
-            }
-            HStack(alignment: .top, spacing: 12) {
-                LibraryItemIcon(item: item, size: 52)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 4) {
-                        Text(item.title)
-                            .font(.headline)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .help(item.exePath)
-                        Spacer(minLength: 2)
-                        if isPersistedInStore {
-                            Button {
-                                store.toggleFavorite(id: item.id)
-                            } label: {
-                                Image(systemName: item.isFavorite ? "star.fill" : "star")
-                                    .font(.caption)
-                                    .foregroundStyle(item.isFavorite ? Color.yellow : Color.secondary.opacity(isHovering ? 0.8 : 0.4))
-                                    .frame(width: 20, height: 20)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help(item.isFavorite ? l10n.t("取消收藏置顶", "Remove Favorite") : l10n.t("收藏置顶 ★", "Favorite ★"))
-                        }
-                    }
+        VStack(alignment: .leading, spacing: 10) {
+            LibraryCardMediaHeader(item: item, coverPath: coverPath)
 
-                    Text("\(containerLabel) · \(item.graphicsBackend.title(l10n))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 4) {
+                    Text(item.title)
+                        .font(.headline)
                         .lineLimit(1)
                         .truncationMode(.tail)
-
-                    statusRow
+                        .help(item.exePath)
+                    Spacer(minLength: 2)
+                    if isPersistedInStore {
+                        Button {
+                            store.toggleFavorite(id: item.id)
+                        } label: {
+                            Image(systemName: item.isFavorite ? "star.fill" : "star")
+                                .font(.caption)
+                                .foregroundStyle(item.isFavorite ? Color.yellow : Color.secondary.opacity(isHovering ? 0.8 : 0.4))
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(item.isFavorite ? l10n.t("取消收藏置顶", "Remove Favorite") : l10n.t("收藏置顶 ★", "Favorite ★"))
+                    }
                 }
-                Spacer(minLength: 0)
+                .frame(height: 20)
+
+                Text("\(containerLabel) · \(item.graphicsBackend.title(l10n))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(height: 16, alignment: .leading)
+
+                statusRow
+                    .lineLimit(1)
+                    .frame(height: 18, alignment: .leading)
             }
 
             HStack(spacing: 8) {
@@ -237,8 +296,10 @@ struct LibraryItemCard: View {
                 .fixedSize()
                 .help(l10n.t("更多操作", "More Actions"))
             }
+            .frame(height: 26)
         }
-        .padding(14)
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color(nsColor: .controlBackgroundColor))

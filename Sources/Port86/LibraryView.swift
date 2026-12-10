@@ -8,19 +8,32 @@ private struct URLWrapper: Identifiable {
     let url: URL?
 }
 
+@MainActor
+final class LibraryToolbarCoordinator: ObservableObject {
+    enum AddAction: Equatable {
+        case installExecutable
+        case importFolder
+        case batchScan
+        case installSteam
+    }
+
+    @Published var searchText = ""
+    @Published var showInspector = true
+    @Published var showLiveLog = false
+    @Published var pendingAddAction: AddAction?
+}
+
 struct LibraryView: View {
     @ObservedObject var service: BackendService
     @ObservedObject var store: LibraryStore
+    @ObservedObject var toolbar: LibraryToolbarCoordinator
     @EnvironmentObject var l10n: L10n
 
-    @State private var searchText = ""
     @State private var filter: LibraryFilter = .all
     @State private var containerFilterID: String = ""
     @AppStorage("libraryViewMode") private var viewModeRaw: String = LibraryViewMode.grid.rawValue
     @AppStorage("librarySortOrder") private var sortOrderRaw: String = LibrarySortOrder.favoritesFirst.rawValue
     @State private var selectedItemID: UUID?
-    @State private var showInspector = true
-    @State private var showLiveLog = false
     @State private var autoScrollLog = true
     @State private var isDropTargeted = false
 
@@ -33,7 +46,7 @@ struct LibraryView: View {
     @State private var confirmBrokenRemoval = false
 
     private let gridColumns = [
-        GridItem(.adaptive(minimum: 248, maximum: 330), spacing: 14)
+        GridItem(.adaptive(minimum: 236, maximum: 360), spacing: 14)
     ]
 
     private var viewMode: LibraryViewMode {
@@ -106,7 +119,7 @@ struct LibraryView: View {
             if !containerFilterID.isEmpty, item.resolvedContainerID.rawValue != containerFilterID {
                 return false
             }
-            let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let q = toolbar.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if q.isEmpty { return true }
             return item.title.lowercased().contains(q)
                 || item.exePath.lowercased().contains(q)
@@ -124,7 +137,6 @@ struct LibraryView: View {
             .joined(separator: ",")
     }
 
-    private var steamInstalled: Bool { service.steamStatus?.installed == true }
     private var itemHealthRefreshKey: String {
         let itemSig = store.items.map { "\($0.id.uuidString):\($0.exePath):\($0.winePrefix):\($0.selectedBottle)" }.joined(separator: ";")
         let prefixCount = service.prefixes.count
@@ -166,6 +178,20 @@ struct LibraryView: View {
         .onChange(of: currentItemIDs) { _, newIDs in
             syncSelection(with: newIDs)
         }
+        .onChange(of: toolbar.pendingAddAction) { _, action in
+            guard let action else { return }
+            toolbar.pendingAddAction = nil
+            switch action {
+            case .installExecutable:
+                installerPresentation = URLWrapper(url: nil)
+            case .importFolder:
+                folderPresentation = URLWrapper(url: nil)
+            case .batchScan:
+                showBatchScan = true
+            case .installSteam:
+                showInstallSteamSheet = true
+            }
+        }
         .sheet(item: $installerPresentation) { wrap in
             InstallExecutableSheet(service: service, store: store, initialURL: wrap.url)
         }
@@ -205,7 +231,7 @@ struct LibraryView: View {
         let currentSelected = selectedItem(in: items)
 
         return VStack(spacing: 0) {
-            libraryHeaderBar
+            libraryFilterBar
             Divider()
 
             if let recovery = store.loadRecoveryWarning, !recovery.isEmpty {
@@ -240,7 +266,7 @@ struct LibraryView: View {
                     .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                     .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDrop(providers:))
 
-                    if showLiveLog {
+                    if toolbar.showLiveLog {
                         Divider()
                         LiveLogDrawerView(
                             service: service,
@@ -255,7 +281,7 @@ struct LibraryView: View {
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
 
-                if showInspector {
+                if toolbar.showInspector {
                     Divider()
                     LibraryInspectorView(
                         service: service,
@@ -265,7 +291,7 @@ struct LibraryView: View {
                         onShowLog: { item in
                             service.activeLogFilterID = item.id
                             withAnimation(.easeInOut(duration: 0.18)) {
-                                showLiveLog = true
+                                toolbar.showLiveLog = true
                             }
                         },
                         onLaunch: { launchItem($0) },
@@ -278,178 +304,81 @@ struct LibraryView: View {
         }
     }
 
-    private var libraryHeaderBar: some View {
-        let containerOptions = containerFilterOptions
-        return HStack(spacing: 10) {
-            Picker("", selection: $filter) {
-                ForEach(LibraryFilter.allCases) { itemFilter in
-                    Text(itemFilter.title(l10n)).tag(itemFilter)
-                }
+    private var categoryFilterPicker: some View {
+        Picker("", selection: $filter) {
+            ForEach(LibraryFilter.allCases) { itemFilter in
+                Text(itemFilter.title(l10n)).tag(itemFilter)
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .frame(width: 196)
-
-            Picker(
-                l10n.t("容器槽位", "Container Slot"),
-                selection: $containerFilterID
-            ) {
-                Text(l10n.t("全部容器", "All Containers")).tag("")
-                ForEach(containerOptions) { option in
-                    Text(option.label).tag(option.id)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .controlSize(.small)
-            .frame(minWidth: 108, maxWidth: 156)
-            .accessibilityIdentifier("home-container-filter")
-            .help(l10n.t("按独立容器槽位筛选应用", "Filter apps by container slot"))
-
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField(
-                    l10n.t("搜索名称、路径或容器…", "Search title, path, or container…"),
-                    text: $searchText
-                )
-                .textFieldStyle(.plain)
-                .font(.caption)
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .frame(minWidth: 180, maxWidth: 260)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(Color.primary.opacity(0.10), lineWidth: 1)
-            )
-
-            Spacer(minLength: 4)
-
-            Picker(
-                l10n.t("排序方式", "Sort By"),
-                selection: Binding(
-                    get: { sortOrder },
-                    set: { sortOrder = $0 }
-                )
-            ) {
-                ForEach(LibrarySortOrder.allCases) { order in
-                    Text(l10n.t(order.labelZH, order.labelEN)).tag(order)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .controlSize(.small)
-            .frame(width: 112)
-            .help(l10n.t("主页排序", "Sort Home"))
-
-            Picker(
-                l10n.t("视图模式", "View Mode"),
-                selection: Binding(
-                    get: { viewMode },
-                    set: { viewMode = $0 }
-                )
-            ) {
-                Image(systemName: "square.grid.2x2")
-                    .help(l10n.t("网格视图", "Grid View"))
-                    .tag(LibraryViewMode.grid)
-                Image(systemName: "list.bullet")
-                    .help(l10n.t("列表视图", "List View"))
-                    .tag(LibraryViewMode.list)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 68)
-
-            RunningSessionsToggleButton(
-                sessionStatus: service.sessionLogStore.status,
-                showLiveLog: $showLiveLog
-            )
-
-            Button {
-                let extra = Array(Set(store.items.compactMap {
-                    $0.runnerMode == .customWine && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
-                }))
-                Task { await service.refreshAll(extraPrefixes: extra) }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .rotationEffect(.degrees(service.isRefreshing ? 360 : 0))
-                    .animation(
-                        service.isRefreshing
-                            ? .linear(duration: 0.9).repeatForever(autoreverses: false)
-                            : .default,
-                        value: service.isRefreshing
-                    )
-            }
-            .buttonStyle(.borderless)
-            .disabled(service.isBusy || service.isRefreshing)
-            .help(l10n.t("刷新主页", "Refresh Home"))
-
-            Menu {
-                Button {
-                    service.presentRunCommand(preselectedPrefixPath: nil)
-                } label: {
-                    Label(l10n.t("运行命令…", "Run Command…"), systemImage: "play.rectangle")
-                }
-                Divider()
-                Button(l10n.t("安装 .exe / .msi", "Install .exe / .msi")) {
-                    installerPresentation = URLWrapper(url: nil)
-                }
-                Button(l10n.t("导入绿色文件夹", "Link Portable Folder")) {
-                    folderPresentation = URLWrapper(url: nil)
-                }
-                Button(l10n.t("批量扫描导入", "Batch Scan")) {
-                    showBatchScan = true
-                }
-                Divider()
-                if steamInstalled {
-                    Button(l10n.t("同步 Steam 游戏", "Sync Steam Games")) {
-                        Task { _ = await service.syncSteamLibrary(into: store) }
-                    }
-                    Button(l10n.t("打开 Steam", "Open Steam")) {
-                        Task {
-                            _ = await service.launchManagedSteam(
-                                language: l10n.language.steamLanguage
-                            )
-                        }
-                    }
-                } else {
-                    Button(l10n.t("安装 Steam", "Install Steam")) {
-                        showInstallSteamSheet = true
-                    }
-                }
-            } label: {
-                Label(l10n.t("添加", "Add"), systemImage: "plus")
-            }
-            .controlSize(.small)
-            .disabled(service.isBusy || service.isSteamBusy)
-            .help(l10n.t("添加应用或游戏", "Add App or Game"))
-
-            Button {
-                showInspector.toggle()
-            } label: {
-                Image(systemName: "sidebar.trailing")
-            }
-            .buttonStyle(.borderless)
-            .help(showInspector ? l10n.t("隐藏右侧详情", "Hide Inspector") : l10n.t("显示右侧详情", "Show Inspector"))
         }
-        .padding(.horizontal, 14)
-        .frame(height: 40)
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .controlSize(.small)
+        .frame(minWidth: 168, idealWidth: 186, maxWidth: 204)
+    }
+
+    private func containerFilterPicker(options: [ContainerFilterOption]) -> some View {
+        Picker(
+            l10n.t("容器槽位", "Container Slot"),
+            selection: $containerFilterID
+        ) {
+            Text(l10n.t("全部容器", "All Containers")).tag("")
+            ForEach(options) { option in
+                Text(option.label).tag(option.id)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .controlSize(.small)
+        .frame(minWidth: 108, idealWidth: 138, maxWidth: 180)
+        .accessibilityIdentifier("home-container-filter")
+        .help(l10n.t("按独立容器槽位筛选应用", "Filter apps by container slot"))
+    }
+
+    private var sortOrderPicker: some View {
+        Picker(
+            l10n.t("排序方式", "Sort By"),
+            selection: Binding(
+                get: { sortOrder },
+                set: { sortOrder = $0 }
+            )
+        ) {
+            ForEach(LibrarySortOrder.allCases) { order in
+                Text(l10n.t(order.labelZH, order.labelEN)).tag(order)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .controlSize(.small)
+        .frame(minWidth: 104, idealWidth: 116, maxWidth: 136)
+        .help(l10n.t("主页排序", "Sort Home"))
+    }
+
+    private var libraryFilterBar: some View {
+        let containerOptions = containerFilterOptions
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                categoryFilterPicker
+                containerFilterPicker(options: containerOptions)
+                Spacer(minLength: 8)
+                sortOrderPicker
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+
+            VStack(alignment: .leading, spacing: 6) {
+                categoryFilterPicker
+                HStack(spacing: 8) {
+                    containerFilterPicker(options: containerOptions)
+                    Spacer(minLength: 6)
+                    sortOrderPicker
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+        }
+        .frame(maxWidth: .infinity)
         .background(.bar)
     }
 
@@ -575,7 +504,7 @@ struct LibraryView: View {
                                 onShowLog: {
                                     service.activeLogFilterID = item.id
                                     withAnimation(.easeInOut(duration: 0.18)) {
-                                        showLiveLog = true
+                                        toolbar.showLiveLog = true
                                     }
                                 },
                                 onLaunch: { launchItem(item) },
@@ -597,7 +526,7 @@ struct LibraryView: View {
                                 onShowLog: {
                                     service.activeLogFilterID = item.id
                                     withAnimation(.easeInOut(duration: 0.18)) {
-                                        showLiveLog = true
+                                        toolbar.showLiveLog = true
                                     }
                                 },
                                 onLaunch: { launchItem(item) },
@@ -630,7 +559,7 @@ struct LibraryView: View {
     }
 }
 
-private struct RunningSessionsToggleButton: View {
+struct RunningSessionsToggleButton: View {
     @ObservedObject var sessionStatus: SessionStatusStore
     @Binding var showLiveLog: Bool
     @EnvironmentObject private var l10n: L10n

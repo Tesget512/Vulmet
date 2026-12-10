@@ -292,6 +292,8 @@ private struct MainWindowView: View {
     @EnvironmentObject private var l10n: L10n
 
     @State private var routeMountState = RouteMountState<AppRoute>(initialRoute: .library)
+    @StateObject private var libraryToolbar = LibraryToolbarCoordinator()
+    @AppStorage("libraryViewMode") private var libraryViewModeRaw: String = LibraryViewMode.grid.rawValue
     @State private var settingsSection: SettingsSection = {
         if let raw = ProcessInfo.processInfo.environment["PORT86_INITIAL_SETTINGS_SECTION"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -305,6 +307,18 @@ private struct MainWindowView: View {
         selectedRoute ?? .library
     }
 
+    private var isLibraryToolbarVisible: Bool {
+        activeRoute == .library
+            && service.onboardingState(libraryItemCount: libraryStore.items.count) == .ready
+    }
+
+    private var libraryViewModeBinding: Binding<LibraryViewMode> {
+        Binding(
+            get: { LibraryViewMode(rawValue: libraryViewModeRaw) ?? .grid },
+            set: { libraryViewModeRaw = $0.rawValue }
+        )
+    }
+
     var body: some View {
         NavigationSplitView {
             sidebar
@@ -313,9 +327,105 @@ private struct MainWindowView: View {
             detailArea
                 .navigationTitle(routeTitle(activeRoute))
                 .navigationSubtitle(routeSubtitle(activeRoute))
+                .searchable(
+                    text: $libraryToolbar.searchText,
+                    placement: .toolbar,
+                    prompt: l10n.t("搜索名称、路径或容器…", "Search title, path, or container…")
+                )
+                .toolbar {
+                    if isLibraryToolbarVisible {
+                        ToolbarItemGroup(placement: .primaryAction) {
+                            Picker(
+                                l10n.t("视图模式", "View Mode"),
+                                selection: libraryViewModeBinding
+                            ) {
+                                Image(systemName: "square.grid.2x2")
+                                    .help(l10n.t("网格视图", "Grid View"))
+                                    .tag(LibraryViewMode.grid)
+                                Image(systemName: "list.bullet")
+                                    .help(l10n.t("列表视图", "List View"))
+                                    .tag(LibraryViewMode.list)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .help(l10n.t("切换视图模式", "Switch View Mode"))
+
+                            RunningSessionsToggleButton(
+                                sessionStatus: service.sessionLogStore.status,
+                                showLiveLog: $libraryToolbar.showLiveLog
+                            )
+
+                            Button {
+                                let extra = Array(Set(libraryStore.items.compactMap {
+                                    $0.runnerMode == .customWine && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
+                                }))
+                                Task { await service.refreshAll(extraPrefixes: extra) }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .disabled(service.isBusy || service.isRefreshing)
+                            .help(l10n.t("刷新主页", "Refresh Home"))
+
+                            Menu {
+                                Button {
+                                    service.presentRunCommand(preselectedPrefixPath: nil)
+                                } label: {
+                                    Label(l10n.t("运行命令…", "Run Command…"), systemImage: "play.rectangle")
+                                }
+                                Divider()
+                                Button(l10n.t("安装 .exe / .msi", "Install .exe / .msi")) {
+                                    libraryToolbar.pendingAddAction = .installExecutable
+                                }
+                                Button(l10n.t("导入绿色文件夹", "Link Portable Folder")) {
+                                    libraryToolbar.pendingAddAction = .importFolder
+                                }
+                                Button(l10n.t("批量扫描导入", "Batch Scan")) {
+                                    libraryToolbar.pendingAddAction = .batchScan
+                                }
+                                Divider()
+                                if service.steamStatus?.installed == true {
+                                    Button(l10n.t("同步 Steam 游戏", "Sync Steam Games")) {
+                                        Task { _ = await service.syncSteamLibrary(into: libraryStore) }
+                                    }
+                                    Button(l10n.t("打开 Steam", "Open Steam")) {
+                                        Task {
+                                            _ = await service.launchManagedSteam(
+                                                language: l10n.language.steamLanguage
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Button(l10n.t("安装 Steam", "Install Steam")) {
+                                        libraryToolbar.pendingAddAction = .installSteam
+                                    }
+                                }
+                            } label: {
+                                Label(l10n.t("添加", "Add"), systemImage: "plus")
+                            }
+                            .disabled(service.isBusy || service.isSteamBusy)
+                            .help(l10n.t("添加应用或游戏", "Add App or Game"))
+
+                            Button {
+                                libraryToolbar.showInspector.toggle()
+                            } label: {
+                                Label(
+                                    libraryToolbar.showInspector
+                                        ? l10n.t("隐藏右侧详情", "Hide Inspector")
+                                        : l10n.t("显示右侧详情", "Show Inspector"),
+                                    systemImage: "sidebar.trailing"
+                                )
+                            }
+                            .help(
+                                libraryToolbar.showInspector
+                                    ? l10n.t("隐藏右侧详情", "Hide Inspector")
+                                    : l10n.t("显示右侧详情", "Show Inspector")
+                            )
+                        }
+                    }
+                }
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 980, minHeight: 660)
+        .frame(minWidth: 900, minHeight: 620)
         .task {
             OpenURLRouter.shared.handler = { urls in
                 service.handleIncomingURLs(urls)
@@ -330,6 +440,11 @@ private struct MainWindowView: View {
             guard oldRoute != newRoute else { return }
             let isColdMount = routeMountState.select(newRoute)
             RouteSwitchPerfLogger.trackSwitch(from: oldRoute, to: newRoute, isColdMount: isColdMount)
+        }
+        .onChange(of: libraryToolbar.searchText) { _, newText in
+            if !newText.isEmpty && activeRoute != .library {
+                selectedRoute = .library
+            }
         }
         .onChange(of: service.requestedTab) { _, nextTab in
             guard let nextTab else { return }
@@ -430,6 +545,7 @@ private struct MainWindowView: View {
                 libraryStore: libraryStore,
                 activeRoute: activeRoute,
                 l10n: l10n,
+                libraryToolbar: libraryToolbar,
                 settingsSection: $settingsSection
             )
                 .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
@@ -483,13 +599,14 @@ private struct DetailRouteDeckView: View {
     let libraryStore: LibraryStore
     let activeRoute: AppRoute
     let l10n: L10n
+    let libraryToolbar: LibraryToolbarCoordinator
     @Binding var settingsSection: SettingsSection
 
     var body: some View {
         AppKitRouteDeck(activeRoute: activeRoute, l10n: l10n) { route in
             switch route {
             case .library:
-                AnyView(LibraryView(service: service, store: libraryStore))
+                AnyView(LibraryView(service: service, store: libraryStore, toolbar: libraryToolbar))
             case .containers:
                 AnyView(ContainersView(service: service, store: libraryStore))
             case .settings:
