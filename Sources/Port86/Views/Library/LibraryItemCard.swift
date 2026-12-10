@@ -65,6 +65,9 @@ struct LibraryCoverBanner: View {
 }
 
 private struct LibraryCardMediaHeader: View {
+    private static let mediaHeight: CGFloat = 120
+    private static let placeholderIconSize: CGFloat = 46
+
     let item: LibraryItem
     let coverPath: String?
     @State private var loadedImage: NSImage?
@@ -78,7 +81,6 @@ private struct LibraryCardMediaHeader: View {
 
     var body: some View {
         Color.primary.opacity(0.04)
-            .aspectRatio(16.0 / 9.0, contentMode: .fit)
             .overlay {
                 if let image = loadedImage {
                     Image(nsImage: image)
@@ -95,11 +97,13 @@ private struct LibraryCardMediaHeader: View {
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
-                        LibraryItemIcon(item: item, size: 54)
+                        LibraryItemIcon(item: item, size: Self.placeholderIconSize)
                             .shadow(color: Color.black.opacity(0.08), radius: 5, y: 2)
                     }
                 }
             }
+            .frame(maxWidth: .infinity)
+            .frame(height: Self.mediaHeight)
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .overlay(

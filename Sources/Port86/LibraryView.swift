@@ -45,9 +45,36 @@ struct LibraryView: View {
     @State private var showInstallSteamSheet = false
     @State private var confirmBrokenRemoval = false
 
-    private let gridColumns = [
-        GridItem(.adaptive(minimum: 236, maximum: 360), spacing: 14)
-    ]
+    private enum LibraryGridMetrics {
+        static let standardCardWidth: CGFloat = 224
+        static let spacing: CGFloat = 14
+        static let contentPadding: CGFloat = 18
+
+        struct ColumnLayout {
+            let columns: [GridItem]
+            let cardWidth: CGFloat
+            let gridWidth: CGFloat
+        }
+
+        static func columnLayout(for availableWidth: CGFloat) -> ColumnLayout {
+            let innerWidth = max(0, availableWidth - contentPadding * 2)
+            let cardWidth = (innerWidth > 0 && innerWidth < standardCardWidth)
+                ? innerWidth
+                : standardCardWidth
+            let count: Int
+            if innerWidth <= cardWidth {
+                count = 1
+            } else {
+                count = max(1, Int(floor((innerWidth + spacing) / (cardWidth + spacing))))
+            }
+            let columns = Array(
+                repeating: GridItem(.fixed(cardWidth), spacing: spacing, alignment: .top),
+                count: count
+            )
+            let gridWidth = CGFloat(count) * cardWidth + CGFloat(max(0, count - 1)) * spacing
+            return ColumnLayout(columns: columns, cardWidth: cardWidth, gridWidth: gridWidth)
+        }
+    }
 
     private var viewMode: LibraryViewMode {
         get { LibraryViewMode(rawValue: viewModeRaw) ?? .grid }
@@ -489,10 +516,15 @@ struct LibraryView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ScrollView {
-                if viewMode == .grid {
-                    LazyVGrid(columns: gridColumns, spacing: 14) {
+        } else if viewMode == .grid {
+            GeometryReader { proxy in
+                let layout = LibraryGridMetrics.columnLayout(for: proxy.size.width)
+                ScrollView {
+                    LazyVGrid(
+                        columns: layout.columns,
+                        alignment: .leading,
+                        spacing: LibraryGridMetrics.spacing
+                    ) {
                         ForEach(items) { item in
                             LibraryItemCard(
                                 service: service,
@@ -510,32 +542,38 @@ struct LibraryView: View {
                                 onLaunch: { launchItem(item) },
                                 onRequestUninstall: { uninstallingItem = item }
                             )
+                            .frame(width: layout.cardWidth)
                         }
                     }
-                    .padding(18)
-                } else {
-                    LazyVStack(spacing: 4) {
-                        ForEach(items) { item in
-                            LibraryItemListRow(
-                                service: service,
-                                store: store,
-                                item: item,
-                                isSelected: selectedID == item.id,
-                                onSelect: { selectedItemID = item.id },
-                                onEdit: { editingItem = item },
-                                onShowLog: {
-                                    service.activeLogFilterID = item.id
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        toolbar.showLiveLog = true
-                                    }
-                                },
-                                onLaunch: { launchItem(item) },
-                                onRequestUninstall: { uninstallingItem = item }
-                            )
-                        }
-                    }
-                    .padding(14)
+                    .frame(width: layout.gridWidth, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(LibraryGridMetrics.contentPadding)
                 }
+                .scrollContentBackground(.hidden)
+            }
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    ForEach(items) { item in
+                        LibraryItemListRow(
+                            service: service,
+                            store: store,
+                            item: item,
+                            isSelected: selectedID == item.id,
+                            onSelect: { selectedItemID = item.id },
+                            onEdit: { editingItem = item },
+                            onShowLog: {
+                                service.activeLogFilterID = item.id
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    toolbar.showLiveLog = true
+                                }
+                            },
+                            onLaunch: { launchItem(item) },
+                            onRequestUninstall: { uninstallingItem = item }
+                        )
+                    }
+                }
+                .padding(14)
             }
             .scrollContentBackground(.hidden)
         }
