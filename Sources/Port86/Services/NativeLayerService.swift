@@ -542,6 +542,46 @@ extension BackendService {
 
         for (kind, stepLabel, base, span) in steps {
             if cancelledOperationIDs.contains(opID) { return false }
+            if kind == .vkd3dProton,
+               let bundled = VKD3DProtonPatchInspector.locateBundledPatchedArchive(bundleResourceURL: Bundle.main.resourceURL) {
+                layerDownloadPhase = "extracting"
+                layerDownloadProgress = base + span * 0.4
+                layerDownloadStatusText = "\(stepLabel) 安装内置补丁版 \(bundled.version)…"
+                operations.update(
+                    id: opID,
+                    phase: "\(stepLabel) 安装内置补丁版 \(bundled.version)…",
+                    detail: bundled.url.lastPathComponent,
+                    progress: base + span * 0.4
+                )
+                let supportDir = port86SupportDir
+                let bundledResult: Result<String, Error> = await Task.detached(priority: .userInitiated) {
+                    do {
+                        let sha = try Self.computeFileSHA256(at: bundled.url)
+                        let path = try Self.extractAndInstallLayerSync(
+                            kind: .vkd3dProton,
+                            archiveURL: bundled.url,
+                            version: bundled.version,
+                            sha256: sha,
+                            sourceURL: "bundled://vulmet/vkd3d-proton/\(bundled.version)",
+                            supportDir: supportDir
+                        )
+                        return .success(path)
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+                switch bundledResult {
+                case .success:
+                    layerDownloadProgress = base + span
+                    layerDownloadStatusText = "\(stepLabel) 完成"
+                    continue
+                case .failure(let err):
+                    let msg = "\(stepLabel) 安装内置补丁版失败：\(err.localizedDescription)"
+                    lastError = msg
+                    operations.fail(id: opID, error: msg)
+                    return false
+                }
+            }
             layerDownloadStatusText = "\(stepLabel) 获取 Release…"
             operations.update(id: opID, phase: "\(stepLabel) 获取 Release…", progress: base)
             let releases: [GcenxRelease]
@@ -604,7 +644,8 @@ extension BackendService {
         let vkd3dPath = installedLayerPath(for: .vkd3dProton)
         let dxvkPath = installedLayerPath(for: .dxvkUpstream)
         let accelvkLayer = graphicsLayers.first(where: { $0.kind == ManagedLayerKind.accelvk.rawValue && $0.installed })
-        guard vkd3dPath != nil || dxvkPath != nil else {
+        let bundledVKD3D = VKD3DProtonPatchInspector.locateBundledPatchedArchive(bundleResourceURL: Bundle.main.resourceURL)
+        guard vkd3dPath != nil || dxvkPath != nil || bundledVKD3D != nil else {
             lastError = "请先在「设置 → 图形转译层」安装 AccelVK 三件套（vkd3d-proton 与 DXVK）。"
             return false
         }
@@ -624,9 +665,23 @@ extension BackendService {
         let isCrossOver = Self.isCrossOverBottlePath(prefixPath)
         let engine = isCrossOver ? nil : resolveWineEngine(forRoot: prefixWineRoot ?? "")
         let supportDir = port86SupportDir
+        let bundleResURL = Bundle.main.resourceURL
 
-        let res: Result<Int, Error> = await Task.detached(priority: .userInitiated) {
+        let res: Result<(Int, Bool), Error> = await Task.detached(priority: .userInitiated) {
             do {
+                var effectiveVKD3DPath = vkd3dPath
+                var effectiveVKD3DVer = vkd3dVer
+                var didUpgradeLayer = false
+                if let resolved = Self.ensurePatchedVKD3DProtonLayerSync(
+                    supportDir: supportDir,
+                    bundleResourceURL: bundleResURL,
+                    currentDir: vkd3dPath,
+                    currentVersion: vkd3dVer
+                ) {
+                    effectiveVKD3DPath = resolved.path
+                    effectiveVKD3DVer = resolved.version
+                    didUpgradeLayer = resolved.didUpgrade
+                }
                 let engineConfig = Self.resolveRegistryEngineConfigSync(
                     engine: engine,
                     targetRoot: prefixPath,
@@ -635,25 +690,28 @@ extension BackendService {
                 )
                 let count = try Self.deployAccelVKDLLsSync(
                     prefixPath: prefixPath,
-                    vkd3dDir: vkd3dPath,
+                    vkd3dDir: effectiveVKD3DPath,
                     dxvkDir: dxvkPath,
                     accelvkVersion: accelVer,
-                    vkd3dVersion: vkd3dVer,
+                    vkd3dVersion: effectiveVKD3DVer,
                     dxvkVersion: dxvkVer,
                     wineBinaryPath: engineConfig?.wineBinaryPath,
                     wineserverPath: engineConfig?.wineserverPath,
                     frameworksDir: engineConfig?.frameworksDir
                 )
-                return .success(count)
+                return .success((count, didUpgradeLayer))
             } catch {
                 return .failure(error)
             }
         }.value
 
         switch res {
-        case .success(let count):
+        case .success(let (count, didUpgradeLayer)):
             operations.update(id: opID, phase: "部署完成", detail: "已部署 \(count) 个 DLL", progress: 1.0)
             completeOperationWithAutoDismiss(id: opID)
+            if didUpgradeLayer {
+                await refreshLayers()
+            }
             await refreshPrefixes()
             return true
         case .failure(let err):
@@ -691,6 +749,80 @@ extension BackendService {
     }
 
     // MARK: - Synchronous Background Helpers (Nonisolated)
+
+    /// Ensures the managed `vkd3d-proton` layer ships the Port86 `allow_fl_without_sparse` patch
+    /// required for D3D12 Feature Level 12_0+ on macOS AccelVK (where `TiledResourcesTier == 0`).
+    /// If the currently active layer is an unpatched upstream build, promotes any existing patched
+    /// version under `Layers/vkd3d-proton/` or extracts the bundled patched archive from `Vulmet.app`.
+    nonisolated static func ensurePatchedVKD3DProtonLayerSync(
+        supportDir: URL,
+        bundleResourceURL: URL?,
+        currentDir: String?,
+        currentVersion: String?
+    ) -> (path: String, version: String, didUpgrade: Bool, reason: String?)? {
+        let fm = FileManager.default
+        if let currentDir, !currentDir.isEmpty,
+           VKD3DProtonPatchInspector.layerSupportsAllowFLWithoutSparse(layerDir: currentDir) {
+            let ver = (currentVersion?.isEmpty == false)
+                ? currentVersion!
+                : URL(fileURLWithPath: currentDir).lastPathComponent
+            return (currentDir, ver, false, nil)
+        }
+
+        let kindRoot = supportDir
+            .appendingPathComponent("Layers", isDirectory: true)
+            .appendingPathComponent(ManagedLayerKind.vkd3dProton.storageFolderName, isDirectory: true)
+
+        if let entries = try? fm.contentsOfDirectory(
+            at: kindRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let patchedCandidates = entries
+                .filter { dir in
+                    var isDir: ObjCBool = false
+                    guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { return false }
+                    return VKD3DProtonPatchInspector.layerSupportsAllowFLWithoutSparse(layerDir: dir.path)
+                }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
+
+            if let chosen = patchedCandidates.first {
+                let version = chosen.lastPathComponent
+                let coreURL = chosen.appendingPathComponent("x64/d3d12core.dll")
+                let sha = try? computeFileSHA256(at: coreURL)
+                let meta = LayerCurrentMetadata(
+                    kind: ManagedLayerKind.vkd3dProton.rawValue,
+                    version: version,
+                    path: chosen.path,
+                    sha256: sha,
+                    sourceUrl: "local-patch://port86/vkd3d-proton/\(version)",
+                    installedAt: Int(Date().timeIntervalSince1970)
+                )
+                let enc = JSONEncoder()
+                enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                if let data = try? enc.encode(meta) {
+                    try? data.write(to: kindRoot.appendingPathComponent("current.json"), options: .atomic)
+                }
+                return (chosen.path, version, true, "promoted_existing_patched_vkd3d(\(version))")
+            }
+        }
+
+        if let bundled = VKD3DProtonPatchInspector.locateBundledPatchedArchive(bundleResourceURL: bundleResourceURL),
+           let sha = try? computeFileSHA256(at: bundled.url),
+           let installedPath = try? extractAndInstallLayerSync(
+               kind: .vkd3dProton,
+               archiveURL: bundled.url,
+               version: bundled.version,
+               sha256: sha,
+               sourceURL: "bundled://vulmet/vkd3d-proton/\(bundled.version)",
+               supportDir: supportDir
+           ),
+           VKD3DProtonPatchInspector.layerSupportsAllowFLWithoutSparse(layerDir: installedPath) {
+            return (installedPath, bundled.version, true, "installed_bundled_patched_vkd3d(\(bundled.version))")
+        }
+
+        return nil
+    }
 
     nonisolated static func computeFileSHA256(at url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)

@@ -210,6 +210,71 @@ final class GraphicsProbeAndAudioHealthTests: XCTestCase {
         XCTAssertNil(synced.reason)
     }
 
+    func testVKD3DProtonPatchInspectorAndSyncPolicyDetectMissingAllowFLPatch() throws {
+        let tmp = try makeTempDir("vkd3d-patch")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let prefix = tmp.appendingPathComponent("Prefix", isDirectory: true)
+        let sys32 = prefix.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+        let vkd3dDir = tmp.appendingPathComponent("vkd3d/x64", isDirectory: true)
+        let bundleLayers = tmp.appendingPathComponent("BundleRes/layers", isDirectory: true)
+        try FileManager.default.createDirectory(at: sys32, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vkd3dDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: bundleLayers, withIntermediateDirectories: true)
+
+        // Same size (64 bytes), but source carries allow_fl_without_sparse while prefix DLL does not.
+        let patchedBytes = Data("MZ_HEADER__allow_fl_without_sparse__PADDING_0123456789ABCDEF0123".utf8)
+        let unpatchedBytes = Data("MZ_HEADER__upstream_vkd3d_proton____PADDING_0123456789ABCDEF0123".utf8)
+        XCTAssertEqual(patchedBytes.count, unpatchedBytes.count)
+
+        let srcCore = vkd3dDir.appendingPathComponent("d3d12core.dll")
+        let dstCore = sys32.appendingPathComponent("d3d12core.dll")
+        try patchedBytes.write(to: srcCore)
+        try unpatchedBytes.write(to: dstCore)
+
+        XCTAssertTrue(VKD3DProtonPatchInspector.d3d12CoreSupportsAllowFLWithoutSparse(at: srcCore.path))
+        XCTAssertFalse(VKD3DProtonPatchInspector.d3d12CoreSupportsAllowFLWithoutSparse(at: dstCore.path))
+        XCTAssertTrue(VKD3DProtonPatchInspector.layerSupportsAllowFLWithoutSparse(layerDir: tmp.appendingPathComponent("vkd3d").path))
+
+        let marker = """
+        {"accelvk_version":"b918923","vkd3d_version":"v3.2-port86.1","dxvk_version":"v3.2.1","deployed_at":10}
+        """
+        try Data(marker.utf8).write(to: prefix.appendingPathComponent(".vulmet-accelvk.json"))
+
+        let missingPatch = AccelVKDeploymentSyncPolicy.evaluate(
+            prefixPath: prefix.path,
+            installedAccelVKVersion: "b918923",
+            installedVKD3DVersion: "v3.2-port86.1",
+            installedDXVKVersion: "v3.2.1",
+            vkd3dDir: tmp.appendingPathComponent("vkd3d").path,
+            dxvkDir: nil
+        )
+        XCTAssertTrue(missingPatch.needsRedeploy)
+        XCTAssertEqual(missingPatch.reason, "d3d12core_missing_allow_fl_without_sparse")
+
+        // Copying patched DLL clears the redeploy requirement.
+        try patchedBytes.write(to: dstCore)
+        let clean = AccelVKDeploymentSyncPolicy.evaluate(
+            prefixPath: prefix.path,
+            installedAccelVKVersion: "b918923",
+            installedVKD3DVersion: "v3.2-port86.1",
+            installedDXVKVersion: "v3.2.1",
+            vkd3dDir: tmp.appendingPathComponent("vkd3d").path,
+            dxvkDir: nil
+        )
+        XCTAssertFalse(clean.needsRedeploy)
+        XCTAssertNil(clean.reason)
+
+        // Bundled patched archive discovery in bundleResourceURL/layers
+        let bundledArchive = bundleLayers.appendingPathComponent(VKD3DProtonPatchInspector.bundledArchiveFileName)
+        try Data("zstd-stub".utf8).write(to: bundledArchive)
+        let located = VKD3DProtonPatchInspector.locateBundledPatchedArchive(
+            bundleResourceURL: tmp.appendingPathComponent("BundleRes", isDirectory: true)
+        )
+        XCTAssertEqual(located?.url.standardizedFileURL, bundledArchive.standardizedFileURL)
+        XCTAssertEqual(located?.version, VKD3DProtonPatchInspector.bundledVersion)
+    }
+
     func testPrefixAudioHealthInspectorDetectsAndRepairsWinetricksFAudioAndDriver() throws {
         let tmp = try makeTempDir("audio-health")
         defer { try? FileManager.default.removeItem(at: tmp) }

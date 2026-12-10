@@ -259,6 +259,7 @@ extension BackendService {
             : (globalSteamAntiFlicker && item.steamAntiFlicker)
         let steamUIScaleMode = item.steamUIScaleOverride ?? globalSteamUIScale
         let supportDir = port86SupportDir
+        let bundleResURL = Bundle.main.resourceURL
         let vkd3dDir = installedLayerPath(for: .vkd3dProton)
         let dxvkUpstreamDir = installedLayerPath(for: .dxvkUpstream)
         let accelVer = graphicsLayers.first(where: { $0.kind == ManagedLayerKind.accelvk.rawValue })?.version
@@ -307,33 +308,56 @@ extension BackendService {
             }
 
             if backendKind == .accelvk, let accelDir = accelVKDir {
+                var effectiveVKD3DDir = vkd3dDir
+                var effectiveVKD3DVer = vkd3dVer
+                if let patchedVKD3D = Self.ensurePatchedVKD3DProtonLayerSync(
+                    supportDir: supportDir,
+                    bundleResourceURL: bundleResURL,
+                    currentDir: vkd3dDir,
+                    currentVersion: vkd3dVer
+                ) {
+                    effectiveVKD3DDir = patchedVKD3D.path
+                    effectiveVKD3DVer = patchedVKD3D.version
+                    if patchedVKD3D.didUpgrade {
+                        let upgradeReason = patchedVKD3D.reason ?? "upgrade"
+                        let newVer = patchedVKD3D.version
+                        Task { @MainActor [weak self] in
+                            self?.appendSessionLog(
+                                itemID: itemID,
+                                text: "[Vulmet AccelVK] Auto-upgraded vkd3d-proton layer (\(upgradeReason)): \(vkd3dVer ?? "none") -> \(newVer) (allow_fl_without_sparse)\n"
+                            )
+                            await self?.refreshLayers()
+                        }
+                    }
+                }
                 // Ensure vkd3d-proton / DXVK DLLs are deployed and kept in sync when managed layers update
                 let syncCheck = AccelVKDeploymentSyncPolicy.evaluate(
                     prefixPath: item.winePrefix,
                     installedAccelVKVersion: accelVer,
-                    installedVKD3DVersion: vkd3dVer,
+                    installedVKD3DVersion: effectiveVKD3DVer,
                     installedDXVKVersion: dxvkVer,
-                    vkd3dDir: vkd3dDir,
+                    vkd3dDir: effectiveVKD3DDir,
                     dxvkDir: dxvkUpstreamDir
                 )
                 if syncCheck.needsRedeploy,
-                   (vkd3dDir != nil || dxvkUpstreamDir != nil) {
+                   (effectiveVKD3DDir != nil || dxvkUpstreamDir != nil) {
                     _ = try? Self.deployAccelVKDLLsSync(
                         prefixPath: item.winePrefix,
-                        vkd3dDir: vkd3dDir,
+                        vkd3dDir: effectiveVKD3DDir,
                         dxvkDir: dxvkUpstreamDir,
                         accelvkVersion: accelVer,
-                        vkd3dVersion: vkd3dVer,
+                        vkd3dVersion: effectiveVKD3DVer,
                         dxvkVersion: dxvkVer,
                         wineBinaryPath: baseEngine.runner,
                         wineserverPath: baseWineserverPath,
                         frameworksDir: baseEngine.frameworksDir
                     )
                     let reason = syncCheck.reason ?? "sync"
+                    let syncedVKD3DVer = effectiveVKD3DVer
                     Task { @MainActor [weak self] in
                         self?.appendSessionLog(
                             itemID: itemID,
-                            text: "[Vulmet AccelVK] Auto-synced prefix DLLs (\(reason)): vkd3d=\(vkd3dVer ?? "-") dxvk=\(dxvkVer ?? "-") accelvk=\(accelVer ?? "-")\n"
+                            text: "[Vulmet AccelVK] Auto-synced prefix DLLs (\(reason)): vkd3d=\(syncedVKD3DVer ?? "-") dxvk=\(dxvkVer ?? "-") accelvk=\(accelVer ?? "-")\n"
                         )
                     }
                 }

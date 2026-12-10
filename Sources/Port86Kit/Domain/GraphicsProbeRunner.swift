@@ -277,6 +277,101 @@ public enum GraphicsProbeLocator {
 
 // MARK: - AccelVK Prefix Deployment Sync Policy
 
+public struct BundledPatchedVKD3DArchive: Equatable, Sendable {
+    public let url: URL
+    public let version: String
+
+    public init(url: URL, version: String) {
+        self.url = url
+        self.version = version
+    }
+}
+
+public enum VKD3DProtonPatchInspector {
+    public static let allowFLMarker = "allow_fl_without_sparse"
+    public static let bundledVersion = "v3.2-port86.1"
+    public static let bundledArchiveFileName = "vkd3d-proton-\(bundledVersion).tar.zst"
+    private static let markerBytes = Data(allowFLMarker.utf8)
+
+    /// Scans a `d3d12core.dll` binary for the Port86 `allow_fl_without_sparse` config flag string.
+    public static func d3d12CoreSupportsAllowFLWithoutSparse(at dllPath: String) -> Bool {
+        let trimmed = dllPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              FileManager.default.fileExists(atPath: trimmed),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: trimmed), options: .mappedIfSafe) else {
+            return false
+        }
+        return data.range(of: markerBytes) != nil
+    }
+
+    /// Checks whether an installed `vkd3d-proton` layer directory ships a patched `x64/d3d12core.dll`.
+    public static func layerSupportsAllowFLWithoutSparse(layerDir: String) -> Bool {
+        let corePath = URL(fileURLWithPath: layerDir, isDirectory: true)
+            .appendingPathComponent("x64/d3d12core.dll").path
+        return d3d12CoreSupportsAllowFLWithoutSparse(at: corePath)
+    }
+
+    /// Extracts a version label like `v3.2-port86.1` from `vkd3d-proton-v3.2-port86.1.tar.zst`.
+    public static func extractVersion(fromArchiveName name: String) -> String? {
+        let lower = name.lowercased()
+        guard lower.hasPrefix("vkd3d-proton-"), lower.hasSuffix(".tar.zst") else {
+            return nil
+        }
+        let start = name.index(name.startIndex, offsetBy: "vkd3d-proton-".count)
+        let end = name.index(name.endIndex, offsetBy: -".tar.zst".count)
+        guard start < end else { return nil }
+        let raw = String(name[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? nil : raw
+    }
+
+    /// Locates the bundled patched `vkd3d-proton` archive inside `Vulmet.app/Contents/Resources/layers/`
+    /// (or repo `Resources/layers/` during local development).
+    public static func locateBundledPatchedArchive(
+        bundleResourceURL: URL? = Bundle.main.resourceURL,
+        extraDirectories: [String] = []
+    ) -> BundledPatchedVKD3DArchive? {
+        let fm = FileManager.default
+        var dirs: [URL] = []
+        var seen = Set<String>()
+        func addDir(_ url: URL) {
+            let std = url.standardizedFileURL.path
+            guard !std.isEmpty, seen.insert(std).inserted else { return }
+            dirs.append(URL(fileURLWithPath: std, isDirectory: true))
+        }
+        if let bundleResourceURL {
+            addDir(bundleResourceURL.appendingPathComponent("layers", isDirectory: true))
+        }
+        for dir in extraDirectories where !dir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            addDir(URL(fileURLWithPath: dir, isDirectory: true))
+        }
+        let cwd = fm.currentDirectoryPath
+        addDir(URL(fileURLWithPath: cwd, isDirectory: true).appendingPathComponent("Resources/layers", isDirectory: true))
+
+        for dir in dirs {
+            let exact = dir.appendingPathComponent(bundledArchiveFileName)
+            if fm.fileExists(atPath: exact.path) {
+                return BundledPatchedVKD3DArchive(url: exact, version: bundledVersion)
+            }
+            guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+                continue
+            }
+            let matches = entries
+                .filter { url in
+                    let name = url.lastPathComponent.lowercased()
+                    return name.hasPrefix("vkd3d-proton-")
+                        && name.contains("port86")
+                        && name.hasSuffix(".tar.zst")
+                }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
+            if let chosen = matches.first,
+               let version = extractVersion(fromArchiveName: chosen.lastPathComponent) {
+                return BundledPatchedVKD3DArchive(url: chosen, version: version)
+            }
+        }
+        return nil
+    }
+}
+
 public struct AccelVKDeploymentSyncCheck: Equatable, Sendable {
     public let needsRedeploy: Bool
     public let reason: String?
@@ -367,6 +462,13 @@ public enum AccelVKDeploymentSyncPolicy {
             if let srcSz = fileSize(srcCore) {
                 guard let dstSz = fileSize(dstCore), dstSz == srcSz else {
                     return AccelVKDeploymentSyncCheck(needsRedeploy: true, reason: "d3d12core_size_mismatch")
+                }
+                if VKD3DProtonPatchInspector.d3d12CoreSupportsAllowFLWithoutSparse(at: srcCore.path),
+                   !VKD3DProtonPatchInspector.d3d12CoreSupportsAllowFLWithoutSparse(at: dstCore.path) {
+                    return AccelVKDeploymentSyncCheck(
+                        needsRedeploy: true,
+                        reason: "d3d12core_missing_allow_fl_without_sparse"
+                    )
                 }
             }
         }

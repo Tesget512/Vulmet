@@ -255,21 +255,32 @@ extension BackendService {
                 }
 
                 if backendKind == .accelvk, let accelDir = accelVKDir {
+                    var effectiveVKD3DDir = vkd3dDir
+                    var effectiveVKD3DVer = vkd3dVer
+                    if let patchedVKD3D = Self.ensurePatchedVKD3DProtonLayerSync(
+                        supportDir: supportDir,
+                        bundleResourceURL: bundleResURL,
+                        currentDir: vkd3dDir,
+                        currentVersion: vkd3dVer
+                    ) {
+                        effectiveVKD3DDir = patchedVKD3D.path
+                        effectiveVKD3DVer = patchedVKD3D.version
+                    }
                     let syncCheck = AccelVKDeploymentSyncPolicy.evaluate(
                         prefixPath: targetPrefix,
                         installedAccelVKVersion: accelVer,
-                        installedVKD3DVersion: vkd3dVer,
+                        installedVKD3DVersion: effectiveVKD3DVer,
                         installedDXVKVersion: dxvkVer,
-                        vkd3dDir: vkd3dDir,
+                        vkd3dDir: effectiveVKD3DDir,
                         dxvkDir: dxvkUpstreamDir
                     )
-                    if syncCheck.needsRedeploy, (vkd3dDir != nil || dxvkUpstreamDir != nil) {
+                    if syncCheck.needsRedeploy, (effectiveVKD3DDir != nil || dxvkUpstreamDir != nil) {
                         _ = try? Self.deployAccelVKDLLsSync(
                             prefixPath: targetPrefix,
-                            vkd3dDir: vkd3dDir,
+                            vkd3dDir: effectiveVKD3DDir,
                             dxvkDir: dxvkUpstreamDir,
                             accelvkVersion: accelVer,
-                            vkd3dVersion: vkd3dVer,
+                            vkd3dVersion: effectiveVKD3DVer,
                             dxvkVersion: dxvkVer,
                             wineBinaryPath: baseEngine.runner,
                             wineserverPath: baseWineserverPath,

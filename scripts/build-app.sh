@@ -121,6 +121,11 @@ BUNDLED_GFX_PROBE="$REPO_ROOT/Resources/tools/vulmet-probe.exe"
 if [ ! -f "$BUNDLED_GFX_PROBE" ] && [ -x "$REPO_ROOT/scripts/build-gfx-probe.sh" ]; then
   "$REPO_ROOT/scripts/build-gfx-probe.sh" "$BUNDLED_GFX_PROBE" || true
 fi
+BUNDLED_VKD3D_ARCHIVE="$REPO_ROOT/Resources/layers/vkd3d-proton-v3.2-port86.1.tar.zst"
+if [ ! -f "$BUNDLED_VKD3D_ARCHIVE" ] && [ -x "$REPO_ROOT/scripts/vkd3d-proton-patch/build-vkd3d-proton.sh" ]; then
+  mkdir -p "$REPO_ROOT/Resources/layers"
+  "$REPO_ROOT/scripts/vkd3d-proton-patch/build-vkd3d-proton.sh" --out-dir "$REPO_ROOT/Resources/layers" || true
+fi
 case "$(head -n 1 "$BUNDLED_WINETRICKS")" in
   '#!'*) ;;
   *)
@@ -161,6 +166,11 @@ chmod 755 "$APP_BUNDLE/Contents/Resources/tools/winetricks"
 if [ -f "$BUNDLED_GFX_PROBE" ]; then
   cp -p "$BUNDLED_GFX_PROBE" "$APP_BUNDLE/Contents/Resources/tools/vulmet-probe.exe"
   chmod 755 "$APP_BUNDLE/Contents/Resources/tools/vulmet-probe.exe"
+fi
+if [ -f "$BUNDLED_VKD3D_ARCHIVE" ]; then
+  mkdir -p "$APP_BUNDLE/Contents/Resources/layers"
+  cp -p "$BUNDLED_VKD3D_ARCHIVE" "$APP_BUNDLE/Contents/Resources/layers/"
+  [ -f "${BUNDLED_VKD3D_ARCHIVE}.sha256" ] && cp -p "${BUNDLED_VKD3D_ARCHIVE}.sha256" "$APP_BUNDLE/Contents/Resources/layers/"
 fi
 cp -p "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/share/Vulmet-LICENSE"
 cp -p "$REPO_ROOT/README.md" "$APP_BUNDLE/Contents/Resources/share/Vulmet-README.md"
