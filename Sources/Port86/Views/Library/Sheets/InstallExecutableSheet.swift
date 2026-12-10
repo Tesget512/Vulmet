@@ -221,8 +221,8 @@ struct InstallExecutableSheet: View {
                             .foregroundStyle(.secondary)
                         Picker(l10n.t("运行库预设：", "Preset:"), selection: $preset) {
                             Text(l10n.t("不安装附加运行库（纯净离线秒建）", "No Additional Runtimes (Clean Offline)")).tag("none")
-                            Text(l10n.t("日常软件预设 (vcrun2022+gdiplus)", "Daily App Preset (vcrun2022+gdiplus)")).tag("app")
-                            Text(l10n.t("3D 游戏预设 (vcrun2022+d3dcompiler_47+d3dcompiler_43+xinput)", "3D Game Preset")).tag("game")
+                            Text(l10n.t("日常软件预设 (vcrun2022+d3dcompiler_47)", "Daily App Preset (vcrun2022+d3dcompiler_47)")).tag("app")
+                            Text(l10n.t("3D 游戏预设 (vcrun2022+d3dcompiler_47/43+d3dx9+xinput)", "3D Game Preset")).tag("game")
                         }
                     } else {
                         Picker(l10n.t("已有容器：", "Existing Prefix:"), selection: $selectedPrefixPath) {

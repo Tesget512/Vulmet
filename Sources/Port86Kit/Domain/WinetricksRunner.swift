@@ -23,11 +23,18 @@ public struct WinetricksVerbSelection: Equatable, Sendable {
     public let requested: [String]
     public let selected: [String]
     public let skipped: [String]
+    public let skipReasons: [RuntimeVerbSkip]
 
-    public init(requested: [String], selected: [String], skipped: [String]) {
+    public init(
+        requested: [String],
+        selected: [String],
+        skipped: [String],
+        skipReasons: [RuntimeVerbSkip] = []
+    ) {
         self.requested = requested
         self.selected = selected
         self.skipped = skipped
+        self.skipReasons = skipReasons
     }
 }
 
@@ -162,20 +169,22 @@ public enum WinetricksRunner {
         preset: String?,
         verbs: [String],
         alreadyApplied: [String],
-        force: Bool
+        force: Bool,
+        prefixPath: String? = nil
     ) -> WinetricksVerbSelection {
         let requested = expandRequestedVerbs(preset: preset, verbs: verbs)
-        let appliedSet = WinetricksCatalog.installedSet(from: alreadyApplied)
-        var selected: [String] = []
-        var skipped: [String] = []
-        for verb in requested {
-            if force || !appliedSet.contains(verb.lowercased()) {
-                selected.append(verb)
-            } else {
-                skipped.append(verb)
-            }
-        }
-        return WinetricksVerbSelection(requested: requested, selected: selected, skipped: skipped)
+        let plan = NativeRuntimeInstaller.planVerbs(
+            requested,
+            prefixPath: prefixPath,
+            alreadyApplied: alreadyApplied,
+            force: force
+        )
+        return WinetricksVerbSelection(
+            requested: requested,
+            selected: plan.selected,
+            skipped: plan.skipped.map(\.verb),
+            skipReasons: plan.skipped
+        )
     }
 
     /// Builds `/bin/sh` arguments for executing a single Winetricks verb cleanly.

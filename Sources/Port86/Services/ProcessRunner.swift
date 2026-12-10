@@ -538,7 +538,8 @@ extension BackendService {
         operationID: UUID,
         preferDirectFirst: Bool = false,
         expectedSha256: String? = nil,
-        customProgress: (@Sendable (Int64, Int64) -> Void)? = nil
+        customProgress: (@Sendable (Int64, Int64) -> Void)? = nil,
+        postDownloadValidator: (@Sendable (URL) throws -> Void)? = nil
     ) async throws {
         try await downloadFileWithProxyFallback(
             url: url,
@@ -551,7 +552,8 @@ extension BackendService {
             operationID: operationID,
             preferDirectFirst: preferDirectFirst,
             expectedSha256: expectedSha256,
-            customProgress: customProgress
+            customProgress: customProgress,
+            postDownloadValidator: postDownloadValidator
         )
     }
 
@@ -566,7 +568,8 @@ extension BackendService {
         operationID: UUID,
         preferDirectFirst: Bool = false,
         expectedSha256: String? = nil,
-        customProgress: (@Sendable (Int64, Int64) -> Void)? = nil
+        customProgress: (@Sendable (Int64, Int64) -> Void)? = nil,
+        postDownloadValidator: (@Sendable (URL) throws -> Void)? = nil
     ) async throws {
         let previousDownloadOp = activeDownloadOperationID
         activeDownloadOperationID = operationID
@@ -607,7 +610,11 @@ extension BackendService {
 
         let systemProxy = await resolveSystemProxyAsync()
         let hasSystemProxy = systemProxy.isEnabled || preferredProxy != nil
-        let candidates = DownloadSourceResolver.candidateURLs(for: url)
+        let preferMirrorsFirst = !hasSystemProxy
+        let candidates = DownloadSourceResolver.candidateURLs(
+            for: url,
+            preferMirrorsFirst: preferMirrorsFirst
+        )
         var lastErr: Error?
 
         for (idx, candidate) in candidates.enumerated() {
@@ -615,8 +622,23 @@ extension BackendService {
                 throw CancellationError()
             }
 
+            let isLastCandidate = idx == candidates.count - 1
+            let requestTimeout: TimeInterval = (candidates.count > 1 && !isLastCandidate) ? 10 : 20
+
             let attempts: [(mode: URLSessionProxyMode, note: String?)]
-            if idx == 0 {
+            if candidate.isMirror {
+                let mirrorNote: String? = idx == 0
+                    ? "\(label) · 使用国内 GitHub CDN 加速源（\(candidate.label)）…"
+                    : "\(label) · 切换国内 GitHub CDN 加速源（\(candidate.label)）…"
+                if hasSystemProxy {
+                    attempts = [
+                        (.direct, mirrorNote),
+                        (.system, "\(label) · 正在通过系统代理尝试 \(candidate.label)…"),
+                    ]
+                } else {
+                    attempts = [(.direct, mirrorNote)]
+                }
+            } else if idx == 0 {
                 if hasSystemProxy {
                     if preferDirectFirst {
                         attempts = [
@@ -633,16 +655,14 @@ extension BackendService {
                     attempts = [(.direct, nil)]
                 }
             } else {
-                let mirrorNote = candidate.isMirror
-                    ? "\(label) · 官方源受阻，切换国内 CDN 镜像（\(candidate.label)）…"
-                    : "\(label) · 切换备用官方 CDN（\(candidate.label)）…"
+                let fallbackNote = "\(label) · 切换官方源（\(candidate.label)）…"
                 if hasSystemProxy {
                     attempts = [
-                        (.direct, mirrorNote),
-                        (.system, "\(label) · 正在通过系统代理尝试 \(candidate.label)…"),
+                        (.system, fallbackNote),
+                        (.direct, "\(label) · 正在直连官方源（\(candidate.label)）…"),
                     ]
                 } else {
-                    attempts = [(.direct, mirrorNote)]
+                    attempts = [(.direct, fallbackNote)]
                 }
             }
 
@@ -661,17 +681,32 @@ extension BackendService {
                         to: destURL,
                         expectedHint: expectedHint,
                         proxyMode: attempt.mode,
+                        requestTimeout: requestTimeout,
                         onProgress: progressHandler
                     )
-                    if let expectedSha256, !expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        _ = try await Task.detached(priority: .userInitiated) {
-                            try DownloadSourceResolver.verifyFileSHA256(
+                    let shaHex = expectedSha256?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let computedSha = try await Task.detached(priority: .userInitiated) { () throws -> String in
+                        let sha: String
+                        if let shaHex, !shaHex.isEmpty {
+                            sha = try DownloadSourceResolver.verifyFileSHA256(
                                 at: destURL,
-                                expectedHex: expectedSha256,
+                                expectedHex: shaHex,
                                 removeOnMismatch: true
                             )
-                        }.value
-                    }
+                        } else {
+                            sha = try DownloadSourceResolver.computeFileSHA256(at: destURL)
+                        }
+                        if let postDownloadValidator {
+                            do {
+                                try postDownloadValidator(destURL)
+                            } catch {
+                                try? FileManager.default.removeItem(at: destURL)
+                                throw error
+                            }
+                        }
+                        return sha
+                    }.value
+                    appendConsole("[download] verified \(destURL.lastPathComponent) via \(candidate.label) (sha256: \(computedSha.prefix(16))…)")
                     return
                 } catch {
                     lastErr = error
@@ -718,10 +753,11 @@ extension BackendService {
         to destURL: URL,
         expectedHint: Int64,
         proxyMode: URLSessionProxyMode,
+        requestTimeout: TimeInterval = 20,
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForRequest = requestTimeout
         cfg.timeoutIntervalForResource = 1200
         switch proxyMode {
         case .system:

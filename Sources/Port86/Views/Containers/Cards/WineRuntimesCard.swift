@@ -21,7 +21,7 @@ struct WineRuntimesCard: View {
     }
 
     private var orderedSelectedVerbs: [String] {
-        let catalogOrder = WinetricksCatalog.items.map(\.verb)
+        let catalogOrder = WinetricksCatalog.quickNativeItems.map(\.verb)
         var ordered = catalogOrder.filter { selectedRuntimeVerbs.contains($0) }
         let catalogSet = Set(catalogOrder)
         let extras = selectedRuntimeVerbs.filter { !catalogSet.contains($0) }.sorted()
@@ -30,9 +30,15 @@ struct WineRuntimesCard: View {
     }
 
     private func selectedCount(in category: WinetricksCategory) -> Int {
-        WinetricksCatalog.items(in: category)
+        WinetricksCatalog.quickNativeItems(in: category)
             .filter { selectedRuntimeVerbs.contains($0.verb) }
             .count
+    }
+
+    private var effectiveSelectedCategory: WinetricksCategory {
+        WinetricksCatalog.quickNativeCategories.contains(selectedCategory)
+            ? selectedCategory
+            : .cpp
     }
 
     var body: some View {
@@ -93,8 +99,11 @@ struct WineRuntimesCard: View {
 
             Divider()
 
-            Picker("", selection: $selectedCategory) {
-                ForEach(WinetricksCategory.allCases) { category in
+            Picker("", selection: Binding(
+                get: { effectiveSelectedCategory },
+                set: { selectedCategory = $0 }
+            )) {
+                ForEach(WinetricksCatalog.quickNativeCategories) { category in
                     let count = selectedCount(in: category)
                     let baseTitle = l10n.t(category.zhTitle, category.enTitle)
                     Label(
@@ -112,7 +121,7 @@ struct WineRuntimesCard: View {
                 alignment: .leading,
                 spacing: 8
             ) {
-                ForEach(WinetricksCatalog.items(in: selectedCategory)) { item in
+                ForEach(WinetricksCatalog.quickNativeItems(in: effectiveSelectedCategory)) { item in
                     WinetricksComponentTile(
                         item: item,
                         installed: installedSet.contains(item.verb.lowercased()),

@@ -186,9 +186,9 @@ extension BackendService {
         let systemProxy = await resolveSystemProxyAsync()
         let hasSystemProxy = systemProxy.isEnabled || preferredProxy != nil
 
-        func makeSession(mode: URLSessionProxyMode) -> URLSession {
+        func makeSession(mode: URLSessionProxyMode, timeout: TimeInterval) -> URLSession {
             let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 15
+            cfg.timeoutIntervalForRequest = timeout
             cfg.timeoutIntervalForResource = 60
             cfg.httpAdditionalHeaders = [
                 "Accept": "application/vnd.github+json",
@@ -205,8 +205,8 @@ extension BackendService {
             return URLSession(configuration: cfg)
         }
 
-        func fetchOnce(targetURL: URL, mode: URLSessionProxyMode) async throws -> Data {
-            let session = makeSession(mode: mode)
+        func fetchOnce(targetURL: URL, mode: URLSessionProxyMode, timeout: TimeInterval) async throws -> Data {
+            let session = makeSession(mode: mode, timeout: timeout)
             defer { session.invalidateAndCancel() }
             let (data, response) = try await session.data(from: targetURL)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -219,18 +219,23 @@ extension BackendService {
             return data
         }
 
-        let candidates = DownloadSourceResolver.candidateURLs(for: url)
+        let candidates = DownloadSourceResolver.candidateURLs(
+            for: url,
+            preferMirrorsFirst: !hasSystemProxy
+        )
         var lastError: Error?
         for (idx, candidate) in candidates.enumerated() {
+            let isLast = idx == candidates.count - 1
+            let timeout: TimeInterval = (candidates.count > 1 && !isLast) ? 10 : 15
             let modes: [URLSessionProxyMode]
-            if idx == 0 {
-                modes = hasSystemProxy ? [.system, .direct] : [.direct]
-            } else {
+            if candidate.isMirror {
                 modes = hasSystemProxy ? [.direct, .system] : [.direct]
+            } else {
+                modes = hasSystemProxy ? [.system, .direct] : [.direct]
             }
             for mode in modes {
                 do {
-                    return try await fetchOnce(targetURL: candidate.url, mode: mode)
+                    return try await fetchOnce(targetURL: candidate.url, mode: mode, timeout: timeout)
                 } catch {
                     lastError = error
                 }
@@ -359,6 +364,15 @@ extension BackendService {
         let preferredProxy = await resolvePreferredProxyAsync()
         let prefixLabel = stepPrefix.isEmpty ? "" : "\(stepPrefix) "
 
+        // Pre-fetch sidecar SHA-256 so any corrupted mirror is discarded and switched automatically during download.
+        var expectedSha256: String? = nil
+        if let shaAsset, let shaURL = URL(string: shaAsset.downloadURL) {
+            if let shaData = try? await fetchDataWithProxyFallback(url: shaURL, preferredProxy: preferredProxy),
+               let shaText = String(data: shaData, encoding: .utf8) {
+                expectedSha256 = LayerCatalog.parseSha256(from: shaText, expectedFilename: primary.name)
+            }
+        }
+
         // Stage 1: Download archive (0% -> 75% of span)
         let dlSpan = progressSpan * 0.75
         layerDownloadPhase = "downloading"
@@ -397,6 +411,7 @@ extension BackendService {
                 progressSpan: dlSpan,
                 label: "\(kind.displayLabel) \(release.tagName)",
                 operationID: opID,
+                expectedSha256: expectedSha256,
                 customProgress: progressHandler
             )
         } catch {
@@ -417,14 +432,6 @@ extension BackendService {
             detail: primary.name,
             progress: progressBase + progressSpan * 0.78
         )
-
-        var expectedSha256: String? = nil
-        if let shaAsset, let shaURL = URL(string: shaAsset.downloadURL) {
-            if let shaData = try? await fetchDataWithProxyFallback(url: shaURL, preferredProxy: preferredProxy),
-               let shaText = String(data: shaData, encoding: .utf8) {
-                expectedSha256 = LayerCatalog.parseSha256(from: shaText, expectedFilename: primary.name)
-            }
-        }
 
         let actualShaResult: Result<String, Error> = await Task.detached(priority: .userInitiated) {
             do {

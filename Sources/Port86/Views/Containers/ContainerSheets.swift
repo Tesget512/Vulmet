@@ -43,8 +43,8 @@ struct CreatePrefixSheet: View {
                     }
                     Picker(l10n.t("运行库预设", "Runtime Preset"), selection: $preset) {
                         Text(l10n.t("不安装附加运行库（纯净离线）", "No Additional Runtimes (Clean Offline)")).tag("none")
-                        Text(l10n.t("日常软件 (VC++ 2022 + GDI+)", "Daily Apps (VC++ 2022 + GDI+)")).tag("app")
-                        Text(l10n.t("3D 游戏 (VC++ 2022 + D3DCompiler + XInput)", "3D Games (VC++ 2022 + D3DCompiler + XInput)")).tag("game")
+                        Text(l10n.t("日常软件 (VC++ 2022 + D3DCompiler 47)", "Daily Apps (VC++ 2022 + D3DCompiler 47)")).tag("app")
+                        Text(l10n.t("3D 游戏 (VC++ 2022 + DirectX + XInput)", "3D Games (VC++ 2022 + DirectX + XInput)")).tag("game")
                     }
                 }
 

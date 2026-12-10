@@ -45,9 +45,109 @@ final class NativeRuntimeAndDoctorTests: XCTestCase {
         XCTAssertEqual(x64Cache.path, "/tmp/Port86Support/Cache/Runtimes/x64/vc_redist.x64.exe")
         XCTAssertEqual(x86Cache.path, "/tmp/Port86Support/Cache/Runtimes/x86/vc_redist.x86.exe")
 
-        let partitioned = NativeRuntimeInstaller.partitionVerbs(["d3dcompiler_47", "vcrun2022", "xinput", "VCRUN2022"])
-        XCTAssertEqual(partitioned.native, ["vcrun2022"])
-        XCTAssertEqual(partitioned.winetricks, ["d3dcompiler_47", "xinput"])
+        let partitioned = NativeRuntimeInstaller.partitionVerbs(["d3dcompiler_47", "vcrun2022", "xinput", "VCRUN2022", "corefonts"])
+        XCTAssertEqual(partitioned.native, ["d3dcompiler_47", "vcrun2022", "xinput"])
+        XCTAssertEqual(partitioned.winetricks, ["corefonts"])
+    }
+
+    func testVC14DeduplicationAndPrefixDetectionPreventConflictsWithVCRun2022() throws {
+        // 1. Batch queue containing vcrun2019 + vcrun2022 deduplicates to vcrun2022 only
+        let mixedPlan = NativeRuntimeInstaller.planVerbs(["vcrun2015", "vcrun2017", "vcrun2019", "vcrun2022", "d3dcompiler_47"])
+        XCTAssertEqual(mixedPlan.selected, ["vcrun2022", "d3dcompiler_47"])
+        XCTAssertEqual(mixedPlan.skipped.map(\.verb), ["vcrun2015", "vcrun2017", "vcrun2019"])
+        XCTAssertTrue(mixedPlan.skipped.allSatisfy { $0.supersededBy == "vcrun2022" && $0.reason.contains("vcrun2022") })
+
+        // 2. WinetricksRunner.selectVerbs applies the same deduplication
+        let selection = WinetricksRunner.selectVerbs(
+            preset: nil,
+            verbs: ["vcrun2019", "vcrun2022"],
+            alreadyApplied: [],
+            force: false
+        )
+        XCTAssertEqual(selection.selected, ["vcrun2022"])
+        XCTAssertEqual(selection.skipped, ["vcrun2019"])
+
+        // 3. Fresh prefix with only Wine builtin stubs does NOT count as native vcrun2022
+        let prefix = try makeTempDir("vc14-detect")
+        defer { try? FileManager.default.removeItem(at: prefix) }
+        let sys32 = prefix.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+        try FileManager.default.createDirectory(at: sys32, withIntermediateDirectories: true)
+
+        var wineBuiltinPE = makeValidSyntheticPE(totalBytes: 90_000)
+        // Put PE header at offset 0x100 and Wine builtin marker at offset 0x40 (matching real Wine DLL layout)
+        wineBuiltinPE[60] = 0x00
+        wineBuiltinPE[61] = 0x01
+        let marker = Data("Wine builtin DLL".utf8)
+        wineBuiltinPE.replaceSubrange(64..<(64 + marker.count), with: marker)
+        wineBuiltinPE[0x100] = 0x50
+        wineBuiltinPE[0x101] = 0x45
+        wineBuiltinPE[0x102] = 0x00
+        wineBuiltinPE[0x103] = 0x00
+        try wineBuiltinPE.write(to: sys32.appendingPathComponent("vcruntime140.dll"))
+        try wineBuiltinPE.write(to: sys32.appendingPathComponent("msvcp140.dll"))
+        XCTAssertFalse(NativeRuntimeInstaller.hasValidVCRun2022(prefixPath: prefix.path))
+
+        let freshPlan = NativeRuntimeInstaller.planVerbs(["vcrun2019"], prefixPath: prefix.path)
+        XCTAssertEqual(freshPlan.selected, ["vcrun2022"])
+
+        // 4. Prefix with genuine native vcruntime140.dll + msvcp140.dll skips vcrun2015-2019 & vcrun2022
+        try makeValidSyntheticPE(totalBytes: 124_544).write(to: sys32.appendingPathComponent("vcruntime140.dll"))
+        try makeValidSyntheticPE(totalBytes: 580_000).write(to: sys32.appendingPathComponent("msvcp140.dll"))
+        XCTAssertTrue(NativeRuntimeInstaller.hasValidVCRun2022(prefixPath: prefix.path))
+
+        let installedPlan = NativeRuntimeInstaller.planVerbs(["vcrun2015", "vcrun2017", "vcrun2019", "vcrun2022"], prefixPath: prefix.path)
+        XCTAssertTrue(installedPlan.selected.isEmpty)
+        XCTAssertEqual(installedPlan.skipped.count, 4)
+    }
+
+    func testAllScenePresetsAndQuickCardArePureNativeZeroWinetricksAndHaveValidHashes() {
+        let legacyVC14: Set<String> = ["vcrun2015", "vcrun2017", "vcrun2019"]
+        for preset in WinetricksCatalog.presets {
+            let partitioned = NativeRuntimeInstaller.partitionVerbs(preset.verbs)
+            XCTAssertTrue(
+                partitioned.winetricks.isEmpty,
+                "Scene preset '\(preset.id)' must not invoke winetricks, found: \(partitioned.winetricks)"
+            )
+            XCTAssertEqual(
+                Set(preset.verbs).count,
+                preset.verbs.count,
+                "Scene preset '\(preset.id)' must not contain duplicate verbs"
+            )
+            XCTAssertTrue(
+                Set(preset.verbs.map { $0.lowercased() }).isDisjoint(with: legacyVC14),
+                "Scene preset '\(preset.id)' must not contain legacy vcrun2015-2019 verbs"
+            )
+        }
+
+        XCTAssertFalse(WinetricksCatalog.quickNativeItems.isEmpty)
+        for item in WinetricksCatalog.quickNativeItems {
+            XCTAssertTrue(
+                NativeRuntimeInstaller.supportsNativeInstall(verb: item.verb),
+                "Quick runtime card item '\(item.verb)' must use native silent installer"
+            )
+        }
+
+        // Verify all expected native runtimes are registered and pinned hashes are 64-char hex
+        let requiredNative = [
+            "vcrun2022", "vcrun2019", "vcrun2017", "vcrun2015",
+            "vcrun2013", "vcrun2012", "vcrun2010", "vcrun2008",
+            "dotnetdesktop6", "dotnetdesktop8",
+            "d3dcompiler_47", "d3dcompiler_43", "d3dx9", "d3dx11_43", "xinput", "xact",
+            "lavfilters",
+        ]
+        let hexChars = CharacterSet(charactersIn: "0123456789abcdef")
+        for verb in requiredNative {
+            guard let pkg = NativeRuntimeInstaller.package(for: verb) else {
+                XCTFail("Missing native runtime package for \(verb)")
+                continue
+            }
+            for artifact in pkg.artifacts {
+                if let sha = artifact.sha256 {
+                    XCTAssertEqual(sha.count, 64, "Invalid SHA-256 length for \(artifact.id)")
+                    XCTAssertTrue(sha.lowercased().unicodeScalars.allSatisfy { hexChars.contains($0) })
+                }
+            }
+        }
     }
 
     func testPEExecutableValidationRejectsHTMLAndTruncatedFiles() throws {

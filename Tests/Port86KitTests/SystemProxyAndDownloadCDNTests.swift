@@ -319,11 +319,35 @@ final class SystemProxyAndDownloadCDNTests: XCTestCase {
 
     func testDownloadSourceResolverGeneratesMirrorsAndSteamCDNFallbacks() {
         let ghRelease = URL(string: "https://github.com/dappermint/winecx-gptk/releases/download/runtime-v4.9.0/Libraries.tar.gz")!
-        let ghCandidates = DownloadSourceResolver.candidateURLs(for: ghRelease)
-        XCTAssertEqual(ghCandidates.first?.url, ghRelease)
-        XCTAssertEqual(ghCandidates.first?.isMirror, false)
-        XCTAssertGreaterThanOrEqual(ghCandidates.count, 4)
-        XCTAssertTrue(ghCandidates.dropFirst().allSatisfy { $0.isMirror && $0.url.absoluteString.contains(ghRelease.absoluteString) })
+        // Proactive CDN acceleration (default / no proxy): CDN mirrors come first, official GitHub last as fallback
+        let ghProactive = DownloadSourceResolver.candidateURLs(for: ghRelease)
+        XCTAssertGreaterThanOrEqual(ghProactive.count, 4)
+        XCTAssertEqual(ghProactive.first?.isMirror, true)
+        XCTAssertEqual(ghProactive.first?.url.absoluteString, "https://cdn.gh-proxy.com/" + ghRelease.absoluteString)
+        XCTAssertEqual(ghProactive.last?.url, ghRelease)
+        XCTAssertEqual(ghProactive.last?.isMirror, false)
+
+        // Proxy-enabled mode (preferMirrorsFirst: false): official first, CDN mirrors immediately after
+        let ghOfficialFirst = DownloadSourceResolver.candidateURLs(for: ghRelease, preferMirrorsFirst: false)
+        XCTAssertEqual(ghOfficialFirst.first?.url, ghRelease)
+        XCTAssertEqual(ghOfficialFirst.first?.isMirror, false)
+        XCTAssertTrue(ghOfficialFirst.dropFirst().allSatisfy { $0.isMirror && $0.url.absoluteString.contains(ghRelease.absoluteString) })
+
+        // Raw GitHub URL includes cdn.jsdelivr.net/gh/... + gh-proxy mirrors + official fallback
+        let rawURL = URL(string: "https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks")!
+        let rawCandidates = DownloadSourceResolver.candidateURLs(for: rawURL)
+        XCTAssertTrue(rawCandidates.first?.isMirror == true)
+        XCTAssertTrue(rawCandidates.contains(where: {
+            $0.url.absoluteString == "https://cdn.jsdelivr.net/gh/Winetricks/winetricks@master/src/winetricks" && $0.isMirror
+        }))
+        XCTAssertEqual(rawCandidates.last?.url, rawURL)
+
+        // release-assets.githubusercontent.com & LAVFilters GitHub release URLs are accelerated
+        let releaseAsset = URL(string: "https://release-assets.githubusercontent.com/github-production-release-asset/12345/asset.tar.gz")!
+        XCTAssertTrue(DownloadSourceResolver.isMirrorableGitHubURL(releaseAsset))
+        let lavCandidates = DownloadSourceResolver.candidateURLs(for: NativeRuntimeInstaller.lavFiltersInstallerURL)
+        XCTAssertEqual(lavCandidates.first?.isMirror, true)
+        XCTAssertEqual(lavCandidates.last?.url, NativeRuntimeInstaller.lavFiltersInstallerURL)
 
         let steamCandidates = DownloadSourceResolver.candidateURLs(for: SteamIsolationManager.steamSetupURL)
         XCTAssertEqual(steamCandidates[0].url.absoluteString, "https://cdn.fastly.steamstatic.com/client/installer/SteamSetup.exe")

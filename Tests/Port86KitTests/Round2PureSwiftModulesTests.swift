@@ -369,7 +369,7 @@ final class Round2PureSwiftModulesTests: XCTestCase {
         XCTAssertEqual(installed, ["corefonts", "vcrun2022", "d3dcompiler_47"])
 
         let sel = WinetricksRunner.selectVerbs(preset: "game", verbs: ["xinput"], alreadyApplied: installed, force: false)
-        XCTAssertEqual(sel.selected, ["d3dcompiler_43", "xinput"])
+        XCTAssertEqual(sel.selected, ["d3dcompiler_43", "d3dx9", "xinput"])
         XCTAssertEqual(sel.skipped, ["vcrun2022", "d3dcompiler_47"])
 
         let forced = WinetricksRunner.selectVerbs(preset: nil, verbs: ["vcrun2022"], alreadyApplied: installed, force: true)

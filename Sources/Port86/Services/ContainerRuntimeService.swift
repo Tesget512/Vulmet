@@ -72,10 +72,20 @@ extension BackendService {
             preset: preset,
             verbs: verbs,
             alreadyApplied: appliedVerbs,
-            force: force
+            force: force,
+            prefixPath: prefixPath
         )
+        for skipped in selection.skipReasons {
+            let msg = "[Vulmet] 跳过 \(skipped.verb)：\(skipped.reason)"
+            appendConsole(msg)
+            operations.appendLog(id: operationID, text: msg)
+        }
         if selection.selected.isEmpty {
-            appendConsole("[winetricks] All requested verbs already installed: \(selection.skipped.joined(separator: ", "))")
+            let summary = selection.skipped.isEmpty
+                ? "无需安装运行库"
+                : "运行库均已安装或已去重跳过：\(selection.skipped.joined(separator: ", "))"
+            appendConsole("[runtime] \(summary)")
+            operations.appendLog(id: operationID, text: "[Vulmet] \(summary)")
             operations.update(id: operationID, phase: "运行库均已安装", progress: mapProgress(1.0))
             operationSucceeded = true
             if ownsOperation { await refreshPrefixes() }
@@ -427,35 +437,137 @@ extension BackendService {
         progressBase: Double,
         progressSpan: Double
     ) async -> Bool {
+        let dlSpanTotal = progressSpan * 0.55
+        let installBase = progressBase + dlSpanTotal
+        let installSpan = progressSpan - dlSpanTotal
+
+        guard let downloadedByID = await ensureNativeArtifactsDownloaded(
+            pkg,
+            supportDir: supportDir,
+            operationID: operationID,
+            stepIndex: stepIndex,
+            stepTotal: stepTotal,
+            progressBase: progressBase,
+            progressSpan: dlSpanTotal
+        ) else {
+            return false
+        }
+
+        switch pkg.strategy {
+        case let .exeInstaller(dllOverrides, replaceWineBuiltinRelativePaths):
+            return await executeNativeExeInstallerPackage(
+                pkg,
+                downloadedByID: downloadedByID,
+                dllOverrides: dllOverrides,
+                replaceWineBuiltinRelativePaths: replaceWineBuiltinRelativePaths,
+                prefixPath: prefixPath,
+                engine: engine,
+                wineEnv: wineEnv,
+                wineserver: wineserver,
+                operationID: operationID,
+                stepIndex: stepIndex,
+                stepTotal: stepTotal,
+                installBase: installBase,
+                installSpan: installSpan
+            )
+
+        case let .sdkCabExtract(mappings, dllOverrides):
+            return await executeSDKCabExtractPackage(
+                pkg,
+                downloadedByID: downloadedByID,
+                mappings: mappings,
+                dllOverrides: dllOverrides,
+                prefixPath: prefixPath,
+                engine: engine,
+                wineEnv: wineEnv,
+                wineserver: wineserver,
+                operationID: operationID,
+                stepIndex: stepIndex,
+                stepTotal: stepTotal,
+                installBase: installBase
+            )
+
+        case let .directXRedistExtract(cabPatternsX86, cabPatternsX64, dllPatterns, dllOverrides, registerXACT):
+            return await executeDirectXRedistPackage(
+                pkg,
+                downloadedByID: downloadedByID,
+                cabPatternsX86: cabPatternsX86,
+                cabPatternsX64: cabPatternsX64,
+                dllPatterns: dllPatterns,
+                dllOverrides: dllOverrides,
+                registerXACT: registerXACT,
+                prefixPath: prefixPath,
+                engine: engine,
+                wineEnv: wineEnv,
+                wineserver: wineserver,
+                operationID: operationID,
+                stepIndex: stepIndex,
+                stepTotal: stepTotal,
+                installBase: installBase
+            )
+        }
+    }
+
+    private func ensureNativeArtifactsDownloaded(
+        _ pkg: NativeRuntimePackage,
+        supportDir: URL,
+        operationID: UUID,
+        stepIndex: Int,
+        stepTotal: Int,
+        progressBase: Double,
+        progressSpan: Double
+    ) async -> [String: URL]? {
         let artifactCount = max(1, pkg.artifacts.count)
         let perArtifactSpan = progressSpan / Double(artifactCount)
+        var resolved: [String: URL] = [:]
 
         for (aIdx, artifact) in pkg.artifacts.enumerated() {
             if cancelledOperationIDs.contains(operationID) {
-                return false
+                return nil
             }
             let artBase = progressBase + Double(aIdx) * perArtifactSpan
-            let dlSpan = perArtifactSpan * 0.55
-            let installBase = artBase + dlSpan
             let cachedURL = NativeRuntimeInstaller.cachedArtifactURL(for: artifact, supportDir: supportDir)
 
-            let existingCheck = await Task.detached(priority: .userInitiated) {
-                NativeRuntimeInstaller.validatePEExecutable(
-                    at: cachedURL,
-                    minBytes: artifact.minValidBytes
-                )
+            let existingValid = await Task.detached(priority: .userInitiated) { () -> Bool in
+                let formatCheck = artifact.isCabArchive
+                    ? NativeRuntimeInstaller.validateCabArchive(at: cachedURL, minBytes: artifact.minValidBytes)
+                    : NativeRuntimeInstaller.validatePEExecutable(at: cachedURL, minBytes: artifact.minValidBytes)
+                guard formatCheck.isValid else { return false }
+                if let expectedSha = artifact.sha256, !expectedSha.isEmpty {
+                    return (try? DownloadSourceResolver.verifyFileSHA256(
+                        at: cachedURL,
+                        expectedHex: expectedSha,
+                        removeOnMismatch: true
+                    )) != nil
+                }
+                return true
             }.value
-            if !existingCheck.isValid {
+
+            if !existingValid {
                 await Task.detached(priority: .utility) {
                     try? FileManager.default.removeItem(at: cachedURL)
                 }.value
                 operations.update(
                     id: operationID,
                     phase: "运行库 \(stepIndex)/\(stepTotal) · 下载 \(artifact.displayName)",
-                    detail: "正在连接微软官方 CDN 下载 \(artifact.displayName)…",
+                    detail: "正在下载 \(artifact.displayName)…",
                     progress: artBase
                 )
                 operations.appendLog(id: operationID, text: "[Vulmet] Downloading native runtime \(artifact.displayName) from \(artifact.downloadURL.absoluteString)")
+                let minBytes = artifact.minValidBytes
+                let isCab = artifact.isCabArchive
+                let validator: @Sendable (URL) throws -> Void = { fileURL in
+                    let check = isCab
+                        ? NativeRuntimeInstaller.validateCabArchive(at: fileURL, minBytes: minBytes)
+                        : NativeRuntimeInstaller.validatePEExecutable(at: fileURL, minBytes: minBytes)
+                    if case .invalid(let reason) = check {
+                        throw NSError(
+                            domain: "VulmetRuntimeValidate",
+                            code: -1,
+                            userInfo: [NSLocalizedDescriptionKey: reason]
+                        )
+                    }
+                }
                 do {
                     let preferredProxy = await resolvePreferredProxyAsync()
                     try await downloadFileWithProxyFallback(
@@ -464,41 +576,120 @@ extension BackendService {
                         expectedHint: artifact.expectedSizeBytes,
                         preferredProxy: preferredProxy,
                         progressBase: artBase,
-                        progressSpan: dlSpan,
+                        progressSpan: perArtifactSpan,
                         label: artifact.displayName,
                         operationID: operationID,
-                        preferDirectFirst: pkg.preferDirectFirst
+                        preferDirectFirst: pkg.preferDirectFirst,
+                        expectedSha256: artifact.sha256,
+                        postDownloadValidator: validator
                     )
                 } catch {
                     if cancelledOperationIDs.contains(operationID) {
-                        return false
+                        return nil
                     }
                     lastError = "下载 \(artifact.displayName) 失败：\(error.localizedDescription)"
                     operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
-                    return false
+                    return nil
                 }
             } else {
                 operations.appendLog(id: operationID, text: "[Vulmet] Using verified cached \(artifact.displayName): \(cachedURL.path)")
             }
 
-            let validation = await Task.detached(priority: .userInitiated) {
-                NativeRuntimeInstaller.validatePEExecutable(
-                    at: cachedURL,
-                    minBytes: artifact.minValidBytes
-                )
-            }.value
-            if case .invalid(let reason) = validation {
-                await Task.detached(priority: .utility) {
-                    try? FileManager.default.removeItem(at: cachedURL)
-                }.value
-                lastError = "\(artifact.displayName) PE 校验失败：\(reason)"
-                operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
-                return false
-            }
+            resolved[artifact.id] = cachedURL
+        }
+        return resolved
+    }
 
+    private func applyNativeDLLOverrides(
+        _ dllOverrides: [String: String],
+        prefixPath: String,
+        engine: WineEngineInfo,
+        wineserver: String,
+        operationID: UUID
+    ) async {
+        guard !dllOverrides.isEmpty else { return }
+        let pairs = dllOverrides.sorted(by: { $0.key < $1.key }).map { (dll: $0.key, mode: $0.value) }
+        let wineBin = engine.runner
+        let fwDir = engine.frameworksDir
+        let errMsg = await Task.detached(priority: .userInitiated) { () -> String? in
+            do {
+                _ = try WineRegistryEditor.applyDLLOverrides(
+                    prefixPath: prefixPath,
+                    overrides: pairs,
+                    wineBinaryPath: wineBin,
+                    wineserverPath: wineserver,
+                    frameworksDir: fwDir
+                )
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }.value
+        if let errMsg {
+            operations.appendLog(id: operationID, text: "[Vulmet] Warning applying DLL overrides: \(errMsg)")
+        } else {
+            operations.appendLog(
+                id: operationID,
+                text: "[Vulmet] Applied \(pairs.count) DLL override(s): \(pairs.prefix(6).map { "\($0.dll)=\($0.mode)" }.joined(separator: ", "))"
+            )
+        }
+    }
+
+    private func executeNativeExeInstallerPackage(
+        _ pkg: NativeRuntimePackage,
+        downloadedByID: [String: URL],
+        dllOverrides: [String: String],
+        replaceWineBuiltinRelativePaths: [String],
+        prefixPath: String,
+        engine: WineEngineInfo,
+        wineEnv: [String: String],
+        wineserver: String,
+        operationID: UUID,
+        stepIndex: Int,
+        stepTotal: Int,
+        installBase: Double,
+        installSpan: Double
+    ) async -> Bool {
+        // Temporarily move aside Wine builtin stubs (e.g. msvcp140.dll, Wine bug #57518)
+        // so Microsoft's silent installer writes genuine native DLLs instead of skipping them.
+        let backupTempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vulmet-builtin-bak-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let backedUpStubs: [(original: URL, backup: URL)] = await Task.detached(priority: .userInitiated) {
+            guard !replaceWineBuiltinRelativePaths.isEmpty else { return [] }
+            let fm = FileManager.default
+            let prefixRoot = URL(fileURLWithPath: prefixPath, isDirectory: true)
+            var moved: [(URL, URL)] = []
+            for rel in replaceWineBuiltinRelativePaths {
+                let target = prefixRoot.appendingPathComponent(rel)
+                if fm.fileExists(atPath: target.path), NativeRuntimeInstaller.isWineBuiltinDLL(at: target) {
+                    try? fm.createDirectory(at: backupTempDir, withIntermediateDirectories: true)
+                    let bak = backupTempDir.appendingPathComponent(rel.replacingOccurrences(of: "/", with: "_"))
+                    if (try? fm.moveItem(at: target, to: bak)) != nil {
+                        moved.append((target, bak))
+                    }
+                }
+            }
+            return moved
+        }.value
+        defer {
+            Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                for pair in backedUpStubs {
+                    if !fm.fileExists(atPath: pair.original.path), fm.fileExists(atPath: pair.backup.path) {
+                        try? fm.moveItem(at: pair.backup, to: pair.original)
+                    }
+                }
+                try? fm.removeItem(at: backupTempDir)
+            }
+        }
+
+        let count = max(1, pkg.artifacts.count)
+        for (aIdx, artifact) in pkg.artifacts.enumerated() {
+            guard let cachedURL = downloadedByID[artifact.id] else { continue }
             if cancelledOperationIDs.contains(operationID) {
                 return false
             }
+            let stepProgress = installBase + (Double(aIdx) / Double(count)) * installSpan
 
             let execStartedAt = Date()
             let latestLineBox = LatestLineState()
@@ -506,7 +697,7 @@ extension BackendService {
                 id: operationID,
                 phase: "运行库 \(stepIndex)/\(stepTotal) · 安装 \(artifact.displayName)",
                 detail: "正在静默安装 \(artifact.displayName)（已耗时 00:00）",
-                progress: installBase
+                progress: stepProgress
             )
             operations.appendLog(
                 id: operationID,
@@ -575,6 +766,334 @@ extension BackendService {
                 text: "[Vulmet] Verified \(artifact.displayName) (exit \(res.exitCode)): \(artifact.verifyRelativePaths.joined(separator: ", "))"
             )
         }
+
+        await applyNativeDLLOverrides(
+            dllOverrides,
+            prefixPath: prefixPath,
+            engine: engine,
+            wineserver: wineserver,
+            operationID: operationID
+        )
+        return true
+    }
+
+    private func executeSDKCabExtractPackage(
+        _ pkg: NativeRuntimePackage,
+        downloadedByID: [String: URL],
+        mappings: [SDKCabExtractMapping],
+        dllOverrides: [String: String],
+        prefixPath: String,
+        engine: WineEngineInfo,
+        wineEnv: [String: String],
+        wineserver: String,
+        operationID: UUID,
+        stepIndex: Int,
+        stepTotal: Int,
+        installBase: Double
+    ) async -> Bool {
+        operations.update(
+            id: operationID,
+            phase: "运行库 \(stepIndex)/\(stepTotal) · 部署 \(pkg.verb)",
+            detail: "正在原生提取 \(pkg.displayName)…",
+            progress: installBase
+        )
+
+        let supportDirSnapshot = port86SupportDir
+        let hostCheck = await Task.detached(priority: .userInitiated) {
+            WinetricksRunner.inspectHostTools(supportDir: supportDirSnapshot)
+        }.value
+        let cabextractPath = hostCheck.cabextractPath
+        let wineRunner = engine.runner
+
+        let extractErr: String? = await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let prefixRoot = URL(fileURLWithPath: prefixPath, isDirectory: true)
+            let tempDir = fm.temporaryDirectory.appendingPathComponent("vulmet-sdkcab-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            defer { try? fm.removeItem(at: tempDir) }
+            do {
+                try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            } catch {
+                return "无法创建临时解压目录：\(error.localizedDescription)"
+            }
+
+            for mapping in mappings {
+                guard let cabURL = downloadedByID[mapping.artifactID] else {
+                    return "缺少下载的 CAB 工件：\(mapping.artifactID)"
+                }
+                let subTmp = tempDir.appendingPathComponent(mapping.artifactID, isDirectory: true)
+                try? fm.createDirectory(at: subTmp, withIntermediateDirectories: true)
+
+                if let cabextractPath {
+                    let res = Self.runProcessSync(
+                        executable: cabextractPath,
+                        arguments: ["-q", "-d", subTmp.path, "-L", "-F", mapping.memberFilename, cabURL.path],
+                        environment: ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"],
+                        currentDirectory: subTmp.path
+                    )
+                    guard res.exitCode == 0 else {
+                        return "cabextract 提取 \(mapping.memberFilename) 失败（退出码 \(res.exitCode)）：\(res.stderr)"
+                    }
+                } else {
+                    // Zero-dependency fallback via Wine built-in expand.exe
+                    let res = Self.runProcessSync(
+                        executable: wineRunner,
+                        arguments: ["expand", cabURL.path, "-F:\(mapping.memberFilename)", subTmp.path],
+                        environment: wineEnv,
+                        currentDirectory: subTmp.path
+                    )
+                    guard res.exitCode == 0 else {
+                        return "Wine expand 提取 \(mapping.memberFilename) 失败（退出码 \(res.exitCode)）"
+                    }
+                }
+
+                let extractedCandidates = (try? fm.contentsOfDirectory(at: subTmp, includingPropertiesForKeys: nil)) ?? []
+                guard let extractedFile = extractedCandidates.first(where: {
+                    $0.lastPathComponent.caseInsensitiveCompare(mapping.memberFilename) == .orderedSame
+                }) else {
+                    return "CAB 提取后未找到目标文件 \(mapping.memberFilename)"
+                }
+                let destURL = prefixRoot.appendingPathComponent(mapping.destinationRelativePath)
+                try? fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? fm.removeItem(at: destURL)
+                do {
+                    try fm.copyItem(at: extractedFile, to: destURL)
+                } catch {
+                    return "部署 \(destURL.lastPathComponent) 失败：\(error.localizedDescription)"
+                }
+            }
+            return nil
+        }.value
+
+        if let extractErr {
+            lastError = "\(pkg.verb) 部署失败：\(extractErr)"
+            operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
+            return false
+        }
+
+        await applyNativeDLLOverrides(
+            dllOverrides,
+            prefixPath: prefixPath,
+            engine: engine,
+            wineserver: wineserver,
+            operationID: operationID
+        )
+
+        let missing = await Task.detached(priority: .utility) {
+            NativeRuntimeInstaller.missingVerificationFiles(for: pkg, prefixPath: prefixPath)
+        }.value
+        if !missing.isEmpty {
+            lastError = "部署 \(pkg.verb) 后缺少关键 DLL：\(missing.joined(separator: ", "))"
+            operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
+            return false
+        }
+        operations.appendLog(id: operationID, text: "[Vulmet] Verified native SDK deployment for \(pkg.verb)")
+        return true
+    }
+
+    private func executeDirectXRedistPackage(
+        _ pkg: NativeRuntimePackage,
+        downloadedByID: [String: URL],
+        cabPatternsX86: [String],
+        cabPatternsX64: [String],
+        dllPatterns: [String],
+        dllOverrides: [String: String],
+        registerXACT: Bool,
+        prefixPath: String,
+        engine: WineEngineInfo,
+        wineEnv: [String: String],
+        wineserver: String,
+        operationID: UUID,
+        stepIndex: Int,
+        stepTotal: Int,
+        installBase: Double
+    ) async -> Bool {
+        guard let redistURL = pkg.artifacts.first.flatMap({ downloadedByID[$0.id] }) else {
+            lastError = "缺少 DirectX Redist 安装包缓存。"
+            return false
+        }
+        operations.update(
+            id: operationID,
+            phase: "运行库 \(stepIndex)/\(stepTotal) · 部署 \(pkg.verb)",
+            detail: "正在从微软 DirectX Redist 原生提取 \(pkg.verb) DLL…",
+            progress: installBase
+        )
+        operations.appendLog(id: operationID, text: "[Vulmet] Deploying \(pkg.verb) natively from \(redistURL.lastPathComponent)")
+
+        let supportDirSnapshot = port86SupportDir
+        let hostCheck = await Task.detached(priority: .userInitiated) {
+            WinetricksRunner.inspectHostTools(supportDir: supportDirSnapshot)
+        }.value
+        let cabextractPath = hostCheck.cabextractPath
+        let wineRunner = engine.runner
+
+        let deployResult: Result<[String], Error> = await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let prefixRoot = URL(fileURLWithPath: prefixPath, isDirectory: true)
+            let sys32Dir = prefixRoot.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+            let syswow64Dir = prefixRoot.appendingPathComponent("drive_c/windows/syswow64", isDirectory: true)
+            try? fm.createDirectory(at: sys32Dir, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: syswow64Dir, withIntermediateDirectories: true)
+
+            if let cabextractPath {
+                let tempDir = fm.temporaryDirectory.appendingPathComponent("vulmet-dx-\(UUID().uuidString.prefix(8))", isDirectory: true)
+                defer { try? fm.removeItem(at: tempDir) }
+                do {
+                    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                } catch {
+                    return .failure(error)
+                }
+
+                func extractArch(cabPatterns: [String], destDir: URL, tag: String) throws -> [String] {
+                    guard !cabPatterns.isEmpty else { return [] }
+                    let cabDir = tempDir.appendingPathComponent("cabs-\(tag)", isDirectory: true)
+                    try fm.createDirectory(at: cabDir, withIntermediateDirectories: true)
+                    let toolEnv = ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"]
+                    for pattern in cabPatterns {
+                        let res = Self.runProcessSync(
+                            executable: cabextractPath,
+                            arguments: ["-q", "-d", cabDir.path, "-L", "-F", pattern, redistURL.path],
+                            environment: toolEnv,
+                            currentDirectory: cabDir.path
+                        )
+                        guard res.exitCode == 0 else {
+                            throw NSError(
+                                domain: "VulmetDirectX",
+                                code: Int(res.exitCode),
+                                userInfo: [NSLocalizedDescriptionKey: "cabextract 提取 \(pattern) 失败：\(res.stderr)"]
+                            )
+                        }
+                    }
+                    let innerCabs = ((try? fm.contentsOfDirectory(at: cabDir, includingPropertiesForKeys: nil)) ?? [])
+                        .filter { $0.pathExtension.lowercased() == "cab" }
+                        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                    guard !innerCabs.isEmpty else {
+                        throw NSError(
+                            domain: "VulmetDirectX",
+                            code: -1,
+                            userInfo: [NSLocalizedDescriptionKey: "DirectX Redist 中未匹配到 \(tag) CAB 归档"]
+                        )
+                    }
+                    var deployed: [String] = []
+                    for cab in innerCabs {
+                        for dllPat in dllPatterns {
+                            let res = Self.runProcessSync(
+                                executable: cabextractPath,
+                                arguments: ["-q", "-d", destDir.path, "-L", "-F", dllPat, cab.path],
+                                environment: toolEnv,
+                                currentDirectory: destDir.path
+                            )
+                            if res.exitCode == 0 {
+                                deployed.append(cab.lastPathComponent)
+                            }
+                        }
+                    }
+                    return deployed
+                }
+
+                do {
+                    _ = try extractArch(cabPatterns: cabPatternsX86, destDir: syswow64Dir, tag: "x86")
+                    _ = try extractArch(cabPatterns: cabPatternsX64, destDir: sys32Dir, tag: "x64")
+                    var xactNames: [String] = []
+                    if registerXACT {
+                        let files = (try? fm.contentsOfDirectory(at: syswow64Dir, includingPropertiesForKeys: nil)) ?? []
+                        xactNames = files
+                            .map(\.lastPathComponent)
+                            .filter { $0.lowercased().hasPrefix("xactengine") && $0.lowercased().hasSuffix(".dll") }
+                            .sorted()
+                    }
+                    return .success(xactNames)
+                } catch {
+                    return .failure(error)
+                }
+            } else {
+                // Zero-dependency fallback: self-extract directx_Jun2010_redist.exe via Wine & run DXSETUP /silent
+                let winTempRel = "drive_c/windows/temp/vulmet_dx_\(UUID().uuidString.prefix(8))"
+                let hostTempDir = prefixRoot.appendingPathComponent(winTempRel, isDirectory: true)
+                defer { try? fm.removeItem(at: hostTempDir) }
+                do {
+                    try fm.createDirectory(at: hostTempDir, withIntermediateDirectories: true)
+                } catch {
+                    return .failure(error)
+                }
+                let winPath = "C:\\" + winTempRel.dropFirst("drive_c/".count).replacingOccurrences(of: "/", with: "\\")
+                let extractRes = Self.runProcessSync(
+                    executable: wineRunner,
+                    arguments: [redistURL.path, "/Q", "/T:\(winPath)"],
+                    environment: wineEnv,
+                    currentDirectory: prefixPath
+                )
+                guard extractRes.exitCode == 0 else {
+                    return .failure(NSError(
+                        domain: "VulmetDirectX",
+                        code: Int(extractRes.exitCode),
+                        userInfo: [NSLocalizedDescriptionKey: "DirectX Redist 静默解压失败（退出码 \(extractRes.exitCode)）"]
+                    ))
+                }
+                let dxsetup = hostTempDir.appendingPathComponent("DXSETUP.exe")
+                let setupRes = Self.runProcessSync(
+                    executable: wineRunner,
+                    arguments: [dxsetup.path, "/silent"],
+                    environment: wineEnv,
+                    currentDirectory: hostTempDir.path
+                )
+                if fm.isExecutableFile(atPath: wineserver) {
+                    _ = Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: wineEnv, currentDirectory: nil)
+                }
+                guard setupRes.exitCode == 0 || setupRes.exitCode == 3010 else {
+                    return .failure(NSError(
+                        domain: "VulmetDirectX",
+                        code: Int(setupRes.exitCode),
+                        userInfo: [NSLocalizedDescriptionKey: "DXSETUP /silent 执行失败（退出码 \(setupRes.exitCode)）"]
+                    ))
+                }
+                return .success([])
+            }
+        }.value
+
+        let xactDLLsToRegister: [String]
+        switch deployResult {
+        case .success(let names):
+            xactDLLsToRegister = names
+        case .failure(let error):
+            lastError = "部署 \(pkg.verb) 失败：\(error.localizedDescription)"
+            operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
+            return false
+        }
+
+        await applyNativeDLLOverrides(
+            dllOverrides,
+            prefixPath: prefixPath,
+            engine: engine,
+            wineserver: wineserver,
+            operationID: operationID
+        )
+
+        if registerXACT && !xactDLLsToRegister.isEmpty {
+            operations.appendLog(id: operationID, text: "[Vulmet] Registering \(xactDLLsToRegister.count) xactengine DLL(s) via regsvr32 /s")
+            await Task.detached(priority: .utility) {
+                for dll in xactDLLsToRegister {
+                    _ = Self.runProcessSync(
+                        executable: wineRunner,
+                        arguments: ["regsvr32", "/s", dll],
+                        environment: wineEnv,
+                        currentDirectory: prefixPath
+                    )
+                }
+                if FileManager.default.isExecutableFile(atPath: wineserver) {
+                    _ = Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: wineEnv, currentDirectory: nil)
+                }
+            }.value
+        }
+
+        let missing = await Task.detached(priority: .utility) {
+            NativeRuntimeInstaller.missingVerificationFiles(for: pkg, prefixPath: prefixPath)
+        }.value
+        if !missing.isEmpty {
+            lastError = "部署 \(pkg.verb) 后缺少关键 DLL：\(missing.joined(separator: ", "))"
+            operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
+            return false
+        }
+        operations.appendLog(id: operationID, text: "[Vulmet] Verified native DirectX deployment for \(pkg.verb)")
         return true
     }
 

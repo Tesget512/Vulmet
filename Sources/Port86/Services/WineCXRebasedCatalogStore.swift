@@ -111,6 +111,15 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             return false
         }
 
+        var expectedSha256 = release.expectedSha256
+        if expectedSha256 == nil, let sidecarUrl = asset.sha256AssetUrl {
+            expectedSha256 = await fetchSha256Sidecar(
+                url: sidecarUrl,
+                preferredProxy: preferredProxy,
+                backend: backend
+            )
+        }
+
         do {
             try await backend.downloadArchiveWithFallback(
                 url: archiveURL,
@@ -120,7 +129,8 @@ final class WineCXRebasedCatalogStore: ObservableObject {
                 progressBase: 0.0,
                 progressSpan: 0.84,
                 label: displayTitle,
-                operationID: operationID
+                operationID: operationID,
+                expectedSha256: expectedSha256
             )
         } catch {
             return failInstall("\(displayTitle) 下载失败：\(error.localizedDescription)")
@@ -140,14 +150,6 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             return failInstall("无法计算归档 SHA-256：\(error.localizedDescription)")
         }
 
-        var expectedSha256 = release.expectedSha256
-        if expectedSha256 == nil, let sidecarUrl = asset.sha256AssetUrl {
-            expectedSha256 = await fetchSha256Sidecar(
-                url: sidecarUrl,
-                preferredProxy: preferredProxy,
-                backend: backend
-            )
-        }
         if let expectedSha256, computedSha256.lowercased() != expectedSha256.lowercased() {
             await Task.detached(priority: .utility) {
                 try? FileManager.default.removeItem(at: tmpArchive)

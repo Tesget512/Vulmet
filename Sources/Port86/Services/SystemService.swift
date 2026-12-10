@@ -612,7 +612,8 @@ extension BackendService {
                 progressBase: 0.0,
                 progressSpan: hasFrameworks ? 0.68 : 0.85,
                 label: release.name,
-                operationID: operationID
+                operationID: operationID,
+                expectedSha256: release.archiveSha256
             )
         } catch {
             return failInstall("WineCX 下载失败：\(error.localizedDescription)")
@@ -649,7 +650,8 @@ extension BackendService {
                     progressBase: 0.70,
                     progressSpan: 0.18,
                     label: "WineCX 运行库 Frameworks",
-                    operationID: operationID
+                    operationID: operationID,
+                    expectedSha256: expectedFwSha
                 )
             } catch {
                 return failInstall("WineCX Frameworks 下载失败：\(error.localizedDescription)")
@@ -833,23 +835,6 @@ extension BackendService {
             return false
         }
 
-        do {
-            try await downloadArchiveWithFallback(
-                url: url,
-                to: tmpArchive,
-                expectedHint: Int64(asset.size),
-                preferredProxy: preferredProxy,
-                progressBase: 0.0,
-                progressSpan: 0.85,
-                label: asset.name,
-                operationID: operationID
-            )
-        } catch {
-            return failGcenx("Gcenx Wine 下载失败：\(error.localizedDescription)")
-        }
-
-        downloadPhase = "verifying"
-        operations.update(id: operationID, phase: "校验 SHA-256", detail: asset.name, progress: 0.87)
         let resolvedExpectedSha: String?
         if let expectedSha256, !expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             resolvedExpectedSha = expectedSha256
@@ -860,6 +845,25 @@ extension BackendService {
         } else {
             resolvedExpectedSha = nil
         }
+
+        do {
+            try await downloadArchiveWithFallback(
+                url: url,
+                to: tmpArchive,
+                expectedHint: Int64(asset.size),
+                preferredProxy: preferredProxy,
+                progressBase: 0.0,
+                progressSpan: 0.85,
+                label: asset.name,
+                operationID: operationID,
+                expectedSha256: resolvedExpectedSha
+            )
+        } catch {
+            return failGcenx("Gcenx Wine 下载失败：\(error.localizedDescription)")
+        }
+
+        downloadPhase = "verifying"
+        operations.update(id: operationID, phase: "校验 SHA-256", detail: asset.name, progress: 0.87)
 
         if let resolvedExpectedSha {
             do {

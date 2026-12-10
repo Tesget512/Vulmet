@@ -48,9 +48,17 @@ public enum DownloadSourceResolver {
         URL(string: "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe")!,
     ]
 
-    /// Returns ordered download candidates starting with the official `url`, followed by
-    /// alternate official CDNs (e.g. Steam) or verified GitHub release/raw mirrors.
-    public static func candidateURLs(for url: URL) -> [DownloadSourceCandidate] {
+    /// Returns ordered download candidates for `url`.
+    /// - Parameter preferMirrorsFirst: When `true` (default, e.g. direct mainland network without proxy),
+    ///   GitHub release/raw/archive/asset links proactively prioritize verified CDN acceleration mirrors
+    ///   (`cdn.gh-proxy.com`, `gh-proxy.com`, `v6.gh-proxy.com`, plus `cdn.jsdelivr.net/gh/...` for raw files)
+    ///   while keeping the official GitHub origin as a guaranteed fallback.
+    ///   When `false` (e.g. user has an active system proxy), the official origin is tried first with
+    ///   fast fallback to CDN mirrors.
+    public static func candidateURLs(
+        for url: URL,
+        preferMirrorsFirst: Bool = true
+    ) -> [DownloadSourceCandidate] {
         var candidates: [DownloadSourceCandidate] = [
             DownloadSourceCandidate(url: url, isMirror: false, label: url.host ?? "official")
         ]
@@ -72,21 +80,70 @@ public enum DownloadSourceResolver {
             return candidates
         }
 
-        // GitHub Release archives, sidecars, and raw files -> mainland China CDN mirror fallbacks
+        // GitHub Release archives, assets, sidecars, and raw files -> proactive CDN acceleration + official fallback
         if isMirrorableGitHubURL(url) {
+            var mirrorCandidates: [DownloadSourceCandidate] = []
             for prefix in githubMirrorPrefixes {
                 let mirrorString = prefix + url.absoluteString
                 if let mirrorURL = URL(string: mirrorString), seen.insert(mirrorURL.absoluteString).inserted {
-                    candidates.append(DownloadSourceCandidate(
+                    mirrorCandidates.append(DownloadSourceCandidate(
                         url: mirrorURL,
                         isMirror: true,
                         label: mirrorURL.host ?? "github-mirror"
                     ))
                 }
             }
+            if let jsDelivr = jsDelivrURL(for: url), seen.insert(jsDelivr.absoluteString).inserted {
+                mirrorCandidates.append(DownloadSourceCandidate(
+                    url: jsDelivr,
+                    isMirror: true,
+                    label: jsDelivr.host ?? "cdn.jsdelivr.net"
+                ))
+            }
+            if preferMirrorsFirst {
+                return mirrorCandidates + candidates
+            }
+            return candidates + mirrorCandidates
         }
 
         return candidates
+    }
+
+    /// Converts a GitHub raw file URL (`raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>` or
+    /// `github.com/<owner>/<repo>/raw/<ref>/<path>`) into a `cdn.jsdelivr.net/gh/<owner>/<repo>@<ref>/<path>` URL.
+    public static func jsDelivrURL(for url: URL) -> URL? {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else {
+            return nil
+        }
+        let components = url.pathComponents.filter { $0 != "/" }
+        if host == "raw.githubusercontent.com" {
+            guard components.count >= 4 else { return nil }
+            let owner = components[0]
+            let repo = components[1]
+            let ref: String
+            let fileParts: ArraySlice<String>
+            if components.count >= 6 && components[2] == "refs" && (components[3] == "heads" || components[3] == "tags") {
+                ref = components[4]
+                fileParts = components[5...]
+            } else {
+                ref = components[2]
+                fileParts = components[3...]
+            }
+            guard !fileParts.isEmpty else { return nil }
+            let path = fileParts.joined(separator: "/")
+            return URL(string: "https://cdn.jsdelivr.net/gh/\(owner)/\(repo)@\(ref)/\(path)")
+        }
+        if host == "github.com", components.count >= 5, components[2].lowercased() == "raw" {
+            let owner = components[0]
+            let repo = components[1]
+            let ref = components[3]
+            let fileParts = components[4...]
+            guard !fileParts.isEmpty else { return nil }
+            let path = fileParts.joined(separator: "/")
+            return URL(string: "https://cdn.jsdelivr.net/gh/\(owner)/\(repo)@\(ref)/\(path)")
+        }
+        return nil
     }
 
     public static func isMirrorableGitHubURL(_ url: URL) -> Bool {
@@ -94,7 +151,10 @@ public enum DownloadSourceResolver {
               let host = url.host?.lowercased() else {
             return false
         }
-        if host == "raw.githubusercontent.com" || host == "objects.githubusercontent.com" {
+        if host == "raw.githubusercontent.com"
+            || host == "objects.githubusercontent.com"
+            || host == "release-assets.githubusercontent.com"
+            || (host.hasSuffix(".githubusercontent.com") && host.contains("release-assets")) {
             return true
         }
         if host == "github.com" {
