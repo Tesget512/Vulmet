@@ -13,7 +13,9 @@ extension BackendService {
         verbs: [String],
         force: Bool = false,
         parentOperationID: UUID? = nil,
-        progressRange: ClosedRange<Double> = 0.0...1.0
+        progressRange: ClosedRange<Double> = 0.0...1.0,
+        onOperationID: ((UUID) -> Void)? = nil,
+        onLogLine: (@Sendable (String) -> Void)? = nil
     ) async -> Bool {
         lastError = nil
         var operationSucceeded = false
@@ -24,8 +26,13 @@ extension BackendService {
             phase: "准备运行库安装…",
             cancellable: true
         )
+        onOperationID?(operationID)
         let mapProgress: (Double) -> Double = { local in
             progressRange.lowerBound + min(1.0, max(0.0, local)) * (progressRange.upperBound - progressRange.lowerBound)
+        }
+        func emitBrowserLog(_ text: String) {
+            operations.appendLog(id: operationID, text: text)
+            onLogLine?(text)
         }
         defer {
             if ownsOperation {
@@ -78,14 +85,14 @@ extension BackendService {
         for skipped in selection.skipReasons {
             let msg = "[Vulmet] 跳过 \(skipped.verb)：\(skipped.reason)"
             appendConsole(msg)
-            operations.appendLog(id: operationID, text: msg)
+            emitBrowserLog(msg)
         }
         if selection.selected.isEmpty {
             let summary = selection.skipped.isEmpty
                 ? "无需安装运行库"
                 : "运行库均已安装或已去重跳过：\(selection.skipped.joined(separator: ", "))"
             appendConsole("[runtime] \(summary)")
-            operations.appendLog(id: operationID, text: "[Vulmet] \(summary)")
+            emitBrowserLog("[Vulmet] \(summary)")
             operations.update(id: operationID, phase: "运行库均已安装", progress: mapProgress(1.0))
             operationSucceeded = true
             if ownsOperation { await refreshPrefixes() }
@@ -124,7 +131,8 @@ extension BackendService {
             completedSteps: &completedSteps,
             appliedVerbs: &appliedVerbs,
             presetsApplied: &presetsApplied,
-            mapProgress: mapProgress
+            mapProgress: mapProgress,
+            onLogLine: onLogLine
         )
         guard nativeOK else { return false }
 
@@ -145,7 +153,8 @@ extension BackendService {
                 completedSteps: &completedSteps,
                 appliedVerbs: &appliedVerbs,
                 presetsApplied: &presetsApplied,
-                mapProgress: mapProgress
+                mapProgress: mapProgress,
+                onLogLine: onLogLine
             )
             guard tailOK else { return false }
         }
@@ -153,6 +162,7 @@ extension BackendService {
         if ownsOperation {
             await refreshPrefixes()
         }
+        onLogLine?("[Vulmet] 全部所选组件安装完成。")
         operations.update(id: operationID, phase: "运行库安装完成", progress: mapProgress(1.0))
         operationSucceeded = true
         return true
@@ -173,7 +183,8 @@ extension BackendService {
         completedSteps: inout Int,
         appliedVerbs: inout [String],
         presetsApplied: inout [String],
-        mapProgress: (Double) -> Double
+        mapProgress: (Double) -> Double,
+        onLogLine: (@Sendable (String) -> Void)? = nil
     ) async -> Bool {
         for nativeVerb in verbs {
             if cancelledOperationIDs.contains(operationID) {
@@ -188,6 +199,7 @@ extension BackendService {
             let stepStart = Double(completedSteps - 1) / Double(max(1, orderedTotal))
             let stepEnd = Double(completedSteps) / Double(max(1, orderedTotal))
 
+            onLogLine?("[Vulmet] [\(completedSteps)/\(orderedTotal)] 使用原生静默安装器部署 \(nativeVerb) (\(pkg.displayName))…")
             let ok = await installNativeRuntimePackage(
                 pkg,
                 prefixPath: prefixPath,
@@ -203,13 +215,18 @@ extension BackendService {
             )
             if cancelledOperationIDs.contains(operationID) {
                 lastError = nil
+                onLogLine?("[Vulmet] 已取消安装 \(nativeVerb)。")
                 if ownsOperation { await refreshPrefixes() }
                 return false
             }
             guard ok else {
+                if let err = lastError, !err.isEmpty {
+                    onLogLine?("[Vulmet] 错误：\(err)")
+                }
                 if ownsOperation { await refreshPrefixes() }
                 return false
             }
+            onLogLine?("[Vulmet] 已完成原生安装 \(nativeVerb)。")
             if !appliedVerbs.contains(where: { $0.lowercased() == nativeVerb.lowercased() }) {
                 appliedVerbs.append(nativeVerb)
             }
@@ -311,7 +328,8 @@ extension BackendService {
         completedSteps: inout Int,
         appliedVerbs: inout [String],
         presetsApplied: inout [String],
-        mapProgress: (Double) -> Double
+        mapProgress: (Double) -> Double,
+        onLogLine: (@Sendable (String) -> Void)? = nil
     ) async -> Bool {
         let dlStart = mapProgress(Double(completedSteps) / Double(max(1, orderedTotal)))
         guard let resolvedWinetricksPath = await resolveManagedWinetricksScript(
@@ -320,6 +338,9 @@ extension BackendService {
             operationID: operationID,
             progressStart: dlStart
         ) else {
+            if let err = lastError, !err.isEmpty {
+                onLogLine?("[Vulmet] \(err)")
+            }
             return false
         }
 
@@ -331,6 +352,9 @@ extension BackendService {
             supportDir: supportDir,
             systemProxy: systemProxy
         )
+        let proxySummary = systemProxy.preferredEndpoint?.urlString ?? "直连（未启用系统代理）"
+        onLogLine?("[Vulmet] Winetricks 脚本：\(resolvedWinetricksPath)")
+        onLogLine?("[Vulmet] 网络环境：\(proxySummary)")
 
         for verb in verbs {
             if cancelledOperationIDs.contains(operationID) {
@@ -372,6 +396,7 @@ extension BackendService {
             )
             appendConsole("$ /bin/sh " + shArgs.joined(separator: " "))
             operations.appendLog(id: operationID, text: "[Vulmet] Executing managed winetricks verb: \(verb)")
+            onLogLine?("$ /bin/sh " + shArgs.joined(separator: " "))
 
             let res = await runExecutableStreaming(
                 path: "/bin/sh",
@@ -383,6 +408,7 @@ extension BackendService {
                     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty && !LogNoiseFilter.shouldSuppress(line: trimmed) {
                         latestLineBox.set(String(trimmed.prefix(140)))
+                        onLogLine?(trimmed)
                     }
                 }
             )
@@ -391,6 +417,7 @@ extension BackendService {
             if cancelledOperationIDs.contains(operationID) {
                 _ = await stopPrefixNative(prefixPath: prefixPath, wineRoot: engine.wineRoot)
                 lastError = nil
+                onLogLine?("[Vulmet] 已取消执行 \(verb)。")
                 if ownsOperation { await refreshPrefixes() }
                 return false
             }
@@ -399,9 +426,11 @@ extension BackendService {
                 let outSummary = LogNoiseFilter.errorSummary(res.stdout)
                 lastError = !errSummary.isEmpty ? errSummary : (!outSummary.isEmpty ? outSummary : "Winetricks 安装 \(verb) 失败 (exit \(res.exitCode))")
                 operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
+                onLogLine?("[Vulmet] 错误：\(lastError ?? "")")
                 if ownsOperation { await refreshPrefixes() }
                 return false
             }
+            onLogLine?("[Vulmet] 已完成 \(verb) (exit 0)。")
             if !appliedVerbs.contains(where: { $0.lowercased() == verb.lowercased() }) {
                 appliedVerbs.append(verb)
             }

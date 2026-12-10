@@ -85,4 +85,60 @@ final class WinetricksAndFontCatalogTests: XCTestCase {
         XCTAssertTrue(panItem.builtin)
         XCTAssertFalse(panItem.custom)
     }
+
+    func testOfflineWinetricksScriptCatalogParserCoversCategoriesSearchAndConflictHints() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let scriptURL = repoRoot.appendingPathComponent("Resources/tools/winetricks")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scriptURL.path))
+
+        let entries = try WinetricksScriptCatalogParser.loadCachedCatalog(from: scriptURL.path)
+        XCTAssertGreaterThan(entries.count, 500, "Bundled winetricks script should yield full offline catalog")
+
+        // Cache hit must return identical entries without re-parsing errors
+        let cached = try WinetricksScriptCatalogParser.loadCachedCatalog(from: scriptURL.path)
+        XCTAssertEqual(cached.count, entries.count)
+
+        let dlls = WinetricksScriptCatalogParser.filter(entries: entries, category: .dlls, query: "")
+        let fonts = WinetricksScriptCatalogParser.filter(entries: entries, category: .fonts, query: "")
+        let settings = WinetricksScriptCatalogParser.filter(entries: entries, category: .settings, query: "")
+        XCTAssertGreaterThan(dlls.count, 250)
+        XCTAssertGreaterThan(fonts.count, 30)
+        XCTAssertGreaterThan(settings.count, 100)
+
+        // Verify specific well-known entries and search filtering
+        let vc2019 = try XCTUnwrap(entries.first(where: { $0.verb == "vcrun2019" }))
+        XCTAssertEqual(vc2019.category, .dlls)
+        XCTAssertFalse(vc2019.title.isEmpty)
+
+        let corefontsHits = WinetricksScriptCatalogParser.filter(entries: entries, category: .fonts, query: "corefonts")
+        XCTAssertTrue(corefontsHits.contains(where: { $0.verb == "corefonts" }))
+
+        let lav702 = try XCTUnwrap(entries.first(where: { $0.verb == "lavfilters702" }))
+        XCTAssertTrue(lav702.conflicts.contains("lavfilters"))
+
+        // Conflict hints: vcrun2019 warns when native vcrun2022 is present
+        let vcConflictHint = WinetricksScriptCatalogParser.conflictHint(
+            for: vc2019,
+            installedVerbs: [],
+            selectedVerbs: [],
+            hasNativeVC2022: true,
+            isChinese: true
+        )
+        XCTAssertNotNil(vcConflictHint)
+        XCTAssertTrue(vcConflictHint?.contains("vcrun2022") == true)
+
+        // Conflict hints: declared conflicts in w_metadata are surfaced
+        let lavConflictHint = WinetricksScriptCatalogParser.conflictHint(
+            for: lav702,
+            installedVerbs: ["lavfilters"],
+            selectedVerbs: [],
+            hasNativeVC2022: false,
+            isChinese: false
+        )
+        XCTAssertNotNil(lavConflictHint)
+        XCTAssertTrue(lavConflictHint?.contains("lavfilters") == true)
+    }
 }

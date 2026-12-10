@@ -13,6 +13,7 @@ struct WineRuntimesCard: View {
     @Binding var selectedVerbs: String
     @Binding var manualVerbsExpanded: Bool
     @EnvironmentObject private var l10n: L10n
+    @State private var showWinetricksBrowser = false
 
     private var isInstallingRuntimes: Bool {
         service.winetricksStepTotal > 0
@@ -48,23 +49,38 @@ struct WineRuntimesCard: View {
             title: l10n.t("运行库与组件", "Runtimes & Components"),
             systemImage: "cube.box"
         ) {
-            Button {
-                Task {
-                    _ = await service.runWinetricks(
-                        prefixPath: prefix.path,
-                        wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
-                        preset: "app",
-                        verbs: []
+            HStack(spacing: 8) {
+                Button {
+                    showWinetricksBrowser = true
+                } label: {
+                    Label(
+                        l10n.t("打开 Winetricks 组件浏览器…", "Winetricks Browser…"),
+                        systemImage: "books.vertical"
                     )
                 }
-            } label: {
-                Label(
-                    l10n.t("一键修复运行库", "Repair Runtimes"),
-                    systemImage: "wrench.adjustable"
-                )
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityIdentifier("open-winetricks-browser-button")
+                .help(l10n.t("离线浏览并按需安装全部 Winetricks 冷门组件、字体与调优项", "Browse and install any long-tail Winetricks verb offline"))
+
+                Button {
+                    Task {
+                        _ = await service.runWinetricks(
+                            prefixPath: prefix.path,
+                            wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
+                            preset: "app",
+                            verbs: []
+                        )
+                    }
+                } label: {
+                    Label(
+                        l10n.t("一键修复运行库", "Repair Runtimes"),
+                        systemImage: "wrench.adjustable"
+                    )
+                }
+                .controlSize(.small)
+                .disabled(service.isBusy)
             }
-            .controlSize(.small)
-            .disabled(service.isBusy)
         } content: {
             if isInstallingRuntimes || !selectedRuntimeVerbs.isEmpty {
                 batchActionStatusBar
@@ -173,6 +189,10 @@ struct WineRuntimesCard: View {
                     )
                 }
             }
+        }
+        .sheet(isPresented: $showWinetricksBrowser) {
+            WinetricksBrowserSheet(service: service, prefix: prefix)
+                .environmentObject(l10n)
         }
     }
 
