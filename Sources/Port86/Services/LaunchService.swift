@@ -181,10 +181,19 @@ extension BackendService {
         let bottlePath = bottleInfo?.bottlePath ?? resolveContainerRoot(prefixPath: nil, crossoverBottle: bottleName)
         let cxRoot = bottleInfo?.cxRoot
         let effectiveHUD = hudManager.effectiveMode(for: item.hudOverride) != .off
+        let isSteamExe = SteamCompat.isSteamExecutable(exe)
+        let isElectronApp = !isSteamExe && ChromiumCompatibility.isElectronOrChromiumApp(
+            exePath: exe,
+            mode: item.chromiumCompatMode,
+            prefixPath: bottlePath
+        )
+        let backendKind = GraphicsBackendKind(rawValue: item.graphicsBackend.rawValue) ?? .d3dmetal
 
         var effectiveArgs = ChromiumCompatibility.mergeLaunchArguments(
             mode: item.chromiumCompatMode,
-            existingArgs: splitShellArgs(item.arguments)
+            existingArgs: splitShellArgs(item.arguments),
+            isElectronOrChromium: isElectronApp,
+            backend: backendKind
         )
         effectiveArgs = SteamCompat.mergeSteamLaunchArguments(
             exePath: exe,
@@ -518,11 +527,20 @@ extension BackendService {
         let effectiveHUD = hudManager.effectiveMode(for: item.hudOverride) != .off
         let splitArgs = splitShellArgs(item.arguments)
         let prefixSummary = prefixes.first(where: { $0.path == item.winePrefix })
+        let isSteamExe = SteamCompat.isSteamExecutable(exe)
+        let shortcutPrefixPath = item.runnerMode == .customWine ? item.winePrefix : nil
+        let isElectronForShortcut = !isSteamExe && ChromiumCompatibility.isElectronOrChromiumApp(
+            exePath: exe,
+            mode: item.chromiumCompatMode,
+            prefixPath: shortcutPrefixPath
+        )
         let mergedArgs = SteamCompat.mergeSteamLaunchArguments(
             exePath: exe,
             existingArgs: ChromiumCompatibility.mergeLaunchArguments(
                 mode: item.chromiumCompatMode,
-                existingArgs: splitArgs
+                existingArgs: splitArgs,
+                isElectronOrChromium: isElectronForShortcut,
+                backend: backendKind
             ),
             antiFlickerEnabled: globalSteamAntiFlicker && item.steamAntiFlicker,
             retinaEnabled: prefixSummary?.retinaMode ?? false,

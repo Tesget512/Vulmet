@@ -12,9 +12,34 @@ public enum ChromiumCompatMode: String, Codable, CaseIterable, Identifiable, Sen
         case .off:
             return []
         case .disableDirectComposition:
-            return ["--disable-direct-composition", "--disable-gpu-vsync"]
+            return ["--no-sandbox", "--disable-direct-composition", "--disable-gpu-vsync"]
         case .softwareFallback:
-            return ["--no-sandbox", "--in-process-gpu", "--disable-gpu", "--disable-gpu-compositing"]
+            return ["--no-sandbox", "--disable-gpu", "--disable-gpu-compositing"]
+        }
+    }
+
+    /// Resolves Chromium CLI flags for a launch while respecting hardware acceleration by default
+    /// and never combining `--in-process-gpu` with `--disable-gpu`.
+    public func resolvedLaunchArguments(
+        isElectronOrChromium: Bool,
+        backend: GraphicsBackendKind
+    ) -> [String] {
+        let usesHardwareGPU = (backend != .wine)
+        switch self {
+        case .off:
+            guard isElectronOrChromium else { return [] }
+            return usesHardwareGPU
+                ? ["--no-sandbox", "--disable-gpu-sandbox"]
+                : ["--no-sandbox"]
+        case .disableDirectComposition:
+            var args = ["--no-sandbox"]
+            if usesHardwareGPU {
+                args.append("--disable-gpu-sandbox")
+            }
+            args.append(contentsOf: ["--disable-direct-composition", "--disable-gpu-vsync"])
+            return args
+        case .softwareFallback:
+            return ["--no-sandbox", "--disable-gpu", "--disable-gpu-compositing"]
         }
     }
 }
@@ -29,11 +54,11 @@ public struct ElectronDetectionResult: Equatable, Sendable {
     }
 
     public var recommendedMode: ChromiumCompatMode {
-        detected ? .softwareFallback : .off
+        .off
     }
 
     public var recommendedBackend: GraphicsBackendKind {
-        detected ? .wine : .d3dmetal
+        .d3dmetal
     }
 
     public func recommendedBackend(
@@ -41,7 +66,6 @@ public struct ElectronDetectionResult: Equatable, Sendable {
         accelVKInstalled: Bool,
         d3dMetalAvailable: Bool
     ) -> GraphicsBackendKind {
-        if detected { return .wine }
         if hasAMDRDNA && accelVKInstalled { return .accelvk }
         if d3dMetalAvailable { return .d3dmetal }
         return .wine
@@ -51,12 +75,18 @@ public struct ElectronDetectionResult: Equatable, Sendable {
 public enum ChromiumCompatibility {
     public static func mergeLaunchArguments(
         mode: ChromiumCompatMode,
-        existingArgs: [String]
+        existingArgs: [String],
+        isElectronOrChromium: Bool = false,
+        backend: GraphicsBackendKind = .wine
     ) -> [String] {
-        guard mode != .off else { return existingArgs }
+        let injected = mode.resolvedLaunchArguments(
+            isElectronOrChromium: isElectronOrChromium,
+            backend: backend
+        )
+        guard !injected.isEmpty else { return existingArgs }
         var result = existingArgs
         let existingLower = Set(existingArgs.map { $0.lowercased() })
-        for flag in mode.launchArguments where !existingLower.contains(flag.lowercased()) {
+        for flag in injected where !existingLower.contains(flag.lowercased()) {
             result.append(flag)
         }
         return result

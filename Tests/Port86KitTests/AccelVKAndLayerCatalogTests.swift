@@ -27,7 +27,7 @@ final class AccelVKAndLayerCatalogTests: XCTestCase {
             ),
             .accelvk
         )
-        // Electron / Chromium must ALWAYS stay on .wine software fallback!
+        // Electron / Chromium respects the container/system hardware backend by default.
         XCTAssertEqual(
             LayerCatalog.defaultGraphicsBackend(
                 hasAMDRDNA: true,
@@ -35,7 +35,7 @@ final class AccelVKAndLayerCatalogTests: XCTestCase {
                 d3dMetalAvailable: true,
                 isElectron: true
             ),
-            .wine
+            .accelvk
         )
         XCTAssertEqual(
             LayerCatalog.defaultGraphicsBackend(

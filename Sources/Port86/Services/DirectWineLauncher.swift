@@ -96,13 +96,14 @@ private final class NonBlockingPipeReader: @unchecked Sendable {
     }
 }
 
-/// Tails a regular temp log file for Electron/Chromium apps so neither `stdout` nor `stderr`
-/// ever attaches an anonymous Unix `Pipe()` (which stalls libuv/Chromium under Wine).
+/// Event-driven regular log file tailer for Electron/Chromium apps using kqueue (`EVFILT_VNODE`)
+/// so neither `stdout` nor `stderr` attaches an anonymous Unix `Pipe()` (which stalls libuv/Chromium
+/// under Wine) and no background polling timer wakes up while idle.
 private final class RegularFileLogTailer: @unchecked Sendable {
     let fileURL: URL
     private let queue: DispatchQueue
-    private var readOffset: UInt64 = 0
-    private var timer: DispatchSourceTimer?
+    private var readFD: Int32 = -1
+    private var source: DispatchSourceFileSystemObject?
     private var isStopped = false
 
     init(
@@ -112,37 +113,60 @@ private final class RegularFileLogTailer: @unchecked Sendable {
     ) {
         self.fileURL = fileURL
         self.queue = queue
-        let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250), leeway: .milliseconds(50))
-        t.setEventHandler { [weak self] in
+        let fd = Darwin.open(fileURL.path, O_RDONLY)
+        guard fd >= 0 else {
+            self.isStopped = true
+            return
+        }
+        self.readFD = fd
+        let vnodeSource = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .delete, .rename],
+            queue: queue
+        )
+        self.source = vnodeSource
+        vnodeSource.setEventHandler { [weak self] in
             guard let self else { return }
             let data = self.readNewBytesOnQueue()
             if !data.isEmpty {
                 onChunk(data)
             }
         }
-        self.timer = t
-        t.resume()
+        vnodeSource.setCancelHandler {
+            Darwin.close(fd)
+        }
+        vnodeSource.resume()
     }
 
     private func readNewBytesOnQueue() -> Data {
-        guard !isStopped, let fh = try? FileHandle(forReadingFrom: fileURL) else { return Data() }
-        defer { try? fh.close() }
-        do {
-            try fh.seek(toOffset: readOffset)
-            let data = try fh.readToEnd() ?? Data()
-            readOffset &+= UInt64(data.count)
-            return data
-        } catch {
-            return Data()
+        guard !isStopped, readFD >= 0 else { return Data() }
+        var collected = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return -1 }
+                return Darwin.read(readFD, base, ptr.count)
+            }
+            if count > 0 {
+                collected.append(contentsOf: buffer[0..<count])
+            } else if count == 0 {
+                break
+            } else {
+                if errno == EINTR { continue }
+                break
+            }
         }
+        return collected
     }
 
     func drainAndStopOnQueue() -> Data {
         let trailing = readNewBytesOnQueue()
-        isStopped = true
-        timer?.cancel()
-        timer = nil
+        if !isStopped {
+            isStopped = true
+            readFD = -1
+            source?.cancel()
+            source = nil
+        }
         try? FileManager.default.removeItem(at: fileURL)
         return trailing
     }
@@ -526,7 +550,9 @@ extension BackendService {
 
             var appArgs = ChromiumCompatibility.mergeLaunchArguments(
                 mode: item.chromiumCompatMode,
-                existingArgs: splitArgs
+                existingArgs: splitArgs,
+                isElectronOrChromium: !isSteamExe && isElectronApp,
+                backend: backendKind
             )
             let steamDXVKIsolated = isSteamExe
                 ? SteamIsolationManager.isDXVKIsolated(prefixPath: item.winePrefix)
@@ -608,7 +634,7 @@ extension BackendService {
                 steamGPUAccelNote ?? "",
                 steamScaleNote ?? "",
                 steamIPCHandoff ? "[Port86 Steam] Steam already running in prefix; forwarding -applaunch \(steamGameAppID ?? "") via IPC" : "",
-                isElectronApp ? "[Port86 Direct] Electron/Chromium mode: stdout -> /dev/null, stderr -> regular log file, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
+                isElectronApp ? "[Port86 Direct] Electron/Chromium mode: stdout -> /dev/null, stderr -> event-driven log file, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
             ])
             let summaryLines = summaryParts.filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
 

@@ -65,9 +65,7 @@ public enum LayerCatalog {
         d3dMetalAvailable: Bool,
         isElectron: Bool = false
     ) -> GraphicsBackendKind {
-        if isElectron {
-            return .wine
-        }
+        _ = isElectron
         if hasAMDRDNA && accelVKInstalled {
             return .accelvk
         }

@@ -416,11 +416,11 @@ extension ChromiumCompatMode {
     func title(_ l10n: L10n) -> String {
         switch self {
         case .off:
-            return l10n.t("关闭", "Off")
+            return l10n.t("默认（硬件加速）", "Default (Hardware Accelerated)")
         case .disableDirectComposition:
             return l10n.t("禁用 DirectComposition", "Disable DirectComposition")
         case .softwareFallback:
-            return l10n.t("软件渲染兜底（推荐）", "Software Rendering Fallback (Recommended)")
+            return l10n.t("软件渲染兜底（可选）", "Software Rendering Fallback (Optional)")
         }
     }
 
@@ -428,7 +428,7 @@ extension ChromiumCompatMode {
     func shortTitle(_ l10n: L10n) -> String {
         switch self {
         case .off:
-            return l10n.t("关闭", "Off")
+            return l10n.t("默认", "Default")
         case .disableDirectComposition:
             return l10n.t("禁用 DirectComposition", "Disable DirectComposition")
         case .softwareFallback:
@@ -440,16 +440,19 @@ extension ChromiumCompatMode {
     func description(_ l10n: L10n) -> String {
         switch self {
         case .off:
-            return l10n.t("不注入额外的 Chromium 命令行参数。", "No extra Chromium flags injected.")
+            return l10n.t(
+                "检测到 Electron / Chromium 时默认仅注入 Wine 必需的 --no-sandbox（硬件加速后端自动附带 --disable-gpu-sandbox），保持当前容器图形后端与 GPU 合成。",
+                "For detected Electron / Chromium apps, injects only --no-sandbox (plus --disable-gpu-sandbox on GPU backends) while preserving the container graphics backend and GPU compositing."
+            )
         case .disableDirectComposition:
             return l10n.t(
-                "注入 --disable-direct-composition --disable-gpu-vsync，消除 Electron/Chromium 切页脏矩形黑块与残影。",
-                "Injects --disable-direct-composition --disable-gpu-vsync to fix Electron/Chromium partial-present black blocks and ghosting."
+                "注入 --no-sandbox --disable-direct-composition --disable-gpu-vsync（硬件加速后端附带 --disable-gpu-sandbox），保持 GPU 加速同时规避切页脏矩形黑块与残影。",
+                "Injects --no-sandbox --disable-direct-composition --disable-gpu-vsync (plus --disable-gpu-sandbox on GPU backends) to keep GPU acceleration while avoiding partial-present artifacts."
             )
         case .softwareFallback:
             return l10n.t(
-                "注入 --no-sandbox --disable-gpu --in-process-gpu --disable-gpu-compositing 并配合 WineD3D，彻底规避 Electron/Chromium 在 D3DMetal-x86 下的黑块与切页残影。",
-                "Injects --no-sandbox --disable-gpu --in-process-gpu --disable-gpu-compositing (paired with WineD3D) to eliminate Electron/Chromium loading and page-switch artifacts."
+                "仅在硬件加速异常时手动开启：注入 --no-sandbox --disable-gpu --disable-gpu-compositing 强制软件渲染（绝不注入 --in-process-gpu）。",
+                "Optional fallback when GPU rendering misbehaves: injects --no-sandbox --disable-gpu --disable-gpu-compositing without --in-process-gpu."
             )
         }
     }

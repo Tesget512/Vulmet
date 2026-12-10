@@ -202,8 +202,8 @@ struct ImportFolderSheet: View {
                                     Image(systemName: "sparkles")
                                         .foregroundStyle(Color.accentColor)
                                     Text(l10n.t(
-                                        "检测到 Electron / Chromium 应用（\(detectedElectronMarkers.joined(separator: ", "))），已自动建议开启「禁用 DirectComposition」以消除切页黑块与残影。",
-                                        "Detected Electron / Chromium app (\(detectedElectronMarkers.joined(separator: ", "))); Disable DirectComposition is suggested to eliminate page-transition artifacts."
+                                        "检测到 Electron / Chromium 应用（\(detectedElectronMarkers.joined(separator: ", "))），默认保持当前图形后端硬件加速并自动附加 Wine 沙箱兼容参数。",
+                                        "Detected Electron / Chromium app (\(detectedElectronMarkers.joined(separator: ", "))); hardware acceleration is kept by default with Wine sandbox flags."
                                     ))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
@@ -392,9 +392,6 @@ struct ImportFolderSheet: View {
         detectedElectronMarkers = detection.markers
         if detection.detected && chromiumCompatMode == .off {
             chromiumCompatMode = detection.recommendedMode
-            if backend == .d3dmetal || backend == .accelvk {
-                backend = GraphicsBackend(rawValue: detection.recommendedBackend.rawValue) ?? .wineNative
-            }
         }
     }
 

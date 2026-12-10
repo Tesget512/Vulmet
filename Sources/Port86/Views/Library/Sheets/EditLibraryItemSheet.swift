@@ -292,24 +292,17 @@ struct EditLibraryItemSheet: View {
                             )
                         }
 
-                        if !isSteamEntry && (draft.chromiumCompatMode == .off || draft.graphicsBackend == .d3dmetal || draft.graphicsBackend == .accelvk) && !detectedDraftElectronMarkers.isEmpty {
+                        if !isSteamEntry && !detectedDraftElectronMarkers.isEmpty {
                             HStack(spacing: 8) {
                                 Image(systemName: "sparkles")
                                     .foregroundStyle(Color.accentColor)
                                 Text(l10n.t(
-                                    "检测到 Electron / Chromium 特征（\(detectedDraftElectronMarkers.joined(separator: ", "))），建议使用 WineD3D + 软件渲染兜底。",
-                                    "Detected Electron / Chromium markers (\(detectedDraftElectronMarkers.joined(separator: ", "))); WineD3D + Software Rendering Fallback is recommended."
+                                    "检测到 Electron / Chromium 特征（\(detectedDraftElectronMarkers.joined(separator: ", "))），默认保持当前图形后端硬件加速并自动附加 --no-sandbox。若遇渲染异常可再手动切换软件渲染兜底。",
+                                    "Detected Electron / Chromium markers (\(detectedDraftElectronMarkers.joined(separator: ", "))). Hardware acceleration is kept by default with --no-sandbox; enable Software Fallback only if rendering glitches occur."
                                 ))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 4)
-                                Button(l10n.t("一键开启", "Enable")) {
-                                    draft.chromiumCompatMode = .softwareFallback
-                                    draft.graphicsBackend = .wineNative
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.mini)
                             }
                             .padding(8)
                             .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -818,7 +811,9 @@ struct EditLibraryItemSheet: View {
 
         let appArgs = ChromiumCompatibility.mergeLaunchArguments(
             mode: draft.chromiumCompatMode,
-            existingArgs: splitArgs
+            existingArgs: splitArgs,
+            isElectronOrChromium: !isSteamEntry && isElectron,
+            backend: backendKind
         )
         let wineArgs = WineCommandInvocation.buildWineArguments(
             exePath: exe.isEmpty ? "<executable.exe>" : exe,

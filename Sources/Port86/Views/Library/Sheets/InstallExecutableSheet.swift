@@ -310,7 +310,6 @@ struct InstallExecutableSheet: View {
         detectedElectronMarkers = detection.markers
         if detection.detected {
             chromiumCompatMode = detection.recommendedMode
-            backend = GraphicsBackend(rawValue: detection.recommendedBackend.rawValue) ?? .wineNative
         }
     }
 
@@ -517,9 +516,7 @@ struct InstallExecutableSheet: View {
         let iconOut = store.iconDestinationPath(for: itemID)
         let gotIcon = await service.extractIcon(exeHostPath: exeURL.path, outPngPath: iconOut)
         let detection = ChromiumCompatibility.detectElectronOrChromium(forExecutable: exeURL)
-        let resolvedBackend: GraphicsBackend = detection.detected
-            ? (GraphicsBackend(rawValue: detection.recommendedBackend.rawValue) ?? .wineNative)
-            : backend
+        let resolvedBackend: GraphicsBackend = backend
         let item = LibraryItem(
             id: itemID,
             title: title,
@@ -638,9 +635,6 @@ struct InstallExecutableSheet: View {
                     forExecutable: URL(fileURLWithPath: hostExe)
                 )
                 detectedCompat = detection.recommendedMode
-                if detection.detected {
-                    resolvedBackend = GraphicsBackend(rawValue: detection.recommendedBackend.rawValue) ?? .wineNative
-                }
             }
             let item = LibraryItem(
                 id: itemID,

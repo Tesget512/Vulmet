@@ -6,12 +6,18 @@ final class ChromiumCompatibilityTests: XCTestCase {
         XCTAssertEqual(ChromiumCompatMode.off.launchArguments, [])
         XCTAssertEqual(
             ChromiumCompatMode.disableDirectComposition.launchArguments,
-            ["--disable-direct-composition", "--disable-gpu-vsync"]
+            ["--no-sandbox", "--disable-direct-composition", "--disable-gpu-vsync"]
         )
         XCTAssertEqual(
             ChromiumCompatMode.softwareFallback.launchArguments,
-            ["--no-sandbox", "--in-process-gpu", "--disable-gpu", "--disable-gpu-compositing"]
+            ["--no-sandbox", "--disable-gpu", "--disable-gpu-compositing"]
         )
+        for mode in ChromiumCompatMode.allCases {
+            XCTAssertFalse(
+                mode.launchArguments.contains("--in-process-gpu"),
+                "Mode \(mode.rawValue) must never inject --in-process-gpu"
+            )
+        }
     }
 
     func testMergeLaunchArgumentsDeduplicatesExistingFlags() {
@@ -21,15 +27,68 @@ final class ChromiumCompatibilityTests: XCTestCase {
         )
         XCTAssertEqual(
             merged,
-            ["--disable-gpu", "--lang=zh-CN", "--no-sandbox", "--in-process-gpu", "--disable-gpu-compositing"]
+            ["--disable-gpu", "--lang=zh-CN", "--no-sandbox", "--disable-gpu-compositing"]
         )
-        XCTAssertTrue(merged.contains("--in-process-gpu"))
+        XCTAssertFalse(merged.contains("--in-process-gpu"))
 
         let unchanged = ChromiumCompatibility.mergeLaunchArguments(
             mode: .off,
             existingArgs: ["--windowed"]
         )
         XCTAssertEqual(unchanged, ["--windowed"])
+    }
+
+    func testDefaultHardwareAcceleratedAndSoftwareFallbackMatrixNeverInjectsInProcessGPU() {
+        let hwBackends: [GraphicsBackendKind] = [.accelvk, .dxvk, .d3dmetal, .dxmt]
+        for backend in hwBackends {
+            let defaultArgs = ChromiumCompatibility.mergeLaunchArguments(
+                mode: .off,
+                existingArgs: ["--lang=zh-CN"],
+                isElectronOrChromium: true,
+                backend: backend
+            )
+            XCTAssertEqual(defaultArgs, ["--lang=zh-CN", "--no-sandbox", "--disable-gpu-sandbox"])
+            XCTAssertFalse(defaultArgs.contains("--disable-gpu"))
+            XCTAssertFalse(defaultArgs.contains("--disable-gpu-compositing"))
+            XCTAssertFalse(defaultArgs.contains("--in-process-gpu"))
+        }
+
+        let wineDefaultArgs = ChromiumCompatibility.mergeLaunchArguments(
+            mode: .off,
+            existingArgs: [],
+            isElectronOrChromium: true,
+            backend: .wine
+        )
+        XCTAssertEqual(wineDefaultArgs, ["--no-sandbox"])
+        XCTAssertFalse(wineDefaultArgs.contains("--disable-gpu"))
+        XCTAssertFalse(wineDefaultArgs.contains("--in-process-gpu"))
+
+        let nonElectronArgs = ChromiumCompatibility.mergeLaunchArguments(
+            mode: .off,
+            existingArgs: ["--windowed"],
+            isElectronOrChromium: false,
+            backend: .accelvk
+        )
+        XCTAssertEqual(nonElectronArgs, ["--windowed"])
+
+        for mode in ChromiumCompatMode.allCases {
+            for backend in GraphicsBackendKind.allCases {
+                let resolved = ChromiumCompatibility.mergeLaunchArguments(
+                    mode: mode,
+                    existingArgs: [],
+                    isElectronOrChromium: true,
+                    backend: backend
+                )
+                XCTAssertFalse(
+                    resolved.contains("--in-process-gpu"),
+                    "Never inject --in-process-gpu for mode=\(mode.rawValue) backend=\(backend.rawValue)"
+                )
+                XCTAssertFalse(
+                    resolved.contains("--in-process-gpu") && resolved.contains("--disable-gpu"),
+                    "Never combine --in-process-gpu and --disable-gpu"
+                )
+            }
+        }
     }
 
     func testDetectsElectronAppAsarAndChromeElf() throws {
@@ -54,8 +113,12 @@ final class ChromiumCompatibilityTests: XCTestCase {
         )
         XCTAssertTrue(electronRes.detected)
         XCTAssertEqual(electronRes.markers, ["resources/app.asar"])
-        XCTAssertEqual(electronRes.recommendedMode, .softwareFallback)
-        XCTAssertEqual(electronRes.recommendedBackend, .wine)
+        XCTAssertEqual(electronRes.recommendedMode, .off)
+        XCTAssertEqual(electronRes.recommendedBackend, .d3dmetal)
+        XCTAssertEqual(
+            electronRes.recommendedBackend(hasAMDRDNA: true, accelVKInstalled: true, d3dMetalAvailable: true),
+            .accelvk
+        )
 
         let chromiumDir = tmp.appendingPathComponent("chromium-app")
         try FileManager.default.createDirectory(at: chromiumDir, withIntermediateDirectories: true)
@@ -63,8 +126,8 @@ final class ChromiumCompatibilityTests: XCTestCase {
         let chromiumRes = ChromiumCompatibility.detectElectronOrChromium(atDirectory: chromiumDir)
         XCTAssertTrue(chromiumRes.detected)
         XCTAssertEqual(chromiumRes.markers, ["chrome_elf.dll"])
-        XCTAssertEqual(chromiumRes.recommendedMode, .softwareFallback)
-        XCTAssertEqual(chromiumRes.recommendedBackend, .wine)
+        XCTAssertEqual(chromiumRes.recommendedMode, .off)
+        XCTAssertEqual(chromiumRes.recommendedBackend, .d3dmetal)
 
         XCTAssertFalse(
             ChromiumCompatibility.isElectronOrChromiumApp(

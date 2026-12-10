@@ -37,9 +37,11 @@ final class GameLaunchPresetsTests: XCTestCase {
         XCTAssertEqual(aaaMetal.graphicsBackend, .d3dmetal)
 
         let electron = GameLaunchPresets.buildPatch(for: .electronCEF)
-        XCTAssertEqual(electron.graphicsBackend, .wine)
-        XCTAssertEqual(electron.chromiumCompatMode, .softwareFallback)
-        XCTAssertTrue(electron.appendArguments.contains("--disable-gpu-compositing"))
+        XCTAssertNil(electron.graphicsBackend)
+        XCTAssertEqual(electron.chromiumCompatMode, .off)
+        XCTAssertTrue(electron.appendArguments.contains("--no-sandbox"))
+        XCTAssertFalse(electron.appendArguments.contains("--disable-gpu-compositing"))
+        XCTAssertFalse(electron.appendArguments.contains("--in-process-gpu"))
     }
 
     func testCommunityCompatLinksUseAppIDForSteamAndURLEncodeForNonSteam() {

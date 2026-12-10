@@ -154,12 +154,12 @@ public enum GameLaunchPresets {
         case .electronCEF:
             return GameLaunchPresetPatch(
                 kind: .electronCEF,
-                graphicsBackend: .wine,
+                graphicsBackend: nil,
                 syncMode: .auto,
                 msync: false,
                 esync: false,
-                chromiumCompatMode: .softwareFallback,
-                appendArguments: ["--disable-gpu-compositing", "--high-dpi-support=1"],
+                chromiumCompatMode: .off,
+                appendArguments: ["--no-sandbox", "--high-dpi-support=1"],
                 mergedEnv: ["ELECTRON_NO_ATTACH_CONSOLE": "1"]
             )
         }
