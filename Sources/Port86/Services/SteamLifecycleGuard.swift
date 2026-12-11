@@ -22,6 +22,7 @@ final class SteamLifecycleGuard {
         var steamPID: Int32?
         var mainWebHelperPID: Int32?
         var shuttingDownUntil: Date?
+        var supportsExternalQuitNotification: Bool?
     }
 
     private var trackedByPrefix: [String: TrackedSteamPrefix] = [:]
@@ -29,6 +30,36 @@ final class SteamLifecycleGuard {
     private var workspaceObserver: NSObjectProtocol?
     private var distributedObserver: NSObjectProtocol?
     private var pendingQuitTasks: [String: Task<Void, Never>] = [:]
+    private var externalQuitSupportByWineRoot: [String: Bool] = [:]
+
+    /// Inspects the Wine engine's `winemac.so` once per `wineRoot` to determine whether it
+    /// emits `WineExternalQuitRequestNotification` on genuine macOS Menu Bar / Dock Quit events.
+    /// When supported, `NSWorkspace.didTerminateApplicationNotification` alone must NOT shut down
+    /// `Steam.exe`, because an unhandled `steamwebhelper.exe` crash (e.g. CEF StackSamplingProfiler
+    /// page fault) triggers termination + `-startcount=1` recovery without any user Quit action.
+    private func engineSupportsExternalQuitNotification(wineRoot: String) -> Bool {
+        let trimmed = wineRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let cached = externalQuitSupportByWineRoot[trimmed] {
+            return cached
+        }
+        let rootURL = URL(fileURLWithPath: trimmed, isDirectory: true)
+        let candidates = [
+            rootURL.appendingPathComponent("lib/wine/x86_64-unix/winemac.so"),
+            rootURL.appendingPathComponent("lib64/wine/x86_64-unix/winemac.so"),
+        ]
+        let needle = Data("WineExternalQuitRequestNotification".utf8)
+        var supported = false
+        for url in candidates {
+            if let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+               data.range(of: needle) != nil {
+                supported = true
+                break
+            }
+        }
+        externalQuitSupportByWineRoot[trimmed] = supported
+        return supported
+    }
 
     private init() {
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -71,8 +102,12 @@ final class SteamLifecycleGuard {
     func registerSteamPrefix(prefixPath: String, wineRoot: String, frameworksDir: String?) {
         let norm = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
         guard !norm.isEmpty else { return }
+        let supportsQuitNote = wineRoot.isEmpty ? nil : engineSupportsExternalQuitNotification(wineRoot: wineRoot)
         if var existing = trackedByPrefix[norm] {
-            if !wineRoot.isEmpty { existing.wineRoot = wineRoot }
+            if !wineRoot.isEmpty {
+                existing.wineRoot = wineRoot
+                existing.supportsExternalQuitNotification = supportsQuitNote
+            }
             if let frameworksDir, !frameworksDir.isEmpty { existing.frameworksDir = frameworksDir }
             trackedByPrefix[norm] = existing
         } else {
@@ -82,7 +117,8 @@ final class SteamLifecycleGuard {
                 frameworksDir: frameworksDir,
                 steamPID: nil,
                 mainWebHelperPID: nil,
-                shuttingDownUntil: nil
+                shuttingDownUntil: nil,
+                supportsExternalQuitNotification: supportsQuitNote
             )
         }
     }
@@ -102,7 +138,8 @@ final class SteamLifecycleGuard {
                 frameworksDir: nil,
                 steamPID: nil,
                 mainWebHelperPID: nil,
-                shuttingDownUntil: until
+                shuttingDownUntil: until,
+                supportsExternalQuitNotification: nil
             )
         }
     }
@@ -133,10 +170,12 @@ final class SteamLifecycleGuard {
             frameworksDir: frameworksDir,
             steamPID: nil,
             mainWebHelperPID: nil,
-            shuttingDownUntil: nil
+            shuttingDownUntil: nil,
+            supportsExternalQuitNotification: nil
         )
         if let wineRoot, !wineRoot.isEmpty {
             entry.wineRoot = wineRoot
+            entry.supportsExternalQuitNotification = engineSupportsExternalQuitNotification(wineRoot: wineRoot)
         }
         if let frameworksDir, !frameworksDir.isEmpty {
             entry.frameworksDir = frameworksDir
@@ -171,6 +210,13 @@ final class SteamLifecycleGuard {
         guard !isInShutdownCooldown(matched), let expectedSteamPID = matched.steamPID else {
             return
         }
+        let supportsNativeQuitNote = matched.supportsExternalQuitNotification
+            ?? engineSupportsExternalQuitNotification(wineRoot: matched.wineRoot)
+        if supportsNativeQuitNote {
+            // Authentic macOS Menu Bar / Dock Quit is delivered via `WineExternalQuitRequestNotification`.
+            // Do not misclassify a `steamwebhelper.exe` crash + Steam recovery respawn as a user Quit.
+            return
+        }
 
         let prefixPath = matched.prefixPath
         let wineRoot = matched.wineRoot
@@ -184,6 +230,11 @@ final class SteamLifecycleGuard {
                 let live = await Task.detached(priority: .utility) {
                     ContainerProcessMonitor.runningProcesses(forPrefix: prefixPath)
                 }.value
+                // If winedbg is active in this prefix, the helper crashed rather than receiving a user Quit.
+                if live.contains(where: { $0.windowsExecutableName.lowercased() == "winedbg.exe" }) {
+                    self?.pendingQuitTasks.removeValue(forKey: prefixPath)
+                    return
+                }
                 if Task.isCancelled { return }
                 let steamAliveSamePID = live.contains(where: {
                     $0.windowsExecutableName.lowercased() == "steam.exe" && $0.pid == expectedSteamPID

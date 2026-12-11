@@ -453,26 +453,18 @@ extension BackendService {
         }
 
         // Inspect dosdevices
-        let dosDir = dir.appendingPathComponent("dosdevices", isDirectory: true)
-        var drives: [PrefixDriveItem] = []
-        var zEnabled = false
-        if let entries = try? fm.contentsOfDirectory(atPath: dosDir.path) {
-            for name in entries.sorted() where name.count == 2 && name.hasSuffix(":") {
-                let letter = String(name.prefix(1)).uppercased()
-                if letter == "Z" { zEnabled = true }
-                let full = dosDir.appendingPathComponent(name)
-                let target = (try? fm.destinationOfSymbolicLink(atPath: full.path)) ?? full.path
-                let resolved = full.resolvingSymlinksInPath().path
-                drives.append(PrefixDriveItem(
-                    letter: letter,
-                    linkName: name,
-                    target: target,
-                    resolved: resolved,
-                    isSymlink: (try? fm.destinationOfSymbolicLink(atPath: full.path)) != nil,
-                    exists: fm.fileExists(atPath: resolved),
-                    protected: letter == "C" || letter == "Z"
-                ))
-            }
+        let driveEntries = PrefixCloneAndDrives.listDrives(prefixPath: path)
+        let zEnabled = driveEntries.contains(where: { $0.letter == "Z" })
+        let drives: [PrefixDriveItem] = driveEntries.map { entry in
+            PrefixDriveItem(
+                letter: entry.letter,
+                linkName: entry.linkName,
+                target: entry.target,
+                resolved: entry.resolved,
+                isSymlink: entry.isSymlink,
+                exists: entry.exists,
+                protected: entry.protected
+            )
         }
 
         // Inspect AccelVK deployment state

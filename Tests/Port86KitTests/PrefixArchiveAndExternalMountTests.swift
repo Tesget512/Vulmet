@@ -175,4 +175,43 @@ final class PrefixArchiveAndExternalMountTests: XCTestCase {
             "/"
         )
     }
+
+    func testDanglingDriveSymlinkReportsTargetPathAndPrunesOrphanDeviceLinks() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent("port86-dosdevices-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: sandbox) }
+
+        let prefix = sandbox.appendingPathComponent("TestBox", isDirectory: true)
+        let dosDir = prefix.appendingPathComponent("dosdevices", isDirectory: true)
+        let volumeDir = sandbox.appendingPathComponent("MountedVolume", isDirectory: true)
+        try fm.createDirectory(at: prefix.appendingPathComponent("drive_c"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: dosDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: volumeDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: dosDir.appendingPathComponent("c:").path, withDestinationPath: "../drive_c")
+        try fm.createSymbolicLink(atPath: dosDir.appendingPathComponent("d:").path, withDestinationPath: "/Volumes/NonExistentTestVolume")
+        try fm.createSymbolicLink(atPath: dosDir.appendingPathComponent("d::").path, withDestinationPath: "/dev/rdisk999s1")
+        try fm.createSymbolicLink(atPath: dosDir.appendingPathComponent("e::").path, withDestinationPath: "/dev/rdisk998s1")
+        try fm.createSymbolicLink(atPath: dosDir.appendingPathComponent("f:").path, withDestinationPath: volumeDir.path)
+        try fm.createSymbolicLink(atPath: dosDir.appendingPathComponent("z:").path, withDestinationPath: "/")
+
+        let listed = PrefixCloneAndDrives.listDrives(prefixPath: prefix.path)
+        let dDrive = try XCTUnwrap(listed.first(where: { $0.letter == "D" }))
+        XCTAssertFalse(dDrive.exists)
+        XCTAssertEqual(dDrive.target, "/Volumes/NonExistentTestVolume")
+        XCTAssertEqual(dDrive.resolved, "/Volumes/NonExistentTestVolume")
+        XCTAssertFalse(dDrive.resolved.contains("/dosdevices/d:"))
+
+        let fDrive = try XCTUnwrap(listed.first(where: { $0.letter == "F" }))
+        XCTAssertTrue(fDrive.exists)
+        XCTAssertEqual(fDrive.resolved, volumeDir.resolvingSymlinksInPath().path)
+
+        // Removing D: must remove both d: and paired d::, and prune orphan dangling e::
+        let (_, remaining) = try PrefixCloneAndDrives.manageDrives(prefixPath: prefix.path, removeLetter: "D")
+        XCTAssertNil(remaining.first(where: { $0.letter == "D" }))
+        XCTAssertNotNil(remaining.first(where: { $0.letter == "F" }))
+        XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: dosDir.appendingPathComponent("d:").path))
+        XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: dosDir.appendingPathComponent("d::").path))
+        XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: dosDir.appendingPathComponent("e::").path))
+        XCTAssertNotNil(try? fm.destinationOfSymbolicLink(atPath: dosDir.appendingPathComponent("f:").path))
+    }
 }

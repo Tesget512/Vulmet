@@ -48,12 +48,18 @@ struct WineAdvancedConfigCard: View {
                                         Text("\(drive.letter):")
                                             .font(.caption.monospaced().bold())
                                             .frame(width: 24, alignment: .leading)
-                                        Text(drive.resolved.isEmpty ? drive.target : drive.resolved)
+                                        Text(drive.exists ? (drive.resolved.isEmpty ? drive.target : drive.resolved) : drive.target)
                                             .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(drive.exists ? Color.secondary : Color.orange)
                                             .lineLimit(1)
                                             .truncationMode(.middle)
                                             .textSelection(.enabled)
+                                        if !drive.exists {
+                                            BadgeChip(
+                                                text: l10n.t("未挂载", "Missing"),
+                                                tint: .orange
+                                            )
+                                        }
                                         Spacer(minLength: 8)
                                         if !drive.protected {
                                             Button(role: .destructive) {

@@ -210,18 +210,72 @@ public enum PrefixCloneAndDrives {
             }
             let full = dosDir.appendingPathComponent(name)
             let symDest = try? fm.destinationOfSymbolicLink(atPath: full.path)
-            let resolved = full.resolvingSymlinksInPath().path
+            let resolvedTargetPath: String
+            let targetExists: Bool
+            if let symDest {
+                let candidateURL: URL
+                if symDest.hasPrefix("/") {
+                    candidateURL = URL(fileURLWithPath: symDest).standardizedFileURL
+                } else {
+                    candidateURL = dosDir.appendingPathComponent(symDest).standardizedFileURL
+                }
+                targetExists = fm.fileExists(atPath: candidateURL.path)
+                resolvedTargetPath = targetExists
+                    ? candidateURL.resolvingSymlinksInPath().path
+                    : candidateURL.path
+            } else {
+                resolvedTargetPath = full.resolvingSymlinksInPath().path
+                targetExists = fm.fileExists(atPath: resolvedTargetPath)
+            }
             drives.append(PrefixDriveEntry(
                 letter: letter,
                 linkName: name,
                 target: symDest ?? full.path,
-                resolved: resolved,
+                resolved: resolvedTargetPath,
                 isSymlink: symDest != nil,
-                exists: fm.fileExists(atPath: resolved),
+                exists: targetExists,
                 protected: letter == "C" || letter == "Z"
             ))
         }
         return drives.sorted { $0.letter < $1.letter }
+    }
+
+    /// Removes dangling orphan Wine raw-device symlinks (`<letter>:: -> /dev/rdisk*`) when
+    /// neither the companion drive symlink (`<letter>:`) nor the target device node exists.
+    @discardableResult
+    public static func pruneOrphanDeviceSymlinks(prefixPath: String) -> [String] {
+        let fm = FileManager.default
+        let dosDir = URL(fileURLWithPath: prefixPath, isDirectory: true)
+            .appendingPathComponent("dosdevices", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(atPath: dosDir.path) else {
+            return []
+        }
+        let entrySet = Set(entries.map { $0.lowercased() })
+        var removed: [String] = []
+        for name in entries.sorted() where name.count == 3 && name.hasSuffix("::") {
+            let letter = String(name.prefix(1)).lowercased()
+            guard let scalar = letter.unicodeScalars.first, scalar.value >= 97 && scalar.value <= 122 else {
+                continue
+            }
+            guard letter != "c" && letter != "z" else { continue }
+            let companionDrive = "\(letter):"
+            if entrySet.contains(companionDrive) {
+                continue
+            }
+            let full = dosDir.appendingPathComponent(name)
+            guard let symDest = try? fm.destinationOfSymbolicLink(atPath: full.path) else {
+                continue
+            }
+            let targetPath = symDest.hasPrefix("/")
+                ? symDest
+                : dosDir.appendingPathComponent(symDest).standardizedFileURL.path
+            if !fm.fileExists(atPath: targetPath) {
+                if (try? fm.removeItem(at: full)) != nil {
+                    removed.append(name)
+                }
+            }
+        }
+        return removed
     }
 
     @discardableResult
@@ -270,6 +324,11 @@ public enum PrefixCloneAndDrives {
             } else if fm.fileExists(atPath: linkURL.path) {
                 throw PrefixManagementError.nonSymlinkDriveEntry(linkURL.path)
             }
+            // Also remove Wine's paired raw-device symlink (`<letter>::`) if present.
+            let rawDeviceLink = dosDir.appendingPathComponent("\(letter.lowercased())::")
+            if (try? fm.destinationOfSymbolicLink(atPath: rawDeviceLink.path)) != nil {
+                try? fm.removeItem(at: rawDeviceLink)
+            }
         }
 
         let zLink = dosDir.appendingPathComponent("z:")
@@ -290,6 +349,7 @@ public enum PrefixCloneAndDrives {
             }
         }
 
+        _ = pruneOrphanDeviceSymlinks(prefixPath: root.path)
         let zPresent = (try? fm.destinationOfSymbolicLink(atPath: zLink.path)) != nil
             || fm.fileExists(atPath: zLink.path)
         WineFontManager.updatePrefixMetadata(root: root, fields: ["z_drive_enabled": zPresent])
