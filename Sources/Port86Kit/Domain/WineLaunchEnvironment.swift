@@ -143,9 +143,10 @@ public enum WineLaunchEnvironment {
     /// triggering repeated shader eviction/recompilation). Follows Mesa upstream default multi-file mode.
     public static let defaultMesaShaderCacheMaxSize: String = "12G"
 
-    /// Opt-in vkd3d-proton config flag for AccelVK (macOS AMDRadeonX6000.kext has no sparse/PRT
-    /// support, so TiledResourcesTier stays honestly 0 while FL 12_0/12_1 are decoupled).
-    public static let defaultAccelVKVKD3DConfig: String = "allow_fl_without_sparse"
+    /// Opt-in vkd3d-proton config flags for AccelVK (macOS AMDRadeonX6000.kext has no hardware
+    /// sparse/PRT support: decouple FL 12_0/12_1 and back reserved/tiled resources safely with
+    /// committed device-local VRAM without submitting vkQueueBindSparse).
+    public static let defaultAccelVKVKD3DConfig: String = "allow_fl_without_sparse,emulate_tiled_resources"
 
     /// Standard Windows non-KnownDLL proxy DLL stems commonly shipped next to an app executable
     /// (UnityDoorstop/BepInEx/MelonLoader/UE4SS/ASI loaders, localization hooks, input/audio/legacy DX wrappers).

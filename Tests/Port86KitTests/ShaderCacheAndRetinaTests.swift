@@ -315,7 +315,7 @@ final class ShaderCacheAndRetinaTests: XCTestCase {
             prefixPath: "/tmp/prefix",
             accelVKDir: "/tmp/accelvk"
         ))
-        XCTAssertEqual(accelEnv["VKD3D_CONFIG"], "allow_fl_without_sparse")
+        XCTAssertEqual(accelEnv["VKD3D_CONFIG"], "allow_fl_without_sparse,emulate_tiled_resources")
 
         // Explicit user override replaces default cleanly.
         let userCustom = WineLaunchEnvironment.build(WineDirectLaunchInput(
@@ -367,7 +367,7 @@ final class ShaderCacheAndRetinaTests: XCTestCase {
 
         // Desktop shortcut export & command preview preserve VKD3D_CONFIG.
         let exported = DesktopAppShortcutBuilder.selectExportedEnvironment(from: accelEnv)
-        XCTAssertEqual(exported["VKD3D_CONFIG"], "allow_fl_without_sparse")
+        XCTAssertEqual(exported["VKD3D_CONFIG"], "allow_fl_without_sparse,emulate_tiled_resources")
         let preview = LaunchCommandPreviewBuilder.build(
             executablePath: "/opt/wine/bin/wine",
             arguments: ["game.exe"],
@@ -375,7 +375,7 @@ final class ShaderCacheAndRetinaTests: XCTestCase {
         )
         XCTAssertEqual(
             preview.environmentEntries.first(where: { $0.key == "VKD3D_CONFIG" })?.value,
-            "allow_fl_without_sparse"
+            "allow_fl_without_sparse,emulate_tiled_resources"
         )
     }
 

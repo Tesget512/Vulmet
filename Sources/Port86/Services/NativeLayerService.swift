@@ -751,8 +751,8 @@ extension BackendService {
     // MARK: - Synchronous Background Helpers (Nonisolated)
 
     /// Ensures the managed `vkd3d-proton` layer ships the Port86 `allow_fl_without_sparse` patch
-    /// required for D3D12 Feature Level 12_0+ on macOS AccelVK (where `TiledResourcesTier == 0`).
-    /// If the currently active layer is an unpatched upstream build, promotes any existing patched
+    /// and `emulate_tiled_resources` committed-fallback patch for macOS AccelVK.
+    /// If the currently active layer is an older or unpatched build, promotes any existing patched
     /// version under `Layers/vkd3d-proton/` or extracts the bundled patched archive from `Vulmet.app`.
     nonisolated static func ensurePatchedVKD3DProtonLayerSync(
         supportDir: URL,
@@ -762,7 +762,7 @@ extension BackendService {
     ) -> (path: String, version: String, didUpgrade: Bool, reason: String?)? {
         let fm = FileManager.default
         if let currentDir, !currentDir.isEmpty,
-           VKD3DProtonPatchInspector.layerSupportsAllowFLWithoutSparse(layerDir: currentDir) {
+           VKD3DProtonPatchInspector.layerSupportsAllPort86Patches(layerDir: currentDir) {
             let ver = (currentVersion?.isEmpty == false)
                 ? currentVersion!
                 : URL(fileURLWithPath: currentDir).lastPathComponent
@@ -782,7 +782,7 @@ extension BackendService {
                 .filter { dir in
                     var isDir: ObjCBool = false
                     guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { return false }
-                    return VKD3DProtonPatchInspector.layerSupportsAllowFLWithoutSparse(layerDir: dir.path)
+                    return VKD3DProtonPatchInspector.layerSupportsAllPort86Patches(layerDir: dir.path)
                 }
                 .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
 
@@ -817,7 +817,7 @@ extension BackendService {
                sourceURL: "bundled://vulmet/vkd3d-proton/\(bundled.version)",
                supportDir: supportDir
            ),
-           VKD3DProtonPatchInspector.layerSupportsAllowFLWithoutSparse(layerDir: installedPath) {
+           VKD3DProtonPatchInspector.layerSupportsAllPort86Patches(layerDir: installedPath) {
             return (installedPath, bundled.version, true, "installed_bundled_patched_vkd3d(\(bundled.version))")
         }
 

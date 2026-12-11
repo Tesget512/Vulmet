@@ -289,9 +289,11 @@ public struct BundledPatchedVKD3DArchive: Equatable, Sendable {
 
 public enum VKD3DProtonPatchInspector {
     public static let allowFLMarker = "allow_fl_without_sparse"
-    public static let bundledVersion = "v3.2-port86.1"
+    public static let emulateTiledMarker = "emulate_tiled_resources"
+    public static let bundledVersion = "v3.2-port86.2"
     public static let bundledArchiveFileName = "vkd3d-proton-\(bundledVersion).tar.zst"
     private static let markerBytes = Data(allowFLMarker.utf8)
+    private static let emulateTiledMarkerBytes = Data(emulateTiledMarker.utf8)
 
     /// Scans a `d3d12core.dll` binary for the Port86 `allow_fl_without_sparse` config flag string.
     public static func d3d12CoreSupportsAllowFLWithoutSparse(at dllPath: String) -> Bool {
@@ -304,6 +306,17 @@ public enum VKD3DProtonPatchInspector {
         return data.range(of: markerBytes) != nil
     }
 
+    /// Scans a `d3d12core.dll` binary for the Port86 `emulate_tiled_resources` config flag string.
+    public static func d3d12CoreSupportsEmulateTiledResources(at dllPath: String) -> Bool {
+        let trimmed = dllPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              FileManager.default.fileExists(atPath: trimmed),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: trimmed), options: .mappedIfSafe) else {
+            return false
+        }
+        return data.range(of: emulateTiledMarkerBytes) != nil
+    }
+
     /// Checks whether an installed `vkd3d-proton` layer directory ships a patched `x64/d3d12core.dll`.
     public static func layerSupportsAllowFLWithoutSparse(layerDir: String) -> Bool {
         let corePath = URL(fileURLWithPath: layerDir, isDirectory: true)
@@ -311,6 +324,18 @@ public enum VKD3DProtonPatchInspector {
         return d3d12CoreSupportsAllowFLWithoutSparse(at: corePath)
     }
 
+    /// Checks whether an installed `vkd3d-proton` layer directory ships `emulate_tiled_resources`.
+    public static func layerSupportsEmulateTiledResources(layerDir: String) -> Bool {
+        let corePath = URL(fileURLWithPath: layerDir, isDirectory: true)
+            .appendingPathComponent("x64/d3d12core.dll").path
+        return d3d12CoreSupportsEmulateTiledResources(at: corePath)
+    }
+
+    /// Checks whether an installed `vkd3d-proton` layer directory ships the full Port86 AccelVK patch set.
+    public static func layerSupportsAllPort86Patches(layerDir: String) -> Bool {
+        layerSupportsAllowFLWithoutSparse(layerDir: layerDir)
+            && layerSupportsEmulateTiledResources(layerDir: layerDir)
+    }
     /// Extracts a version label like `v3.2-port86.1` from `vkd3d-proton-v3.2-port86.1.tar.zst`.
     public static func extractVersion(fromArchiveName name: String) -> String? {
         let lower = name.lowercased()
@@ -468,6 +493,13 @@ public enum AccelVKDeploymentSyncPolicy {
                     return AccelVKDeploymentSyncCheck(
                         needsRedeploy: true,
                         reason: "d3d12core_missing_allow_fl_without_sparse"
+                    )
+                }
+                if VKD3DProtonPatchInspector.d3d12CoreSupportsEmulateTiledResources(at: srcCore.path),
+                   !VKD3DProtonPatchInspector.d3d12CoreSupportsEmulateTiledResources(at: dstCore.path) {
+                    return AccelVKDeploymentSyncCheck(
+                        needsRedeploy: true,
+                        reason: "d3d12core_missing_emulate_tiled_resources"
                     )
                 }
             }

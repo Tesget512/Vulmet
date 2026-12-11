@@ -140,7 +140,7 @@ BUNDLED_GFX_PROBE="$REPO_ROOT/Resources/tools/vulmet-probe.exe"
 if [ ! -f "$BUNDLED_GFX_PROBE" ] && [ -x "$REPO_ROOT/scripts/build-gfx-probe.sh" ]; then
   "$REPO_ROOT/scripts/build-gfx-probe.sh" "$BUNDLED_GFX_PROBE" || true
 fi
-BUNDLED_VKD3D_ARCHIVE="$REPO_ROOT/Resources/layers/vkd3d-proton-v3.2-port86.1.tar.zst"
+BUNDLED_VKD3D_ARCHIVE="$REPO_ROOT/Resources/layers/vkd3d-proton-v3.2-port86.2.tar.zst"
 if [ ! -f "$BUNDLED_VKD3D_ARCHIVE" ] && [ -x "$REPO_ROOT/scripts/vkd3d-proton-patch/build-vkd3d-proton.sh" ]; then
   mkdir -p "$REPO_ROOT/Resources/layers"
   "$REPO_ROOT/scripts/vkd3d-proton-patch/build-vkd3d-proton.sh" --out-dir "$REPO_ROOT/Resources/layers" || true

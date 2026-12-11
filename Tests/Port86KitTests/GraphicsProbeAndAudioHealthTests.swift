@@ -265,6 +265,37 @@ final class GraphicsProbeAndAudioHealthTests: XCTestCase {
         XCTAssertFalse(clean.needsRedeploy)
         XCTAssertNil(clean.reason)
 
+        // Same size (64 bytes), source carries both allow_fl_without_sparse and emulate_tiled_resources,
+        // while prefix DLL only carries allow_fl_without_sparse -> must trigger redeploy.
+        let v2Bytes = Data("MZ_allow_fl_without_sparse__emulate_tiled_resources__0123456789A".utf8)
+        let v1Bytes = Data("MZ_allow_fl_without_sparse___________________________0123456789A".utf8)
+        XCTAssertEqual(v2Bytes.count, v1Bytes.count)
+        try v2Bytes.write(to: srcCore)
+        try v1Bytes.write(to: dstCore)
+        XCTAssertTrue(VKD3DProtonPatchInspector.layerSupportsAllPort86Patches(layerDir: tmp.appendingPathComponent("vkd3d").path))
+        let missingEmulateTiled = AccelVKDeploymentSyncPolicy.evaluate(
+            prefixPath: prefix.path,
+            installedAccelVKVersion: "b918923",
+            installedVKD3DVersion: "v3.2-port86.1",
+            installedDXVKVersion: "v3.2.1",
+            vkd3dDir: tmp.appendingPathComponent("vkd3d").path,
+            dxvkDir: nil
+        )
+        XCTAssertTrue(missingEmulateTiled.needsRedeploy)
+        XCTAssertEqual(missingEmulateTiled.reason, "d3d12core_missing_emulate_tiled_resources")
+
+        try v2Bytes.write(to: dstCore)
+        let cleanV2 = AccelVKDeploymentSyncPolicy.evaluate(
+            prefixPath: prefix.path,
+            installedAccelVKVersion: "b918923",
+            installedVKD3DVersion: "v3.2-port86.1",
+            installedDXVKVersion: "v3.2.1",
+            vkd3dDir: tmp.appendingPathComponent("vkd3d").path,
+            dxvkDir: nil
+        )
+        XCTAssertFalse(cleanV2.needsRedeploy)
+        XCTAssertNil(cleanV2.reason)
+
         // Bundled patched archive discovery in bundleResourceURL/layers
         let bundledArchive = bundleLayers.appendingPathComponent(VKD3DProtonPatchInspector.bundledArchiveFileName)
         try Data("zstd-stub".utf8).write(to: bundledArchive)

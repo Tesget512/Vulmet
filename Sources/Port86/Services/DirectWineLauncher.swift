@@ -351,7 +351,7 @@ extension BackendService {
                         Task { @MainActor [weak self] in
                             self?.appendSessionLog(
                                 itemID: itemID,
-                                text: "[Vulmet AccelVK] Auto-upgraded vkd3d-proton layer (\(upgradeReason)): \(vkd3dVer ?? "none") -> \(newVer) (allow_fl_without_sparse)\n"
+                                text: "[Vulmet AccelVK] Auto-upgraded vkd3d-proton layer (\(upgradeReason)): \(vkd3dVer ?? "none") -> \(newVer) (allow_fl_without_sparse, emulate_tiled_resources)\n"
                             )
                             await self?.refreshLayers()
                         }

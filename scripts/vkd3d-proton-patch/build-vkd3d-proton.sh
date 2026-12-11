@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PATCH_DIR="$SCRIPT_DIR/patches"
 UPSTREAM_REPO="https://github.com/HansKristian-Work/vkd3d-proton.git"
 UPSTREAM_REF="v3.2"
-BUILD_VERSION="v3.2-port86.1"
+BUILD_VERSION="v3.2-port86.2"
 SOURCE_DIR=""
 OUT_DIR="/tmp/port86_vkd3d_fl/release"
 BUILD_X86=1
@@ -24,7 +24,7 @@ scripts/vkd3d-proton-patch/patches/, cross-compile Windows PE DLLs
 
 Options:
   --ref <git-ref>          Upstream git tag/branch/commit (default: v3.2)
-  --version <label>        Output version label (default: v3.2-port86.1)
+  --version <label>        Output version label (default: v3.2-port86.2)
   --source-dir <dir>       Existing vkd3d-proton checkout (default: clone into <out-dir>/src)
   --out-dir <dir>          Output directory for builds & archive (default: /tmp/port86_vkd3d_fl/release)
   --patch-dir <dir>        Patch directory (default: scripts/vkd3d-proton-patch/patches)

@@ -1,0 +1,481 @@
+Subject: [PATCH] vkd3d: emulate tiled/reserved resources via committed fallback when sparseBinding is unavailable
+
+On macOS AccelVK (Mesa RADV over AMDRadeonX6000.kext), the kernel driver does
+not expose hardware sparse/PRT memory binding (sparseBinding = VK_FALSE).
+While allow_fl_without_sparse unlocks D3D_FEATURE_LEVEL_12_0/12_1, engines such
+as Capcom RE Engine (Monster Hunter Wilds) query TiledResourcesTier and
+SRVOnlyTiledResourceTier3 during renderer initialization and allocate their
+render-graph targets and dynamic buffers through CreateReservedResource().
+
+This patch adds an opt-in VKD3D_CONFIG=emulate_tiled_resources flag:
+- Strictly gated on !features->sparseBinding so hardware sparse drivers are
+  completely unaffected.
+- Reports TiledResourcesTier = 3 (enabling SRVOnlyTiledResourceTier3 and
+  D3D12_FORMAT_SUPPORT2_TILED) and keeps SpvCapabilitySparseResidency guarded
+  on real shaderResourceResidency support.
+- Routes CreateReservedResource/1/2 to d3d12_resource_create_reserved_fallback(),
+  backing each reserved resource with committed device-local memory (never
+  emitting vkQueueBindSparse or unmapped GPU VA), with live/peak VRAM tracking
+  and a 75% device-local VRAM safety cap.
+- Extends fallback d3d12_resource_get_tiling() to handle 1D, 2D, and 3D
+  standard 64 KiB tile shapes safely, guards GetResourceTiling() / CopyTiles(),
+  and treats UpdateTileMappings() / CopyTileMappings() as clean no-ops.
+
+---
+diff --git a/include/private/config_flag_decl.h b/include/private/config_flag_decl.h
+index a3a5582..db5bf3f 100644
+--- a/include/private/config_flag_decl.h
++++ b/include/private/config_flag_decl.h
+@@ -77,3 +77,4 @@ VKD3D_DECL_CONFIG("descriptor_heap_robustness", DESCRIPTOR_HEAP_ROBUSTNESS)
+ VKD3D_DECL_CONFIG("no_default_heap_robustness", NO_DEFAULT_HEAP_ROBUSTNESS)
+ VKD3D_DECL_CONFIG("clear_table_offsets_on_rebind", CLEAR_TABLE_OFFSETS_ON_REBIND)
+ VKD3D_DECL_CONFIG("allow_fl_without_sparse", ALLOW_FL_WITHOUT_SPARSE)
++VKD3D_DECL_CONFIG("emulate_tiled_resources", EMULATE_TILED_RESOURCES)
+diff --git a/include/private/config_flags.h b/include/private/config_flags.h
+index 361c54d..d1fa782 100644
+--- a/include/private/config_flags.h
++++ b/include/private/config_flags.h
+@@ -31,7 +31,7 @@ struct vkd3d_config_flags_bitfield
+ 	 * we may end up with stray uninitialized bits which can subtly break bitwise operations later.
+ 	 * Adding more configs will cause the static assert below to fail,
+ 	 * which indicates the need to subtract a reserved bit. */
+-	uint32_t reserved0 : 19;
++	uint32_t reserved0 : 18;
+ };
+ 
+ STATIC_ASSERT(sizeof(struct vkd3d_config_flags_bitfield) == 12);
+diff --git a/include/private/vkd3d_debug.h b/include/private/vkd3d_debug.h
+index b3d6ec8..44a8567 100644
+--- a/include/private/vkd3d_debug.h
++++ b/include/private/vkd3d_debug.h
+@@ -120,6 +120,7 @@ const char *debugstr_w(const WCHAR *wstr);
+ 
+ #define FIXME_ONCE VKD3D_DBG_LOG_ONCE(FIXME, TRACE)
+ #define WARN_ONCE VKD3D_DBG_LOG_ONCE(WARN, TRACE)
++#define INFO_ONCE VKD3D_DBG_LOG_ONCE(INFO, TRACE)
+ 
+ static inline const char *debugstr_guid(const GUID *guid)
+ {
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 5cae6ad..72dfa31 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -11773,6 +11773,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
+     tiled_res = impl_from_ID3D12Resource(tiled_resource);
+     linear_res = impl_from_ID3D12Resource(buffer);
+ 
++    if (!tiled_res || !linear_res || !tiled_res->sparse.tiles)
++    {
++        WARN_ONCE("Ignoring CopyTiles on resource without sparse tiling info (tiled=%p, linear=%p).\n",
++                tiled_res, linear_res);
++        return;
++    }
++
+     if (list->type == D3D12_COMMAND_LIST_TYPE_COPY)
+     {
+         if (!(tiled_res->flags & VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE) ||
+@@ -23722,6 +23729,11 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
+             !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING] ||
+             !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING]->queue_count)
+     {
++        if (VKD3D_CONFIG_FLAG_IS_SET(EMULATE_TILED_RESOURCES))
++        {
++            INFO_ONCE("Committed-fallback tiled mode active: treating UpdateTileMappings as no-op (no vkQueueBindSparse).\n");
++            return;
++        }
+         WARN_ONCE("Ignoring UpdateTileMappings because tiled/sparse resources are not supported on this device "
+                 "(TiledResourcesTier=%u, sparseBinding=%u).\n",
+                 device->d3d12_caps.options.TiledResourcesTier,
+@@ -23926,6 +23938,11 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_CopyTileMappings(ID3D12CommandQueue
+             !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING] ||
+             !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING]->queue_count)
+     {
++        if (VKD3D_CONFIG_FLAG_IS_SET(EMULATE_TILED_RESOURCES))
++        {
++            INFO_ONCE("Committed-fallback tiled mode active: treating CopyTileMappings as no-op (no vkQueueBindSparse).\n");
++            return;
++        }
+         WARN_ONCE("Ignoring CopyTileMappings because tiled/sparse resources are not supported on this device "
+                 "(TiledResourcesTier=%u, sparseBinding=%u).\n",
+                 device->d3d12_caps.options.TiledResourcesTier,
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 09ba2b9..07ba9a4 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -4285,7 +4285,8 @@ static HRESULT d3d12_device_check_multisample_quality_levels(struct d3d12_device
+     if (data->Flags & ~D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_TILED_RESOURCE)
+         FIXME("Ignoring flags %#x.\n", data->Flags);
+ 
+-    sample_counts = (data->Flags & D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_TILED_RESOURCE)
++    sample_counts = ((data->Flags & D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_TILED_RESOURCE) &&
++            !(VKD3D_CONFIG_FLAG_IS_SET(EMULATE_TILED_RESOURCES) && !device->device_info.features2.features.sparseBinding))
+             ? format->supported_sparse_sample_counts
+             : format->supported_sample_counts;
+ 
+@@ -4534,31 +4535,41 @@ static HRESULT d3d12_device_get_format_support(struct d3d12_device *device, D3D1
+     /* Do not support tiled resources for planar formats, matches D3D12. */
+     if (!format->is_emulated && is_power_of_two(format->vk_aspect_mask))
+     {
++        const bool emulate_tiled = VKD3D_CONFIG_FLAG_IS_SET(EMULATE_TILED_RESOURCES) &&
++                !device->device_info.features2.features.sparseBinding;
++
+         if ((image_features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) &&
+-                device->device_info.features2.features.sparseResidencyImage2D)
++                (device->device_info.features2.features.sparseResidencyImage2D || emulate_tiled))
+         {
+-            memset(&format_info, 0, sizeof(format_info));
+-            format_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+-            format_info.type = VK_IMAGE_TYPE_2D;
+-            format_info.format = format->vk_format;
+-            format_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+-            format_info.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+-                    VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+-                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+-            format_info.tiling = format->vk_image_tiling;
+-
+-            memset(&format_properties, 0, sizeof(format_properties));
+-            format_properties.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+-
+-            vr = VK_CALL(vkGetPhysicalDeviceImageFormatProperties2(
+-              device->vk_physical_device, &format_info, &format_properties));
+-
+-            if (vr == VK_SUCCESS)
++            if (emulate_tiled)
++            {
+                 data->Support2 |= D3D12_FORMAT_SUPPORT2_TILED;
++            }
++            else
++            {
++                memset(&format_info, 0, sizeof(format_info));
++                format_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
++                format_info.type = VK_IMAGE_TYPE_2D;
++                format_info.format = format->vk_format;
++                format_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++                format_info.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++                        VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
++                        VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
++                format_info.tiling = format->vk_image_tiling;
++
++                memset(&format_properties, 0, sizeof(format_properties));
++                format_properties.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
++
++                vr = VK_CALL(vkGetPhysicalDeviceImageFormatProperties2(
++                  device->vk_physical_device, &format_info, &format_properties));
++
++                if (vr == VK_SUCCESS)
++                    data->Support2 |= D3D12_FORMAT_SUPPORT2_TILED;
++            }
+         }
+ 
+         if (!image_features && format->vk_format_features_buffer &&
+-                device->device_info.features2.features.sparseResidencyBuffer)
++                (device->device_info.features2.features.sparseResidencyBuffer || emulate_tiled))
+             data->Support2 |= D3D12_FORMAT_SUPPORT2_TILED;
+     }
+ 
+@@ -7420,8 +7431,11 @@ static void STDMETHODCALLTYPE d3d12_device_GetResourceTiling(d3d12_device_iface
+         max_tiling_count = sparse->tiling_count - min(first_tiling, sparse->tiling_count);
+         max_tiling_count = min(max_tiling_count, *tiling_count);
+ 
+-        for (i = 0; i < max_tiling_count; i++)
+-            tilings[i] = sparse->tilings[first_tiling + i];
++        if (tilings && sparse->tilings)
++        {
++            for (i = 0; i < max_tiling_count; i++)
++                tilings[i] = sparse->tilings[first_tiling + i];
++        }
+ 
+         *tiling_count = max_tiling_count;
+     }
+@@ -9118,7 +9132,16 @@ static D3D12_TILED_RESOURCES_TIER d3d12_device_determine_tiled_resources_tier(st
+             !sparse_properties->residencyStandard2DBlockShape ||
+             !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING] ||
+             !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING]->queue_count)
++    {
++        if (VKD3D_CONFIG_FLAG_IS_SET(EMULATE_TILED_RESOURCES) && !features->sparseBinding)
++        {
++            INFO("Emulating TiledResourcesTier 3 (committed fallback) via emulate_tiled_resources "
++                    "(sparseBinding=%u, shaderResourceResidency=%u).\n",
++                    features->sparseBinding, features->shaderResourceResidency);
++            return D3D12_TILED_RESOURCES_TIER_3;
++        }
+         return D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
++    }
+ 
+     if (!features->shaderResourceResidency || !features->shaderResourceMinLod ||
+             sparse_properties->residencyAlignedMipSize ||
+@@ -9854,7 +9877,8 @@ static void d3d12_device_caps_init_feature_level(struct d3d12_device *device)
+             caps->options7.SamplerFeedbackTier >= D3D12_SAMPLER_FEEDBACK_TIER_0_9)
+         caps->max_feature_level = D3D_FEATURE_LEVEL_12_2;
+ 
+-    if (allow_fl_without_sparse && caps->max_feature_level >= D3D_FEATURE_LEVEL_12_0)
++    if (allow_fl_without_sparse && caps->options.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_2 &&
++            caps->max_feature_level >= D3D_FEATURE_LEVEL_12_0)
+     {
+         INFO("Decoupled max_feature_level (%#x) from TiledResourcesTier (%u) via allow_fl_without_sparse "
+                 "(sparseBinding=%u, ROVsSupported=%u, ConservativeRasterizationTier=%u, max_shader_model=%#x).\n",
+@@ -11009,7 +11033,8 @@ bool d3d12_device_validate_shader_meta(struct d3d12_device *device, const struct
+     }
+ 
+     if ((meta->flags & VKD3D_SHADER_META_FLAG_USES_SPARSE_RESIDENCY) &&
+-            device->d3d12_caps.options.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_2)
++            (device->d3d12_caps.options.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_2 ||
++                    !device->device_info.features2.features.shaderResourceResidency))
+     {
+         WARN("Attempting to use sparse residency query in shader %016"PRIx64", but this requires sparse tier 2.\n", meta->hash);
+         return false;
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 524bb48..c2983c7 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -2104,38 +2104,77 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
+ 
+         const struct standard_sizes *sizes = NULL;
+ 
+-        for (i = 0; i < ARRAY_SIZE(size_table) && !sizes; i++)
+-            if (size_table[i].byte_count == format->byte_count && desc->SampleDesc.Count == size_table[i].samples)
+-                sizes = &size_table[i];
+-
+-        /* Just have to hallucinate something reasonable. Pretend every LOD is standard layout.
+-         * We only attempt this for 2D images, ignore 3D cases. */
+-        assert(desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D);
++        /* Synthesize D3D12 standard 64 KiB tile geometry across 1D/2D/3D fallback textures. */
+         packed_mip_info->NumStandardMips = desc->MipLevels;
+         packed_mip_info->NumTilesForPackedMips = 0;
+         packed_mip_info->NumPackedMips = 0;
+         packed_mip_info->StartTileIndexInOverallResource = 0;
+ 
+-        if (sizes)
++        if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
++        {
++            static const struct standard_sizes_3d
++            {
++                unsigned int byte_count;
++                unsigned int width, height, depth;
++            } size_table_3d[] = {
++                { 1, 64, 32, 32 },
++                { 2, 32, 32, 32 },
++                { 4, 32, 32, 16 },
++                { 8, 32, 16, 16 },
++                { 16, 16, 16, 16 },
++            };
++            const struct standard_sizes_3d *s3d = NULL;
++
++            for (i = 0; i < ARRAY_SIZE(size_table_3d) && !s3d; i++)
++                if (size_table_3d[i].byte_count == format->byte_count)
++                    s3d = &size_table_3d[i];
++
++            if (s3d)
++            {
++                block_extent.width = s3d->width * format->block_width;
++                block_extent.height = s3d->height * format->block_height;
++                block_extent.depth = s3d->depth;
++            }
++            else
++            {
++                block_extent.width = 32 * format->block_width;
++                block_extent.height = 32 * format->block_height;
++                block_extent.depth = 16;
++            }
++        }
++        else if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+         {
+-            block_extent.width = sizes->width * format->block_width;
+-            block_extent.height = sizes->height * format->block_height;
++            unsigned int bpp = format->byte_count ? format->byte_count : 4;
++            block_extent.width = max(1u, (VKD3D_TILE_SIZE / bpp)) * format->block_width;
++            block_extent.height = 1;
++            block_extent.depth = 1;
+         }
+         else
+         {
+-            WARN("Unrecognized byte_size %u, samples %u pair.\n", format->byte_count, desc->SampleDesc.Count);
+-            /* Just hallucinate something so we don't crash. */
+-            block_extent.width = 256;
+-            block_extent.height = 256;
++            for (i = 0; i < ARRAY_SIZE(size_table) && !sizes; i++)
++                if (size_table[i].byte_count == format->byte_count && desc->SampleDesc.Count == size_table[i].samples)
++                    sizes = &size_table[i];
++
++            if (sizes)
++            {
++                block_extent.width = sizes->width * format->block_width;
++                block_extent.height = sizes->height * format->block_height;
++            }
++            else
++            {
++                WARN("Unrecognized byte_size %u, samples %u pair.\n", format->byte_count, desc->SampleDesc.Count);
++                block_extent.width = 256;
++                block_extent.height = 256;
++            }
++            block_extent.depth = 1;
+         }
+-        block_extent.depth = 1;
+ 
+         vk_info->formatProperties.imageGranularity = block_extent;
+         vk_info->formatProperties.aspectMask = format->vk_aspect_mask;
+ 
+         tile_shape->WidthInTexels = block_extent.width;
+         tile_shape->HeightInTexels = block_extent.height;
+-        tile_shape->DepthInTexels = 1;
++        tile_shape->DepthInTexels = block_extent.depth;
+ 
+         tile_count = 0;
+ 
+@@ -2145,12 +2184,13 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
+             VkExtent3D mip_extent = d3d12_resource_desc_get_subresource_extent(desc, format, mip_level);
+             unsigned int tile_count_w = align(mip_extent.width, block_extent.width) / block_extent.width;
+             unsigned int tile_count_h = align(mip_extent.height, block_extent.height) / block_extent.height;
++            unsigned int tile_count_d = align(mip_extent.depth, block_extent.depth) / block_extent.depth;
+ 
+             tilings[i].WidthInTiles = tile_count_w;
+             tilings[i].HeightInTiles = tile_count_h;
+-            tilings[i].DepthInTiles = 1;
++            tilings[i].DepthInTiles = tile_count_d;
+             tilings[i].StartTileIndexInOverallResource = tile_count;
+-            tile_count += tile_count_w * tile_count_h;
++            tile_count += tile_count_w * tile_count_h * tile_count_d;
+         }
+ 
+         *total_tile_count = tile_count;
+@@ -3931,10 +3971,75 @@ void d3d12_resource_decref_retained(struct d3d12_resource *resource)
+     d3d12_resource_decref(resource);
+ }
+ 
++static uint64_t g_reserved_fallback_count = 0;
++static uint64_t g_reserved_fallback_live_bytes = 0;
++static uint64_t g_reserved_fallback_peak_bytes = 0;
++static uint64_t g_reserved_fallback_last_peak_log_bucket = 0;
++
++static uint64_t reserved_fallback_add_live(uint64_t delta)
++{
++    for (;;)
++    {
++        uint64_t cur = vkd3d_atomic_uint64_load_explicit(&g_reserved_fallback_live_bytes, vkd3d_memory_order_relaxed);
++        uint64_t next = cur + delta;
++        if (vkd3d_atomic_uint64_compare_exchange(&g_reserved_fallback_live_bytes, cur, next,
++                vkd3d_memory_order_relaxed, vkd3d_memory_order_relaxed) == cur)
++            return next;
++    }
++}
++
++static void reserved_fallback_sub_live(uint64_t delta)
++{
++    for (;;)
++    {
++        uint64_t cur = vkd3d_atomic_uint64_load_explicit(&g_reserved_fallback_live_bytes, vkd3d_memory_order_relaxed);
++        uint64_t next = cur >= delta ? (cur - delta) : 0;
++        if (vkd3d_atomic_uint64_compare_exchange(&g_reserved_fallback_live_bytes, cur, next,
++                vkd3d_memory_order_relaxed, vkd3d_memory_order_relaxed) == cur)
++            return;
++    }
++}
++
++static uint64_t reserved_fallback_update_peak(uint64_t live)
++{
++    for (;;)
++    {
++        uint64_t peak = vkd3d_atomic_uint64_load_explicit(&g_reserved_fallback_peak_bytes, vkd3d_memory_order_relaxed);
++        if (live <= peak)
++            return peak;
++        if (vkd3d_atomic_uint64_compare_exchange(&g_reserved_fallback_peak_bytes, peak, live,
++                vkd3d_memory_order_relaxed, vkd3d_memory_order_relaxed) == peak)
++            return live;
++    }
++}
++
++static uint64_t reserved_fallback_vram_cap_bytes(const struct d3d12_device *device)
++{
++    uint64_t total_device_local = 0;
++    unsigned int i;
++
++    for (i = 0; i < device->memory_properties.memoryHeapCount; ++i)
++    {
++        if (device->memory_properties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++            total_device_local += device->memory_properties.memoryHeaps[i].size;
++    }
++
++    if (!total_device_local)
++        return (uint64_t)6u * 1024u * 1024u * 1024u;
++
++    return (total_device_local * 3u) / 4u;
++}
++
+ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12_device *device)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+ 
++    if (resource->sparse.fallback_bytes)
++    {
++        reserved_fallback_sub_live(resource->sparse.fallback_bytes);
++        resource->sparse.fallback_bytes = 0;
++    }
++
+     if (resource->flags & VKD3D_RESOURCE_RESERVED)
+         d3d12_resource_wait_for_sparse_init(resource);
+ 
+@@ -4811,6 +4916,52 @@ HRESULT d3d12_resource_create_reserved(struct d3d12_device *device,
+             !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING] ||
+             !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING]->queue_count)
+     {
++        if (VKD3D_CONFIG_FLAG_IS_SET(EMULATE_TILED_RESOURCES))
++        {
++            uint64_t cap_bytes = reserved_fallback_vram_cap_bytes(device);
++            uint64_t live_now = vkd3d_atomic_uint64_load_explicit(&g_reserved_fallback_live_bytes, vkd3d_memory_order_relaxed);
++            if (live_now >= cap_bytes)
++            {
++                ERR("Refusing committed-fallback reserved resource: live VRAM (%.1f MiB) reached safety cap (%.1f MiB).\n",
++                        (double)live_now / (1024.0 * 1024.0), (double)cap_bytes / (1024.0 * 1024.0));
++                return E_OUTOFMEMORY;
++            }
++
++            hr = d3d12_resource_create_reserved_fallback(device, desc, initial_state,
++                    optimized_clear_value, num_castable_formats, castable_formats, resource);
++            if (SUCCEEDED(hr) && *resource)
++            {
++                struct d3d12_resource *fb = *resource;
++                uint64_t est_bytes = (uint64_t)fb->sparse.tile_count * VKD3D_TILE_SIZE;
++                uint64_t cnt = vkd3d_atomic_uint64_increment(&g_reserved_fallback_count, vkd3d_memory_order_relaxed);
++                uint64_t live = reserved_fallback_add_live(est_bytes);
++                uint64_t peak = reserved_fallback_update_peak(live);
++                uint64_t peak_bucket = peak / (512u * 1024u * 1024u);
++                uint64_t prev_bucket = vkd3d_atomic_uint64_load_explicit(&g_reserved_fallback_last_peak_log_bucket,
++                        vkd3d_memory_order_relaxed);
++                bool crossed_bucket = false;
++
++                fb->sparse.fallback_bytes = est_bytes;
++                if (peak_bucket > prev_bucket)
++                {
++                    crossed_bucket = vkd3d_atomic_uint64_compare_exchange(&g_reserved_fallback_last_peak_log_bucket,
++                            prev_bucket, peak_bucket, vkd3d_memory_order_relaxed, vkd3d_memory_order_relaxed) == prev_bucket;
++                }
++
++                if (cnt == 1 || (cnt % 100) == 0 || crossed_bucket)
++                {
++                    INFO("Committed-fallback reserved resource #%llu (dim=%u %ux%ux%u fmt=%u tiles=%u): live=%.1f MiB peak=%.1f MiB cap=%.1f MiB.\n",
++                            (unsigned long long)cnt, desc->Dimension,
++                            (unsigned int)desc->Width, desc->Height, desc->DepthOrArraySize, desc->Format,
++                            fb->sparse.tile_count,
++                            (double)live / (1024.0 * 1024.0),
++                            (double)peak / (1024.0 * 1024.0),
++                            (double)cap_bytes / (1024.0 * 1024.0));
++                }
++            }
++            return hr;
++        }
++
+         WARN_ONCE("Reserved/tiled resources are not supported on this device "
+                 "(TiledResourcesTier=%u, sparseBinding=%u); returning E_NOTIMPL.\n",
+                 device->d3d12_caps.options.TiledResourcesTier,
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 058cad1..3d888d4 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -1139,6 +1139,7 @@ struct d3d12_sparse_info
+     D3D12_SUBRESOURCE_TILING *tilings;
+     uint64_t init_timeline_value;
+     struct vkd3d_device_memory_allocation vk_metadata_memory;
++    uint64_t fallback_bytes;
+ };
+ 
+ struct vkd3d_view_map
