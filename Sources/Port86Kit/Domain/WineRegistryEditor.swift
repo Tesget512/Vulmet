@@ -57,6 +57,8 @@ public enum WineRegistryEditor {
         "[System\\\\ControlSet001\\\\Control\\\\Class\\\\{4D36E968-E325-11CE-BFC1-08002BE10318}\\\\0000]"
     public static let atiTechnologiesCBTSection =
         "[Software\\\\ATI Technologies\\\\CBT]"
+    public static let wineDbgSection =
+        "[Software\\\\Wine\\\\WineDbg]"
 
     public static let winverSpecs: [String: WinverSpec] = [
         "win11": WinverSpec(
@@ -1137,6 +1139,7 @@ public enum WineRegistryEditor {
     public static func syncDisplayDriverMetadata(
         prefixPath: String,
         isAccelVK: Bool,
+        forceClassResync: Bool = false,
         wineBinaryPath: String? = nil,
         wineserverPath: String? = nil,
         frameworksDir: String? = nil
@@ -1146,7 +1149,38 @@ public enum WineRegistryEditor {
         guard let existingSysText = try? String(contentsOf: sysRegURL, encoding: .utf8) else {
             return []
         }
-        let missing = missingDisplayDriverMetadata(in: existingSysText, isAccelVK: isAccelVK)
+        var missing = missingDisplayDriverMetadata(in: existingSysText, isAccelVK: isAccelVK)
+        if forceClassResync {
+            // On cold `wineserver` boot, Wine's `win32u.so` display init recreates
+            // `Control\Class\{4D36E968-...}\0000` in memory and may not yet have flushed
+            // `system.reg` to disk. Re-emit the non-destructive supplemental class keys
+            // (`ProviderName`, `Catalyst_Version`, `ReleaseVersion`) so live registry queries
+            // immediately observe them without overwriting Wine's `DriverVersion` / `RadeonSoftwareVersion`.
+            let classValues = readSectionValues(in: existingSysText, section: displayClass0000Section)
+            let desc = (classValues.first(where: { $0.key.caseInsensitiveCompare("DriverDesc") == .orderedSame })?.value ?? "").lowercased()
+            let hasRadeonKey = classValues.keys.contains(where: { $0.caseInsensitiveCompare("RadeonSoftwareVersion") == .orderedSame })
+            let isAMD = isAccelVK || hasRadeonKey || desc.contains("radeon") || desc.contains("amd")
+            let isNVIDIA = !isAMD && (desc.contains("nvidia") || desc.contains("geforce") || desc.contains("rtx") || desc.contains("gtx"))
+            let isIntel = !isAMD && !isNVIDIA && desc.contains("intel")
+            func appendUnique(_ key: String, _ section: String, _ name: String, _ value: String) {
+                if !missing.contains(where: { $0.key == key && $0.valueName.caseInsensitiveCompare(name) == .orderedSame }) {
+                    missing.append((key, section, name, value))
+                }
+            }
+            if isAMD {
+                let radeonVer = classValues.first(where: { $0.key.caseInsensitiveCompare("RadeonSoftwareVersion") == .orderedSame })?.value
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let effectiveRadeonVer = (radeonVer?.isEmpty == false) ? radeonVer! : "28.10.10"
+                let releaseVer = "\(effectiveRadeonVer).01-261211a-AMD-Software-Adrenalin-Edition"
+                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "Advanced Micro Devices, Inc.")
+                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "Catalyst_Version", effectiveRadeonVer)
+                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ReleaseVersion", releaseVer)
+            } else if isNVIDIA {
+                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "NVIDIA")
+            } else if isIntel {
+                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "Intel Corporation")
+            }
+        }
         guard !missing.isEmpty else { return [] }
 
         if let engine = WineRegistryEngineConfig.resolve(
@@ -1154,8 +1188,11 @@ public enum WineRegistryEditor {
             wineserverPath: wineserverPath,
             frameworksDir: frameworksDir
         ) {
+            // Never block on `wineserver -w` during live post-boot resync while Steam/games are running;
+            // `wine reg add` updates the live wineserver registry immediately and wineserver flushes asynchronously.
             let plan = WineRegistryCommandPlan.displayDriverMetadataPlan(
-                entries: missing.map { ($0.key, $0.valueName, $0.data) }
+                entries: missing.map { ($0.key, $0.valueName, $0.data) },
+                flushWithWineserver: !forceClassResync
             )
             let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
             if result.succeeded {
@@ -1175,6 +1212,45 @@ public enum WineRegistryEditor {
         }
         try updated.write(to: sysRegURL, atomically: true, encoding: .utf8)
         return missing.map(\.valueName)
+    }
+
+    /// Sets `HKCU\Software\Wine\WineDbg\ShowCrashDialog = dword:00000000` when the key is absent,
+    /// matching CrossOver/Proton defaults so transient helper faults (e.g. `steamwebhelper.exe`
+    /// Chromium stack sampler or `steamsysinfo.exe`) do not freeze the UI behind a modal
+    /// `Program Error` dialog and block Steam's automatic recovery. Respects explicit user values.
+    @discardableResult
+    public static func ensureCrashDialogDisabled(
+        prefixPath: String,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> Bool {
+        let root = try validatePrefixRoot(prefixPath)
+        let userRegURL = root.appendingPathComponent("user.reg")
+        let existingUserText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        if readRegValue(in: existingUserText, section: wineDbgSection, key: "\"ShowCrashDialog\"") != nil {
+            return false
+        }
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.wineDbgCrashDialogPlan(showCrashDialog: false)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return true
+            }
+        }
+
+        let updated = applySectionMutations(
+            in: existingUserText,
+            section: wineDbgSection,
+            updates: [("\"ShowCrashDialog\"", "dword:00000000")]
+        )
+        try updated.write(to: userRegURL, atomically: true, encoding: .utf8)
+        return true
     }
 
     public static func parseWinver(userReg: String, systemReg: String) -> String {

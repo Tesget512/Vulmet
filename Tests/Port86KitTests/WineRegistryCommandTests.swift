@@ -333,4 +333,46 @@ final class WineRegistryCommandTests: XCTestCase {
         XCTAssertEqual(nvMissing.map(\.valueName), ["ProviderName"])
         XCTAssertEqual(nvMissing.first?.data, "NVIDIA")
     }
+
+    func testEnsureCrashDialogDisabledWritesZeroWhenAbsentAndRespectsExplicitOverride() throws {
+        let fm = FileManager.default
+        let prefix = fm.temporaryDirectory.appendingPathComponent("port86-winedbg-\(UUID().uuidString)")
+        try fm.createDirectory(at: prefix, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: prefix) }
+
+        let userRegURL = prefix.appendingPathComponent("user.reg")
+        try """
+        WINE REGISTRY Version 2
+
+        [Software\\\\Wine\\\\WineDbg] 1796955205
+
+        """.write(to: userRegURL, atomically: true, encoding: .utf8)
+
+        let first = try WineRegistryEditor.ensureCrashDialogDisabled(prefixPath: prefix.path)
+        XCTAssertTrue(first)
+        let textAfterFirst = try String(contentsOf: userRegURL, encoding: .utf8)
+        XCTAssertEqual(
+            WineRegistryEditor.readRegValue(
+                in: textAfterFirst,
+                section: WineRegistryEditor.wineDbgSection,
+                key: "\"ShowCrashDialog\""
+            ),
+            "dword:00000000"
+        )
+
+        // Second run is a no-op
+        let second = try WineRegistryEditor.ensureCrashDialogDisabled(prefixPath: prefix.path)
+        XCTAssertFalse(second)
+
+        // Explicit user override ("dword:00000001") is preserved
+        try """
+        WINE REGISTRY Version 2
+
+        [Software\\\\Wine\\\\WineDbg] 1796955205
+        "ShowCrashDialog"=dword:00000001
+
+        """.write(to: userRegURL, atomically: true, encoding: .utf8)
+        let third = try WineRegistryEditor.ensureCrashDialogDisabled(prefixPath: prefix.path)
+        XCTAssertFalse(third)
+    }
 }

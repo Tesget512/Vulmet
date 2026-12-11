@@ -111,6 +111,7 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
     public static let winHttpConnectionsWow64Key = #"HKLM\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
     public static let displayClass0000Key = #"HKLM\System\CurrentControlSet\Control\Class\{4D36E968-E325-11CE-BFC1-08002BE10318}\0000"#
     public static let atiTechnologiesCBTKey = #"HKLM\Software\ATI Technologies\CBT"#
+    public static let wineDbgKey = #"HKCU\Software\Wine\WineDbg"#
 
     public let wineInvocations: [[String]]
     public let flushWithWineserver: Bool
@@ -299,12 +300,27 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
     }
 
     public static func displayDriverMetadataPlan(
-        entries: [(key: String, valueName: String, data: String)]
+        entries: [(key: String, valueName: String, data: String)],
+        flushWithWineserver: Bool = true
     ) -> WineRegistryCommandPlan {
         let invocations = entries.map { entry in
             regAddArguments(key: entry.key, valueName: entry.valueName, type: .sz, data: entry.data)
         }
-        return WineRegistryCommandPlan(wineInvocations: invocations, flushWithWineserver: true)
+        return WineRegistryCommandPlan(wineInvocations: invocations, flushWithWineserver: flushWithWineserver)
+    }
+
+    public static func wineDbgCrashDialogPlan(showCrashDialog: Bool) -> WineRegistryCommandPlan {
+        WineRegistryCommandPlan(
+            wineInvocations: [
+                regAddArguments(
+                    key: wineDbgKey,
+                    valueName: "ShowCrashDialog",
+                    type: .dword,
+                    data: showCrashDialog ? "1" : "0"
+                )
+            ],
+            flushWithWineserver: true
+        )
     }
 }
 

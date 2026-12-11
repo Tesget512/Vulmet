@@ -423,17 +423,19 @@ extension BackendService {
             var steamScaleNote: String? = nil
             var proxySyncNote: String? = nil
             var gpuMetadataNote: String? = nil
+            var crashDialogNote: String? = nil
             let systemProxy = Self.resolveSystemProxySync()
             let effectiveAppProxy = systemProxy.effective(forUserEnv: item.customEnv)
             var prefixRetina = fallbackRetina
             var prefixDPI = fallbackDPI
             let isSteamExe = SteamCompat.isSteamExecutable(exe)
+            let existingPrefixProcsBeforeLaunch = ContainerProcessMonitor.runningProcesses(forPrefix: item.winePrefix)
+            let prefixHadRunningProcesses = !existingPrefixProcsBeforeLaunch.isEmpty
             let baselineNonSteamPIDs: Set<Int32>
             let steamGameInstallDirName: String?
             if let steamGameAppID {
-                let existingProcs = ContainerProcessMonitor.runningProcesses(forPrefix: item.winePrefix)
                 baselineNonSteamPIDs = Set(
-                    existingProcs
+                    existingPrefixProcsBeforeLaunch
                         .filter { !$0.isSteamProcess && !$0.isWineService }
                         .map(\.pid)
                 )
@@ -477,6 +479,17 @@ extension BackendService {
                 frameworksDir: baseEngine.frameworksDir
             ), !supplementedGPU.isEmpty {
                 gpuMetadataNote = "[Vulmet GPU] Supplemented Display Class registry metadata: \(supplementedGPU.joined(separator: ", "))"
+            }
+
+            if (isSteamExe || steamGameAppID != nil) && !steamIPCHandoff {
+                if (try? WineRegistryEditor.ensureCrashDialogDisabled(
+                    prefixPath: item.winePrefix,
+                    wineBinaryPath: baseEngine.runner,
+                    wineserverPath: baseWineserverPath,
+                    frameworksDir: baseEngine.frameworksDir
+                )) == true {
+                    crashDialogNote = "[Vulmet Steam] Disabled blocking WineDbg crash dialog (ShowCrashDialog=0) so steamwebhelper can auto-recover without freezing"
+                }
             }
 
             if !steamIPCHandoff {
@@ -708,6 +721,7 @@ extension BackendService {
                 displaySyncNote ?? "",
                 proxySyncNote ?? "",
                 gpuMetadataNote ?? "",
+                crashDialogNote ?? "",
                 audioRepairNote ?? "",
                 engineAdaptation.msyncDowngradeLogMessage ?? "",
                 engineAdaptation.d3dMetalAdvisoryEN.map { "[Vulmet Engine] Note: \($0)" } ?? "",
@@ -988,6 +1002,42 @@ extension BackendService {
                 let pid = proc.processIdentifier
                 let executableName = URL(fileURLWithPath: exe).lastPathComponent
                 let targetPrefix = item.winePrefix.isEmpty ? nil : item.winePrefix
+                if !prefixHadRunningProcesses && !item.winePrefix.isEmpty {
+                    // Wine's `win32u.so` recreates `Control\Class\{4D36E968-...}\0000` once during
+                    // cold `wineserver` display initialization, clearing custom supplemental values.
+                    // Re-sync idempotently after display init so games see `ProviderName` / `Catalyst_Version`.
+                    let resyncPrefix = item.winePrefix
+                    let resyncIsAccelVK = (backendKind == .accelvk)
+                    let resyncRunner = baseEngine.runner
+                    let resyncWineserver = baseWineserverPath
+                    let resyncFW = baseEngine.frameworksDir
+                    Task.detached(priority: .utility) {
+                        try? await Task.sleep(nanoseconds: 10_000_000_000)
+                        guard !ContainerProcessMonitor.runningProcesses(forPrefix: resyncPrefix).isEmpty else {
+                            return
+                        }
+                        _ = try? WineRegistryEditor.syncDisplayDriverMetadata(
+                            prefixPath: resyncPrefix,
+                            isAccelVK: resyncIsAccelVK,
+                            forceClassResync: true,
+                            wineBinaryPath: resyncRunner,
+                            wineserverPath: resyncWineserver,
+                            frameworksDir: resyncFW
+                        )
+                        try? await Task.sleep(nanoseconds: 8_000_000_000)
+                        guard !ContainerProcessMonitor.runningProcesses(forPrefix: resyncPrefix).isEmpty else {
+                            return
+                        }
+                        _ = try? WineRegistryEditor.syncDisplayDriverMetadata(
+                            prefixPath: resyncPrefix,
+                            isAccelVK: resyncIsAccelVK,
+                            forceClassResync: true,
+                            wineBinaryPath: resyncRunner,
+                            wineserverPath: resyncWineserver,
+                            frameworksDir: resyncFW
+                        )
+                    }
+                }
                 await MainActor.run {
                     if let steamGameAppID {
                         self.detachedSteamHostProcesses[ObjectIdentifier(proc)] = proc
