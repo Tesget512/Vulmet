@@ -2,6 +2,16 @@ import AppKit
 import Foundation
 import Port86Kit
 
+struct DiscoveredSteamContainer: Identifiable, Equatable, Sendable {
+    let prefixPath: String
+    let prefixName: String
+    let steamRootPath: String
+
+    var id: String {
+        ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+    }
+}
+
 // MARK: - Steam Domain Service
 
 @MainActor
@@ -879,7 +889,11 @@ extension BackendService {
             clearedInhibit: Bool,
             liveDisplay: SteamPrefixDisplaySettings?
         ) in
-            let root = SteamIsolationManager.findSteamRoot(in: prefixURL.path)
+            let root = SteamLibraryScanner.resolveSteamRoot(
+                prefixPath: prefixURL.path,
+                itemExePath: gameItem.exePath,
+                itemWorkingDir: gameItem.workingDir
+            )
             let procs = ContainerProcessMonitor.runningProcesses(forPrefix: prefixURL.path)
             let steamRunning = procs.contains(where: { $0.windowsExecutableName.lowercased() == "steam.exe" })
             var clearedInhibit = false
@@ -926,7 +940,7 @@ extension BackendService {
         let resolution = backendResolution(for: gameItem)
         let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? gameItem.graphicsBackend
         let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
-        let steamExe = steamRoot.appendingPathComponent("steam.exe").path
+        let steamExe = SteamLibraryScanner.steamExecutableURL(in: steamRoot).path
 
         // Extract any user-supplied extra arguments while avoiding duplicated -silent / -applaunch <appid>.
         let rawTokens = splitShellArgs(gameItem.arguments)
@@ -1006,48 +1020,136 @@ extension BackendService {
         return lastError == nil
     }
 
+    /// Discovers every Wine container that currently has a Steam installation (whether installed
+    /// by Vulmet or manually by the user in any container such as `DefaultApps`).
+    func discoverSteamContainers(libraryItems: [LibraryItem] = []) async -> [DiscoveredSteamContainer] {
+        let knownPrefixes = prefixes.map { (path: $0.path, name: $0.name) }
+        let itemHints: [(prefixPath: String, exePath: String, workingDir: String)] = libraryItems.compactMap { item in
+            guard item.runnerMode == .customWine, !item.winePrefix.isEmpty else { return nil }
+            guard item.isSteamClient || item.isSteamGame else { return nil }
+            return (item.winePrefix, item.exePath, item.workingDir)
+        }
+        let managedPrefixPath = managedSteamPrefixURL.path
+        return await Task.detached(priority: .userInitiated) {
+            var ordered: [DiscoveredSteamContainer] = []
+            var seen = Set<String>()
+
+            func consider(prefixPath: String, preferredName: String?, exeHint: String? = nil, workDirHint: String? = nil) {
+                let norm = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+                guard !norm.isEmpty, !seen.contains(norm) else { return }
+                guard let steamRoot = SteamLibraryScanner.resolveSteamRoot(
+                    prefixPath: norm,
+                    itemExePath: exeHint,
+                    itemWorkingDir: workDirHint
+                ) else {
+                    return
+                }
+                seen.insert(norm)
+                let displayName = (preferredName?.isEmpty == false)
+                    ? preferredName!
+                    : URL(fileURLWithPath: norm).lastPathComponent
+                ordered.append(DiscoveredSteamContainer(
+                    prefixPath: norm,
+                    prefixName: displayName,
+                    steamRootPath: steamRoot.path
+                ))
+            }
+
+            for hint in itemHints {
+                let matchedName = knownPrefixes.first(where: {
+                    ContainerProcessMonitor.normalizePrefixPath($0.path) == ContainerProcessMonitor.normalizePrefixPath(hint.prefixPath)
+                })?.name
+                consider(
+                    prefixPath: hint.prefixPath,
+                    preferredName: matchedName,
+                    exeHint: hint.exePath,
+                    workDirHint: hint.workingDir
+                )
+            }
+            for entry in knownPrefixes {
+                consider(prefixPath: entry.path, preferredName: entry.name)
+            }
+            consider(prefixPath: managedPrefixPath, preferredName: nil)
+
+            return ordered.sorted { lhs, rhs in
+                lhs.prefixName.localizedCaseInsensitiveCompare(rhs.prefixName) == .orderedAscending
+            }
+        }.value
+    }
+
+    /// Scans Steam games for a specific Wine container (parsing its `libraryfolders.vdf`,
+    /// mounted drives in `dosdevices/`, and any user-added extra library directories).
+    func scanSteamGames(
+        inPrefix prefixPath: String,
+        steamRootOverride: URL? = nil,
+        itemExePath: String? = nil,
+        itemWorkingDir: String? = nil,
+        extraLibraryURLs: [URL] = []
+    ) async -> (steamRoot: URL?, response: SteamScanResponse) {
+        let normPrefix = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+        return await Task.detached(priority: .userInitiated) {
+            let resolvedRoot = steamRootOverride ?? SteamLibraryScanner.resolveSteamRoot(
+                prefixPath: normPrefix,
+                itemExePath: itemExePath,
+                itemWorkingDir: itemWorkingDir
+            )
+            guard let steamRoot = resolvedRoot else {
+                return (nil, SteamScanResponse(ok: false, apps: [], libraries: [], skipped: []))
+            }
+            let response = SteamLibraryScanner.scanGames(
+                inPrefix: normPrefix,
+                steamRoot: steamRoot,
+                extraLibraryURLs: extraLibraryURLs
+            )
+            return (steamRoot, response)
+        }.value
+    }
+
+    /// Returns already-imported Steam AppIDs for `prefixPath` in `store`.
+    func importedSteamAppIDs(in store: LibraryStore, prefixPath: String) -> Set<String> {
+        let targetPrefix = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+        var ids = Set<String>()
+        for item in store.items where item.isSteamGame {
+            let itemPrefix = ContainerProcessMonitor.normalizePrefixPath(item.winePrefix)
+            if itemPrefix.isEmpty || itemPrefix == targetPrefix {
+                let appID = item.resolvedSteamAppID.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !appID.isEmpty {
+                    ids.insert(appID)
+                }
+            }
+        }
+        return ids
+    }
+
+    /// Imports selected scanned Steam games into Home (`store`), bound to `prefixPath` and `steamRoot`.
     @discardableResult
-    func syncSteamLibrary(into store: LibraryStore) async -> Int {
+    func importScannedSteamGames(
+        _ games: [SteamGame],
+        prefixPath: String,
+        steamRoot: URL,
+        into store: LibraryStore
+    ) async -> Int {
         isSteamBusy = true
         defer { isSteamBusy = false }
+        let normPrefix = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+        let containerName = URL(fileURLWithPath: normPrefix).lastPathComponent
         let operationID = operations.start(
             kind: .steamSync,
-            title: "同步 Steam 游戏库",
-            phase: "扫描 appmanifest",
+            title: "导入 Steam 游戏（\(containerName)）",
+            phase: "写入主页并补全封面…",
             cancellable: false
         )
         let pruned = store.pruneAutoSyncedSteamNonGameTools()
-        let managedPrefix = managedSteamPrefixURL
-        let fallbackSteamRoot = steamStatus?.steamRoot
-        let scan = await Task.detached(priority: .utility) {
-            let steamRootURL = SteamIsolationManager.findSteamRoot(in: managedPrefix.path)
-                ?? URL(fileURLWithPath: fallbackSteamRoot
-                    ?? managedPrefix.appendingPathComponent("drive_c/Program Files (x86)/Steam").path)
-            return Self.scanSteamGamesNative(steamRoot: steamRootURL)
-        }.value
-        steamScanResponse = scan
-        guard let steamRoot = steamStatus?.steamRoot ?? scan.libraries.first?.path else {
-            operations.complete(id: operationID)
-            return 0
-        }
-        let steamExe = URL(fileURLWithPath: steamRoot)
-            .appendingPathComponent("steam.exe")
-            .path
+        let steamExe = SteamLibraryScanner.steamExecutableURL(in: steamRoot).path
         let defaultBackend = recommendedDefaultBackend(isElectron: false)
         let defaultBackendKind = GraphicsBackendKind(rawValue: defaultBackend.rawValue) ?? .wine
-        let existing = Set(
-            store.items.flatMap {
-                [
-                    $0.resolvedProductID,
-                    ($0.customEnv["VULMET_STEAM_APPID"] ?? $0.customEnv["PORT86_STEAM_APPID"]).map(ProductID.steamGame) ?? "",
-                ]
-                    .filter { !$0.isEmpty }
-            }
-        )
+        var existingAppIDs = importedSteamAppIDs(in: store, prefixPath: normPrefix)
+
         var added = 0
-        for game in scan.apps where game.installed
+        for game in games where game.installed
             && !SteamLibraryMerger.isNonGameTool(game)
-            && !existing.contains(ProductID.steamGame(game.appid)) {
+            && !existingAppIDs.contains(game.appid) {
+            existingAppIDs.insert(game.appid)
             var gameEnv: [String: String] = [
                 "VULMET_STEAM_APPID": game.appid,
             ]
@@ -1059,14 +1161,14 @@ extension BackendService {
                 provider: .steam,
                 productID: ProductID.steamGame(game.appid),
                 productKind: .game,
-                containerID: ContainerID.wine(managedSteamPrefixURL.path).rawValue,
+                containerID: ContainerID.wine(normPrefix).rawValue,
                 category: .game,
                 exePath: steamExe,
-                workingDir: steamRoot,
+                workingDir: steamRoot.path,
                 arguments: "-silent -applaunch \(game.appid)",
                 runnerMode: .customWine,
                 wineRoot: "",
-                winePrefix: managedSteamPrefixURL.path,
+                winePrefix: normPrefix,
                 graphicsBackend: defaultBackend,
                 customEnv: gameEnv,
                 steamAppID: game.appid
@@ -1076,7 +1178,7 @@ extension BackendService {
         let proxyURL = (await resolvePreferredProxyAsync()).flatMap { URL(string: $0.url) }
         await SteamArtworkService.backfillMissingArtwork(
             in: store,
-            managedSteamPrefixPath: managedSteamPrefixURL.path,
+            managedSteamPrefixPath: normPrefix,
             preferredProxyURL: proxyURL
         )
         let detailText = pruned > 0
@@ -1090,6 +1192,31 @@ extension BackendService {
         )
         completeOperationWithAutoDismiss(id: operationID)
         return added
+    }
+
+    @discardableResult
+    func syncSteamLibrary(into store: LibraryStore, prefixPath: String? = nil) async -> Int {
+        let targetPrefix: String
+        if let prefixPath, !prefixPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            targetPrefix = prefixPath
+        } else if SteamLibraryScanner.resolveSteamRoot(prefixPath: managedSteamPrefixURL.path) != nil {
+            targetPrefix = managedSteamPrefixURL.path
+        } else if let first = (await discoverSteamContainers(libraryItems: store.items)).first {
+            targetPrefix = first.prefixPath
+        } else {
+            targetPrefix = managedSteamPrefixURL.path
+        }
+        let result = await scanSteamGames(inPrefix: targetPrefix)
+        steamScanResponse = result.response
+        guard let steamRoot = result.steamRoot else {
+            return 0
+        }
+        return await importScannedSteamGames(
+            result.response.apps,
+            prefixPath: targetPrefix,
+            steamRoot: steamRoot,
+            into: store
+        )
     }
 
     /// Cleanly shuts down all Steam processes inside `prefixPath` by first issuing `steam.exe -shutdown`

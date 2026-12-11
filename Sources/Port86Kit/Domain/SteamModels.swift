@@ -23,6 +23,7 @@ public struct SteamGame: Codable, Equatable, Sendable {
     public let stateFlags: Int
     public let installed: Bool
     public let manifestPath: String
+    public let sizeOnDisk: Int64?
 
     public init(
         appid: String,
@@ -32,7 +33,8 @@ public struct SteamGame: Codable, Equatable, Sendable {
         installPath: String,
         stateFlags: Int,
         installed: Bool,
-        manifestPath: String
+        manifestPath: String,
+        sizeOnDisk: Int64? = nil
     ) {
         self.appid = appid
         self.name = name
@@ -42,6 +44,7 @@ public struct SteamGame: Codable, Equatable, Sendable {
         self.stateFlags = stateFlags
         self.installed = installed
         self.manifestPath = manifestPath
+        self.sizeOnDisk = sizeOnDisk
     }
 
     enum CodingKeys: String, CodingKey {
@@ -53,6 +56,7 @@ public struct SteamGame: Codable, Equatable, Sendable {
         case stateFlags = "state_flags"
         case installed
         case manifestPath = "manifest_path"
+        case sizeOnDisk = "size_on_disk"
     }
 }
 

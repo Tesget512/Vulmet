@@ -773,7 +773,7 @@ extension BackendService {
         }.count
         let effectivePatched = dxvkIsolated ? max(1, cefDirs.count) : helperPatchedCount
         let updatesPaused = SteamIsolationManager.readSteamCfgPaused(steamRoot: steamRoot)
-        let games = scanSteamGamesNative(steamRoot: steamRoot).apps.count
+        let games = scanSteamGamesNative(steamRoot: steamRoot, prefixPath: steamPrefixURL.path).apps.count
         return SteamStatus(
             installed: true,
             steamRoot: steamRoot.path,
@@ -784,64 +784,16 @@ extension BackendService {
         )
     }
 
-    nonisolated static func scanSteamGamesNative(steamRoot: URL) -> SteamScanResponse {
-        let fm = FileManager.default
-        let steamApps = steamRoot.appendingPathComponent("steamapps", isDirectory: true)
-        var apps: [SteamGame] = []
-        var skipped: [SteamSkippedGame] = []
-        if let files = try? fm.contentsOfDirectory(at: steamApps, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-            where file.lastPathComponent.hasPrefix("appmanifest_") && file.pathExtension == "acf" {
-                guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
-                let appid = extractVDFValue(key: "appid", from: text) ?? ""
-                let name = extractVDFValue(key: "name", from: text) ?? ""
-                let installdir = extractVDFValue(key: "installdir", from: text) ?? ""
-                let stateStr = extractVDFValue(key: "StateFlags", from: text) ?? "4"
-                guard !appid.isEmpty, !name.isEmpty else { continue }
-                if SteamLibraryMerger.isNonGameTool(appID: appid, name: name, installDir: installdir) {
-                    skipped.append(SteamSkippedGame(
-                        appid: appid,
-                        reason: "non-game-tool",
-                        manifestPath: file.path
-                    ))
-                    continue
-                }
-                let installPath = steamApps.appendingPathComponent("common/\(installdir)").path
-                let flags = Int(stateStr) ?? 4
-                apps.append(SteamGame(
-                    appid: appid,
-                    name: name,
-                    installdir: installdir,
-                    libraryPath: steamRoot.path,
-                    installPath: installPath,
-                    stateFlags: flags,
-                    installed: (flags & 4) != 0,
-                    manifestPath: file.path
-                ))
-            }
-        }
-        let lib = SteamLibraryRecord(path: steamRoot.path, apps: apps.map(\.appid))
-        return SteamScanResponse(
-            ok: true,
-            apps: apps,
-            libraries: [lib],
-            skipped: skipped
+    nonisolated static func scanSteamGamesNative(
+        steamRoot: URL,
+        prefixPath: String? = nil,
+        extraLibraryURLs: [URL] = []
+    ) -> SteamScanResponse {
+        SteamLibraryScanner.scanGames(
+            inPrefix: prefixPath,
+            steamRoot: steamRoot,
+            extraLibraryURLs: extraLibraryURLs
         )
-    }
-
-    private nonisolated static func extractVDFValue(key: String, from text: String) -> String? {
-        let needle = "\"\(key)\""
-        for rawLine in text.components(separatedBy: .newlines) {
-            guard let range = rawLine.range(of: needle, options: .caseInsensitive) else { continue }
-            let rest = rawLine[range.upperBound...].trimmingCharacters(in: .whitespaces)
-            if rest.hasPrefix("\"") {
-                let inner = rest.dropFirst()
-                if let end = inner.firstIndex(of: "\"") {
-                    return String(inner[..<end])
-                }
-            }
-        }
-        return nil
     }
 
     // MARK: - Native Prefix Lifecycle (Create / Stop / Retina+DPI / Delete)

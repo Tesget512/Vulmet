@@ -472,24 +472,15 @@ public enum SteamArtworkResolver {
     public static func resolveGameInstallDirectory(
         appID: String,
         steamRoot: URL,
+        prefixPath: String? = nil,
         fileManager: FileManager = .default
     ) -> URL? {
-        guard isValidAppID(appID) else { return nil }
-        let steamApps = steamRoot.appendingPathComponent("steamapps", isDirectory: true)
-        let manifest = steamApps.appendingPathComponent("appmanifest_\(appID).acf")
-        guard let text = try? String(contentsOf: manifest, encoding: .utf8),
-              let installDir = extractACFValue(key: "installdir", from: text),
-              !installDir.isEmpty else {
-            return nil
-        }
-        let dir = steamApps
-            .appendingPathComponent("common", isDirectory: true)
-            .appendingPathComponent(installDir, isDirectory: true)
-        var isDir: ObjCBool = false
-        guard fileManager.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
-            return nil
-        }
-        return dir
+        SteamLibraryScanner.resolveGameInstallDirectory(
+            appID: appID,
+            steamRoot: steamRoot,
+            prefixPath: prefixPath,
+            fileManager: fileManager
+        )
     }
 
     /// Resolves and caches a Steam game's icon into `destinationURL` (`.png` or original extension):
@@ -501,6 +492,7 @@ public enum SteamArtworkResolver {
         appID: String,
         steamRoot: URL,
         destinationURL: URL,
+        prefixPath: String? = nil,
         fileManager: FileManager = .default
     ) -> String? {
         guard isValidAppID(appID) else { return nil }
@@ -517,7 +509,7 @@ public enum SteamArtworkResolver {
         }()
 
         if localIconSize < 4096,
-           let installDir = resolveGameInstallDirectory(appID: appID, steamRoot: steamRoot, fileManager: fileManager),
+           let installDir = resolveGameInstallDirectory(appID: appID, steamRoot: steamRoot, prefixPath: prefixPath, fileManager: fileManager),
            let scanned = try? WindowsAppDiscovery.scanFolderExecutables(folderURL: installDir, maxDepth: 4),
            let bestExe = scanned.recommended ?? scanned.candidates.first {
             if PEIconExtractor.extractIconPNG(from: URL(fileURLWithPath: bestExe.path), to: destinationURL),
@@ -540,7 +532,7 @@ public enum SteamArtworkResolver {
         }
 
         // Final fallback: extract PE icon even if localIconSize check was skipped.
-        if let installDir = resolveGameInstallDirectory(appID: appID, steamRoot: steamRoot, fileManager: fileManager),
+        if let installDir = resolveGameInstallDirectory(appID: appID, steamRoot: steamRoot, prefixPath: prefixPath, fileManager: fileManager),
            let scanned = try? WindowsAppDiscovery.scanFolderExecutables(folderURL: installDir, maxDepth: 4),
            let bestExe = scanned.recommended ?? scanned.candidates.first {
             if PEIconExtractor.extractIconPNG(from: URL(fileURLWithPath: bestExe.path), to: destinationURL),

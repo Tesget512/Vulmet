@@ -386,9 +386,11 @@ private struct MainWindowView: View {
                                     libraryToolbar.pendingAddAction = .batchScan
                                 }
                                 Divider()
-                                if service.steamStatus?.installed == true {
-                                    Button(l10n.t("同步 Steam 游戏", "Sync Steam Games")) {
-                                        Task { _ = await service.syncSteamLibrary(into: libraryStore) }
+                                if !service.prefixes.isEmpty
+                                    || libraryStore.items.contains(where: \.isSteamClient)
+                                    || service.steamStatus?.installed == true {
+                                    Button(l10n.t("扫描 Steam 游戏…", "Scan Steam Games…")) {
+                                        libraryToolbar.pendingAddAction = .scanSteamGames
                                     }
                                 }
                                 Button(l10n.t("安装 Steam…", "Install Steam…")) {

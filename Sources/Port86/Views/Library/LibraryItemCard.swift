@@ -140,7 +140,7 @@ struct LibraryItemIcon: View {
     }
 
     private var iconTint: Color {
-        item.isManagedSteamClient ? .blue : (item.category == .game ? .indigo : .teal)
+        item.isSteamClient ? .blue : (item.category == .game ? .indigo : .teal)
     }
 
     var body: some View {
@@ -198,6 +198,7 @@ struct LibraryItemCard: View {
     let onShowLog: () -> Void
     let onLaunch: () -> Void
     let onRequestUninstall: () -> Void
+    let onScanSteamGames: () -> Void
 
     @EnvironmentObject private var l10n: L10n
     @State private var isHovering = false
@@ -211,7 +212,8 @@ struct LibraryItemCard: View {
         onEdit: @escaping () -> Void,
         onShowLog: @escaping () -> Void,
         onLaunch: @escaping () -> Void,
-        onRequestUninstall: @escaping () -> Void
+        onRequestUninstall: @escaping () -> Void,
+        onScanSteamGames: @escaping () -> Void
     ) {
         self.service = service
         self.store = store
@@ -223,6 +225,7 @@ struct LibraryItemCard: View {
         self.onShowLog = onShowLog
         self.onLaunch = onLaunch
         self.onRequestUninstall = onRequestUninstall
+        self.onScanSteamGames = onScanSteamGames
     }
 
     private var isRunning: Bool {
@@ -358,7 +361,7 @@ struct LibraryItemCard: View {
                 BadgeChip(text: issue.badgeText(l10n), tint: .red)
             } else if backendResolution.warning != nil {
                 BadgeChip(text: l10n.t("后端需调整", "Backend Check"), tint: .orange)
-            } else if item.isManagedSteamClient {
+            } else if item.isSteamClient {
                 Text(l10n.t("Steam 客户端", "Steam Client"))
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
@@ -439,11 +442,9 @@ struct LibraryItemCard: View {
         Button(l10n.t("导出 .app 快捷方式…", "Export .app Shortcut…")) {
             promptAndExportAppShortcut(for: item, service: service, l10n: l10n)
         }
-        if item.isManagedSteamClient {
+        if item.isSteamClient {
             Divider()
-            Button(l10n.t("同步 Steam 游戏", "Sync Steam Games")) {
-                Task { _ = await service.syncSteamLibrary(into: store) }
-            }
+            Button(l10n.t("扫描 Steam 游戏…", "Scan Steam Games…"), action: onScanSteamGames)
         }
         Divider()
         Button(l10n.t("从主页移除", "Remove from Home")) {
@@ -509,6 +510,7 @@ struct LibraryItemListRow: View {
     let onShowLog: () -> Void
     let onLaunch: () -> Void
     let onRequestUninstall: () -> Void
+    let onScanSteamGames: () -> Void
 
     @EnvironmentObject private var l10n: L10n
     @State private var isHovering = false
@@ -522,7 +524,8 @@ struct LibraryItemListRow: View {
         onEdit: @escaping () -> Void,
         onShowLog: @escaping () -> Void,
         onLaunch: @escaping () -> Void,
-        onRequestUninstall: @escaping () -> Void
+        onRequestUninstall: @escaping () -> Void,
+        onScanSteamGames: @escaping () -> Void
     ) {
         self.service = service
         self.store = store
@@ -534,6 +537,7 @@ struct LibraryItemListRow: View {
         self.onShowLog = onShowLog
         self.onLaunch = onLaunch
         self.onRequestUninstall = onRequestUninstall
+        self.onScanSteamGames = onScanSteamGames
     }
 
     private var isRunning: Bool {
@@ -645,11 +649,9 @@ struct LibraryItemListRow: View {
                     Button(l10n.t("导出 .app 快捷方式…", "Export .app Shortcut…")) {
                         promptAndExportAppShortcut(for: item, service: service, l10n: l10n)
                     }
-                    if item.isManagedSteamClient {
+                    if item.isSteamClient {
                         Divider()
-                        Button(l10n.t("同步 Steam 游戏", "Sync Steam Games")) {
-                            Task { _ = await service.syncSteamLibrary(into: store) }
-                        }
+                        Button(l10n.t("扫描 Steam 游戏…", "Scan Steam Games…"), action: onScanSteamGames)
                     }
                     Divider()
                     Button(l10n.t("从主页移除", "Remove from Home")) {
@@ -708,6 +710,10 @@ struct LibraryItemListRow: View {
                         }
                     }
                 }
+            }
+            if item.isSteamClient {
+                Divider()
+                Button(l10n.t("扫描 Steam 游戏…", "Scan Steam Games…"), action: onScanSteamGames)
             }
             Divider()
             Button(l10n.t("从主页移除", "Remove from Home")) {

@@ -15,6 +15,8 @@ struct WineOverviewCard: View {
     @EnvironmentObject private var l10n: L10n
     @State private var isDropTargeted = false
     @State private var showRunningProcesses = false
+    @State private var showScanSteamGames = false
+    @State private var hasInstalledSteam = false
     @State private var isSwitchingEngine = false
 
     private var effectiveEngineInfo: (resolution: EngineResolution, engine: WineEngineInfo?) {
@@ -270,6 +272,15 @@ struct WineOverviewCard: View {
                 }
                 .accessibilityLabel(l10n.t("运行中进程", "Running Processes"))
 
+                if hasInstalledSteam {
+                    Button {
+                        showScanSteamGames = true
+                    } label: {
+                        Label(l10n.t("扫描 Steam 游戏…", "Scan Steam Games…"), systemImage: "magnifyingglass")
+                    }
+                    .accessibilityIdentifier("container-scan-steam-games")
+                }
+
                 Button(role: .destructive) {
                     onLaunchTool("kill")
                 } label: {
@@ -286,6 +297,20 @@ struct WineOverviewCard: View {
                 onKillWineserver: { onLaunchTool("kill") }
             )
             .environmentObject(l10n)
+        }
+        .sheet(isPresented: $showScanSteamGames) {
+            ScanSteamGamesSheet(
+                service: service,
+                store: store,
+                initialPrefixPath: prefix.path
+            )
+            .environmentObject(l10n)
+        }
+        .task(id: prefix.path) {
+            let targetPath = prefix.path
+            hasInstalledSteam = await Task.detached(priority: .utility) {
+                SteamLibraryScanner.resolveSteamRoot(prefixPath: targetPath) != nil
+            }.value
         }
         .overlay {
             if isDropTargeted {

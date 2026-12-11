@@ -60,16 +60,20 @@ final class LiveProcessSyncService {
     private func buildMatchInput(for item: LibraryItem) -> LibraryItemProcessMatchInput {
         var installDirName: String? = nil
         if item.isSteamGame, !item.winePrefix.isEmpty {
-            if let steamRoot = SteamIsolationManager.findSteamRoot(in: item.winePrefix),
+            if let steamRoot = SteamLibraryScanner.resolveSteamRoot(
+                prefixPath: item.winePrefix,
+                itemExePath: item.exePath,
+                itemWorkingDir: item.workingDir
+            ),
                let dir = SteamArtworkResolver.resolveGameInstallDirectory(
                    appID: item.resolvedSteamAppID,
-                   steamRoot: steamRoot
+                   steamRoot: steamRoot,
+                   prefixPath: item.winePrefix
                ) {
                 installDirName = dir.lastPathComponent
             }
         }
-        let isSteamClient = item.isManagedSteamClient
-            || (!item.isSteamGame && SteamCompat.isSteamExecutable(item.exePath))
+        let isSteamClient = item.isSteamClient
         return LibraryItemProcessMatchInput(
             id: item.id,
             prefixPath: item.winePrefix,

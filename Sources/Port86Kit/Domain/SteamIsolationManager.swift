@@ -90,6 +90,7 @@ public enum SteamIsolationManager {
         let candidates = [
             root.appendingPathComponent("drive_c/Program Files (x86)/Steam", isDirectory: true),
             root.appendingPathComponent("drive_c/Program Files/Steam", isDirectory: true),
+            root.appendingPathComponent("drive_c/Steam", isDirectory: true),
         ]
         for cand in candidates {
             for exeName in ["steam.exe", "Steam.exe"] {

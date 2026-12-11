@@ -392,6 +392,12 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         )
     }
 
+    /// True for any Steam client entry in Home, whether created via Vulmet's managed Steam
+    /// installer or manually installed by the user inside any Wine container.
+    var isSteamClient: Bool {
+        isManagedSteamClient || (!isSteamGame && SteamCompat.isSteamExecutable(exePath))
+    }
+
     var isSteamGame: Bool {
         ProductID.isSyncedSteamGame(
             provider: provider,

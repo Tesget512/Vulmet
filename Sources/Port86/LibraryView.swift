@@ -14,6 +14,7 @@ final class LibraryToolbarCoordinator: ObservableObject {
         case installExecutable
         case importFolder
         case batchScan
+        case scanSteamGames
         case installSteam
     }
 
@@ -43,6 +44,7 @@ struct LibraryView: View {
     @State private var uninstallingItem: LibraryItem?
     @State private var showBatchScan = false
     @State private var showInstallSteamSheet = false
+    @State private var steamScanTarget: SteamScanSheetTarget?
     @State private var confirmBrokenRemoval = false
 
     private enum LibraryGridMetrics {
@@ -228,6 +230,8 @@ struct LibraryView: View {
                 folderPresentation = URLWrapper(url: nil)
             case .batchScan:
                 showBatchScan = true
+            case .scanSteamGames:
+                steamScanTarget = SteamScanSheetTarget()
             case .installSteam:
                 showInstallSteamSheet = true
             }
@@ -249,6 +253,16 @@ struct LibraryView: View {
         }
         .sheet(isPresented: $showInstallSteamSheet) {
             InstallSteamSheet(service: service, store: store)
+        }
+        .sheet(item: $steamScanTarget) { target in
+            ScanSteamGamesSheet(
+                service: service,
+                store: store,
+                initialPrefixPath: target.prefixPath,
+                initialItemExePath: target.itemExePath,
+                initialItemWorkingDir: target.itemWorkingDir
+            )
+            .environmentObject(l10n)
         }
         .confirmationDialog(
             l10n.t("移除失效主页条目？", "Remove Broken Home Items?"),
@@ -335,7 +349,14 @@ struct LibraryView: View {
                             }
                         },
                         onLaunch: { launchItem($0) },
-                        onRequestUninstall: { uninstallingItem = $0 }
+                        onRequestUninstall: { uninstallingItem = $0 },
+                        onScanSteamGames: { item in
+                            steamScanTarget = SteamScanSheetTarget(
+                                prefixPath: item.winePrefix.isEmpty ? nil : item.winePrefix,
+                                itemExePath: item.exePath,
+                                itemWorkingDir: item.workingDir
+                            )
+                        }
                     )
                     .frame(width: 300)
                 }
@@ -553,7 +574,14 @@ struct LibraryView: View {
                                     }
                                 },
                                 onLaunch: { launchItem(item) },
-                                onRequestUninstall: { uninstallingItem = item }
+                                onRequestUninstall: { uninstallingItem = item },
+                                onScanSteamGames: {
+                                    steamScanTarget = SteamScanSheetTarget(
+                                        prefixPath: item.winePrefix.isEmpty ? nil : item.winePrefix,
+                                        itemExePath: item.exePath,
+                                        itemWorkingDir: item.workingDir
+                                    )
+                                }
                             )
                             .frame(width: layout.cardWidth)
                         }
@@ -582,7 +610,14 @@ struct LibraryView: View {
                                 }
                             },
                             onLaunch: { launchItem(item) },
-                            onRequestUninstall: { uninstallingItem = item }
+                            onRequestUninstall: { uninstallingItem = item },
+                            onScanSteamGames: {
+                                steamScanTarget = SteamScanSheetTarget(
+                                    prefixPath: item.winePrefix.isEmpty ? nil : item.winePrefix,
+                                    itemExePath: item.exePath,
+                                    itemWorkingDir: item.workingDir
+                                )
+                            }
                         )
                     }
                 }

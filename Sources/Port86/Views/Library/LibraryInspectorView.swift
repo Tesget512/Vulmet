@@ -11,6 +11,7 @@ struct LibraryInspectorView: View {
     let onShowLog: (LibraryItem) -> Void
     let onLaunch: (LibraryItem) -> Void
     let onRequestUninstall: (LibraryItem) -> Void
+    let onScanSteamGames: (LibraryItem) -> Void
 
     @EnvironmentObject private var l10n: L10n
     @State private var showSaveBackupsSheet = false
@@ -24,7 +25,8 @@ struct LibraryInspectorView: View {
         onEdit: @escaping (LibraryItem) -> Void,
         onShowLog: @escaping (LibraryItem) -> Void,
         onLaunch: @escaping (LibraryItem) -> Void,
-        onRequestUninstall: @escaping (LibraryItem) -> Void
+        onRequestUninstall: @escaping (LibraryItem) -> Void,
+        onScanSteamGames: @escaping (LibraryItem) -> Void
     ) {
         self.service = service
         self.store = store
@@ -34,6 +36,7 @@ struct LibraryInspectorView: View {
         self.onShowLog = onShowLog
         self.onLaunch = onLaunch
         self.onRequestUninstall = onRequestUninstall
+        self.onScanSteamGames = onScanSteamGames
     }
 
     var body: some View {
@@ -93,7 +96,7 @@ struct LibraryInspectorView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 6) {
                         Text(
-                            item.isManagedSteamClient
+                            item.isSteamClient
                                 ? l10n.t("Steam 客户端", "Steam Client")
                                 : (item.isSteamGame ? l10n.t("Steam 游戏", "Steam Game") : item.category.title(l10n))
                         )
@@ -225,7 +228,7 @@ struct LibraryInspectorView: View {
                 )
             }
 
-            let isSteamClientItem = item.isManagedSteamClient || (!item.isSteamGame && SteamCompat.isSteamExecutable(item.exePath))
+            let isSteamClientItem = item.isSteamClient
             if item.hudOverride != .inherit || item.isSteamGame || isSteamClientItem {
                 inspectorRow(
                     label: l10n.t("性能浮层", "HUD"),
@@ -482,22 +485,21 @@ struct LibraryInspectorView: View {
                 promptAndExportAppShortcut(for: item, service: service, l10n: l10n)
             }
 
-            let isSteamClientItem = item.isManagedSteamClient || (!item.isSteamGame && SteamCompat.isSteamExecutable(item.exePath))
+            let isSteamClientItem = item.isSteamClient
             if isSteamClientItem {
+                inspectorActionRow(
+                    title: l10n.t("扫描 Steam 游戏…", "Scan Steam Games…"),
+                    systemImage: "magnifyingglass"
+                ) {
+                    onScanSteamGames(item)
+                }
+                .accessibilityIdentifier("inspector-scan-steam-games")
+
                 inspectorActionRow(
                     title: l10n.t("重启 Steam（应用网络/hosts）", "Restart Steam (Apply Network/hosts)"),
                     systemImage: "arrow.triangle.2.circlepath"
                 ) {
                     Task { await service.restartSteamForNetworkChange(prefixPath: item.winePrefix.isEmpty ? nil : item.winePrefix, store: store) }
-                }
-            }
-
-            if item.isManagedSteamClient {
-                inspectorActionRow(
-                    title: l10n.t("同步 Steam 游戏", "Sync Steam Games"),
-                    systemImage: "arrow.triangle.2.circlepath"
-                ) {
-                    Task { _ = await service.syncSteamLibrary(into: store) }
                 }
             }
 

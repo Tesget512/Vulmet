@@ -28,7 +28,11 @@ enum SteamArtworkService {
         for prefix in prefixCandidates {
             let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            if let found = SteamIsolationManager.findSteamRoot(in: trimmed) {
+            if let found = SteamLibraryScanner.resolveSteamRoot(
+                prefixPath: trimmed,
+                itemExePath: item.exePath,
+                itemWorkingDir: item.workingDir
+            ) {
                 return found
             }
         }
@@ -77,7 +81,8 @@ enum SteamArtworkService {
                     SteamArtworkResolver.resolveAndCacheGameIcon(
                         appID: appID,
                         steamRoot: steamRoot,
-                        destinationURL: destIconURL
+                        destinationURL: destIconURL,
+                        prefixPath: item.winePrefix.isEmpty ? managedSteamPrefixPath : item.winePrefix
                     )
                 }.value
                 if let extractedPath, !Task.isCancelled {
