@@ -122,7 +122,7 @@ SHORT_VER=$(printf "%s" "$VER" | sed 's/^v//' | cut -d'-' -f1)
 
 APP_NAME="Vulmet"
 APP_DISPLAY_NAME="$APP_NAME"
-BUNDLE_ID="com.tesget512.vulmet"
+BUNDLE_ID="org.vulmet.app"
 if [ -n "$CANDIDATE" ]; then
   APP_DISPLAY_NAME="$APP_NAME ($CANDIDATE)"
   BUNDLE_ID="$BUNDLE_ID.candidate.$CANDIDATE"

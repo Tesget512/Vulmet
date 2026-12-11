@@ -7,7 +7,7 @@
 ![Swift 5.9+](https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
-Vulmet 是面向 Intel `x86_64` Mac 的原生 SwiftUI Windows 游戏与软件启动器、容器与图形后端管理中心。它将开源 Wine 引擎、隔离容器以及多套 Direct3D/Vulkan 转译层整合进统一的 macOS 原生界面（Bundle ID：`com.tesget512.vulmet`）。
+Vulmet 是面向 Intel `x86_64` Mac 的原生 SwiftUI Windows 游戏与软件启动器、容器与图形后端管理中心。它将开源 Wine 引擎、隔离容器以及多套 Direct3D/Vulkan 转译层整合进统一的 macOS 原生界面（Bundle ID：`org.vulmet.app`）。
 
 > **实验性项目提示**：Vulmet 仍处于早期开发阶段，目前存在较多不成熟之处与潜在的兼容性、稳定性问题，不承诺广泛的开箱即用支持。
 
@@ -46,7 +46,7 @@ Vulmet 是面向 Intel `x86_64` Mac 的原生 SwiftUI Windows 游戏与软件启
 | **架构** | Intel `x86_64` |
 | **显卡** | 使用 `AccelVK (RADV)` 推荐 AMD RDNA2/RDNA1（已在 Radeon RX 6750 GRE 12GB 实机验证）；使用 `D3DMetal-x86`、`DXVK`、`DXMT` 需支持 Metal 3 的 AMD 或 Intel GPU；`WineD3D` 适用于任意 macOS 支持的显卡 |
 | **构建依赖** | Xcode Command Line Tools（`DEVELOPER_DIR=/Library/Developer/CommandLineTools`）与 Swift 5.9+，构建时使用标准苹果 CLT 路径（`/usr/bin:/bin:/usr/sbin:/sbin`） |
-| **应用与数据路径** | Bundle ID `com.tesget512.vulmet`；应用路径 `/Applications/Vulmet.app`；默认支持目录 `~/Library/Application Support/Vulmet/`（缓存位于 `~/Library/Caches/Vulmet/`，日志位于 `~/Library/Logs/Vulmet/`） |
+| **应用与数据路径** | Bundle ID `org.vulmet.app`；应用路径 `/Applications/Vulmet.app`；默认支持目录 `~/Library/Application Support/Vulmet/`（缓存位于 `~/Library/Caches/Vulmet/`，日志位于 `~/Library/Logs/Vulmet/`） |
 
 ## 构建与打包
 

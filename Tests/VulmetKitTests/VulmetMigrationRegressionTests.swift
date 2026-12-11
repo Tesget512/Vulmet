@@ -14,7 +14,7 @@ final class VulmetMigrationRegressionTests: XCTestCase {
     // MARK: - UserDefaults Legacy Fallback & One-Time Migration
 
     func testUserDefaultsMigratesLegacyKeysAndPrefersVulmetKeys() {
-        let suiteName = "com.tesget512.vulmet.tests.migration.\(UUID().uuidString)"
+        let suiteName = "org.vulmet.app.tests.migration.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             XCTFail("Failed to allocate isolated UserDefaults suite")
             return

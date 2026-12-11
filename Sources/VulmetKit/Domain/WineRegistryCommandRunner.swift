@@ -109,6 +109,7 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
     public static let internetSettingsConnectionsUserKey = #"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
     public static let winHttpConnectionsMachineKey = #"HKLM\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
     public static let winHttpConnectionsWow64Key = #"HKLM\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
+    public static let steamExeDllOverridesKey = #"HKCU\Software\Wine\AppDefaults\steam.exe\DllOverrides"#
     public static let displayClass0000Key = #"HKLM\System\CurrentControlSet\Control\Class\{4D36E968-E325-11CE-BFC1-08002BE10318}\0000"#
     public static let atiTechnologiesCBTKey = #"HKLM\Software\ATI Technologies\CBT"#
     public static let wineDbgKey = #"HKCU\Software\Wine\WineDbg"#
@@ -269,6 +270,16 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
                 valueName: "WinHttpSettings",
                 type: .binary,
                 data: winHttpHex
+            ))
+            // Isolate steam.exe from WinHTTP proxy auto-detection so steamclient.dll's CDN
+            // downloader connects directly (avoiding 0/Invalid proxy drops on IPv6 & raw-IP
+            // CDN redirects) while keeping steamwebhelper.exe, Steam games, and all non-Steam
+            // apps on full WinINet + DefaultConnectionSettings + WinHTTP proxy takeover.
+            invocations.append(regAddArguments(
+                key: steamExeDllOverridesKey,
+                valueName: "winhttp",
+                type: .sz,
+                data: ""
             ))
             return WineRegistryCommandPlan(wineInvocations: invocations, flushWithWineserver: true)
         }

@@ -88,7 +88,7 @@ struct AppKitRouteDeck<Route: Hashable, Content: View>: NSViewRepresentable {
 
 @MainActor
 private enum RouteSwitchPerfLogger {
-    private static let log = OSLog(subsystem: "com.tesget512.vulmet", category: "PageSwitch")
+    private static let log = OSLog(subsystem: "org.vulmet.app", category: "PageSwitch")
     private static let logTarget: String? = {
         let env = ProcessInfo.processInfo.environment
         // Legacy compatibility: honor `PORT86_PERF_LOG` when `VULMET_PERF_LOG` is unset.

@@ -817,7 +817,7 @@ extension BackendService {
                     "CFBundleDevelopmentRegion": "en",
                     "CFBundleExecutable": "launcher",
                     "CFBundleIconFile": "AppIcon",
-                    "CFBundleIdentifier": "com.tesget512.vulmet.shortcut.\(shortID)",
+                    "CFBundleIdentifier": "org.vulmet.app.shortcut.\(shortID)",
                     "CFBundleInfoDictionaryVersion": "6.0",
                     "CFBundleName": bundleTitle,
                     "CFBundleDisplayName": bundleTitle,

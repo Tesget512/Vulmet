@@ -7,7 +7,7 @@ English | [简体中文](README.zh-CN.md)
 ![Swift 5.9+](https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
-Vulmet is a native SwiftUI Windows game and application launcher, container manager, and graphics backend hub built for Intel `x86_64` Macs. It unifies open-source Wine engines, isolated prefixes, and multiple Direct3D/Vulkan translation layers behind a single macOS-native interface (`com.tesget512.vulmet`).
+Vulmet is a native SwiftUI Windows game and application launcher, container manager, and graphics backend hub built for Intel `x86_64` Macs. It unifies open-source Wine engines, isolated prefixes, and multiple Direct3D/Vulkan translation layers behind a single macOS-native interface (`org.vulmet.app`).
 
 > **Experimental Software**: Vulmet is in early active development. Rough edges, incomplete workflows, and compatibility or stability issues are expected; broad out-of-the-box game or application support is not guaranteed.
 
@@ -46,7 +46,7 @@ Vulmet is a native SwiftUI Windows game and application launcher, container mana
 | **Architecture** | Intel `x86_64` |
 | **GPU** | AMD RDNA2/RDNA1 recommended for `AccelVK (RADV)` (hardware-verified on Radeon RX 6750 GRE 12GB); Metal 3-capable AMD or Intel GPU for `D3DMetal-x86`, `DXVK`, and `DXMT`; any macOS-supported GPU for `WineD3D` |
 | **Build Toolchain** | Xcode Command Line Tools (`DEVELOPER_DIR=/Library/Developer/CommandLineTools`) and Swift 5.9+ on standard Apple CLT paths (`/usr/bin:/bin:/usr/sbin:/sbin`) |
-| **App & Data Paths** | Bundle ID `com.tesget512.vulmet`; installed app `/Applications/Vulmet.app`; default data directory `~/Library/Application Support/Vulmet/` (caches in `~/Library/Caches/Vulmet/`, logs in `~/Library/Logs/Vulmet/`) |
+| **App & Data Paths** | Bundle ID `org.vulmet.app`; installed app `/Applications/Vulmet.app`; default data directory `~/Library/Application Support/Vulmet/` (caches in `~/Library/Caches/Vulmet/`, logs in `~/Library/Logs/Vulmet/`) |
 
 ## Build & Package
 

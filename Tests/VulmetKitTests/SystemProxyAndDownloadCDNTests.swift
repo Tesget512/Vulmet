@@ -475,4 +475,88 @@ final class SystemProxyAndDownloadCDNTests: XCTestCase {
         let disabledFlags = disabledData.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt32.self) }
         XCTAssertEqual(UInt32(littleEndian: disabledFlags), 0x01)
     }
+
+    func testProxySyncIsolatesSteamExeWinHTTPWithoutAffectingOtherApps() throws {
+        let proxy = SystemProxyConfiguration.parse(cfSettings: [
+            "HTTPEnable": 1,
+            "HTTPProxy": "127.0.0.1",
+            "HTTPPort": 7890,
+            "HTTPSEnable": 1,
+            "HTTPSProxy": "127.0.0.1",
+            "HTTPSPort": 7890,
+            "SOCKSEnable": 1,
+            "SOCKSProxy": "127.0.0.1",
+            "SOCKSPort": 7890,
+            "ExceptionsList": ["192.168.0.0/16"],
+        ])
+
+        // Command plan must write per-executable steam.exe winhttp="" override without touching
+        // global DllOverrides or steamwebhelper.exe.
+        let plan = WineRegistryCommandPlan.internetSettingsProxyPlan(proxy: proxy)
+        let expectedSteamOverride = WineRegistryCommandPlan.regAddArguments(
+            key: WineRegistryCommandPlan.steamExeDllOverridesKey,
+            valueName: "winhttp",
+            type: .sz,
+            data: ""
+        )
+        XCTAssertTrue(
+            plan.wineInvocations.contains(expectedSteamOverride),
+            "Enabled proxy plan must isolate steam.exe from WinHTTP proxy auto-detection"
+        )
+        XCTAssertFalse(
+            plan.wineInvocations.contains(where: { $0.contains(WineRegistryCommandPlan.dllOverridesKey) }),
+            "Proxy plan must never disable winhttp globally for non-Steam apps or child games"
+        )
+        XCTAssertFalse(
+            plan.wineInvocations.contains(where: { $0.joined(separator: " ").localizedCaseInsensitiveContains("steamwebhelper.exe") }),
+            "Proxy plan must leave steamwebhelper.exe untouched so store/community proxy continues working"
+        )
+
+        // Simulate an existing prefix that already had WinINet + DefaultConnectionSettings + WinHTTP
+        // synced before the steam.exe isolation fix was introduced.
+        let prefix = try makeTempDir("steam-winhttp-isolation")
+        defer { try? FileManager.default.removeItem(at: prefix) }
+        let preFixUserReg = """
+        WINE REGISTRY Version 2
+
+        [Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings] 1700000000
+        "ProxyEnable"=dword:00000001
+        "ProxyOverride"="\(proxy.windowsProxyOverrideValue())"
+        "ProxyServer"="127.0.0.1:7890"
+
+        [Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\\\\Connections] 1700000000
+        "DefaultConnectionSettings"=\(SystemProxyConfiguration.wineRegHexValue(from: proxy.defaultConnectionSettingsBinaryData()))
+        """
+        let preFixSysReg = WineRegistryEditor.applyWinHttpProxySettings(
+            in: "WINE REGISTRY Version 2\n",
+            proxy: proxy
+        )
+        try preFixUserReg.write(to: prefix.appendingPathComponent("user.reg"), atomically: true, encoding: .utf8)
+        try preFixSysReg.write(to: prefix.appendingPathComponent("system.reg"), atomically: true, encoding: .utf8)
+
+        // Sync must detect missing AppDefaults\steam.exe\DllOverrides winhttp="" and update once.
+        let upgraded = try WineRegistryEditor.syncInternetSettingsProxy(prefixPath: prefix.path, proxy: proxy)
+        XCTAssertTrue(upgraded, "Existing proxy-synced prefix missing steam.exe WinHTTP isolation must re-sync")
+        let updatedUserReg = try String(contentsOf: prefix.appendingPathComponent("user.reg"), encoding: .utf8)
+        XCTAssertEqual(
+            WineRegistryEditor.readRegValue(
+                in: updatedUserReg,
+                section: WineRegistryEditor.steamExeDllOverridesSection,
+                key: "\"winhttp\""
+            ),
+            "\"\""
+        )
+        XCTAssertNil(
+            WineRegistryEditor.readRegValue(
+                in: updatedUserReg,
+                section: "[Software\\\\Wine\\\\DllOverrides]",
+                key: "\"winhttp\""
+            ),
+            "Global DllOverrides must not disable winhttp for non-Steam software"
+        )
+        XCTAssertFalse(
+            try WineRegistryEditor.syncInternetSettingsProxy(prefixPath: prefix.path, proxy: proxy),
+            "Subsequent proxy sync must remain idempotent once steam.exe WinHTTP isolation is present"
+        )
+    }
 }

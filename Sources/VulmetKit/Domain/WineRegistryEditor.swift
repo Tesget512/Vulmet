@@ -53,6 +53,8 @@ public enum WineRegistryEditor {
         "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\\\\Connections]"
     public static let winHttpConnectionsWow64Section =
         "[Software\\\\Wow6432Node\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\\\\Connections]"
+    public static let steamExeDllOverridesSection =
+        "[Software\\\\Wine\\\\AppDefaults\\\\steam.exe\\\\DllOverrides]"
     public static let displayClass0000Section =
         "[System\\\\ControlSet001\\\\Control\\\\Class\\\\{4D36E968-E325-11CE-BFC1-08002BE10318}\\\\0000]"
     public static let atiTechnologiesCBTSection =
@@ -916,13 +918,23 @@ public enum WineRegistryEditor {
                 removals: ["\"ProxyServer\""]
             )
         }
-        return applySectionMutations(
+        updated = applySectionMutations(
             in: updated,
             section: internetSettingsConnectionsSection,
             updates: [
                 ("\"DefaultConnectionSettings\"", defaultConnValue),
             ]
         )
+        if proxy.isEnabled {
+            // Per-executable override scoped strictly to steam.exe so steamclient.dll CDN downloads
+            // stay direct without affecting steamwebhelper.exe or any child/third-party process.
+            updated = applySectionMutations(
+                in: updated,
+                section: steamExeDllOverridesSection,
+                updates: [("\"winhttp\"", "\"\"")]
+            )
+        }
+        return updated
     }
 
     /// Pure string transform syncing `HKLM\Software\[Wow6432Node\]Microsoft\Windows\CurrentVersion\Internet Settings\Connections\WinHttpSettings`.
@@ -976,6 +988,9 @@ public enum WineRegistryEditor {
         let currentWinHttp32 = normalizeHexRegValue(
             readRegValue(in: existingSysText, section: winHttpConnectionsWow64Section, key: "\"WinHttpSettings\"")
         )
+        let currentSteamWinHttp = readRegValue(
+            in: existingText, section: steamExeDllOverridesSection, key: "\"winhttp\""
+        )
 
         let desiredEnable = proxy.isEnabled ? "dword:00000001" : "dword:00000000"
         let desiredServer = proxy.windowsProxyServerValue().map { "\"\(escapeRegString($0))\"" }
@@ -995,6 +1010,7 @@ public enum WineRegistryEditor {
                 && (currentDefaultConn == desiredDefaultConn)
                 && (currentWinHttp64 == desiredWinHttp)
                 && (currentWinHttp32 == desiredWinHttp)
+                && (currentSteamWinHttp == "\"\"")
         } else {
             alreadyInSync = (currentEnable == desiredEnable) && (currentServer == nil || currentServer == "\"\"")
                 && (currentDefaultConn == desiredDefaultConn)

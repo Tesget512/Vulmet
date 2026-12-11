@@ -453,7 +453,7 @@ extension BackendService {
             }
 
             let ioQueue = DispatchQueue(
-                label: "com.tesget512.vulmet.process.io.\(spawned.handle.pid)",
+                label: "org.vulmet.app.process.io.\(spawned.handle.pid)",
                 qos: .userInitiated
             )
             let ioGroup = DispatchGroup()

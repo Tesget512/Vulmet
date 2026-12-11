@@ -603,7 +603,7 @@ final class PerformanceHUDManager: ObservableObject {
     private var panel: NSPanel?
     private let resources = HUDRuntimeResources()
     private let poller = SystemMetricsPoller()
-    private let metricsQueue = DispatchQueue(label: "com.tesget512.vulmet.hud.metrics", qos: .utility)
+    private let metricsQueue = DispatchQueue(label: "org.vulmet.app.hud.metrics", qos: .utility)
 
     private var anchoredWindowBoundsCG: CGRect?
     private var isAnchoredTargetForeground = false

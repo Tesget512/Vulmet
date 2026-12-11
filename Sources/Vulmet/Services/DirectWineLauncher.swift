@@ -467,7 +467,7 @@ extension BackendService {
                 frameworksDir: baseEngine.frameworksDir
             ), didSyncProxy {
                 proxySyncNote = effectiveAppProxy.isEnabled
-                    ? "[Vulmet Proxy] Synced WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=1 ProxyServer=\(effectiveAppProxy.windowsProxyServerValue() ?? "") ProxyOverride=\(effectiveAppProxy.windowsProxyOverrideValue())"
+                    ? "[Vulmet Proxy] Synced WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=1 ProxyServer=\(effectiveAppProxy.windowsProxyServerValue() ?? "") ProxyOverride=\(effectiveAppProxy.windowsProxyOverrideValue()) (steam.exe WinHTTP isolated)"
                     : "[Vulmet Proxy] Reset WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=0 (macOS system proxy disabled)"
             }
 
@@ -780,7 +780,7 @@ extension BackendService {
             proc.standardError = errPipe ?? electronErrWriteHandle ?? FileHandle.nullDevice
             let lineState = StreamingLineState()
             let drainQueue = DispatchQueue(
-                label: "com.tesget512.vulmet.direct-wine.pipe.\(itemID.uuidString)",
+                label: "org.vulmet.app.direct-wine.pipe.\(itemID.uuidString)",
                 qos: .utility
             )
             final class BatchFlushState: @unchecked Sendable {
