@@ -512,17 +512,22 @@ extension BackendService {
         }
         if let targetID, let proc = sessionProcesses[targetID] {
             await SteamGameSessionTracker.shared.stopTracking(itemID: targetID, terminateProcesses: true)
-            let pid = proc.processIdentifier
-            if pid > 0 {
-                _ = await runExecutableDirect(path: "/usr/bin/pkill", arguments: ["-TERM", "-P", "\(pid)"])
+            // Never terminate a Steam host process when stopping a Steam game card.
+            if item?.isSteamGame != true {
+                let pid = proc.processIdentifier
+                if pid > 0 {
+                    _ = await runExecutableDirect(path: "/usr/bin/pkill", arguments: ["-TERM", "-P", "\(pid)"])
+                }
+                proc.terminate()
             }
-            proc.terminate()
             sessionLogStore.finishSession(id: targetID)
+            sessionLogStore.clearLiveRunningItemID(targetID)
             sessionProcesses.removeValue(forKey: targetID)
             hudManager.sessionEnded(id: targetID)
         } else if let targetID, SteamGameSessionTracker.shared.isTracking(itemID: targetID) {
             await SteamGameSessionTracker.shared.stopTracking(itemID: targetID, terminateProcesses: true)
             sessionLogStore.finishSession(id: targetID)
+            sessionLogStore.clearLiveRunningItemID(targetID)
             hudManager.sessionEnded(id: targetID)
         } else if item == nil {
             await SteamGameSessionTracker.shared.stopAll(terminateProcesses: true)
@@ -542,10 +547,15 @@ extension BackendService {
             let normPrefix = ContainerProcessMonitor.normalizePrefixPath(item.winePrefix)
             var installDirName: String? = nil
             if item.isSteamGame,
-               let steamRoot = SteamIsolationManager.findSteamRoot(in: normPrefix),
+               let steamRoot = SteamLibraryScanner.resolveSteamRoot(
+                   prefixPath: normPrefix,
+                   itemExePath: item.exePath,
+                   itemWorkingDir: item.workingDir
+               ),
                let dir = SteamArtworkResolver.resolveGameInstallDirectory(
                    appID: item.resolvedSteamAppID,
-                   steamRoot: steamRoot
+                   steamRoot: steamRoot,
+                   prefixPath: normPrefix
                ) {
                 installDirName = dir.lastPathComponent
             }

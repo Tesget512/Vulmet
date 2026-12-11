@@ -231,4 +231,108 @@ final class ContainerProcessMonitorTests: XCTestCase {
             []
         )
     }
+
+    func testSteamGameMatcherStrictlyExcludesAllSteamHostAndHelperProcesses() {
+        let now = Date(timeIntervalSince1970: 1_700_000_900)
+        let prefix = "/Users/tester/Prefixes/DefaultApps"
+
+        let records: [RawProcessRecord] = [
+            RawProcessRecord(
+                pid: 701,
+                executablePath: "/opt/wine/bin/wine64-preloader",
+                arguments: [#"C:\Program Files (x86)\Steam\bin\steamservice.exe"#],
+                environment: ["WINEPREFIX": prefix],
+                startTime: now.addingTimeInterval(-60)
+            ),
+            RawProcessRecord(
+                pid: 702,
+                executablePath: "/opt/wine/bin/wine64-preloader",
+                arguments: [#"C:\Program Files (x86)\Steam\Steam.exe"#, "-silent", "-applaunch", "3132990"],
+                environment: ["WINEPREFIX": prefix],
+                startTime: now.addingTimeInterval(-55)
+            ),
+            RawProcessRecord(
+                pid: 703,
+                executablePath: "/opt/wine/bin/wine64-preloader",
+                arguments: [#"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe"#, "-startcount=0"],
+                environment: ["WINEPREFIX": prefix],
+                startTime: now.addingTimeInterval(-50)
+            ),
+            RawProcessRecord(
+                pid: 704,
+                executablePath: "/opt/wine/bin/wine64-preloader",
+                arguments: [#"C:\Program Files (x86)\Steam\gameoverlayui64.exe"#],
+                environment: ["WINEPREFIX": prefix],
+                startTime: now.addingTimeInterval(-40)
+            ),
+            RawProcessRecord(
+                pid: 705,
+                executablePath: "/opt/wine/bin/wine64-preloader",
+                arguments: [#"C:\Program Files (x86)\Steam\bin\hardwareupdater\hardwareupdater.exe"#, "--check-for-updates"],
+                environment: ["WINEPREFIX": prefix],
+                startTime: now.addingTimeInterval(-35)
+            ),
+            RawProcessRecord(
+                pid: 706,
+                executablePath: "/opt/wine/bin/wine64-preloader",
+                arguments: [#"C:\Program Files (x86)\Steam\bin\steamsysinfo.exe"#],
+                environment: ["WINEPREFIX": prefix],
+                startTime: now.addingTimeInterval(-30)
+            ),
+            RawProcessRecord(
+                pid: 707,
+                executablePath: "/opt/wine/bin/wine64-preloader",
+                arguments: [#"C:\Program Files (x86)\Steam\steamapps\common\Black Myth Wukong Benchmark Tool\b1\Binaries\Win64\b1-Win64-Shipping.exe"#],
+                environment: ["WINEPREFIX": prefix],
+                startTime: now.addingTimeInterval(-20)
+            ),
+        ]
+
+        let filtered = ContainerProcessMonitor.filterProcesses(from: records, prefixPath: prefix, now: now)
+        for steamPID: Int32 in [701, 702, 703, 704, 705, 706] {
+            let proc = filtered.first(where: { $0.pid == steamPID })
+            XCTAssertEqual(proc?.isSteamProcess, true, "PID \(steamPID) must be classified as a Steam host/helper process")
+        }
+        let gameProc = filtered.first(where: { $0.pid == 707 })
+        XCTAssertEqual(gameProc?.isSteamProcess, false)
+
+        // Steam game item (whose exePath points to Steam.exe) must match ONLY PID 707
+        let gameItem = LibraryItemProcessMatchInput(
+            id: UUID(),
+            prefixPath: prefix,
+            exePath: #"C:\Program Files (x86)\Steam\Steam.exe"#,
+            workingDir: #"C:\Program Files (x86)\Steam"#,
+            isSteamClient: false,
+            isSteamGame: true,
+            steamGameInstallDirName: "Black Myth Wukong Benchmark Tool"
+        )
+        XCTAssertEqual(
+            LibraryItemProcessMatcher.matchProcesses(for: gameItem, in: filtered).map(\.pid),
+            [707]
+        )
+
+        // When the game exits while Steam & steamservice remain alive, game item matches []
+        let withoutGame = filtered.filter { $0.pid != 707 }
+        XCTAssertEqual(
+            LibraryItemProcessMatcher.matchProcesses(for: gameItem, in: withoutGame).map(\.pid),
+            []
+        )
+
+        // Steam client item must rank Steam.exe ahead of steamwebhelper.exe and steamservice.exe
+        let steamItem = LibraryItemProcessMatchInput(
+            id: UUID(),
+            prefixPath: prefix,
+            exePath: #"C:\Program Files (x86)\Steam\Steam.exe"#,
+            workingDir: #"C:\Program Files (x86)\Steam"#,
+            isSteamClient: true,
+            isSteamGame: false
+        )
+        let matchedSteam = LibraryItemProcessMatcher.matchProcesses(for: steamItem, in: withoutGame)
+        XCTAssertEqual(matchedSteam.first?.pid, 702)
+        XCTAssertEqual(matchedSteam.last?.pid, 701)
+
+        // Orphan steamservice.exe alone (after Steam.exe & steamwebhelper.exe exit) must NOT keep Steam running
+        let onlySteamService = filtered.filter { $0.pid == 701 }
+        XCTAssertTrue(LibraryItemProcessMatcher.matchProcesses(for: steamItem, in: onlySteamService).isEmpty)
+    }
 }

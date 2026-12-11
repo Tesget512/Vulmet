@@ -152,6 +152,9 @@ final class BackendService: ObservableObject {
     }
 
     var sessionProcesses: [UUID: Process] = [:]
+    /// Retains cold-started Steam host `Process` instances spawned for Steam game launches
+    /// without binding them to `sessionProcesses[gameItemID]` (so stopping a game never kills Steam).
+    var detachedSteamHostProcesses: [ObjectIdentifier: Process] = [:]
     var sessionLineDecoders: [UUID: StreamingLineDecoder] = [:]
     var installerProcess: Process?
     var installerOperationID: UUID?

@@ -80,6 +80,7 @@ public enum ContainerProcessMonitor {
         "winemenubuilder.exe",
         "rundll32.exe",
         "crss.exe",
+        "winedbg.exe",
     ]
 
     private static let steamProcessNames: Set<String> = [
@@ -87,8 +88,18 @@ public enum ContainerProcessMonitor {
         "steamwebhelper.exe",
         "steamservice.exe",
         "steamerrorreporter.exe",
+        "steamerrorreporter64.exe",
         "gameoverlayui.exe",
+        "gameoverlayui64.exe",
         "steammonitor.exe",
+        "steamsysinfo.exe",
+        "hardwareupdater.exe",
+        "fossilize_replay.exe",
+        "steamcmd.exe",
+        "gldriverquery.exe",
+        "vulkandriverquery.exe",
+        "streaming_client.exe",
+        "write_mini_dmp.exe",
     ]
 
     private static let ignoredHostProcessNames: Set<String> = [
@@ -320,11 +331,13 @@ public enum ContainerProcessMonitor {
             )
             let lowerName = winName.lowercased()
             let isService = wineSystemServiceNames.contains(lowerName)
-            let isSteam = steamProcessNames.contains(lowerName)
             let elapsed = record.startTime.map { max(0, now.timeIntervalSince($0)) } ?? 0
             let fullCmd = record.arguments.isEmpty
                 ? record.executablePath
                 : record.arguments.joined(separator: " ")
+            let lowerCmd = fullCmd.replacingOccurrences(of: "\\", with: "/").lowercased()
+            let isSteamBinHelper = lowerCmd.contains("/steam/bin/") && !lowerCmd.contains("/steamapps/")
+            let isSteam = steamProcessNames.contains(lowerName) || isSteamBinHelper
             let summary = summarizeCommand(
                 executablePath: record.executablePath,
                 arguments: record.arguments
@@ -663,7 +676,21 @@ public enum LibraryItemProcessMatcher {
         let isSteamClient = item.isSteamClient
             || (!item.isSteamGame && SteamCompat.isSteamExecutable(item.exePath))
         if isSteamClient {
-            let steamProcs = samePrefix.filter(\.isSteamProcess)
+            let steamProcs = samePrefix.filter(\.isSteamProcess).sorted { lhs, rhs in
+                func rank(_ proc: WineRunningProcess) -> Int {
+                    let lower = proc.windowsExecutableName.lowercased()
+                    if lower == "steam.exe" { return 0 }
+                    if lower == "steamwebhelper.exe" {
+                        return ContainerProcessMonitor.isMainSteamWebHelperProcess(proc) ? 1 : 2
+                    }
+                    if lower == "steamservice.exe" { return 4 }
+                    return 3
+                }
+                let r1 = rank(lhs)
+                let r2 = rank(rhs)
+                if r1 != r2 { return r1 < r2 }
+                return lhs.pid < rhs.pid
+            }
             let hasPrimarySteam = steamProcs.contains { proc in
                 let lower = proc.windowsExecutableName.lowercased()
                 return lower == "steam.exe" || lower == "steamwebhelper.exe"

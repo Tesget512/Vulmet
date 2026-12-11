@@ -440,7 +440,8 @@ extension BackendService {
                 if let steamRoot = SteamIsolationManager.findSteamRoot(in: item.winePrefix),
                    let installDir = SteamArtworkResolver.resolveGameInstallDirectory(
                        appID: steamGameAppID,
-                       steamRoot: steamRoot
+                       steamRoot: steamRoot,
+                       prefixPath: item.winePrefix
                    ) {
                     steamGameInstallDirName = installDir.lastPathComponent
                 } else {
@@ -846,64 +847,52 @@ extension BackendService {
                         self.flushSessionLogDecoder(itemID: itemID)
                         self.appendSessionLog(itemID: itemID, text: "\n[Process exited with code \(code)]\n")
                         self.sessionProcesses.removeValue(forKey: itemID)
+                        self.detachedSteamHostProcesses.removeValue(forKey: ObjectIdentifier(p))
 
-                        if code == 0, let steamGameAppID {
-                            let prefixPath = item.winePrefix
-                            Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                let procs = await Task.detached(priority: .utility) {
-                                    ContainerProcessMonitor.runningProcesses(forPrefix: prefixPath)
-                                }.value
-                                let steamStillAlive = procs.contains(where: { $0.isSteamProcess })
-                                let gameAlreadyRunning = procs.contains(where: {
-                                    !$0.isSteamProcess && !$0.isWineService && !baselineNonSteamPIDs.contains($0.pid)
-                                })
-                                if steamStillAlive || gameAlreadyRunning {
-                                    self.appendSessionLog(
-                                        itemID: itemID,
-                                        text: "[Vulmet Steam] Launch handed off to Steam for AppID \(steamGameAppID); tracking game process...\n"
-                                    )
-                                    SteamGameSessionTracker.shared.startTracking(
-                                        itemID: itemID,
-                                        appID: steamGameAppID,
-                                        prefixPath: prefixPath,
-                                        installDirName: steamGameInstallDirName,
-                                        baselineNonSteamPIDs: baselineNonSteamPIDs,
-                                        onLog: { [weak self] msg in
-                                            self?.appendSessionLog(itemID: itemID, text: msg)
-                                        },
-                                        onDetectedGameProcess: { [weak self] gamePID, exeName in
-                                            self?.hudManager.updateSessionTarget(
-                                                id: itemID,
-                                                pid: gamePID,
-                                                prefixPath: prefixPath,
-                                                executableName: exeName
-                                            )
-                                        },
-                                        onFinished: { [weak self] finalCode in
-                                            guard let self else { return }
+                        if steamGameAppID != nil {
+                            // For Steam game launches, `proc` is `Steam.exe` (either a short-lived IPC
+                            // forwarder or a cold-started Steam host). The real game lifecycle is owned
+                            // by `SteamGameSessionTracker` started at launch time; never fall through to
+                            // generic launcher matching against `Steam.exe` / `steamservice.exe`.
+                            if SteamGameSessionTracker.shared.isTracking(itemID: itemID) {
+                                if code != 0 {
+                                    let prefixPath = item.winePrefix
+                                    Task { @MainActor [weak self] in
+                                        guard let self else { return }
+                                        let procs = await Task.detached(priority: .utility) {
+                                            ContainerProcessMonitor.runningProcesses(forPrefix: prefixPath)
+                                        }.value
+                                        let anyLive = procs.contains { $0.isSteamProcess || (!$0.isWineService && !baselineNonSteamPIDs.contains($0.pid)) }
+                                        if !anyLive {
+                                            await SteamGameSessionTracker.shared.stopTracking(itemID: itemID, terminateProcesses: false)
                                             let endedAt = Date()
-                                            if var s = self.appSessions[itemID] {
+                                            if var s = self.appSessions[itemID], s.isRunning {
                                                 s.isRunning = false
-                                                s.exitCode = finalCode
+                                                s.exitCode = code
                                                 s.endedAt = endedAt
                                                 self.appSessions[itemID] = s
+                                                store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
                                             }
-                                            store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
                                             self.hudManager.sessionEnded(id: itemID)
+                                            await LiveProcessSyncService.shared.reconcileNow()
                                         }
-                                    )
-                                    return
+                                    }
                                 }
+                                return
+                            }
+                            // Tracker already finished (game exited earlier while Steam stayed open):
+                            // keep the session finished without re-arming or double-counting playtime.
+                            if var s = self.appSessions[itemID], s.isRunning {
                                 let endedAt = Date()
-                                if var s = self.appSessions[itemID] {
-                                    s.isRunning = false
-                                    s.exitCode = code
-                                    s.endedAt = endedAt
-                                    self.appSessions[itemID] = s
-                                }
+                                s.isRunning = false
+                                s.exitCode = code
+                                s.endedAt = endedAt
+                                self.appSessions[itemID] = s
                                 store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
                                 self.hudManager.sessionEnded(id: itemID)
+                            }
+                            Task { @MainActor in
+                                await LiveProcessSyncService.shared.reconcileNow()
                             }
                             return
                         }
@@ -1000,13 +989,67 @@ extension BackendService {
                 let executableName = URL(fileURLWithPath: exe).lastPathComponent
                 let targetPrefix = item.winePrefix.isEmpty ? nil : item.winePrefix
                 await MainActor.run {
-                    self.sessionProcesses[itemID] = proc
-                    self.hudManager.updateSessionTarget(
-                        id: itemID,
-                        pid: pid,
-                        prefixPath: targetPrefix,
-                        executableName: executableName
-                    )
+                    if let steamGameAppID {
+                        self.detachedSteamHostProcesses[ObjectIdentifier(proc)] = proc
+                        // Do NOT store the Steam host process in `sessionProcesses[itemID]`;
+                        // otherwise clicking Stop on a game card launched from cold-start Steam
+                        // would terminate Steam.exe. Track only real game processes via
+                        // `SteamGameSessionTracker`, so game exit immediately updates Home state
+                        // and playtime even while Steam remains open.
+                        let prefixPath = item.winePrefix
+                        self.appendSessionLog(
+                            itemID: itemID,
+                            text: steamIPCHandoff
+                                ? "[Vulmet Steam] Sent -applaunch \(steamGameAppID) via Steam IPC; tracking game process...\n"
+                                : "[Vulmet Steam] Cold-started Steam for AppID \(steamGameAppID); tracking game process independently of Steam host...\n"
+                        )
+                        SteamGameSessionTracker.shared.startTracking(
+                            itemID: itemID,
+                            appID: steamGameAppID,
+                            prefixPath: prefixPath,
+                            installDirName: steamGameInstallDirName,
+                            baselineNonSteamPIDs: baselineNonSteamPIDs,
+                            startupTimeoutSeconds: steamIPCHandoff ? 60.0 : 120.0,
+                            onLog: { [weak self] msg in
+                                self?.appendSessionLog(itemID: itemID, text: msg)
+                            },
+                            onDetectedGameProcess: { [weak self] gamePID, exeName in
+                                self?.hudManager.updateSessionTarget(
+                                    id: itemID,
+                                    pid: gamePID,
+                                    prefixPath: prefixPath,
+                                    executableName: exeName
+                                )
+                                Task { @MainActor in
+                                    await LiveProcessSyncService.shared.reconcileNow()
+                                }
+                            },
+                            onFinished: { [weak self] finalCode in
+                                guard let self else { return }
+                                let endedAt = Date()
+                                if var s = self.appSessions[itemID], s.isRunning {
+                                    s.isRunning = false
+                                    s.exitCode = finalCode
+                                    s.endedAt = endedAt
+                                    self.appSessions[itemID] = s
+                                    store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
+                                }
+                                self.sessionLogStore.clearLiveRunningItemID(itemID)
+                                self.hudManager.sessionEnded(id: itemID)
+                                Task { @MainActor in
+                                    await LiveProcessSyncService.shared.reconcileNow()
+                                }
+                            }
+                        )
+                    } else {
+                        self.sessionProcesses[itemID] = proc
+                        self.hudManager.updateSessionTarget(
+                            id: itemID,
+                            pid: pid,
+                            prefixPath: targetPrefix,
+                            executableName: executableName
+                        )
+                    }
                 }
             } catch {
                 outReader?.cancel()
