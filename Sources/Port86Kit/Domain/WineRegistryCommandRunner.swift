@@ -109,6 +109,8 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
     public static let internetSettingsConnectionsUserKey = #"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
     public static let winHttpConnectionsMachineKey = #"HKLM\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
     public static let winHttpConnectionsWow64Key = #"HKLM\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
+    public static let displayClass0000Key = #"HKLM\System\CurrentControlSet\Control\Class\{4D36E968-E325-11CE-BFC1-08002BE10318}\0000"#
+    public static let atiTechnologiesCBTKey = #"HKLM\Software\ATI Technologies\CBT"#
 
     public let wineInvocations: [[String]]
     public let flushWithWineserver: Bool
@@ -294,6 +296,15 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
             ],
             flushWithWineserver: true
         )
+    }
+
+    public static func displayDriverMetadataPlan(
+        entries: [(key: String, valueName: String, data: String)]
+    ) -> WineRegistryCommandPlan {
+        let invocations = entries.map { entry in
+            regAddArguments(key: entry.key, valueName: entry.valueName, type: .sz, data: entry.data)
+        }
+        return WineRegistryCommandPlan(wineInvocations: invocations, flushWithWineserver: true)
     }
 }
 

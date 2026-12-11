@@ -422,6 +422,7 @@ extension BackendService {
             var steamGPUAccelNote: String? = nil
             var steamScaleNote: String? = nil
             var proxySyncNote: String? = nil
+            var gpuMetadataNote: String? = nil
             let systemProxy = Self.resolveSystemProxySync()
             let effectiveAppProxy = systemProxy.effective(forUserEnv: item.customEnv)
             var prefixRetina = fallbackRetina
@@ -465,6 +466,16 @@ extension BackendService {
                 proxySyncNote = effectiveAppProxy.isEnabled
                     ? "[Vulmet Proxy] Synced WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=1 ProxyServer=\(effectiveAppProxy.windowsProxyServerValue() ?? "") ProxyOverride=\(effectiveAppProxy.windowsProxyOverrideValue())"
                     : "[Vulmet Proxy] Reset WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=0 (macOS system proxy disabled)"
+            }
+
+            if let supplementedGPU = try? WineRegistryEditor.syncDisplayDriverMetadata(
+                prefixPath: item.winePrefix,
+                isAccelVK: backendKind == .accelvk,
+                wineBinaryPath: baseEngine.runner,
+                wineserverPath: baseWineserverPath,
+                frameworksDir: baseEngine.frameworksDir
+            ), !supplementedGPU.isEmpty {
+                gpuMetadataNote = "[Vulmet GPU] Supplemented Display Class registry metadata: \(supplementedGPU.joined(separator: ", "))"
             }
 
             if !steamIPCHandoff {
@@ -695,6 +706,7 @@ extension BackendService {
             summaryParts.append(contentsOf: [
                 displaySyncNote ?? "",
                 proxySyncNote ?? "",
+                gpuMetadataNote ?? "",
                 audioRepairNote ?? "",
                 engineAdaptation.msyncDowngradeLogMessage ?? "",
                 engineAdaptation.d3dMetalAdvisoryEN.map { "[Vulmet Engine] Note: \($0)" } ?? "",

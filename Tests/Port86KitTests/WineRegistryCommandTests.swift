@@ -269,4 +269,68 @@ final class WineRegistryCommandTests: XCTestCase {
             )
         )
     }
+
+    func testSyncDisplayDriverMetadataSupplementsAMDProviderAndReleaseKeysIdempotently() throws {
+        let prefix = tempRoot.appendingPathComponent("gpu-meta-prefix", isDirectory: true)
+        try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
+        let initialSystemReg = """
+        WINE REGISTRY Version 2
+
+        [System\\\\ControlSet001\\\\Control\\\\Class\\\\{4D36E968-E325-11CE-BFC1-08002BE10318}\\\\0000] 1797001313
+        "DriverDate"="12-11-2026"
+        "DriverDesc"="AMD Radeon RX 6700 XT"
+        "DriverVersion"="35.0.21025.1024"
+        "RadeonSoftwareEdition"="AMD Software: Adrenalin Edition"
+        "RadeonSoftwareVersion"="28.10.10"
+
+        """
+        let sysRegURL = prefix.appendingPathComponent("system.reg")
+        try initialSystemReg.write(to: sysRegURL, atomically: true, encoding: .utf8)
+
+        let added = try WineRegistryEditor.syncDisplayDriverMetadata(
+            prefixPath: prefix.path,
+            isAccelVK: true
+        )
+        XCTAssertTrue(added.contains("ProviderName"))
+        XCTAssertTrue(added.contains("Catalyst_Version"))
+        XCTAssertTrue(added.contains("ReleaseVersion"))
+        XCTAssertFalse(added.contains("DriverVersion"), "Must not overwrite existing DriverVersion")
+        XCTAssertFalse(added.contains("RadeonSoftwareVersion"), "Must not overwrite existing RadeonSoftwareVersion")
+
+        let updatedText = try String(contentsOf: sysRegURL, encoding: .utf8)
+        let classVals = WineRegistryEditor.readSectionValues(
+            in: updatedText,
+            section: WineRegistryEditor.displayClass0000Section
+        )
+        XCTAssertEqual(classVals["ProviderName"], "Advanced Micro Devices, Inc.")
+        XCTAssertEqual(classVals["DriverVersion"], "35.0.21025.1024")
+        XCTAssertEqual(classVals["RadeonSoftwareVersion"], "28.10.10")
+        XCTAssertEqual(classVals["Catalyst_Version"], "28.10.10")
+        XCTAssertEqual(classVals["ReleaseVersion"], "28.10.10.01-261211a-AMD-Software-Adrenalin-Edition")
+        let cbtVals = WineRegistryEditor.readSectionValues(
+            in: updatedText,
+            section: WineRegistryEditor.atiTechnologiesCBTSection
+        )
+        XCTAssertEqual(cbtVals["ReleaseVersion"], "28.10.10.01-261211a-AMD-Software-Adrenalin-Edition")
+
+        // Second run must be a no-op
+        let secondRun = try WineRegistryEditor.syncDisplayDriverMetadata(
+            prefixPath: prefix.path,
+            isAccelVK: true
+        )
+        XCTAssertTrue(secondRun.isEmpty)
+
+        // NVIDIA adapter must never receive AMD keys
+        let nvidiaReg = """
+        WINE REGISTRY Version 2
+
+        [System\\\\ControlSet001\\\\Control\\\\Class\\\\{4D36E968-E325-11CE-BFC1-08002BE10318}\\\\0000] 1797001313
+        "DriverDesc"="NVIDIA GeForce RTX 4080"
+        "DriverVersion"="35.0.15.6094"
+
+        """
+        let nvMissing = WineRegistryEditor.missingDisplayDriverMetadata(in: nvidiaReg, isAccelVK: false)
+        XCTAssertEqual(nvMissing.map(\.valueName), ["ProviderName"])
+        XCTAssertEqual(nvMissing.first?.data, "NVIDIA")
+    }
 }

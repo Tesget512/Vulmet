@@ -53,6 +53,10 @@ public enum WineRegistryEditor {
         "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\\\\Connections]"
     public static let winHttpConnectionsWow64Section =
         "[Software\\\\Wow6432Node\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\\\\Connections]"
+    public static let displayClass0000Section =
+        "[System\\\\ControlSet001\\\\Control\\\\Class\\\\{4D36E968-E325-11CE-BFC1-08002BE10318}\\\\0000]"
+    public static let atiTechnologiesCBTSection =
+        "[Software\\\\ATI Technologies\\\\CBT]"
 
     public static let winverSpecs: [String: WinverSpec] = [
         "win11": WinverSpec(
@@ -1016,6 +1020,161 @@ public enum WineRegistryEditor {
         let updatedSys = applyWinHttpProxySettings(in: existingSysText, proxy: proxy)
         try updatedSys.write(to: sysRegURL, atomically: true, encoding: .utf8)
         return true
+    }
+
+    /// Computes any missing Windows display-adapter driver metadata values required by
+    /// Unreal Engine 4/5 (`FWindowsPlatformMisc::GetGPUDriverInfo`), AMD AGS, and RE Engine.
+    /// Wine's `win32u` writes `DEVPKEY_Device_DriverProvider` under `Enum\PCI\...\Properties`
+    /// but omits `ProviderName`, `ReleaseVersion`, and `Catalyst_Version` from
+    /// `Control\Class\{4D36E968-E325-11CE-BFC1-08002BE10318}\0000`, causing UE5/AGS checks
+    /// to miss the AMD branch and treat the user driver version as empty/too low.
+    /// Never overwrites or downgrades existing version strings.
+    public static func missingDisplayDriverMetadata(
+        in systemRegText: String,
+        isAccelVK: Bool
+    ) -> [(key: String, section: String, valueName: String, data: String)] {
+        let classValues = readSectionValues(in: systemRegText, section: displayClass0000Section)
+        guard !classValues.isEmpty else { return [] }
+
+        let desc = (classValues["DriverDesc"] ?? classValues["HardwareInformation.AdapterString"] ?? "").lowercased()
+        let isAMD = isAccelVK
+            || desc.contains("amd")
+            || desc.contains("radeon")
+            || desc.contains("ati ")
+            || systemRegText.localizedCaseInsensitiveContains("Enum\\\\PCI\\\\VEN_1002&")
+        let isNVIDIA = !isAMD && (desc.contains("nvidia") || desc.contains("geforce") || desc.contains("rtx") || desc.contains("gtx"))
+        let isIntel = !isAMD && !isNVIDIA && (desc.contains("intel") || desc.contains("arc") || desc.contains("uhd") || desc.contains("iris"))
+
+        var missing: [(key: String, section: String, valueName: String, data: String)] = []
+        func addIfMissing(key: String, section: String, existing: [String: String], name: String, value: String) {
+            let existingVal = existing.first(where: { $0.key.caseInsensitiveCompare(name) == .orderedSame })?.value
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if existingVal.isEmpty {
+                missing.append((key, section, name, value))
+            }
+        }
+
+        if isAMD {
+            let radeonVer = classValues.first(where: { $0.key.caseInsensitiveCompare("RadeonSoftwareVersion") == .orderedSame })?.value
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveRadeonVer = (radeonVer?.isEmpty == false) ? radeonVer! : "28.10.10"
+            let releaseVer = "\(effectiveRadeonVer).01-261211a-AMD-Software-Adrenalin-Edition"
+
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "ProviderName",
+                value: "Advanced Micro Devices, Inc."
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "DriverVersion",
+                value: "35.0.21025.1024"
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "RadeonSoftwareEdition",
+                value: "AMD Software: Adrenalin Edition"
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "RadeonSoftwareVersion",
+                value: effectiveRadeonVer
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "Catalyst_Version",
+                value: effectiveRadeonVer
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "ReleaseVersion",
+                value: releaseVer
+            )
+
+            let cbtValues = readSectionValues(in: systemRegText, section: atiTechnologiesCBTSection)
+            addIfMissing(
+                key: WineRegistryCommandPlan.atiTechnologiesCBTKey,
+                section: atiTechnologiesCBTSection,
+                existing: cbtValues,
+                name: "ReleaseVersion",
+                value: releaseVer
+            )
+        } else if isNVIDIA {
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "ProviderName",
+                value: "NVIDIA"
+            )
+        } else if isIntel {
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "ProviderName",
+                value: "Intel Corporation"
+            )
+        }
+        return missing
+    }
+
+    /// Idempotently supplements missing Windows display-adapter driver metadata in `system.reg`.
+    /// Returns the list of supplemented value names, or empty if already complete.
+    @discardableResult
+    public static func syncDisplayDriverMetadata(
+        prefixPath: String,
+        isAccelVK: Bool,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> [String] {
+        let root = try validatePrefixRoot(prefixPath)
+        let sysRegURL = root.appendingPathComponent("system.reg")
+        guard let existingSysText = try? String(contentsOf: sysRegURL, encoding: .utf8) else {
+            return []
+        }
+        let missing = missingDisplayDriverMetadata(in: existingSysText, isAccelVK: isAccelVK)
+        guard !missing.isEmpty else { return [] }
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.displayDriverMetadataPlan(
+                entries: missing.map { ($0.key, $0.valueName, $0.data) }
+            )
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return missing.map(\.valueName)
+            }
+        }
+
+        var updated = existingSysText
+        let grouped = Dictionary(grouping: missing, by: \.section)
+        for section in grouped.keys.sorted() {
+            let items = grouped[section] ?? []
+            updated = applySectionMutations(
+                in: updated,
+                section: section,
+                updates: items.map { ("\"\($0.valueName)\"", "\"\(escapeRegString($0.data))\"") }
+            )
+        }
+        try updated.write(to: sysRegURL, atomically: true, encoding: .utf8)
+        return missing.map(\.valueName)
     }
 
     public static func parseWinver(userReg: String, systemReg: String) -> String {
