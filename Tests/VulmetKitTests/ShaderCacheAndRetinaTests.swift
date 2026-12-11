@@ -1,0 +1,511 @@
+import Foundation
+import XCTest
+@testable import VulmetKit
+
+final class ShaderCacheAndRetinaTests: XCTestCase {
+    private func makeTempDir(_ label: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("port86-\(label)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func writeBytes(_ string: String, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(string.utf8).write(to: url)
+    }
+
+    // MARK: - 1. Multi-Engine ShaderCacheManager Scanning & Cleanup
+
+    func testScanInventoryMultiEngineCategoriesAndConditionalD3DMetal() throws {
+        let tmp = try makeTempDir("shader-inv")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let fm = FileManager.default
+        let mesaPrimary = tmp.appendingPathComponent("caches/mesa-shader-cache", isDirectory: true)
+        let mesaLegacy = tmp.appendingPathComponent("legacy/mesa_shader_cache", isDirectory: true)
+        let radvBuiltin = tmp.appendingPathComponent("legacy/radv_builtin_shaders", isDirectory: true)
+        let vkd3dRoot = tmp.appendingPathComponent("caches/vkd3d-proton", isDirectory: true)
+        let prefixA = tmp.appendingPathComponent("prefixes/Steam", isDirectory: true)
+        let prefixB = tmp.appendingPathComponent("prefixes/Games", isDirectory: true)
+        let outsideDir = tmp.appendingPathComponent("outside", isDirectory: true)
+        let d3dMetalRoot = tmp.appendingPathComponent("caches/shaders", isDirectory: true)
+
+        // 1. Mesa RADV primary + legacy paths
+        try writeBytes("mesa-primary-blob", to: mesaPrimary.appendingPathComponent("0a/shader1"))
+        try writeBytes("legacy-mesa-blob", to: mesaLegacy.appendingPathComponent("ff/shader2"))
+        try writeBytes("radv-builtin-bin", to: radvBuiltin.appendingPathComponent("part0/bin"))
+
+        // 2. vkd3d-proton (grouped .cache + .cache.write + standalone game)
+        try writeBytes("vkd3d-main", to: vkd3dRoot.appendingPathComponent("vkd3d-proton.b1-Win64-Shipping.exe.cache"))
+        try writeBytes("write", to: vkd3dRoot.appendingPathComponent("vkd3d-proton.b1-Win64-Shipping.exe.cache.write"))
+        try writeBytes("other-dx12", to: vkd3dRoot.appendingPathComponent("vkd3d-proton.OtherGame.exe.cache"))
+
+        // 3. DXVK state caches inside containers + dosdevices symlink trap
+        try writeBytes("dxvk-alpha", to: prefixA.appendingPathComponent("drive_c/Games/Alpha/Alpha.dxvk-cache"))
+        try writeBytes("dxvk-beta-1234", to: prefixB.appendingPathComponent("drive_c/Port86Apps/Beta/Beta.dxvk-cache"))
+        try writeBytes("must-not-scan", to: outsideDir.appendingPathComponent("Escape.dxvk-cache"))
+        let dosDir = prefixA.appendingPathComponent("dosdevices", isDirectory: true)
+        try fm.createDirectory(at: dosDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: dosDir.appendingPathComponent("z:"), withDestinationURL: outsideDir)
+
+        let config = ShaderCacheScanConfig(
+            mesaCacheRoot: mesaPrimary,
+            legacyMesaCacheRoots: [mesaLegacy, radvBuiltin],
+            vkd3dCacheRoot: vkd3dRoot,
+            prefixRoots: [prefixA, prefixB],
+            d3dMetalCacheRoot: d3dMetalRoot
+        )
+
+        // When D3DMetal directory does not exist, only 3 categories are shown.
+        let invWithoutD3DMetal = ShaderCacheManager.scanInventory(config: config)
+        XCTAssertEqual(invWithoutD3DMetal.categories.map(\.category), [.mesaRADV, .vkd3dProton, .dxvk])
+        XCTAssertNil(invWithoutD3DMetal.summary(for: .d3dMetal))
+
+        let mesaSummary = try XCTUnwrap(invWithoutD3DMetal.summary(for: .mesaRADV))
+        XCTAssertEqual(mesaSummary.entries.count, 3)
+        XCTAssertEqual(mesaSummary.entries.filter(\.isLegacy).count, 2)
+        XCTAssertEqual(mesaSummary.totalFileCount, 3)
+        XCTAssertEqual(mesaSummary.totalBytes, UInt64("mesa-primary-blob".utf8.count + "legacy-mesa-blob".utf8.count + "radv-builtin-bin".utf8.count))
+
+        let vkd3dSummary = try XCTUnwrap(invWithoutD3DMetal.summary(for: .vkd3dProton))
+        XCTAssertEqual(vkd3dSummary.entries.count, 2)
+        let b1Entry = try XCTUnwrap(vkd3dSummary.entries.first(where: { $0.name == "b1-Win64-Shipping.exe" }))
+        XCTAssertEqual(b1Entry.fileCount, 2)
+        XCTAssertEqual(b1Entry.associatedPaths.count, 2)
+        XCTAssertEqual(b1Entry.sizeBytes, UInt64("vkd3d-main".utf8.count + "write".utf8.count))
+
+        let dxvkSummary = try XCTUnwrap(invWithoutD3DMetal.summary(for: .dxvk))
+        XCTAssertEqual(dxvkSummary.entries.count, 2, "Must skip dosdevices/z: symlink outside prefix")
+        XCTAssertEqual(Set(dxvkSummary.entries.map(\.name)), ["Alpha.dxvk-cache", "Beta.dxvk-cache"])
+        XCTAssertEqual(Set(dxvkSummary.entries.compactMap(\.containerName)), ["Steam", "Games"])
+
+        // Populate D3DMetal with non-v138 files to confirm no AIRCONV v138 hardcoding.
+        try writeBytes("d3dm-v204", to: d3dMetalRoot.appendingPathComponent("MetalGame.exe/shaders_310.v204.db"))
+        try writeBytes("metallib-data", to: d3dMetalRoot.appendingPathComponent("MetalGame.exe/pipelines_custom.metallib"))
+
+        let invWithD3DMetal = ShaderCacheManager.scanInventory(config: config)
+        XCTAssertEqual(invWithD3DMetal.categories.map(\.category), [.mesaRADV, .vkd3dProton, .dxvk, .d3dMetal])
+        let d3dSummary = try XCTUnwrap(invWithD3DMetal.summary(for: .d3dMetal))
+        XCTAssertEqual(d3dSummary.entries.count, 1)
+        XCTAssertEqual(d3dSummary.entries[0].name, "MetalGame.exe")
+        XCTAssertEqual(d3dSummary.entries[0].fileCount, 2)
+        XCTAssertEqual(d3dSummary.totalBytes, UInt64("d3dm-v204".utf8.count + "metallib-data".utf8.count))
+    }
+
+    func testCleanSingleEntryCategoryAndCleanAllWithImmediateRescan() throws {
+        let tmp = try makeTempDir("shader-clean")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mesaPrimary = tmp.appendingPathComponent("mesa-shader-cache", isDirectory: true)
+        let mesaLegacy = tmp.appendingPathComponent("mesa_shader_cache", isDirectory: true)
+        let vkd3dRoot = tmp.appendingPathComponent("vkd3d-proton", isDirectory: true)
+        let prefix = tmp.appendingPathComponent("PrefixA", isDirectory: true)
+        let d3dRoot = tmp.appendingPathComponent("shaders", isDirectory: true)
+
+        try writeBytes("1234567890", to: mesaPrimary.appendingPathComponent("01/a"))
+        try writeBytes("12345", to: mesaLegacy.appendingPathComponent("02/b"))
+        try writeBytes("vk1", to: vkd3dRoot.appendingPathComponent("vkd3d-proton.GameA.exe.cache"))
+        try writeBytes("vk1w", to: vkd3dRoot.appendingPathComponent("vkd3d-proton.GameA.exe.cache.write"))
+        try writeBytes("vk2", to: vkd3dRoot.appendingPathComponent("vkd3d-proton.GameB.exe.cache"))
+        try writeBytes("dxvk-bytes", to: prefix.appendingPathComponent("drive_c/App/app.dxvk-cache"))
+        try writeBytes("metal-bytes", to: d3dRoot.appendingPathComponent("M.exe/cache.db"))
+
+        let config = ShaderCacheScanConfig(
+            mesaCacheRoot: mesaPrimary,
+            legacyMesaCacheRoots: [mesaLegacy],
+            vkd3dCacheRoot: vkd3dRoot,
+            prefixRoots: [prefix],
+            d3dMetalCacheRoot: d3dRoot
+        )
+
+        // 1. Single-entry clean (GameA grouped .cache + .cache.write)
+        let initial = ShaderCacheManager.scanInventory(config: config)
+        let gameA = try XCTUnwrap(initial.summary(for: .vkd3dProton)?.entries.first(where: { $0.name == "GameA.exe" }))
+        let singleRes = try ShaderCacheManager.cleanEntry(gameA, config: config)
+        XCTAssertEqual(singleRes.removedCount, 2)
+        XCTAssertEqual(singleRes.freedBytes, UInt64("vk1".utf8.count + "vk1w".utf8.count))
+
+        let afterSingle = ShaderCacheManager.scanInventory(config: config)
+        XCTAssertEqual(afterSingle.summary(for: .vkd3dProton)?.entries.map(\.name), ["GameB.exe"])
+
+        // 2. Category clean (Mesa RADV cleans both primary & legacy)
+        let mesaRes = try ShaderCacheManager.cleanCategory(.mesaRADV, config: config)
+        XCTAssertEqual(mesaRes.freedBytes, 15)
+        let afterMesa = ShaderCacheManager.scanInventory(config: config)
+        XCTAssertEqual(afterMesa.summary(for: .mesaRADV)?.entries.count, 0)
+        XCTAssertEqual(afterMesa.summary(for: .mesaRADV)?.totalBytes, 0)
+        XCTAssertEqual(afterMesa.summary(for: .dxvk)?.entries.count, 1)
+
+        // 3. Clean All wipes remaining categories and hides empty D3DMetal
+        let allRes = try ShaderCacheManager.cleanAll(config: config)
+        XCTAssertEqual(allRes.freedBytes, UInt64("vk2".utf8.count + "dxvk-bytes".utf8.count + "metal-bytes".utf8.count))
+        let afterAll = ShaderCacheManager.scanInventory(config: config)
+        XCTAssertEqual(afterAll.totalBytes, 0)
+        XCTAssertEqual(afterAll.totalEntryCount, 0)
+        XCTAssertNil(afterAll.summary(for: .d3dMetal))
+    }
+
+    func testCleanEntryRejectsOutsideAndCrossOverPaths() throws {
+        let tmp = try makeTempDir("shader-guard")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let config = ShaderCacheScanConfig(
+            mesaCacheRoot: tmp.appendingPathComponent("mesa", isDirectory: true),
+            legacyMesaCacheRoots: [],
+            vkd3dCacheRoot: tmp.appendingPathComponent("vkd3d", isDirectory: true),
+            prefixRoots: [tmp.appendingPathComponent("prefix", isDirectory: true)],
+            d3dMetalCacheRoot: tmp.appendingPathComponent("shaders", isDirectory: true)
+        )
+        let outsideItem = ShaderCacheItem(
+            category: .dxvk,
+            name: "escape.dxvk-cache",
+            path: tmp.appendingPathComponent("elsewhere/escape.dxvk-cache").path,
+            isDirectory: false,
+            fileCount: 1,
+            sizeBytes: 10
+        )
+        XCTAssertThrowsError(try ShaderCacheManager.cleanEntry(outsideItem, config: config))
+
+        let cxItem = ShaderCacheItem(
+            category: .mesaRADV,
+            name: "cx",
+            path: "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver",
+            isDirectory: true,
+            fileCount: 1,
+            sizeBytes: 10
+        )
+        XCTAssertThrowsError(try ShaderCacheManager.cleanEntry(cxItem, config: config))
+    }
+
+    // MARK: - 2. WineLaunchEnvironment AccelVK Shader Cache & DRIRC Injection
+
+    func testAccelVKInjectsUnifiedCacheDefaultsWithoutDatabaseModeOrQuotes() throws {
+        let tmp = try makeTempDir("env-defaults")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let accelNoDrirc = tmp.appendingPathComponent("AccelVK-NoDrirc", isDirectory: true)
+        try FileManager.default.createDirectory(at: accelNoDrirc, withIntermediateDirectories: true)
+
+        let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            frameworksDir: "/opt/winecx/frameworks",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: accelNoDrirc.path
+        ))
+
+        XCTAssertEqual(env["MESA_SHADER_CACHE_DIR"], ShaderCacheManager.defaultMesaCacheRoot().path)
+        XCTAssertEqual(env["MESA_SHADER_CACHE_MAX_SIZE"], "12G")
+        XCTAssertEqual(env["VKD3D_SHADER_CACHE_PATH"], ShaderCacheManager.defaultVKD3DCacheRoot().path)
+        XCTAssertNil(env["MESA_DISK_CACHE_DATABASE"], "Must follow Mesa upstream default multi-file cache mode")
+        XCTAssertNil(env["DRIRC_CONFIGDIR"], "Must not inject DRIRC_CONFIGDIR when drirc.d/00-radv-defaults.conf is absent")
+
+        for key in ["MESA_SHADER_CACHE_DIR", "MESA_SHADER_CACHE_MAX_SIZE", "VKD3D_SHADER_CACHE_PATH"] {
+            let val = try XCTUnwrap(env[key])
+            XCTAssertFalse(val.hasPrefix("\"") || val.hasSuffix("\""), "\(key) must not wrap value in double quotes")
+            XCTAssertFalse(val.hasPrefix("'") || val.hasSuffix("'"), "\(key) must not wrap value in single quotes")
+        }
+    }
+
+    func testAccelVKInjectsDrircConfigDirWhenDefaultsConfExists() throws {
+        let tmp = try makeTempDir("env-drirc")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let accelWithDrirc = tmp.appendingPathComponent("AccelVK-WithDrirc", isDirectory: true)
+        let drircConf = accelWithDrirc.appendingPathComponent("drirc.d/00-radv-defaults.conf")
+        try writeBytes("<driconf></driconf>\n", to: drircConf)
+
+        let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: accelWithDrirc.path
+        ))
+        let expectedDrircDir = accelWithDrirc.appendingPathComponent("drirc.d", isDirectory: true).standardizedFileURL.path
+        XCTAssertEqual(env["DRIRC_CONFIGDIR"], expectedDrircDir)
+        XCTAssertFalse(expectedDrircDir.hasPrefix("\"") || expectedDrircDir.hasPrefix("'"))
+
+        // Empty drirc.d without 00-radv-defaults.conf must NOT trigger DRIRC_CONFIGDIR.
+        let accelEmptyDrirc = tmp.appendingPathComponent("AccelVK-EmptyDrirc", isDirectory: true)
+        try FileManager.default.createDirectory(at: accelEmptyDrirc.appendingPathComponent("drirc.d"), withIntermediateDirectories: true)
+        XCTAssertNil(WineLaunchEnvironment.resolveAccelVKDrircConfigDir(accelVKDir: accelEmptyDrirc.path))
+    }
+
+    func testAccelVKPreservesUserAndBaseEnvOverridesAndStaysScopedToAccelVK() throws {
+        let tmp = try makeTempDir("env-override")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let accelWithDrirc = tmp.appendingPathComponent("AccelVK", isDirectory: true)
+        try writeBytes("<driconf/>\n", to: accelWithDrirc.appendingPathComponent("drirc.d/00-radv-defaults.conf"))
+
+        // Per-app userEnv overrides must win untouched.
+        let userOverridden = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: accelWithDrirc.path,
+            userEnv: [
+                "MESA_SHADER_CACHE_DIR": "/Volumes/NVMe/custom-mesa",
+                "MESA_SHADER_CACHE_MAX_SIZE": "24G",
+                "VKD3D_SHADER_CACHE_PATH": "/Volumes/NVMe/custom-vkd3d",
+                "DRIRC_CONFIGDIR": "/Volumes/NVMe/custom-drirc",
+            ]
+        ))
+        XCTAssertEqual(userOverridden["MESA_SHADER_CACHE_DIR"], "/Volumes/NVMe/custom-mesa")
+        XCTAssertEqual(userOverridden["MESA_SHADER_CACHE_MAX_SIZE"], "24G")
+        XCTAssertEqual(userOverridden["VKD3D_SHADER_CACHE_PATH"], "/Volumes/NVMe/custom-vkd3d")
+        XCTAssertEqual(userOverridden["DRIRC_CONFIGDIR"], "/Volumes/NVMe/custom-drirc")
+        XCTAssertNil(userOverridden["MESA_DISK_CACHE_DATABASE"])
+
+        // Inherited baseEnv overrides must not be overwritten either.
+        let baseOverridden = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: accelWithDrirc.path,
+            baseEnv: [
+                "MESA_SHADER_CACHE_DIR": "/opt/host-mesa",
+                "MESA_SHADER_CACHE_MAX_SIZE": "32G",
+                "VKD3D_SHADER_CACHE_PATH": "/opt/host-vkd3d",
+                "DRIRC_CONFIGDIR": "/opt/host-drirc",
+            ]
+        ))
+        XCTAssertEqual(baseOverridden["MESA_SHADER_CACHE_DIR"], "/opt/host-mesa")
+        XCTAssertEqual(baseOverridden["MESA_SHADER_CACHE_MAX_SIZE"], "32G")
+        XCTAssertEqual(baseOverridden["VKD3D_SHADER_CACHE_PATH"], "/opt/host-vkd3d")
+        XCTAssertEqual(baseOverridden["DRIRC_CONFIGDIR"], "/opt/host-drirc")
+
+        // Non-AccelVK backend must not inject AccelVK Mesa/DRIRC defaults.
+        let wineEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: accelWithDrirc.path
+        ))
+        XCTAssertNil(wineEnv["MESA_SHADER_CACHE_DIR"])
+        XCTAssertNil(wineEnv["MESA_SHADER_CACHE_MAX_SIZE"])
+        XCTAssertNil(wineEnv["VKD3D_SHADER_CACHE_PATH"])
+        XCTAssertNil(wineEnv["DRIRC_CONFIGDIR"])
+
+        // Shortcut export & command preview include the unified cache/drirc variables.
+        let exported = DesktopAppShortcutBuilder.selectExportedEnvironment(from: userOverridden)
+        XCTAssertEqual(exported["MESA_SHADER_CACHE_DIR"], "/Volumes/NVMe/custom-mesa")
+        XCTAssertEqual(exported["MESA_SHADER_CACHE_MAX_SIZE"], "24G")
+        XCTAssertEqual(exported["VKD3D_SHADER_CACHE_PATH"], "/Volumes/NVMe/custom-vkd3d")
+        XCTAssertEqual(exported["DRIRC_CONFIGDIR"], "/Volumes/NVMe/custom-drirc")
+
+        let preview = LaunchCommandPreviewBuilder.build(
+            executablePath: "/opt/wine/bin/wine",
+            arguments: ["game.exe"],
+            environment: userOverridden
+        )
+        let keys = Set(preview.environmentEntries.map(\.key))
+        XCTAssertTrue(keys.contains("MESA_SHADER_CACHE_DIR"))
+        XCTAssertTrue(keys.contains("MESA_SHADER_CACHE_MAX_SIZE"))
+        XCTAssertTrue(keys.contains("VKD3D_SHADER_CACHE_PATH"))
+        XCTAssertTrue(keys.contains("VKD3D_CONFIG"))
+        XCTAssertTrue(keys.contains("DRIRC_CONFIGDIR"))
+    }
+
+    func testAccelVKInjectsVKD3DConfigAllowFLWithoutSparseAndRespectsOverrides() throws {
+        let accelEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: "/tmp/accelvk"
+        ))
+        XCTAssertEqual(accelEnv["VKD3D_CONFIG"], "allow_fl_without_sparse,emulate_tiled_resources")
+
+        // Explicit user override replaces default cleanly.
+        let userCustom = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: "/tmp/accelvk",
+            userEnv: ["VKD3D_CONFIG": "nodxr,force_static_cbv"]
+        ))
+        XCTAssertEqual(userCustom["VKD3D_CONFIG"], "nodxr,force_static_cbv")
+
+        // Explicit empty string opts out without being overwritten by default.
+        let userOptOut = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: "/tmp/accelvk",
+            userEnv: ["VKD3D_CONFIG": ""]
+        ))
+        XCTAssertEqual(userOptOut["VKD3D_CONFIG"], "")
+
+        // Inherited baseEnv override is respected when userEnv omits VKD3D_CONFIG.
+        let baseOverride = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: "/tmp/accelvk",
+            baseEnv: ["VKD3D_CONFIG": "force_static_cbv"]
+        ))
+        XCTAssertEqual(baseOverride["VKD3D_CONFIG"], "force_static_cbv")
+
+        // Non-AccelVK backends must never auto-inject VKD3D_CONFIG.
+        for backend in [GraphicsBackendKind.wine, .d3dmetal, .dxvk, .dxmt] {
+            let nonAccelEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+                backend: backend,
+                wineRoot: "/opt/winecx/engine",
+                prefixPath: "/tmp/prefix",
+                accelVKDir: "/tmp/accelvk"
+            ))
+            XCTAssertNil(nonAccelEnv["VKD3D_CONFIG"], "Backend \(backend.rawValue) must not inject VKD3D_CONFIG")
+        }
+
+        // Headless registry runner must strip VKD3D_CONFIG from inherited environment.
+        let cleanRegEnv = WineRegistryCommandRunner.buildCleanEnvironment(
+            prefixPath: "/tmp/prefix",
+            baseEnv: ["VKD3D_CONFIG": "allow_fl_without_sparse", "PATH": "/usr/bin:/bin"]
+        )
+        XCTAssertNil(cleanRegEnv["VKD3D_CONFIG"])
+
+        // Desktop shortcut export & command preview preserve VKD3D_CONFIG.
+        let exported = DesktopAppShortcutBuilder.selectExportedEnvironment(from: accelEnv)
+        XCTAssertEqual(exported["VKD3D_CONFIG"], "allow_fl_without_sparse,emulate_tiled_resources")
+        let preview = LaunchCommandPreviewBuilder.build(
+            executablePath: "/opt/wine/bin/wine",
+            arguments: ["game.exe"],
+            environment: accelEnv
+        )
+        XCTAssertEqual(
+            preview.environmentEntries.first(where: { $0.key == "VKD3D_CONFIG" })?.value,
+            "allow_fl_without_sparse,emulate_tiled_resources"
+        )
+    }
+
+    // MARK: - 3. ContainerDisplayPolicy & RetinaMode / LogPixels Sync
+
+    func testContainerRetinaDefaultsOffAndToggleSyncsUserRegAndMetadata() throws {
+        XCTAssertFalse(ContainerDisplayPolicy.defaultRetinaMode)
+        XCTAssertEqual(ContainerDisplayPolicy.defaultDPI, 96)
+        XCTAssertFalse(ContainerDisplayPolicy.resolveConfiguredRetinaMode(metadata: [:], userReg: ""))
+
+        let tmp = try makeTempDir("retina-toggle")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let prefix = tmp.appendingPathComponent("GamePrefix", isDirectory: true)
+        try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
+        try "WINE REGISTRY Version 2\n\n[Control Panel\\\\Desktop]\n\"LogPixels\"=dword:00000060\n".write(
+            to: prefix.appendingPathComponent("user.reg"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        // Toggle ON -> writes RetinaMode="Y", LogPixels=144, and persists metadata.
+        let dpiOn = ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: true, currentDPI: 96)
+        XCTAssertEqual(dpiOn, 144)
+        try WineRegistryEditor.applyRetinaMode(prefixPath: prefix.path, enabled: true, dpi: dpiOn)
+        var userReg = try String(contentsOf: prefix.appendingPathComponent("user.reg"), encoding: .utf8)
+        var meta = WineFontManager.readPrefixMetadata(root: prefix)
+        XCTAssertEqual(ContainerDisplayPolicy.readRawRetinaModeValue(fromUserReg: userReg), "Y")
+        XCTAssertEqual(meta["retina_mode"] as? Bool, true)
+        XCTAssertEqual(SteamCompat.parsePrefixDisplaySettings(userReg: userReg), SteamPrefixDisplaySettings(retinaMode: true, dpi: 144))
+
+        // Toggle OFF -> writes RetinaMode="N", restores LogPixels=96, and persists metadata.
+        let dpiOff = ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: false, currentDPI: 144)
+        XCTAssertEqual(dpiOff, 96)
+        try WineRegistryEditor.applyRetinaMode(prefixPath: prefix.path, enabled: false, dpi: dpiOff)
+        userReg = try String(contentsOf: prefix.appendingPathComponent("user.reg"), encoding: .utf8)
+        meta = WineFontManager.readPrefixMetadata(root: prefix)
+        XCTAssertEqual(ContainerDisplayPolicy.readRawRetinaModeValue(fromUserReg: userReg), "N")
+        XCTAssertEqual(meta["retina_mode"] as? Bool, false)
+        XCTAssertEqual(SteamCompat.parsePrefixDisplaySettings(userReg: userReg), SteamPrefixDisplaySettings(retinaMode: false, dpi: 96))
+
+        // Turning OFF from 192 resets to 96; custom 120 is preserved.
+        XCTAssertEqual(ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: false, currentDPI: 192), 96)
+        XCTAssertEqual(ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: false, currentDPI: 120), 120)
+    }
+
+    func testSyncRetinaModeOnLaunchWritesMissingOrDriftedValueWithoutMutatingLogPixels() throws {
+        let tmp = try makeTempDir("retina-launch-sync")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let prefix = tmp.appendingPathComponent("LaunchPrefix", isDirectory: true)
+        try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
+        let userRegURL = prefix.appendingPathComponent("user.reg")
+        try "WINE REGISTRY Version 2\n\n[Control Panel\\\\Desktop]\n\"LogPixels\"=dword:00000060\n".write(
+            to: userRegURL,
+            atomically: true,
+            encoding: .utf8
+        )
+
+        // First launch on prefix lacking RetinaMode writes RetinaMode="N" and preserves LogPixels=96.
+        let first = try ContainerDisplayPolicy.syncRetinaModeOnLaunch(prefixPath: prefix.path)
+        XCTAssertEqual(first, ContainerDisplayLaunchSyncResult(retinaMode: false, dpi: 96, didSyncRegistry: true))
+        var userReg = try String(contentsOf: userRegURL, encoding: .utf8)
+        XCTAssertEqual(ContainerDisplayPolicy.readRawRetinaModeValue(fromUserReg: userReg), "N")
+        XCTAssertEqual(
+            WineRegistryEditor.readRegValue(in: userReg, section: "[Control Panel\\\\Desktop]", key: "\"LogPixels\""),
+            "dword:00000060"
+        )
+
+        // Second launch is an idempotent no-op.
+        let second = try ContainerDisplayPolicy.syncRetinaModeOnLaunch(prefixPath: prefix.path)
+        XCTAssertEqual(second, ContainerDisplayLaunchSyncResult(retinaMode: false, dpi: 96, didSyncRegistry: false))
+
+        // If metadata says retina_mode=true but user.reg drifted to N, launch restores Y without mutating LogPixels.
+        WineFontManager.updatePrefixMetadata(root: prefix, fields: ["retina_mode": true])
+        let third = try ContainerDisplayPolicy.syncRetinaModeOnLaunch(prefixPath: prefix.path)
+        XCTAssertEqual(third, ContainerDisplayLaunchSyncResult(retinaMode: true, dpi: 96, didSyncRegistry: true))
+        userReg = try String(contentsOf: userRegURL, encoding: .utf8)
+        XCTAssertEqual(ContainerDisplayPolicy.readRawRetinaModeValue(fromUserReg: userReg), "Y")
+        XCTAssertEqual(
+            WineRegistryEditor.readRegValue(in: userReg, section: "[Control Panel\\\\Desktop]", key: "\"LogPixels\""),
+            "dword:00000060"
+        )
+
+        // Command plan for retinaModeOnlyPlan emits only Mac Driver\RetinaMode.
+        let plan = WineRegistryCommandPlan.retinaModeOnlyPlan(enabled: false)
+        XCTAssertEqual(plan.wineInvocations, [
+            ["reg", "add", #"HKCU\Software\Wine\Mac Driver"#, "/v", "RetinaMode", "/t", "REG_SZ", "/d", "N", "/f"],
+        ])
+    }
+
+    func testSteamLaunchNeverForcesLogPixels144WhenRetinaModeOff() {
+        // When RetinaMode="N", launching Steam MUST NOT force LogPixels=144/192 into container registry.
+        for mode in SteamUIScaleMode.allCases {
+            XCTAssertNil(
+                ContainerDisplayPolicy.resolvedSteamLaunchRegistryDPI(
+                    retinaEnabled: false,
+                    scaleMode: mode,
+                    currentPrefixDPI: 96
+                ),
+                "Must not force container LogPixels for mode \(mode.rawValue) when RetinaMode=N"
+            )
+        }
+
+        // Steam client UI scaling env/args remain controllable independently of container LogPixels.
+        let scaled = SteamCompat.resolveSteamScalingEnvironment(
+            exePath: "/prefix/drive_c/Program Files (x86)/Steam/steam.exe",
+            existingArgs: ["-language", "schinese"],
+            existingEnv: [:],
+            scaleMode: .scale1_5,
+            retinaEnabled: false,
+            prefixDPI: 96
+        )
+        XCTAssertEqual(scaled.resolvedFactor, "1.5")
+        XCTAssertEqual(scaled.env["STEAM_FORCE_DESKTOPUI_SCALING"], "1.5")
+        XCTAssertEqual(scaled.args, ["-language", "schinese", "-forcedesktopscaling", "1.5"])
+
+        // When RetinaMode="Y", explicit >1.0x modes still sync DPI when different from current prefix DPI.
+        XCTAssertEqual(
+            ContainerDisplayPolicy.resolvedSteamLaunchRegistryDPI(retinaEnabled: true, scaleMode: .scale1_5, currentPrefixDPI: 96),
+            144
+        )
+        XCTAssertNil(
+            ContainerDisplayPolicy.resolvedSteamLaunchRegistryDPI(retinaEnabled: true, scaleMode: .scale1_5, currentPrefixDPI: 144)
+        )
+        XCTAssertNil(
+            ContainerDisplayPolicy.resolvedSteamLaunchRegistryDPI(retinaEnabled: true, scaleMode: .scale1_0, currentPrefixDPI: 144)
+        )
+        XCTAssertNil(
+            ContainerDisplayPolicy.resolvedSteamLaunchRegistryDPI(retinaEnabled: true, scaleMode: .auto, currentPrefixDPI: 96)
+        )
+    }
+}

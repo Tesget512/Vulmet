@@ -1,6 +1,6 @@
 import AppKit
 import Foundation
-import Port86Kit
+import VulmetKit
 
 func activateWineProcess(_ pid: pid_t) {
     let application = NSApplication.shared

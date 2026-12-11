@@ -1,4 +1,4 @@
-# Port86 Mainstream Daily Features Roadmap (M1-M6)
+# Vulmet Mainstream Daily Features Roadmap (M1-M6)
 
 Base commit: `5d426ab` on branch `codex/fix-crash-steam-electron-fonts-hud`
 
@@ -19,4 +19,4 @@ Base commit: `5d426ab` on branch `codex/fix-crash-steam-electron-fonts-hud`
 - M3 completed: Added backward-compatible `LibraryItem` fields (`isFavorite`, `totalPlayTimeSeconds`, `customCoverPath`, `steamAppID`), `LibraryEnhancements.swift` (sorting, playtime accumulation/formatting, save-dir locator, async Steam cover cache), library header sort picker, favorite star & cover banner, save-dir shortcuts, and `LibraryEnhancementsTests` (219 tests, 0 failures, 0 warnings).
 - M4 completed: Added `LaunchTuning.swift` (`WineSyncMode`, `VirtualDesktopPreset`, `FrameRateCapPreset`, `LaunchCommandPreviewBuilder`), wired `syncMode` & `DXVK_FRAME_RATE` into `WineLaunchEnvironment` & `DirectWineLauncher`, upgraded `EditLibraryItemSheet` with visual tuning & copyable effective command preview, and added `LaunchTuningAndPreviewTests` (224 tests, 0 failures, 0 warnings).
 - M5 completed: Added `ExternalPrefixRegistry.swift` (safe rename, external SSD mount/unmount with zero-delete guard), `PrefixArchiveManager.swift` (`.tar.gz` export skipping `dosdevices` & caches, strict traversal/escaping-symlink validation on import, `dosdevices/c:` & `z:` rebuild), container UI entry points & sheets, and `PrefixArchiveAndExternalMountTests` (229 tests, 0 failures, 0 warnings).
-- M6 completed: Added `AppUpdateAndMenuBar.swift` (SemVer parser/comparator, GitHub Releases evaluator, menu-bar snapshot & title truncation), `Port86MenuBarView.swift` (`MenuBarExtra` toggleable from General Settings, recent 5 games, running stops, HUD mode switcher, raise window), on-demand `Tesget512/Port86` GitHub update check with proxy fallback in `GeneralSettingsView`, and `AppUpdateAndMenuBarTests` (232 tests, 0 failures, 0 warnings).
+- M6 completed: Added `AppUpdateAndMenuBar.swift` (SemVer parser/comparator, GitHub Releases evaluator, menu-bar snapshot & title truncation), `VulmetMenuBarView.swift` (`MenuBarExtra` toggleable from General Settings, recent 5 games, running stops, HUD mode switcher, raise window), on-demand `Tesget512/Vulmet` GitHub update check with proxy fallback in `GeneralSettingsView`, and `AppUpdateAndMenuBarTests` (232 tests, 0 failures, 0 warnings).

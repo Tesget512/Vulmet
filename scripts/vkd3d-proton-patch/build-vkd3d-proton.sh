@@ -5,9 +5,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PATCH_DIR="$SCRIPT_DIR/patches"
 UPSTREAM_REPO="https://github.com/HansKristian-Work/vkd3d-proton.git"
 UPSTREAM_REF="v3.2"
-BUILD_VERSION="v3.2-port86.2"
+BUILD_VERSION="v3.2-vulmet.2"
 SOURCE_DIR=""
-OUT_DIR="/tmp/port86_vkd3d_fl/release"
+OUT_DIR="/tmp/vulmet_vkd3d_fl/release"
 BUILD_X86=1
 INSTALL_LAYER=0
 DEPLOY_PREFIX=""
@@ -18,18 +18,18 @@ usage() {
   cat <<'EOF'
 Usage: build-vkd3d-proton.sh [options]
 
-Fetch (or reuse) upstream vkd3d-proton, apply Port86 patches from
+Fetch (or reuse) upstream vkd3d-proton, apply Vulmet patches from
 scripts/vkd3d-proton-patch/patches/, cross-compile Windows PE DLLs
-(x64 and optionally x86), and package a Port86-compatible tar.zst archive.
+(x64 and optionally x86), and package a Vulmet-compatible tar.zst archive.
 
 Options:
   --ref <git-ref>          Upstream git tag/branch/commit (default: v3.2)
-  --version <label>        Output version label (default: v3.2-port86.2)
+  --version <label>        Output version label (default: v3.2-vulmet.2)
   --source-dir <dir>       Existing vkd3d-proton checkout (default: clone into <out-dir>/src)
-  --out-dir <dir>          Output directory for builds & archive (default: /tmp/port86_vkd3d_fl/release)
+  --out-dir <dir>          Output directory for builds & archive (default: /tmp/vulmet_vkd3d_fl/release)
   --patch-dir <dir>        Patch directory (default: scripts/vkd3d-proton-patch/patches)
   --x64-only               Skip x86 (32-bit) DLL build
-  --install-layer          Install built layer into Port86 Layers/vkd3d-proton/<version> and update current.json
+  --install-layer          Install built layer into Vulmet Layers/vkd3d-proton/<version> and update current.json
   --deploy-prefix <dir>    Also copy built DLLs into <dir>/drive_c/windows/{system32,syswow64}
   --support-dir <dir>      Vulmet Application Support directory (default: ~/Library/Application Support/Vulmet)
   --dry-run                Print resolved toolchain & actions without building or writing files
@@ -263,7 +263,7 @@ payload = {
     "version": version,
     "path": target_dir,
     "sha256": sha256,
-    "source_url": f"local-patch://port86/vkd3d-proton/{version}",
+    "source_url": f"local-patch://vulmet/vkd3d-proton/{version}",
     "installed_at": int(now_ts),
 }
 with open(out_path, "w", encoding="utf-8") as fh:

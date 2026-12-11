@@ -1,6 +1,6 @@
 # macOS WineCX Upstream Patching Guide
 
-本文档记录在 macOS (x86_64) 上维护与演进 **WineCX (LGPL-2.1+)** 引擎的两条工程路线、关键补丁职责，以及使用仓库内置工具链 `scripts/winecx-patch/` 复现拉取、打补丁和打包为 Port86 一键可导入引擎包的完整流程。
+本文档记录在 macOS (x86_64) 上维护与演进 **WineCX (LGPL-2.1+)** 引擎的两条工程路线、关键补丁职责，以及使用仓库内置工具链 `scripts/winecx-patch/` 复现拉取、打补丁和打包为 Vulmet 一键可导入引擎包的完整流程。
 
 ---
 
@@ -29,7 +29,7 @@
   3. **`win32u` Vulkan Portability 兼容补丁**：减少 macOS Vulkan ICD（如 AccelVK RADV / MoltenVK）在 `win32u` 侧的表面/扩展探测异常。
   4. **多媒体链路补丁（参考 GE-Proton Quartz / VMR7 / Media Foundation 实践）**：改善依赖 DirectShow / Quartz / VMR7 或 GStreamer 管线的日系视觉小说与过场动画播放表现。
 - **优势**：
-  - 与现有 Port86 容器和 D3DMetal-x86 / AccelVK 图形层保持最高 ABI 一致性；补丁冲突面小、构建和回归验证成本可控。
+  - 与现有 Vulmet 容器和 D3DMetal-x86 / AccelVK 图形层保持最高 ABI 一致性；补丁冲突面小、构建和回归验证成本可控。
 - **成本与风险**：
   - 上游 Wine 12 的架构级改动需要按需 cherry-pick，无法自动整包跟随上游每周开发版。
 
@@ -41,7 +41,7 @@
 | `msync` / D3DMetal ABI | 需随上游变动持续 Rebase | 原生就绪，零基线破坏 |
 | 上游新 API 覆盖 | 完整跟随上游 | 按需 cherry-pick |
 | 维护工作量 | 较高（大版本冲突处理） | 较低（补丁队列清晰可控） |
-| Port86 集成方式 | 打包为 `winecx-patched-<tag>-macos-x64.tar.xz` 一键导入 | 同左，自动写入 `port86-engine.json` 能力标记 |
+| Vulmet 集成方式 | 打包为 `winecx-patched-<tag>-macos-x64.tar.xz` 一键导入 | 同左，自动写入 `vulmet-engine.json` 能力标记 |
 
 ---
 
@@ -51,10 +51,10 @@
 
 1. **`fetch-sources.sh`**：拉取上游 `wine-12.0-rc1`（或任意 tag）或 CrossOver 26.3 FOSS 源码，默认自动探测并兼容本地代理 `http://127.0.0.1:7890`。
 2. **`apply-patches.sh`**：按字母/编号顺序校验（`git apply --check` 或 `patch --dry-run`）并应用指定补丁目录中的 `*.patch` 文件。
-3. **`package-port86-engine.sh`**：将已编译完成的 Wine 安装树（以及可选 `frameworks` 目录）打包为 Port86 可直接导入的：
+3. **`package-vulmet-engine.sh`**：将已编译完成的 Wine 安装树（以及可选 `frameworks` 目录）打包为 Vulmet 可直接导入的：
    - `winecx-patched-<tag>-macos-x64.tar.xz`
    - `winecx-patched-<tag>-macos-x64.tar.xz.sha256`
-   - 随包内嵌与同级输出的 `port86-engine.json` 元数据（包含 `channel: "winecx-patched"`、`supports_msync`、`supports_d3dmetal_abi`、`has_gstreamer` 等字段）。
+   - 随包内嵌与同级输出的 `vulmet-engine.json` 元数据（包含 `channel: "winecx-patched"`、`supports_msync`、`supports_d3dmetal_abi`、`has_gstreamer` 等字段）。
 
 ---
 
@@ -68,12 +68,12 @@
 # 2. 校验并应用补丁队列
 ./scripts/winecx-patch/apply-patches.sh --repo /tmp/cx-src --patch-dir scripts/winecx-patch/patches --dry-run
 
-# 3. 将编译完成的 Wine 树打包为 Port86 一键导入包
-./scripts/winecx-patch/package-port86-engine.sh \
+# 3. 将编译完成的 Wine 树打包为 Vulmet 一键导入包
+./scripts/winecx-patch/package-vulmet-engine.sh \
   --wine-tree /tmp/wine-install \
   --tag 12.0-rc1-cx1 \
   --out-dir dist/engines \
   --dry-run
 ```
 
-生成 `winecx-patched-<tag>-macos-x64.tar.xz` 后，在 Port86 打开 **设置 → Wine 引擎 → 导入本地** 选择该压缩包，即可自动读取 `wine --version` 与 `port86-engine.json` 并展示对应能力徽章（`msync`、`D3DMetal`、`Vulkan Portability`、`GStreamer`、`RC`）。
+生成 `winecx-patched-<tag>-macos-x64.tar.xz` 后，在 Vulmet 打开 **设置 → Wine 引擎 → 导入本地** 选择该压缩包，即可自动读取 `wine --version` 与 `vulmet-engine.json` 并展示对应能力徽章（`msync`、`D3DMetal`、`Vulkan Portability`、`GStreamer`、`RC`）。

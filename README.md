@@ -5,24 +5,26 @@ English | [简体中文](README.zh-CN.md)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple&logoColor=white)
 ![Arch x86_64](https://img.shields.io/badge/Arch-x86__64-0071C5)
 ![Swift 5.9+](https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
 Vulmet is a native SwiftUI Windows game and application launcher, container manager, and graphics backend hub built for Intel `x86_64` Macs. It unifies open-source Wine engines, isolated prefixes, and multiple Direct3D/Vulkan translation layers behind a single macOS-native interface (`com.tesget512.vulmet`).
 
+> **Experimental Software**: Vulmet is in early active development. Rough edges, incomplete workflows, and compatibility or stability issues are expected; broad out-of-the-box game or application support is not guaranteed.
+
 ## Highlights
 
-- **Multi-Backend Graphics Hub**: Switch per app or container across `AccelVK (RADV)`, `D3DMetal-x86`, `DXVK-macOS`, `DXMT`, and `WineD3D`, with automatic backend fallback and bundled `vkd3d-proton-v3.2-port86.2`.
+- **Multi-Backend Graphics Hub**: Switch per app or container across `AccelVK (RADV)`, `D3DMetal-x86` (Experimental), `DXVK-macOS`, `DXMT`, and `WineD3D`, with automatic backend fallback and bundled `vkd3d-proton-v3.2-vulmet.2`.
 - **Native macOS UX**: Built in SwiftUI with bilingual (English / Simplified Chinese) UI, Finder "Open With -> Vulmet" support (`.exe`, `.msi`, `.bat`, `.cmd`), menu bar controls, and a configurable performance HUD.
-- **First-Class Steam & Prefix Management**: Universal multi-drive Steam library scanning, independent cold-start game lifecycle tracking, strict Wine prefix isolation, and full-channel macOS system proxy sync.
-- **CJK & Desktop Software Ready**: Zero-duplication CJK font pipeline with Visual Novel / Galgame overrides, native silent runtime installers, and automatic Electron/Chromium compatibility handling.
+- **Steam & Prefix Management**: Multi-drive Steam library scanning, decoupled cold-start game lifecycle tracking, strict Wine prefix isolation, and macOS system proxy sync.
+- **CJK & Desktop Software Support**: Zero-duplication CJK font pipeline with Visual Novel / Galgame overrides, silent runtime installers, and Electron/Chromium compatibility fallbacks.
 
 ## Graphics Backends
 
 | Backend | Supported APIs | Underlying Pipeline | Best Fit | Key Characteristics |
 |---|---|---|---|---|
-| **AccelVK (RADV)** | Direct3D 10/11/12, Vulkan 1.4 | `DX10/11/12 -> vkd3d-proton / DXVK -> Mesa RADV -> IOAccelerator` | Modern 3D & DX12 games on AMD RDNA GPUs | Zero `Metal.framework` Vulkan 1.4 driver; ships bundled `vkd3d-proton-v3.2-port86.2` with Tiled/Reserved Resources emulation (`emulate_tiled_resources`) and `allow_fl_without_sparse`. |
-| **D3DMetal-x86** | Direct3D 10/11/12, DXGI | `DX10/11/12 -> D3DMetal-x86 -> Metal 3` | Primary Metal 3 gaming backend on Intel Macs | Broad DX11/DX12 compatibility on Metal 3 GPUs; supports runtime discovery or all-in-one `.app` bundling via `--d3dmetal-dir`. |
-| **DXVK (DXVK-macOS)** | Direct3D 10/11 | `DX10/11 -> DXVK-macOS -> MoltenVK -> Metal` | DirectX 10/11 titles & Steam web UI isolation | Automatically disables MoltenVK Argument Buffers and keeps `steamwebhelper.exe` stable and artifact-free. |
+| **AccelVK (RADV)** | Direct3D 10/11/12, Vulkan 1.4 | `DX10/11/12 -> vkd3d-proton / DXVK -> Mesa RADV -> IOAccelerator` | 3D & DX12 titles on supported AMD RDNA GPUs | Zero `Metal.framework` Vulkan 1.4 driver; ships bundled `vkd3d-proton-v3.2-vulmet.2` with Tiled/Reserved Resources emulation (`emulate_tiled_resources`) and `allow_fl_without_sparse`. |
+| **D3DMetal-x86** | Direct3D 10/11/12, DXGI | `DX10/11/12 -> D3DMetal-x86 -> Metal 3` | Experimental: Metal 3-capable Intel Macs | Experimental Direct3D-to-Metal 3 path; actual compatibility and performance depend on the specific game and environment. Supports runtime discovery or all-in-one `.app` bundling via `--d3dmetal-dir`. |
+| **DXVK (DXVK-macOS)** | Direct3D 10/11 | `DX10/11 -> DXVK-macOS -> MoltenVK -> Metal` | DirectX 10/11 titles & Steam web UI isolation | Automatically disables MoltenVK Argument Buffers to improve `steamwebhelper.exe` rendering stability. |
 | **DXMT** | Direct3D 10/11 | `DX10/11 -> DXMT -> Native Metal` | Experimental DX10/11 testing on Intel Macs | Translates Direct3D 10/11 directly to Metal without MoltenVK. |
 | **WineD3D** | Direct3D 9/10/11, OpenGL | Wine built-in `WineD3D` | 2D desktop apps, Visual Novels, Electron/Chromium | Lightweight fallback; automatically pairs with software-rendering fallback for Electron/Chromium apps when needed. |
 
@@ -80,15 +82,15 @@ To set an explicit version tag for `.app` metadata and `.zip` output, prepend `R
 | `--candidate <label>` | Build a side-by-side candidate bundle (`Vulmet (<label>).app`) with an isolated candidate Bundle ID. |
 | `--keep-dist-app` | Retain `dist/Vulmet.app` after `--install` instead of removing it. |
 
-> **Compatibility notes**: You can override the default support directory via `VULMET_DATA_DIR` (legacy `PORT86_DATA_DIR` is still accepted). Inside SwiftPM, the shared library target remains named `Port86Kit` for source compatibility.
+> **Compatibility notes**: You can override the default support directory via `VULMET_DATA_DIR` (legacy `PORT86_DATA_DIR` is still accepted as a read-only fallback). Historical `port86.*` preferences and `Port86Apps` / `v3.2-port86.2` prefix artifacts remain recognized for smooth upgrades.
 
 ## Ecosystem & Licensing
 
 | Repository | Role | License |
 |---|---|---|
-| **[Tesget512/Vulmet](https://github.com/Tesget512/Vulmet)** *(this repo)* | Native macOS SwiftUI launcher, container manager, and graphics backend hub | [MIT](LICENSE) |
+| **[Tesget512/Vulmet](https://github.com/Tesget512/Vulmet)** *(this repo)* | Native macOS SwiftUI launcher, container manager, and graphics backend hub | [GPL-3.0-only](LICENSE) |
 | **[Tesget512/AccelVK](https://github.com/Tesget512/AccelVK)** | Pure user-space Vulkan 1.4 driver (Mesa RADV + ACO over `IOAccelerator`, zero `Metal.framework`) | `GPL-3.0-only` |
 | **[Tesget512/GPTK_For_x86](https://github.com/Tesget512/GPTK_For_x86)** | `gptk-x86` CLI, runtime loader, diagnostic doctor, and test harness | `GPL-3.0` |
 | **[Tesget512/mullion](https://github.com/Tesget512/mullion)** *(branch `x86-d3dmetal`)* | `D3DMetal-x86` Direct3D 10/11/12-to-Metal 3 translation engine | `LGPL-2.1-or-later` |
 
-**Bundled Distribution Note**: All-in-one `Vulmet.app` packages built with `--d3dmetal-dir` redistribute `GPL-3.0` (`gptk-x86`, `gptk-x86-doctor`) and `LGPL-2.1-or-later` (`D3DMetal-x86`) components alongside `Vulmet` (`MIT`), and remain subject to their respective corresponding-source obligations.
+**Bundled Distribution Note**: `Vulmet` itself is licensed under `GPL-3.0-only`. All-in-one `Vulmet.app` packages built with `--d3dmetal-dir` also redistribute `GPL-3.0` (`gptk-x86`, `gptk-x86-doctor`) and `LGPL-2.1-or-later` (`D3DMetal-x86`) components, and remain subject to their respective corresponding-source obligations.

@@ -1,0 +1,1302 @@
+import Foundation
+
+public struct WinverSpec: Equatable, Sendable {
+    public let id: String
+    public let currentVersion: String
+    public let currentBuild: String
+    public let major: Int
+    public let minor: Int
+    public let productName: String
+    public let csdVersion: String
+
+    public init(
+        id: String,
+        currentVersion: String,
+        currentBuild: String,
+        major: Int,
+        minor: Int,
+        productName: String,
+        csdVersion: String
+    ) {
+        self.id = id
+        self.currentVersion = currentVersion
+        self.currentBuild = currentBuild
+        self.major = major
+        self.minor = minor
+        self.productName = productName
+        self.csdVersion = csdVersion
+    }
+}
+
+public enum WineRegistryError: LocalizedError, Equatable {
+    case invalidPrefixPath(String)
+    case unsupportedWindowsVersion(String)
+    case invalidDLLOverrideSpec(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidPrefixPath(let path):
+            return "Invalid or protected Wine prefix path: \(path)"
+        case .unsupportedWindowsVersion(let version):
+            return "Unsupported Windows version '\(version)'. Expected one of: win11, win10, win81, win7, winxp."
+        case .invalidDLLOverrideSpec(let raw):
+            return "Invalid DLL override specification: '\(raw)' (expected NAME=MODE)."
+        }
+    }
+}
+
+/// Pure-Swift Wine registry (`user.reg` / `system.reg`) reader & atomic editor.
+public enum WineRegistryEditor {
+    public static let internetSettingsSection =
+        "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings]"
+    public static let internetSettingsConnectionsSection =
+        "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\\\\Connections]"
+    public static let winHttpConnectionsWow64Section =
+        "[Software\\\\Wow6432Node\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\\\\Connections]"
+    public static let displayClass0000Section =
+        "[System\\\\ControlSet001\\\\Control\\\\Class\\\\{4D36E968-E325-11CE-BFC1-08002BE10318}\\\\0000]"
+    public static let atiTechnologiesCBTSection =
+        "[Software\\\\ATI Technologies\\\\CBT]"
+    public static let wineDbgSection =
+        "[Software\\\\Wine\\\\WineDbg]"
+
+    public static let winverSpecs: [String: WinverSpec] = [
+        "win11": WinverSpec(
+            id: "win11",
+            currentVersion: "6.3",
+            currentBuild: "22000",
+            major: 10,
+            minor: 0,
+            productName: "Microsoft Windows 11",
+            csdVersion: ""
+        ),
+        "win10": WinverSpec(
+            id: "win10",
+            currentVersion: "6.3",
+            currentBuild: "19045",
+            major: 10,
+            minor: 0,
+            productName: "Microsoft Windows 10",
+            csdVersion: ""
+        ),
+        "win81": WinverSpec(
+            id: "win81",
+            currentVersion: "6.3",
+            currentBuild: "9600",
+            major: 6,
+            minor: 3,
+            productName: "Microsoft Windows 8.1",
+            csdVersion: ""
+        ),
+        "win7": WinverSpec(
+            id: "win7",
+            currentVersion: "6.1",
+            currentBuild: "7601",
+            major: 6,
+            minor: 1,
+            productName: "Microsoft Windows 7",
+            csdVersion: "Service Pack 1"
+        ),
+        "winxp": WinverSpec(
+            id: "winxp",
+            currentVersion: "5.1",
+            currentBuild: "2600",
+            major: 5,
+            minor: 1,
+            productName: "Microsoft Windows XP",
+            csdVersion: "Service Pack 3"
+        ),
+    ]
+
+    private static let validDLLOverrideModes: Set<String> = [
+        "", "n", "b", "n,b", "b,n", "native", "builtin", "native,builtin", "builtin,native",
+    ]
+
+    public static func validatePrefixRoot(_ prefixPath: String) throws -> URL {
+        let trimmed = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw WineRegistryError.invalidPrefixPath(prefixPath)
+        }
+        let url = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
+        guard !url.path.contains("/Applications/CrossOver.app") else {
+            throw WineRegistryError.invalidPrefixPath(url.path)
+        }
+        return url
+    }
+
+    /// Exact section-aware upsert into Wine registry text (`user.reg` or `system.reg`).
+    /// `section` must include brackets, e.g. `"[Software\\\\Wine]"`.
+    public static func upsertRegValue(in text: String, section: String, key: String, value: String) -> String {
+        var lines = text.components(separatedBy: "\n")
+        let targetLower = section.lowercased()
+        let targetKeyNorm = normalizedKeyForComparison(key)
+        var sectionIdx: Int? = nil
+        var nextSectionIdx = lines.count
+
+        for (idx, rawLine) in lines.enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") {
+                if sectionIdx != nil {
+                    nextSectionIdx = idx
+                    break
+                }
+                let low = trimmed.lowercased()
+                if low == targetLower || low.hasPrefix(targetLower + " ") {
+                    sectionIdx = idx
+                }
+            }
+        }
+
+        let entry = "\(key)=\(value)"
+        if let sIdx = sectionIdx {
+            var insertIdx = sIdx + 1
+            if insertIdx < nextSectionIdx && lines[insertIdx].trimmingCharacters(in: .whitespaces).hasPrefix("#time=") {
+                insertIdx += 1
+            }
+            var replaced = false
+            var newBody: [String] = []
+            for i in (sIdx + 1)..<nextSectionIdx {
+                let line = lines[i]
+                if let parsed = splitRegLine(line),
+                   normalizedKeyForComparison(parsed.key) == targetKeyNorm {
+                    if !replaced {
+                        newBody.append(entry)
+                        replaced = true
+                    }
+                    continue
+                }
+                newBody.append(line)
+            }
+            if !replaced {
+                let relativeInsert = max(0, min(insertIdx - (sIdx + 1), newBody.count))
+                newBody.insert(entry, at: relativeInsert)
+            }
+            lines.replaceSubrange((sIdx + 1)..<nextSectionIdx, with: newBody)
+            return lines.joined(separator: "\n")
+        }
+
+        if let last = lines.last, !last.isEmpty {
+            lines.append("")
+        }
+        lines.append("\(section) \(Int(Date().timeIntervalSince1970))")
+        lines.append(entry)
+        lines.append("")
+        return lines.joined(separator: "\n")
+    }
+
+    /// Escapes a string for Wine's `WINE REGISTRY Version 2` format (`server/registry.c`).
+    /// Non-ASCII scalars (> 0x7F) are encoded as lowercase 4-hex-digit UTF-16 code units (`\xXXXX`).
+    public static func escapeRegString(_ value: String) -> String {
+        var out = ""
+        out.reserveCapacity(value.count)
+        for scalar in value.unicodeScalars {
+            switch scalar.value {
+            case 0x5C: // '\\'
+                out.append("\\\\")
+            case 0x22: // '"'
+                out.append("\\\"")
+            case 0x0A: // '\n'
+                out.append("\\n")
+            case 0x0D: // '\r'
+                out.append("\\r")
+            case 0x09: // '\t'
+                out.append("\\t")
+            case 0x00...0x7F:
+                out.unicodeScalars.append(scalar)
+            default:
+                for unit in scalar.utf16 {
+                    out.append(String(format: "\\x%04x", unit))
+                }
+            }
+        }
+        return out
+    }
+
+    /// Decodes a Wine `.reg` escaped string (`\\`, `\"`, `\n`, `\r`, `\t`, `\0`, and `\xXXXX` UTF-16 hex units).
+    public static func unescapeRegString(_ raw: String) -> String {
+        var utf16Units: [UInt16] = []
+        utf16Units.reserveCapacity(raw.utf16.count)
+
+        let scalars = Array(raw.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let scalar = scalars[i]
+            if scalar == "\\", i + 1 < scalars.count {
+                let next = scalars[i + 1]
+                switch next {
+                case "\\":
+                    utf16Units.append(0x5C)
+                    i += 2
+                    continue
+                case "\"":
+                    utf16Units.append(0x22)
+                    i += 2
+                    continue
+                case "n":
+                    utf16Units.append(0x0A)
+                    i += 2
+                    continue
+                case "r":
+                    utf16Units.append(0x0D)
+                    i += 2
+                    continue
+                case "t":
+                    utf16Units.append(0x09)
+                    i += 2
+                    continue
+                case "0":
+                    utf16Units.append(0x00)
+                    i += 2
+                    continue
+                case "x", "X":
+                    var hexValue: UInt16 = 0
+                    var digits = 0
+                    var j = i + 2
+                    while j < scalars.count && digits < 4 {
+                        if let nibble = hexDigitValue(scalars[j]) {
+                            hexValue = (hexValue << 4) | nibble
+                            digits += 1
+                            j += 1
+                        } else {
+                            break
+                        }
+                    }
+                    if digits > 0 {
+                        utf16Units.append(hexValue)
+                        i = j
+                        continue
+                    }
+                default:
+                    break
+                }
+            }
+            for unit in scalar.utf16 {
+                utf16Units.append(unit)
+            }
+            i += 1
+        }
+        return String(decoding: utf16Units, as: UTF16.self)
+    }
+
+    private static func hexDigitValue(_ scalar: UnicodeScalar) -> UInt16? {
+        switch scalar.value {
+        case 0x30...0x39: return UInt16(scalar.value - 0x30)       // '0'...'9'
+        case 0x41...0x46: return UInt16(scalar.value - 0x41 + 10)  // 'A'...'F'
+        case 0x61...0x66: return UInt16(scalar.value - 0x61 + 10)  // 'a'...'f'
+        default: return nil
+        }
+    }
+
+    private static func splitRegLine(_ rawLine: String) -> (key: String, value: String)? {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("["), !trimmed.hasPrefix("#"), !trimmed.hasPrefix(";") else {
+            return nil
+        }
+        if trimmed.hasPrefix("\"") {
+            var idx = trimmed.index(after: trimmed.startIndex)
+            var escaped = false
+            while idx < trimmed.endIndex {
+                let ch = trimmed[idx]
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    let afterQuote = trimmed.index(after: idx)
+                    var eqIdx = afterQuote
+                    while eqIdx < trimmed.endIndex && trimmed[eqIdx].isWhitespace {
+                        eqIdx = trimmed.index(after: eqIdx)
+                    }
+                    guard eqIdx < trimmed.endIndex && trimmed[eqIdx] == "=" else {
+                        return nil
+                    }
+                    let key = String(trimmed[...idx])
+                    let value = String(trimmed[trimmed.index(after: eqIdx)...])
+                    return (key, value)
+                }
+                idx = trimmed.index(after: idx)
+            }
+            return nil
+        }
+        guard let eqIdx = trimmed.firstIndex(of: "=") else { return nil }
+        let key = String(trimmed[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+        let value = String(trimmed[trimmed.index(after: eqIdx)...])
+        return (key, value)
+    }
+
+    private static func normalizedKeyForComparison(_ rawKey: String) -> String {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"") && trimmed.count >= 2 {
+            let inner = String(trimmed.dropFirst().dropLast())
+            return "\"\(unescapeRegString(inner).lowercased())\""
+        }
+        return trimmed.lowercased()
+    }
+
+    private static func unquoteAndUnescapeRegToken(_ token: String) -> String {
+        let trimmed = token.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"") && trimmed.count >= 2 {
+            let inner = String(trimmed.dropFirst().dropLast())
+            return unescapeRegString(inner)
+        }
+        return trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+    }
+
+    /// Batch-applies key updates and removals inside a single Wine registry section in one pass.
+    /// Keys in `updates` and `removals` must include surrounding quotes (e.g. `"\"Tahoma\""`).
+    public static func applySectionMutations(
+        in text: String,
+        section: String,
+        updates: [(key: String, value: String)],
+        removals: Set<String> = []
+    ) -> String {
+        var lines = text.components(separatedBy: "\n")
+        let targetLower = section.lowercased()
+        var sectionIdx: Int? = nil
+        var nextSectionIdx = lines.count
+
+        for (idx, rawLine) in lines.enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") {
+                if sectionIdx != nil {
+                    nextSectionIdx = idx
+                    break
+                }
+                let low = trimmed.lowercased()
+                if low == targetLower || low.hasPrefix(targetLower + " ") {
+                    sectionIdx = idx
+                }
+            }
+        }
+
+        let removalNorms = Set(removals.map { normalizedKeyForComparison($0) })
+        var updateMap: [String: (key: String, value: String)] = [:]
+        var updateOrder: [String] = []
+        for item in updates {
+            let norm = normalizedKeyForComparison(item.key)
+            if updateMap[norm] == nil {
+                updateOrder.append(norm)
+            }
+            updateMap[norm] = item
+        }
+
+        if let sIdx = sectionIdx {
+            var updatedKeys = Set<String>()
+            var newBody: [String] = []
+            var i = sIdx + 1
+            while i < nextSectionIdx {
+                let line = lines[i]
+                if let parsed = splitRegLine(line) {
+                    let norm = normalizedKeyForComparison(parsed.key)
+                    if let replacement = updateMap[norm] {
+                        if !updatedKeys.contains(norm) {
+                            newBody.append("\(replacement.key)=\(replacement.value)")
+                            updatedKeys.insert(norm)
+                        }
+                        var cursor = i
+                        while cursor + 1 < nextSectionIdx,
+                              lines[cursor].trimmingCharacters(in: .whitespaces).hasSuffix("\\") {
+                            cursor += 1
+                        }
+                        i = cursor + 1
+                        continue
+                    }
+                    if removalNorms.contains(norm) {
+                        var cursor = i
+                        while cursor + 1 < nextSectionIdx,
+                              lines[cursor].trimmingCharacters(in: .whitespaces).hasSuffix("\\") {
+                            cursor += 1
+                        }
+                        i = cursor + 1
+                        continue
+                    }
+                }
+                newBody.append(line)
+                i += 1
+            }
+
+            var insertIdx = 0
+            if !newBody.isEmpty && newBody[0].trimmingCharacters(in: .whitespaces).hasPrefix("#time=") {
+                insertIdx = 1
+            }
+            var toInsert: [String] = []
+            for keyPrefix in updateOrder where !updatedKeys.contains(keyPrefix) {
+                if let item = updateMap[keyPrefix] {
+                    toInsert.append("\(item.key)=\(item.value)")
+                }
+            }
+            if !toInsert.isEmpty {
+                newBody.insert(contentsOf: toInsert, at: insertIdx)
+            }
+            lines.replaceSubrange((sIdx + 1)..<nextSectionIdx, with: newBody)
+            return lines.joined(separator: "\n")
+        }
+
+        guard !updates.isEmpty else { return text }
+        if let last = lines.last, !last.isEmpty {
+            lines.append("")
+        }
+        lines.append("\(section) \(Int(Date().timeIntervalSince1970))")
+        for keyPrefix in updateOrder {
+            if let item = updateMap[keyPrefix] {
+                lines.append("\(item.key)=\(item.value)")
+            }
+        }
+        lines.append("")
+        return lines.joined(separator: "\n")
+    }
+
+    /// Removes an entire section (header and all lines up to the next section) if present.
+    public static func removeSection(in text: String, section: String) -> String {
+        var lines = text.components(separatedBy: "\n")
+        let targetLower = section.lowercased()
+        var sectionIdx: Int? = nil
+        var nextSectionIdx = lines.count
+
+        for (idx, rawLine) in lines.enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") {
+                if sectionIdx != nil {
+                    nextSectionIdx = idx
+                    break
+                }
+                let low = trimmed.lowercased()
+                if low == targetLower || low.hasPrefix(targetLower + " ") {
+                    sectionIdx = idx
+                }
+            }
+        }
+        guard let sIdx = sectionIdx else { return text }
+        lines.removeSubrange(sIdx..<nextSectionIdx)
+        return lines.joined(separator: "\n")
+    }
+
+    public static func readRegValue(in text: String, section: String, key: String) -> String? {
+        let targetLower = section.lowercased()
+        let targetKeyNorm = normalizedKeyForComparison(key)
+        var inSection = false
+        let lines = text.components(separatedBy: .newlines)
+        var idx = 0
+        while idx < lines.count {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") {
+                let low = trimmed.lowercased()
+                inSection = (low == targetLower || low.hasPrefix(targetLower + " "))
+                idx += 1
+                continue
+            }
+            if inSection,
+               let parsed = splitRegLine(trimmed),
+               normalizedKeyForComparison(parsed.key) == targetKeyNorm {
+                var combined = parsed.value
+                while combined.hasSuffix("\\"), idx + 1 < lines.count {
+                    combined.removeLast()
+                    idx += 1
+                    combined += lines[idx].trimmingCharacters(in: .whitespaces)
+                }
+                return combined
+            }
+            idx += 1
+        }
+        return nil
+    }
+
+    /// Canonicalizes a Wine `hex:...` registry value for equality checks regardless of line wrapping or case.
+    public static func normalizeHexRegValue(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .replacingOccurrences(of: "\\", with: "")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .joined()
+            .lowercased()
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    public static func readSectionValues(in text: String, section: String) -> [String: String] {
+        let targetLower = section.lowercased()
+        var inSection = false
+        var values: [String: String] = [:]
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") {
+                let low = trimmed.lowercased()
+                inSection = (low == targetLower || low.hasPrefix(targetLower + " "))
+                continue
+            }
+            guard inSection, trimmed.hasPrefix("\""), let parsed = splitRegLine(trimmed) else { continue }
+            let rawKey = unquoteAndUnescapeRegToken(parsed.key)
+            let rawVal = unquoteAndUnescapeRegToken(parsed.value)
+            if !rawKey.isEmpty {
+                values[rawKey] = rawVal
+            }
+        }
+        return values
+    }
+
+    public static func parseDLLOverrideSpecs(_ specifications: String) throws -> [(name: String, mode: String)] {
+        let parts = specifications
+            .split(separator: ";")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var parsed: [(name: String, mode: String)] = []
+        for raw in parts {
+            guard let eqIdx = raw.firstIndex(of: "=") else {
+                throw WineRegistryError.invalidDLLOverrideSpec(raw)
+            }
+            let rawNames = String(raw[..<eqIdx])
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let mode = String(raw[raw.index(after: eqIdx)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: " ", with: "")
+            guard !rawNames.isEmpty, validDLLOverrideModes.contains(mode) else {
+                throw WineRegistryError.invalidDLLOverrideSpec(raw)
+            }
+            for rawName in rawNames {
+                let normalized = rawName.lowercased().hasSuffix(".dll")
+                    ? String(rawName.dropLast(4))
+                    : rawName
+                guard !normalized.isEmpty else {
+                    throw WineRegistryError.invalidDLLOverrideSpec(raw)
+                }
+                parsed.append((name: normalized, mode: mode))
+            }
+        }
+        return parsed
+    }
+
+    public static func applyDPI(
+        prefixPath: String,
+        dpi: Int,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws {
+        let root = try validatePrefixRoot(prefixPath)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let clampedDPI = max(72, min(384, dpi))
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.dpiPlan(dpi: clampedDPI)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return
+            }
+        }
+
+        let hexDPI = String(format: "%08x", clampedDPI)
+
+        let userRegURL = root.appendingPathComponent("user.reg")
+        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        userText = upsertRegValue(
+            in: userText,
+            section: "[Control Panel\\\\Desktop]",
+            key: "\"LogPixels\"",
+            value: "dword:\(hexDPI)"
+        )
+        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
+
+        let sysRegURL = root.appendingPathComponent("system.reg")
+        if FileManager.default.fileExists(atPath: sysRegURL.path) {
+            var sysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+            sysText = upsertRegValue(
+                in: sysText,
+                section: "[System\\\\CurrentControlSet\\\\Hardware Profiles\\\\Current\\\\Software\\\\Fonts]",
+                key: "\"LogPixels\"",
+                value: "dword:\(hexDPI)"
+            )
+            try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
+        }
+    }
+
+    public static func applyRetinaMode(
+        prefixPath: String,
+        enabled: Bool,
+        dpi: Int,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws {
+        let root = try validatePrefixRoot(prefixPath)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.retinaModePlan(enabled: enabled, dpi: dpi)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
+                return
+            }
+        }
+
+        let retinaVal = enabled ? "Y" : "N"
+
+        let userRegURL = root.appendingPathComponent("user.reg")
+        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        userText = upsertRegValue(
+            in: userText,
+            section: "[Software\\\\Wine\\\\Mac Driver]",
+            key: "\"RetinaMode\"",
+            value: "\"\(retinaVal)\""
+        )
+        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
+        try applyDPI(prefixPath: root.path, dpi: dpi)
+        syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
+    }
+
+    /// Synchronizes `[Software\\Wine\\Mac Driver] "RetinaMode"` (`"Y"` / `"N"`) in `user.reg`
+    /// without altering `LogPixels`. Persists `retina_mode` into `.vulmet-prefix.json`.
+    public static func syncRetinaModeOnly(
+        prefixPath: String,
+        enabled: Bool,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws {
+        let root = try validatePrefixRoot(prefixPath)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.retinaModeOnlyPlan(enabled: enabled)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
+                return
+            }
+        }
+
+        let retinaVal = enabled ? "Y" : "N"
+        let userRegURL = root.appendingPathComponent("user.reg")
+        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        userText = upsertRegValue(
+            in: userText,
+            section: "[Software\\\\Wine\\\\Mac Driver]",
+            key: "\"RetinaMode\"",
+            value: "\"\(retinaVal)\""
+        )
+        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
+        syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
+    }
+
+    @discardableResult
+    public static func applyWinver(
+        prefixPath: String,
+        version: String,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> WinverSpec {
+        let root = try validatePrefixRoot(prefixPath)
+        let (spec, plan) = try WineRegistryCommandPlan.winverPlan(version: version)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                syncPrefixMetadataWinver(prefixRoot: root, version: spec.id)
+                return spec
+            }
+        }
+
+        let userRegURL = root.appendingPathComponent("user.reg")
+        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        userText = upsertRegValue(
+            in: userText,
+            section: "[Software\\\\Wine]",
+            key: "\"Version\"",
+            value: "\"\(spec.id)\""
+        )
+        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
+
+        let sysRegURL = root.appendingPathComponent("system.reg")
+        var sysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        let majorHex = String(format: "%08x", spec.major)
+        let minorHex = String(format: "%08x", spec.minor)
+        for section in [
+            "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]",
+            "[Software\\\\Wow6432Node\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]",
+        ] {
+            sysText = upsertRegValue(in: sysText, section: section, key: "\"CurrentVersion\"", value: "\"\(spec.currentVersion)\"")
+            sysText = upsertRegValue(in: sysText, section: section, key: "\"CurrentBuild\"", value: "\"\(spec.currentBuild)\"")
+            sysText = upsertRegValue(in: sysText, section: section, key: "\"CurrentBuildNumber\"", value: "\"\(spec.currentBuild)\"")
+            sysText = upsertRegValue(in: sysText, section: section, key: "\"CurrentMajorVersionNumber\"", value: "dword:\(majorHex)")
+            sysText = upsertRegValue(in: sysText, section: section, key: "\"CurrentMinorVersionNumber\"", value: "dword:\(minorHex)")
+            sysText = upsertRegValue(in: sysText, section: section, key: "\"ProductName\"", value: "\"\(spec.productName)\"")
+            sysText = upsertRegValue(in: sysText, section: section, key: "\"CSDVersion\"", value: "\"\(spec.csdVersion)\"")
+        }
+        try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
+
+        // Keep .vulmet-prefix.json metadata in sync if present.
+        syncPrefixMetadataWinver(prefixRoot: root, version: spec.id)
+        return spec
+    }
+
+    private static func syncPrefixMetadataWinver(prefixRoot: URL, version: String) {
+        let fm = FileManager.default
+        let hasMeta = fm.fileExists(atPath: prefixRoot.appendingPathComponent(WineFontManager.prefixMetadataFileName).path)
+            || fm.fileExists(atPath: prefixRoot.appendingPathComponent(WineFontManager.legacyPrefixMetadataFileName).path)
+        if hasMeta {
+            WineFontManager.updatePrefixMetadata(root: prefixRoot, fields: ["winver": version])
+        }
+    }
+
+    private static func syncPrefixMetadataRetinaMode(prefixRoot: URL, enabled: Bool) {
+        WineFontManager.updatePrefixMetadata(
+            root: prefixRoot,
+            fields: [ContainerDisplayPolicy.metadataRetinaModeKey: enabled]
+        )
+    }
+
+    @discardableResult
+    public static func applyDLLOverrides(
+        prefixPath: String,
+        specifications: String,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> [String: String] {
+        let root = try validatePrefixRoot(prefixPath)
+        let specs = try parseDLLOverrideSpecs(specifications)
+        guard !specs.isEmpty else { return [:] }
+        return try applyDLLOverrides(
+            prefixPath: root.path,
+            overrides: specs.map { (dll: $0.name, mode: $0.mode) },
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        )
+    }
+
+    @discardableResult
+    public static func applyDLLOverrides(
+        prefixPath: String,
+        overrides: [(dll: String, mode: String)],
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> [String: String] {
+        let root = try validatePrefixRoot(prefixPath)
+        guard !overrides.isEmpty else { return [:] }
+
+        var normalizedOverrides: [(dll: String, mode: String)] = []
+        var applied: [String: String] = [:]
+        for item in overrides {
+            let rawName = item.dll.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedName = rawName.lowercased().hasSuffix(".dll")
+                ? String(rawName.dropLast(4))
+                : rawName
+            let mode = item.mode
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: " ", with: "")
+            guard !normalizedName.isEmpty, validDLLOverrideModes.contains(mode) else {
+                throw WineRegistryError.invalidDLLOverrideSpec("\(item.dll)=\(item.mode)")
+            }
+            normalizedOverrides.append((dll: normalizedName, mode: mode))
+            applied[normalizedName] = mode
+        }
+
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.dllOverridesPlan(overrides: normalizedOverrides)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return applied
+            }
+        }
+
+        let userRegURL = root.appendingPathComponent("user.reg")
+        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        for item in normalizedOverrides {
+            userText = upsertRegValue(
+                in: userText,
+                section: "[Software\\\\Wine\\\\DllOverrides]",
+                key: "\"\(item.dll)\"",
+                value: "\"\(item.mode)\""
+            )
+        }
+        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
+        return applied
+    }
+
+    public static func applyGamepadMode(
+        prefixPath: String,
+        mode: GamepadInputMode,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws {
+        let root = try validatePrefixRoot(prefixPath)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.gamepadPlan(mode: mode)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return
+            }
+        }
+
+        let spec = GamepadConfig.registrySpec(for: mode)
+        let sysRegURL = root.appendingPathComponent("system.reg")
+        var sysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        let section = GamepadRegistrySpec.wineBusSystemRegSection
+        sysText = applySectionMutations(
+            in: sysText,
+            section: section,
+            updates: [
+                ("\"Enable SDL\"", String(format: "dword:%08x", spec.enableSDL)),
+                ("\"DisableHidraw\"", String(format: "dword:%08x", spec.disableHidraw)),
+                ("\"Map Controllers\"", String(format: "dword:%08x", spec.mapControllers)),
+            ]
+        )
+        try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
+    }
+
+    /// Pure string transform syncing `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+    /// to the macOS system proxy state:
+    /// - Enabled: sets `ProxyEnable=dword:00000001`, `ProxyServer`, and Windows semicolon `ProxyOverride`
+    ///   guaranteed to include `localhost;127.0.0.1;[::1];*.local;<local>` + system `ExceptionsList`.
+    /// - Disabled: resets `ProxyEnable=dword:00000000` and removes stale `ProxyServer`.
+    public static func applyInternetSettingsProxy(
+        in userRegText: String,
+        proxy: SystemProxyConfiguration
+    ) -> String {
+        let defaultConnValue = SystemProxyConfiguration.wineRegHexValue(
+            from: proxy.defaultConnectionSettingsBinaryData()
+        )
+        var updated: String
+        if proxy.isEnabled {
+            var updates: [(key: String, value: String)] = [
+                ("\"ProxyEnable\"", "dword:00000001"),
+                ("\"ProxyOverride\"", "\"\(escapeRegString(proxy.windowsProxyOverrideValue()))\""),
+            ]
+            if let server = proxy.windowsProxyServerValue(), !server.isEmpty {
+                updates.append(("\"ProxyServer\"", "\"\(escapeRegString(server))\""))
+            }
+            updated = applySectionMutations(
+                in: userRegText,
+                section: internetSettingsSection,
+                updates: updates
+            )
+        } else {
+            updated = applySectionMutations(
+                in: userRegText,
+                section: internetSettingsSection,
+                updates: [
+                    ("\"ProxyEnable\"", "dword:00000000"),
+                ],
+                removals: ["\"ProxyServer\""]
+            )
+        }
+        return applySectionMutations(
+            in: updated,
+            section: internetSettingsConnectionsSection,
+            updates: [
+                ("\"DefaultConnectionSettings\"", defaultConnValue),
+            ]
+        )
+    }
+
+    /// Pure string transform syncing `HKLM\Software\[Wow6432Node\]Microsoft\Windows\CurrentVersion\Internet Settings\Connections\WinHttpSettings`.
+    public static func applyWinHttpProxySettings(
+        in systemRegText: String,
+        proxy: SystemProxyConfiguration
+    ) -> String {
+        let winHttpValue = SystemProxyConfiguration.wineRegHexValue(
+            from: proxy.winHttpSettingsBinaryData()
+        )
+        let step1 = applySectionMutations(
+            in: systemRegText,
+            section: internetSettingsConnectionsSection,
+            updates: [("\"WinHttpSettings\"", winHttpValue)]
+        )
+        return applySectionMutations(
+            in: step1,
+            section: winHttpConnectionsWow64Section,
+            updates: [("\"WinHttpSettings\"", winHttpValue)]
+        )
+    }
+
+    /// Synchronizes `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` in a standalone
+    /// Wine prefix to match `proxy`. No-ops cleanly if already up to date. Returns `true` if updated.
+    @discardableResult
+    public static func syncInternetSettingsProxy(
+        prefixPath: String,
+        proxy: SystemProxyConfiguration,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> Bool {
+        let root = try validatePrefixRoot(prefixPath)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let userRegURL = root.appendingPathComponent("user.reg")
+        let sysRegURL = root.appendingPathComponent("system.reg")
+        let existingText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        let existingSysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+
+        let currentEnable = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyEnable\"")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let currentServer = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyServer\"")
+        let currentOverride = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyOverride\"")
+        let currentDefaultConn = normalizeHexRegValue(
+            readRegValue(in: existingText, section: internetSettingsConnectionsSection, key: "\"DefaultConnectionSettings\"")
+        )
+        let currentWinHttp64 = normalizeHexRegValue(
+            readRegValue(in: existingSysText, section: internetSettingsConnectionsSection, key: "\"WinHttpSettings\"")
+        )
+        let currentWinHttp32 = normalizeHexRegValue(
+            readRegValue(in: existingSysText, section: winHttpConnectionsWow64Section, key: "\"WinHttpSettings\"")
+        )
+
+        let desiredEnable = proxy.isEnabled ? "dword:00000001" : "dword:00000000"
+        let desiredServer = proxy.windowsProxyServerValue().map { "\"\(escapeRegString($0))\"" }
+        let desiredOverride = proxy.isEnabled ? "\"\(escapeRegString(proxy.windowsProxyOverrideValue()))\"" : nil
+        let desiredDefaultConn = normalizeHexRegValue(
+            SystemProxyConfiguration.wineRegHexValue(from: proxy.defaultConnectionSettingsBinaryData())
+        )
+        let desiredWinHttp = normalizeHexRegValue(
+            SystemProxyConfiguration.wineRegHexValue(from: proxy.winHttpSettingsBinaryData())
+        )
+
+        let alreadyInSync: Bool
+        if proxy.isEnabled {
+            alreadyInSync = (currentEnable == desiredEnable)
+                && (currentServer == desiredServer)
+                && (currentOverride == desiredOverride)
+                && (currentDefaultConn == desiredDefaultConn)
+                && (currentWinHttp64 == desiredWinHttp)
+                && (currentWinHttp32 == desiredWinHttp)
+        } else {
+            alreadyInSync = (currentEnable == desiredEnable) && (currentServer == nil || currentServer == "\"\"")
+                && (currentDefaultConn == desiredDefaultConn)
+                && (currentWinHttp64 == desiredWinHttp)
+                && (currentWinHttp32 == desiredWinHttp)
+        }
+        if alreadyInSync {
+            return false
+        }
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.internetSettingsProxyPlan(proxy: proxy)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return true
+            }
+        }
+
+        let updated = applyInternetSettingsProxy(in: existingText, proxy: proxy)
+        try updated.write(to: userRegURL, atomically: true, encoding: .utf8)
+        let updatedSys = applyWinHttpProxySettings(in: existingSysText, proxy: proxy)
+        try updatedSys.write(to: sysRegURL, atomically: true, encoding: .utf8)
+        return true
+    }
+
+    /// Computes any missing Windows display-adapter driver metadata values required by
+    /// Unreal Engine 4/5 (`FWindowsPlatformMisc::GetGPUDriverInfo`), AMD AGS, and RE Engine.
+    /// Wine's `win32u` writes `DEVPKEY_Device_DriverProvider` under `Enum\PCI\...\Properties`
+    /// but omits `ProviderName`, `ReleaseVersion`, and `Catalyst_Version` from
+    /// `Control\Class\{4D36E968-E325-11CE-BFC1-08002BE10318}\0000`, causing UE5/AGS checks
+    /// to miss the AMD branch and treat the user driver version as empty/too low.
+    /// Never overwrites or downgrades existing version strings.
+    public static func missingDisplayDriverMetadata(
+        in systemRegText: String,
+        isAccelVK: Bool
+    ) -> [(key: String, section: String, valueName: String, data: String)] {
+        let classValues = readSectionValues(in: systemRegText, section: displayClass0000Section)
+        guard !classValues.isEmpty else { return [] }
+
+        let desc = (classValues["DriverDesc"] ?? classValues["HardwareInformation.AdapterString"] ?? "").lowercased()
+        let isAMD = isAccelVK
+            || desc.contains("amd")
+            || desc.contains("radeon")
+            || desc.contains("ati ")
+            || systemRegText.localizedCaseInsensitiveContains("Enum\\\\PCI\\\\VEN_1002&")
+        let isNVIDIA = !isAMD && (desc.contains("nvidia") || desc.contains("geforce") || desc.contains("rtx") || desc.contains("gtx"))
+        let isIntel = !isAMD && !isNVIDIA && (desc.contains("intel") || desc.contains("arc") || desc.contains("uhd") || desc.contains("iris"))
+
+        var missing: [(key: String, section: String, valueName: String, data: String)] = []
+        func addIfMissing(key: String, section: String, existing: [String: String], name: String, value: String) {
+            let existingVal = existing.first(where: { $0.key.caseInsensitiveCompare(name) == .orderedSame })?.value
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if existingVal.isEmpty {
+                missing.append((key, section, name, value))
+            }
+        }
+
+        if isAMD {
+            let radeonVer = classValues.first(where: { $0.key.caseInsensitiveCompare("RadeonSoftwareVersion") == .orderedSame })?.value
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveRadeonVer = (radeonVer?.isEmpty == false) ? radeonVer! : "28.10.10"
+            let releaseVer = "\(effectiveRadeonVer).01-261211a-AMD-Software-Adrenalin-Edition"
+
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "ProviderName",
+                value: "Advanced Micro Devices, Inc."
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "DriverVersion",
+                value: "35.0.21025.1024"
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "RadeonSoftwareEdition",
+                value: "AMD Software: Adrenalin Edition"
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "RadeonSoftwareVersion",
+                value: effectiveRadeonVer
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "Catalyst_Version",
+                value: effectiveRadeonVer
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "ReleaseVersion",
+                value: releaseVer
+            )
+
+            let cbtValues = readSectionValues(in: systemRegText, section: atiTechnologiesCBTSection)
+            addIfMissing(
+                key: WineRegistryCommandPlan.atiTechnologiesCBTKey,
+                section: atiTechnologiesCBTSection,
+                existing: cbtValues,
+                name: "ReleaseVersion",
+                value: releaseVer
+            )
+        } else if isNVIDIA {
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "ProviderName",
+                value: "NVIDIA"
+            )
+        } else if isIntel {
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "ProviderName",
+                value: "Intel Corporation"
+            )
+        }
+        return missing
+    }
+
+    /// Idempotently supplements missing Windows display-adapter driver metadata in `system.reg`.
+    /// Returns the list of supplemented value names, or empty if already complete.
+    @discardableResult
+    public static func syncDisplayDriverMetadata(
+        prefixPath: String,
+        isAccelVK: Bool,
+        forceClassResync: Bool = false,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> [String] {
+        let root = try validatePrefixRoot(prefixPath)
+        let sysRegURL = root.appendingPathComponent("system.reg")
+        guard let existingSysText = try? String(contentsOf: sysRegURL, encoding: .utf8) else {
+            return []
+        }
+        var missing = missingDisplayDriverMetadata(in: existingSysText, isAccelVK: isAccelVK)
+        if forceClassResync {
+            // On cold `wineserver` boot, Wine's `win32u.so` display init recreates
+            // `Control\Class\{4D36E968-...}\0000` in memory and may not yet have flushed
+            // `system.reg` to disk. Re-emit the non-destructive supplemental class keys
+            // (`ProviderName`, `Catalyst_Version`, `ReleaseVersion`) so live registry queries
+            // immediately observe them without overwriting Wine's `DriverVersion` / `RadeonSoftwareVersion`.
+            let classValues = readSectionValues(in: existingSysText, section: displayClass0000Section)
+            let desc = (classValues.first(where: { $0.key.caseInsensitiveCompare("DriverDesc") == .orderedSame })?.value ?? "").lowercased()
+            let hasRadeonKey = classValues.keys.contains(where: { $0.caseInsensitiveCompare("RadeonSoftwareVersion") == .orderedSame })
+            let isAMD = isAccelVK || hasRadeonKey || desc.contains("radeon") || desc.contains("amd")
+            let isNVIDIA = !isAMD && (desc.contains("nvidia") || desc.contains("geforce") || desc.contains("rtx") || desc.contains("gtx"))
+            let isIntel = !isAMD && !isNVIDIA && desc.contains("intel")
+            func appendUnique(_ key: String, _ section: String, _ name: String, _ value: String) {
+                if !missing.contains(where: { $0.key == key && $0.valueName.caseInsensitiveCompare(name) == .orderedSame }) {
+                    missing.append((key, section, name, value))
+                }
+            }
+            if isAMD {
+                let radeonVer = classValues.first(where: { $0.key.caseInsensitiveCompare("RadeonSoftwareVersion") == .orderedSame })?.value
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let effectiveRadeonVer = (radeonVer?.isEmpty == false) ? radeonVer! : "28.10.10"
+                let releaseVer = "\(effectiveRadeonVer).01-261211a-AMD-Software-Adrenalin-Edition"
+                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "Advanced Micro Devices, Inc.")
+                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "Catalyst_Version", effectiveRadeonVer)
+                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ReleaseVersion", releaseVer)
+            } else if isNVIDIA {
+                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "NVIDIA")
+            } else if isIntel {
+                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "Intel Corporation")
+            }
+        }
+        guard !missing.isEmpty else { return [] }
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            // Never block on `wineserver -w` during live post-boot resync while Steam/games are running;
+            // `wine reg add` updates the live wineserver registry immediately and wineserver flushes asynchronously.
+            let plan = WineRegistryCommandPlan.displayDriverMetadataPlan(
+                entries: missing.map { ($0.key, $0.valueName, $0.data) },
+                flushWithWineserver: !forceClassResync
+            )
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return missing.map(\.valueName)
+            }
+        }
+
+        var updated = existingSysText
+        let grouped = Dictionary(grouping: missing, by: \.section)
+        for section in grouped.keys.sorted() {
+            let items = grouped[section] ?? []
+            updated = applySectionMutations(
+                in: updated,
+                section: section,
+                updates: items.map { ("\"\($0.valueName)\"", "\"\(escapeRegString($0.data))\"") }
+            )
+        }
+        try updated.write(to: sysRegURL, atomically: true, encoding: .utf8)
+        return missing.map(\.valueName)
+    }
+
+    /// Sets `HKCU\Software\Wine\WineDbg\ShowCrashDialog = dword:00000000` when the key is absent,
+    /// matching CrossOver/Proton defaults so transient helper faults (e.g. `steamwebhelper.exe`
+    /// Chromium stack sampler or `steamsysinfo.exe`) do not freeze the UI behind a modal
+    /// `Program Error` dialog and block Steam's automatic recovery. Respects explicit user values.
+    @discardableResult
+    public static func ensureCrashDialogDisabled(
+        prefixPath: String,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> Bool {
+        let root = try validatePrefixRoot(prefixPath)
+        let userRegURL = root.appendingPathComponent("user.reg")
+        let existingUserText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        if readRegValue(in: existingUserText, section: wineDbgSection, key: "\"ShowCrashDialog\"") != nil {
+            return false
+        }
+
+        if let engine = WineRegistryEngineConfig.resolve(
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        ) {
+            let plan = WineRegistryCommandPlan.wineDbgCrashDialogPlan(showCrashDialog: false)
+            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+            if result.succeeded {
+                return true
+            }
+        }
+
+        let updated = applySectionMutations(
+            in: existingUserText,
+            section: wineDbgSection,
+            updates: [("\"ShowCrashDialog\"", "dword:00000000")]
+        )
+        try updated.write(to: userRegURL, atomically: true, encoding: .utf8)
+        return true
+    }
+
+    public static func parseWinver(userReg: String, systemReg: String) -> String {
+        if let raw = readRegValue(in: userReg, section: "[Software\\\\Wine]", key: "\"Version\"") {
+            let cleaned = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).lowercased()
+            if winverSpecs[cleaned] != nil {
+                return cleaned
+            }
+        }
+        for key in ["\"CurrentBuild\"", "\"CurrentBuildNumber\""] {
+            if let raw = readRegValue(
+                in: systemReg,
+                section: "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]",
+                key: key
+            ) {
+                let build = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                if build.hasPrefix("22") || build.hasPrefix("26") { return "win11" }
+                if ["19045", "19044", "19043", "19042", "19041", "18363", "17763", "10240"].contains(build) { return "win10" }
+                if ["9600", "9200"].contains(build) { return "win81" }
+                if ["7601", "7600"].contains(build) { return "win7" }
+                if ["2600", "3790"].contains(build) { return "winxp" }
+            }
+        }
+        if systemReg.contains("\"CurrentBuildNumber\"=\"22000\"") || systemReg.contains("Windows 11") { return "win11" }
+        if systemReg.contains("\"CurrentVersion\"=\"6.1\"") { return "win7" }
+        if systemReg.contains("\"CurrentVersion\"=\"5.1\"") { return "winxp" }
+        return "win10"
+    }
+
+    public static func cleanTemplates(supportDir: URL) throws -> Int {
+        let fm = FileManager.default
+        let templatesDir = supportDir.standardizedFileURL.appendingPathComponent("Templates", isDirectory: true)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: templatesDir.path, isDirectory: &isDir), isDir.boolValue else {
+            return 0
+        }
+        let entries = try fm.contentsOfDirectory(at: templatesDir, includingPropertiesForKeys: nil, options: [])
+        var removed = 0
+        for entry in entries {
+            if entry.lastPathComponent.hasPrefix(".") {
+                try? fm.removeItem(at: entry)
+                continue
+            }
+            try fm.removeItem(at: entry)
+            removed += 1
+        }
+        return removed
+    }
+}

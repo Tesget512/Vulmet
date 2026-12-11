@@ -12,26 +12,26 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "Port86Kit",
-            path: "Sources/Port86Kit"
+            name: "VulmetKit",
+            path: "Sources/VulmetKit"
         ),
         .executableTarget(
             name: "Vulmet",
-            dependencies: ["Port86Kit"],
-            path: "Sources/Port86"
+            dependencies: ["VulmetKit"],
+            path: "Sources/Vulmet"
         ),
         .executableTarget(
             name: "WineActivator",
-            dependencies: ["Port86Kit"],
+            dependencies: ["VulmetKit"],
             path: "Sources/WineActivator",
             linkerSettings: [
                 .linkedFramework("AppKit")
             ]
         ),
         .testTarget(
-            name: "Port86KitTests",
-            dependencies: ["Port86Kit"],
-            path: "Tests/Port86KitTests"
+            name: "VulmetKitTests",
+            dependencies: ["VulmetKit"],
+            path: "Tests/VulmetKitTests"
         )
     ]
 )

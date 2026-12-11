@@ -8,6 +8,7 @@ set -eu
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DIST_ROOT="$REPO_ROOT/dist"
 D3DMETAL_DIR="${D3DMETAL_DIR:-}"
+# Legacy compatibility: read-only fallback to PORT86_* env vars when VULMET_* is unset.
 RUNTIME_DIR="${VULMET_RUNTIME_DIR:-${PORT86_RUNTIME_DIR:-}}"
 CLI_DIR="${VULMET_CLI_DIR:-${PORT86_CLI_DIR:-}}"
 CANDIDATE=""
@@ -140,7 +141,7 @@ BUNDLED_GFX_PROBE="$REPO_ROOT/Resources/tools/vulmet-probe.exe"
 if [ ! -f "$BUNDLED_GFX_PROBE" ] && [ -x "$REPO_ROOT/scripts/build-gfx-probe.sh" ]; then
   "$REPO_ROOT/scripts/build-gfx-probe.sh" "$BUNDLED_GFX_PROBE" || true
 fi
-BUNDLED_VKD3D_ARCHIVE="$REPO_ROOT/Resources/layers/vkd3d-proton-v3.2-port86.2.tar.zst"
+BUNDLED_VKD3D_ARCHIVE="$REPO_ROOT/Resources/layers/vkd3d-proton-v3.2-vulmet.2.tar.zst"
 if [ ! -f "$BUNDLED_VKD3D_ARCHIVE" ] && [ -x "$REPO_ROOT/scripts/vkd3d-proton-patch/build-vkd3d-proton.sh" ]; then
   mkdir -p "$REPO_ROOT/Resources/layers"
   "$REPO_ROOT/scripts/vkd3d-proton-patch/build-vkd3d-proton.sh" --out-dir "$REPO_ROOT/Resources/layers" || true
@@ -207,12 +208,14 @@ if [ -n "$RUNTIME_DIR" ] || [ -n "$CLI_DIR" ]; then
     "$APP_BUNDLE/Contents/Resources/runtime/x86_64-windows" \
     "$APP_BUNDLE/Contents/Resources/runtime/x86_64-unix"
 
+  # External repo artifact names from Tesget512/GPTK_For_x86 (do not rename).
   for tool in gptk-x86 gameportingtoolkit-x86 gptk-x86-doctor; do
     [ -f "$CLI_DIR/$tool" ] || { echo "build-app: missing CLI file $CLI_DIR/$tool" >&2; exit 1; }
     cp -p "$CLI_DIR/$tool" "$APP_BUNDLE/Contents/Resources/bin/$tool"
     chmod 755 "$APP_BUNDLE/Contents/Resources/bin/$tool"
   done
   EMBED_DOCTOR="$APP_BUNDLE/Contents/Resources/bin/gptk-x86-doctor"
+  # External Python helper package shipped inside Tesget512/GPTK_For_x86 CLI dir (do not rename).
   if [ -d "$CLI_DIR/port86_core" ]; then
     rm -rf "$APP_BUNDLE/Contents/Resources/bin/port86_core"
     mkdir -p "$APP_BUNDLE/Contents/Resources/bin/port86_core"
@@ -261,7 +264,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSHumanReadableCopyright</key><string>MIT License (Combined bundle also carries GPL-3.0 / LGPL-2.1 components)</string>
+    <key>NSHumanReadableCopyright</key><string>GPL-3.0-only (Combined bundle also carries GPL-3.0 / LGPL-2.1-or-later components)</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -389,6 +392,7 @@ if [ "$INSTALL_APP" -eq 1 ]; then
   PATH="$SYS_PATH" codesign --verify --deep --strict "$INSTALLED_APP"
   if [ "$KEEP_DIST_APP" -eq 0 ]; then
     [ -x "$LSREGISTER" ] && "$LSREGISTER" -u "$APP_BUNDLE" >/dev/null 2>&1 || true
+    # Legacy cleanup: unregister any stale pre-rename dist/Port86.app LaunchServices entry.
     [ -x "$LSREGISTER" ] && "$LSREGISTER" -u "$DIST_ROOT/Port86.app" >/dev/null 2>&1 || true
     rm -rf "$APP_BUNDLE"
   fi

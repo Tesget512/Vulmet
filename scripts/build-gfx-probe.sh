@@ -1,10 +1,10 @@
 #!/bin/sh
-# Cross-compiles tools/gfx-probe/port86_gfx_probe.c into a standalone Win64 binary
+# Cross-compiles tools/gfx-probe/vulmet_gfx_probe.c into a standalone Win64 binary
 # at Resources/tools/vulmet-probe.exe using llvm-mingw.
 set -eu
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SRC="$REPO_ROOT/tools/gfx-probe/port86_gfx_probe.c"
+SRC="$REPO_ROOT/tools/gfx-probe/vulmet_gfx_probe.c"
 OUT="${1:-$REPO_ROOT/Resources/tools/vulmet-probe.exe}"
 
 find_compiler() {
