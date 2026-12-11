@@ -1,0 +1,94 @@
+# Vulmet
+
+[English](README.md) | 简体中文
+
+![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple&logoColor=white)
+![Arch x86_64](https://img.shields.io/badge/Arch-x86__64-0071C5)
+![Swift 5.9+](https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+Vulmet 是面向 Intel `x86_64` Mac 的原生 SwiftUI Windows 游戏与软件启动器、容器与图形后端管理中心。它将开源 Wine 引擎、隔离容器以及多套 Direct3D/Vulkan 转译层整合进统一的 macOS 原生界面（Bundle ID：`com.tesget512.vulmet`）。
+
+## 核心亮点
+
+- **多图形后端调度**：按应用或容器自由切换 `AccelVK (RADV)`、`D3DMetal-x86`、`DXVK-macOS`、`DXMT` 与 `WineD3D`，支持自动回退并内置 `vkd3d-proton-v3.2-port86.2`。
+- **原生 macOS 体验**：纯 SwiftUI 界面，内置简体中文 / English 双语切换、访达「打开方式 -> Vulmet」（`.exe` / `.msi` / `.bat` / `.cmd`）、菜单栏快捷控制与可定制性能 HUD。
+- **Steam 与容器全链路适配**：支持任意容器内的多盘符 Steam 游戏扫描、独立冷启动生命周期追踪、严格前缀隔离以及 macOS 全通道系统代理同步。
+- **中文与桌面软件开箱即用**：零冗余中文字体管线与 Visual Novel / Galgame 字体替换、原生静默运行库安装器，以及 Electron / Chromium 2D 软件自动兼容回退。
+
+## 图形后端
+
+| 后端 | 支持 API | 底层链路 | 适用场景 | 核心特性 |
+|---|---|---|---|---|
+| **AccelVK (RADV)** | Direct3D 10/11/12、Vulkan 1.4 | `DX10/11/12 -> vkd3d-proton / DXVK -> Mesa RADV -> IOAccelerator` | AMD RDNA 显卡上的现代 3D 与 DX12 游戏 | 零 `Metal.framework` 的原生 Vulkan 1.4 驱动路径；内置 `vkd3d-proton-v3.2-port86.2`，提供 Tiled/Reserved Resources 兼容模拟（`emulate_tiled_resources`）与 `allow_fl_without_sparse`。 |
+| **D3DMetal-x86** | Direct3D 10/11/12、DXGI | `DX10/11/12 -> D3DMetal-x86 -> Metal 3` | Intel Mac 主力 Metal 3 游戏后端 | 在支持 Metal 3 的 AMD/Intel GPU 上拥有广泛的 DX11/DX12 兼容性；支持运行时自动发现或通过 `--d3dmetal-dir` 打入整合包。 |
+| **DXVK (DXVK-macOS)** | Direct3D 10/11 | `DX10/11 -> DXVK-macOS -> MoltenVK -> Metal` | DirectX 10/11 游戏与 Steam 客户端界面隔离 | 自动关闭 MoltenVK Argument Buffers，保持 `steamwebhelper.exe` 商店与库界面清晰稳定。 |
+| **DXMT** | Direct3D 10/11 | `DX10/11 -> DXMT -> 原生 Metal` | Intel Mac 下的实验性 DX10/11 后端 | 跳过 MoltenVK，将 Direct3D 10/11 直接转译至原生 Metal。 |
+| **WineD3D** | Direct3D 9/10/11、OpenGL | Wine 内置 `WineD3D` | 2D 桌面软件、视觉小说、Electron / Chromium | 轻量兜底渲染；自动识别 Electron / Chromium 应用并在需要时回退至软件渲染参数。 |
+
+## 核心功能
+
+| 模块 | 能力摘要 |
+|---|---|
+| **零门槛导入与库管理** | 支持拖拽或访达「打开方式 -> Vulmet」运行 `.exe` / `.msi` 安装包；支持绿色便携目录零拷贝软链导入；自动提取 PE 图标并扫描 DLL 依赖；提供收藏、时长统计、自定义封面、启动预设、存档备份、菜单栏快捷控制与性能 HUD。 |
+| **Steam 集成与生命周期** | 通用多盘符 Steam 扫描器，解析任意容器内的 `libraryfolders.vdf` 与 `dosdevices/` 挂载盘符；与普通条目平等注册至主页；内建 CEF 黑屏缓解及与 Steam 宿主解耦的冷启动游戏进程追踪，停止游戏不会误杀 Steam。 |
+| **容器、代理与显示元数据** | 严格前缀隔离、容器槽位引擎继承、外部前缀挂载、`.tar.gz` 备份/恢复、Retina 与 DPI 缩放、实时进程监视；将 macOS 原生系统代理全通道同步至环境变量、`ALL_PROXY`、WinHTTP 与 `DefaultConnectionSettings`；冷启动 `wineserver` 后自动补全并幂等同步 Display Class 显卡驱动注册表元数据。 |
+| **中文字体与视觉小说适配** | 思源系列与霞鹜中文字体多字重目录，打包为零冗余 `.ttc` 别名并自动完成 Windows 字体映射与冲突字体隔离；提供 Visual Novel / Galgame 专用字体替换；内置常用运行库原生静默安装器及分类 Winetricks 浏览器。 |
+| **Wine 引擎、图形层与诊断** | 内置 SHA-256 校验引擎目录（WineCX、WineCX Rebased、Gcenx Staging/Devel/Wine 12 RC，同时兼容只读 CrossOver 容器）；一键下载并自动同步 AccelVK、`vkd3d-proton`、DXVK、DXMT 与 D3DMetal-x86；统一着色器缓存管理并内置 Win64 图形/音频探针（`vulmet-probe.exe`）。 |
+
+## 运行与构建环境
+
+| 项目 | 要求 |
+|---|---|
+| **操作系统** | macOS 14.0+（最低要求）；已在 macOS 26.x 实测验证 |
+| **架构** | Intel `x86_64` |
+| **显卡** | 使用 `AccelVK (RADV)` 推荐 AMD RDNA2/RDNA1（已在 Radeon RX 6750 GRE 12GB 实机验证）；使用 `D3DMetal-x86`、`DXVK`、`DXMT` 需支持 Metal 3 的 AMD 或 Intel GPU；`WineD3D` 适用于任意 macOS 支持的显卡 |
+| **构建依赖** | Xcode Command Line Tools（`DEVELOPER_DIR=/Library/Developer/CommandLineTools`）与 Swift 5.9+，构建时使用标准苹果 CLT 路径（`/usr/bin:/bin:/usr/sbin:/sbin`） |
+| **应用与数据路径** | Bundle ID `com.tesget512.vulmet`；应用路径 `/Applications/Vulmet.app`；默认支持目录 `~/Library/Application Support/Vulmet/`（缓存位于 `~/Library/Caches/Vulmet/`，日志位于 `~/Library/Logs/Vulmet/`） |
+
+## 构建与打包
+
+构建原生 macOS 二进制时请始终使用标准系统 `PATH`，避免 MinGW / Wine 工具链干扰编译。
+
+### 常用命令
+
+```sh
+# 运行测试套件
+swift test
+
+# 构建纯 UI 版 Vulmet.app 并安装到 /Applications
+#（自动清理 dist/Vulmet.app 并刷新 LaunchServices 去重）
+DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+  ./scripts/build-app.sh --install
+
+# 构建内置 D3DMetal-x86 的整合版 Vulmet.app 并安装
+DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+  ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-macos-x86_64 --install
+```
+
+如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.1.0-preview`。
+
+### `scripts/build-app.sh` 主要参数
+
+| 参数 | 说明 |
+|---|---|
+| `--install` | 将签名后的 `Vulmet.app` 安装至 `/Applications`（或 `--install-dir`），默认删除 `dist/Vulmet.app` 并刷新 LaunchServices 以避免重复图标。 |
+| `--install-dir <dir>` | 指定 `--install` 的目标安装目录（默认 `/Applications`）。 |
+| `--d3dmetal-dir <dir>` | 将解压后的 `D3DMetal-x86` 发布目录（含 `bin/`、`lib/`、`share/`）一并打包进 `Vulmet.app/Contents/Resources/`。 |
+| `--runtime-dir <dir>` / `--cli-dir <dir>` | 手动指定 `D3DMetal-x86` 运行时或 `gptk-x86` CLI 目录，覆盖 `--d3dmetal-dir` 自动探测结果。 |
+| `--out-dir <dir>` | 指定打包产物及 `.zip` / `.sha256` 的输出目录（默认 `./dist`）。 |
+| `--candidate <label>` | 生成并行测试的候选版包（`Vulmet (<label>).app`），使用独立候选 Bundle ID。 |
+| `--keep-dist-app` | 执行 `--install` 后保留 `dist/Vulmet.app`，不自动清理。 |
+
+> **兼容性说明**：可通过环境变量 `VULMET_DATA_DIR` 自定义支持目录（同时向后兼容 `PORT86_DATA_DIR`）。SwiftPM 内部共享库 target 目前仍保留 `Port86Kit` 命名以维持源码兼容。
+
+## 关联项目与许可证
+
+| 仓库 | 角色定位 | 许可证 |
+|---|---|---|
+| **[Tesget512/Vulmet](https://github.com/Tesget512/Vulmet)** *（本仓库）* | macOS 原生 SwiftUI 启动器、容器与图形后端管理中心 | [MIT](LICENSE) |
+| **[Tesget512/AccelVK](https://github.com/Tesget512/AccelVK)** | 纯用户态 Vulkan 1.4 驱动（基于 `IOAccelerator` 的 Mesa RADV + ACO，零 `Metal.framework`） | `GPL-3.0-only` |
+| **[Tesget512/GPTK_For_x86](https://github.com/Tesget512/GPTK_For_x86)** | `gptk-x86` 命令行工具、运行时加载器、诊断工具与测试套件 | `GPL-3.0` |
+| **[Tesget512/mullion](https://github.com/Tesget512/mullion)** *（`x86-d3dmetal` 分支）* | `D3DMetal-x86` Direct3D 10/11/12 至 Metal 3 转译引擎 | `LGPL-2.1-or-later` |
+
+**整合包分发说明**：通过 `--d3dmetal-dir` 构建的整合版 `Vulmet.app` 除包含 `MIT` 协议的 `Vulmet` 本体外，还包含 `GPL-3.0`（`gptk-x86`、`gptk-x86-doctor`）与 `LGPL-2.1-or-later`（`D3DMetal-x86`）组件，分发二进制整合包时须遵循对应协议的源码提供义务。
