@@ -222,6 +222,19 @@ struct VulmetApp: App {
         VulmetDefaults.migrateAllLegacyKeys()
     }
 
+    // Deduplicate write-backs from AppKit's `NSSceneStatusItem` KVO so unchanged values
+    // never trigger redundant `UserDefaults` writes or scene-graph invalidation.
+    private var menuBarInsertedBinding: Binding<Bool> {
+        Binding(
+            get: { menuBarEnabled },
+            set: { newValue in
+                if menuBarEnabled != newValue {
+                    menuBarEnabled = newValue
+                }
+            }
+        )
+    }
+
     var body: some Scene {
         WindowGroup("Vulmet", id: "main") {
             MainWindowView(
@@ -281,7 +294,7 @@ struct VulmetApp: App {
             }
         }
 
-        MenuBarExtra("Vulmet", systemImage: "gamecontroller.fill", isInserted: $menuBarEnabled) {
+        MenuBarExtra("Vulmet", systemImage: "gamecontroller.fill", isInserted: menuBarInsertedBinding) {
             VulmetMenuBarView(
                 service: service,
                 store: libraryStore,

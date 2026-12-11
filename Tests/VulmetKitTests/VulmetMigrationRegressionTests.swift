@@ -66,6 +66,30 @@ final class VulmetMigrationRegressionTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: VulmetDefaults.Keys.legacyGlobalSteamUIScale), "1.5")
     }
 
+    func testMenuBarAppStorageKeyIsDotFreeAndMigratesTransitionalDottedKey() {
+        XCTAssertFalse(
+            VulmetDefaults.Keys.menuBarEnabled.contains("."),
+            "MenuBarExtra @AppStorage key must not contain '.' to avoid SwiftUI NSUserDefaultsDidChangeNotification invalidation loops"
+        )
+        XCTAssertEqual(VulmetDefaults.Keys.menuBarEnabled, "vulmetMenuBarEnabled")
+
+        let suiteName = "org.vulmet.app.tests.menubar-migration.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to allocate isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(false, forKey: VulmetDefaults.Keys.legacyDottedMenuBarEnabled)
+        defaults.set(true, forKey: VulmetDefaults.Keys.legacyMenuBarEnabled)
+        VulmetDefaults.migrateAllLegacyKeys(in: defaults)
+        XCTAssertEqual(
+            defaults.object(forKey: VulmetDefaults.Keys.menuBarEnabled) as? Bool,
+            false,
+            "Transitional vulmet.menuBarEnabled preference must migrate into vulmetMenuBarEnabled"
+        )
+    }
+
     // MARK: - Environment Variable Precedence
 
     func testEnvironmentPrecedencePrefersVulmetOverPort86() {

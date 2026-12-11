@@ -225,7 +225,8 @@ public struct SystemProxyConfiguration: Equatable, Sendable {
             appendUInt32LE(0x00)
         }
         appendUInt32LE(0x00) // AutoConfigURL length = 0
-        data.append(contentsOf: [UInt8](repeating: 0, count: 32))
+        // Match upstream Wine `dlls/wininet/internet.c` (`save_connection_settings`: `sizeof(DWORD) * 10`).
+        data.append(contentsOf: [UInt8](repeating: 0, count: 40))
         return data
     }
 

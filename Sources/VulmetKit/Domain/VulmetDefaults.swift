@@ -32,9 +32,13 @@ public enum VulmetDefaults {
         // Safe to remove once pre-Vulmet preferences are no longer supported.
         public static let legacyHUDCorner = "port86.hud.corner"
 
-        public static let menuBarEnabled = "vulmet.menuBarEnabled"
+        // Must remain dot-free: SwiftUI `@AppStorage` bound to `MenuBarExtra(isInserted:)` falls back
+        // from direct UserDefaults KVO to `UserDefaults.didChangeNotification` when the key contains `.`,
+        // causing a synchronous main-thread invalidation loop with `NSSceneStatusItem._setVisible:temporary:`.
+        public static let menuBarEnabled = "vulmetMenuBarEnabled"
         // Legacy compatibility: preserves MenuBarExtra visibility toggle across Port86 -> Vulmet upgrade.
         // Safe to remove once pre-Vulmet preferences are no longer supported.
+        public static let legacyDottedMenuBarEnabled = "vulmet.menuBarEnabled"
         public static let legacyMenuBarEnabled = "port86MenuBarEnabled"
     }
 
@@ -62,6 +66,7 @@ public enum VulmetDefaults {
             (Keys.managedSteamPrefixPath, Keys.legacyManagedSteamPrefixPath),
             (Keys.hudGlobalMode, Keys.legacyHUDGlobalMode),
             (Keys.hudCorner, Keys.legacyHUDCorner),
+            (Keys.menuBarEnabled, Keys.legacyDottedMenuBarEnabled),
             (Keys.menuBarEnabled, Keys.legacyMenuBarEnabled),
         ]
         for (newKey, legacyKey) in pairs {

@@ -467,7 +467,7 @@ extension BackendService {
                 frameworksDir: baseEngine.frameworksDir
             ), didSyncProxy {
                 proxySyncNote = effectiveAppProxy.isEnabled
-                    ? "[Vulmet Proxy] Synced WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=1 ProxyServer=\(effectiveAppProxy.windowsProxyServerValue() ?? "") ProxyOverride=\(effectiveAppProxy.windowsProxyOverrideValue()) (steam.exe WinHTTP isolated)"
+                    ? "[Vulmet Proxy] Synced WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=1 ProxyServer=\(effectiveAppProxy.windowsProxyServerValue() ?? "") ProxyOverride=\(effectiveAppProxy.windowsProxyOverrideValue())"
                     : "[Vulmet Proxy] Reset WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=0 (macOS system proxy disabled)"
             }
 
