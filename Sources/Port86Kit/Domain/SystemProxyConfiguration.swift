@@ -158,6 +158,87 @@ public struct SystemProxyConfiguration: Equatable, Sendable {
         return parts.isEmpty ? nil : parts.joined(separator: ";")
     }
 
+    /// Formats the WinHTTP proxy string (`WinHttpSettings` does not support `socks=` endpoints).
+    public func winHttpProxyServerValue() -> String? {
+        if let httpProxy, let httpsProxy, httpProxy.hostPort == httpsProxy.hostPort {
+            return httpProxy.hostPort
+        }
+        var parts: [String] = []
+        if let httpProxy {
+            parts.append("http=\(httpProxy.hostPort)")
+        }
+        if let httpsProxy {
+            parts.append("https=\(httpsProxy.hostPort)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: ";")
+    }
+
+    /// Encodes the `REG_BINARY` blob for
+    /// `HKLM\Software\[Wow6432Node\]Microsoft\Windows\CurrentVersion\Internet Settings\Connections\WinHttpSettings`
+    /// matching Wine's `winhttp.dll` (`WinHttpGetDefaultProxyConfiguration` / `WinHttpSetDefaultProxyConfiguration`).
+    public func winHttpSettingsBinaryData() -> Data {
+        var data = Data()
+        func appendUInt32LE(_ value: UInt32) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        appendUInt32LE(0x18)
+        appendUInt32LE(0x00)
+        if let server = winHttpProxyServerValue(), !server.isEmpty {
+            let proxyBytes = Data(server.utf8)
+            let bypassBytes = Data(windowsProxyOverrideValue().utf8)
+            appendUInt32LE(0x03) // PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY
+            appendUInt32LE(UInt32(proxyBytes.count))
+            data.append(proxyBytes)
+            appendUInt32LE(UInt32(bypassBytes.count))
+            data.append(bypassBytes)
+        } else {
+            appendUInt32LE(0x01) // PROXY_TYPE_DIRECT (no proxy)
+            appendUInt32LE(0x00)
+            appendUInt32LE(0x00)
+        }
+        return data
+    }
+
+    /// Encodes the `REG_BINARY` blob for
+    /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections\DefaultConnectionSettings`
+    /// used by WinINet, WinHTTP (`WinHttpGetIEProxyConfigForCurrentUser`), Chromium/Electron, and .NET.
+    public func defaultConnectionSettingsBinaryData() -> Data {
+        var data = Data()
+        func appendUInt32LE(_ value: UInt32) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        appendUInt32LE(0x46) // Windows/IE DefaultConnectionSettings header version
+        appendUInt32LE(0x01) // change counter
+        if isEnabled, let server = windowsProxyServerValue(), !server.isEmpty {
+            let proxyBytes = Data(server.utf8)
+            let bypassBytes = Data(windowsProxyOverrideValue().utf8)
+            appendUInt32LE(0x03) // PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY
+            appendUInt32LE(UInt32(proxyBytes.count))
+            data.append(proxyBytes)
+            appendUInt32LE(UInt32(bypassBytes.count))
+            data.append(bypassBytes)
+        } else {
+            appendUInt32LE(0x01) // PROXY_TYPE_DIRECT
+            appendUInt32LE(0x00)
+            appendUInt32LE(0x00)
+        }
+        appendUInt32LE(0x00) // AutoConfigURL length = 0
+        data.append(contentsOf: [UInt8](repeating: 0, count: 32))
+        return data
+    }
+
+    /// Formats binary data as continuous uppercase hex suitable for `reg add /t REG_BINARY /d <HEX>`.
+    public static func regAddHexString(from data: Data) -> String {
+        data.map { String(format: "%02X", $0) }.joined()
+    }
+
+    /// Formats binary data as a Wine `.reg` value (`hex:18,00,...`).
+    public static func wineRegHexValue(from data: Data) -> String {
+        "hex:" + data.map { String(format: "%02x", $0) }.joined(separator: ",")
+    }
+
     /// Builds a `URLSessionConfiguration.connectionProxyDictionary` matching the active macOS system proxy,
     /// including `ExceptionsList` with mandatory loopback protection. Returns `nil` when disabled.
     public func urlSessionProxyDictionary() -> [AnyHashable: Any]? {
@@ -199,7 +280,7 @@ public struct SystemProxyConfiguration: Equatable, Sendable {
             env["https_proxy"] = httpsProxy.urlString
             env["HTTPS_PROXY"] = httpsProxy.urlString
         }
-        if httpProxy == nil && httpsProxy == nil, let socksProxy {
+        if let socksProxy {
             env["all_proxy"] = socksProxy.urlString
             env["ALL_PROXY"] = socksProxy.urlString
         }

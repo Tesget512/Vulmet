@@ -5,6 +5,7 @@ public enum WineRegistryValueType: String, Equatable, Sendable {
     case sz = "REG_SZ"
     case dword = "REG_DWORD"
     case expandSZ = "REG_EXPAND_SZ"
+    case binary = "REG_BINARY"
 }
 
 public struct WineRegistryEngineConfig: Equatable, Sendable {
@@ -105,6 +106,9 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
     public static let dllOverridesKey = #"HKCU\Software\Wine\DllOverrides"#
     public static let valveSteamKey = #"HKCU\Software\Valve\Steam"#
     public static let internetSettingsKey = #"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"#
+    public static let internetSettingsConnectionsUserKey = #"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
+    public static let winHttpConnectionsMachineKey = #"HKLM\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
+    public static let winHttpConnectionsWow64Key = #"HKLM\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
 
     public let wineInvocations: [[String]]
     public let flushWithWineserver: Bool
@@ -228,6 +232,8 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
     public static func internetSettingsProxyPlan(
         proxy: SystemProxyConfiguration
     ) -> WineRegistryCommandPlan {
+        let defaultConnHex = SystemProxyConfiguration.regAddHexString(from: proxy.defaultConnectionSettingsBinaryData())
+        let winHttpHex = SystemProxyConfiguration.regAddHexString(from: proxy.winHttpSettingsBinaryData())
         if proxy.isEnabled {
             var invocations: [[String]] = [
                 regAddArguments(key: internetSettingsKey, valueName: "ProxyEnable", type: .dword, data: "1"),
@@ -243,12 +249,48 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
                     regAddArguments(key: internetSettingsKey, valueName: "ProxyServer", type: .sz, data: server)
                 )
             }
+            invocations.append(regAddArguments(
+                key: internetSettingsConnectionsUserKey,
+                valueName: "DefaultConnectionSettings",
+                type: .binary,
+                data: defaultConnHex
+            ))
+            invocations.append(regAddArguments(
+                key: winHttpConnectionsMachineKey,
+                valueName: "WinHttpSettings",
+                type: .binary,
+                data: winHttpHex
+            ))
+            invocations.append(regAddArguments(
+                key: winHttpConnectionsWow64Key,
+                valueName: "WinHttpSettings",
+                type: .binary,
+                data: winHttpHex
+            ))
             return WineRegistryCommandPlan(wineInvocations: invocations, flushWithWineserver: true)
         }
         return WineRegistryCommandPlan(
             wineInvocations: [
                 regAddArguments(key: internetSettingsKey, valueName: "ProxyEnable", type: .dword, data: "0"),
                 regAddArguments(key: internetSettingsKey, valueName: "ProxyServer", type: .sz, data: ""),
+                regAddArguments(
+                    key: internetSettingsConnectionsUserKey,
+                    valueName: "DefaultConnectionSettings",
+                    type: .binary,
+                    data: defaultConnHex
+                ),
+                regAddArguments(
+                    key: winHttpConnectionsMachineKey,
+                    valueName: "WinHttpSettings",
+                    type: .binary,
+                    data: winHttpHex
+                ),
+                regAddArguments(
+                    key: winHttpConnectionsWow64Key,
+                    valueName: "WinHttpSettings",
+                    type: .binary,
+                    data: winHttpHex
+                ),
             ],
             flushWithWineserver: true
         )

@@ -404,4 +404,75 @@ final class SystemProxyAndDownloadCDNTests: XCTestCase {
         XCTAssertEqual(finished?.progress, 1.0)
         XCTAssertEqual(finished?.isCancellable, false)
     }
+
+    func testCombinedHTTPHTTPSSOCKSSetsAllProxyAndSyncsWinHttpAndDefaultConnectionSettings() throws {
+        let combined = SystemProxyConfiguration.parse(cfSettings: [
+            "HTTPEnable": 1,
+            "HTTPProxy": "127.0.0.1",
+            "HTTPPort": 7890,
+            "HTTPSEnable": 1,
+            "HTTPSProxy": "127.0.0.1",
+            "HTTPSPort": 7890,
+            "SOCKSEnable": 1,
+            "SOCKSProxy": "127.0.0.1",
+            "SOCKSPort": 7890,
+            "ExceptionsList": ["192.168.0.0/16"],
+        ])
+        let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/test-prefix",
+            systemProxy: combined
+        ))
+        XCTAssertEqual(env["HTTP_PROXY"], "http://127.0.0.1:7890")
+        XCTAssertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:7890")
+        XCTAssertEqual(env["ALL_PROXY"], "socks5://127.0.0.1:7890")
+        XCTAssertEqual(env["all_proxy"], "socks5://127.0.0.1:7890")
+
+        // Validate Wine WinHttpSettings binary layout: [0x18, 0x00, 0x03, proxyLen, proxyASCII, bypassLen, bypassASCII]
+        let winHttpData = combined.winHttpSettingsBinaryData()
+        XCTAssertGreaterThan(winHttpData.count, 20)
+        let headerVer = winHttpData.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
+        let flags = winHttpData.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt32.self) }
+        let proxyLen = winHttpData.withUnsafeBytes { $0.load(fromByteOffset: 12, as: UInt32.self) }
+        XCTAssertEqual(UInt32(littleEndian: headerVer), 0x18)
+        XCTAssertEqual(UInt32(littleEndian: flags), 0x03)
+        XCTAssertEqual(Int(UInt32(littleEndian: proxyLen)), "127.0.0.1:7890".utf8.count)
+        let proxySlice = String(data: winHttpData[16..<(16 + Int(UInt32(littleEndian: proxyLen)))], encoding: .utf8)
+        XCTAssertEqual(proxySlice, "127.0.0.1:7890")
+
+        // Sync into temp prefix and verify idempotency + both 64-bit & Wow6432Node WinHttpSettings + DefaultConnectionSettings
+        let prefix = try makeTempDir("winhttp-sync")
+        defer { try? FileManager.default.removeItem(at: prefix) }
+        let firstSync = try WineRegistryEditor.syncInternetSettingsProxy(prefixPath: prefix.path, proxy: combined)
+        XCTAssertTrue(firstSync)
+        let secondSync = try WineRegistryEditor.syncInternetSettingsProxy(prefixPath: prefix.path, proxy: combined)
+        XCTAssertFalse(secondSync, "Repeated sync with identical proxy config must be a no-op")
+
+        let userReg = try String(contentsOf: prefix.appendingPathComponent("user.reg"), encoding: .utf8)
+        let sysReg = try String(contentsOf: prefix.appendingPathComponent("system.reg"), encoding: .utf8)
+        XCTAssertNotNil(WineRegistryEditor.readRegValue(
+            in: userReg,
+            section: WineRegistryEditor.internetSettingsConnectionsSection,
+            key: "\"DefaultConnectionSettings\""
+        ))
+        XCTAssertNotNil(WineRegistryEditor.readRegValue(
+            in: sysReg,
+            section: WineRegistryEditor.internetSettingsConnectionsSection,
+            key: "\"WinHttpSettings\""
+        ))
+        XCTAssertNotNil(WineRegistryEditor.readRegValue(
+            in: sysReg,
+            section: WineRegistryEditor.winHttpConnectionsWow64Section,
+            key: "\"WinHttpSettings\""
+        ))
+
+        // Disabling proxy resets WinHttpSettings to 20-byte DIRECT blob (flags=1)
+        let disabledSync = try WineRegistryEditor.syncInternetSettingsProxy(prefixPath: prefix.path, proxy: .disabled)
+        XCTAssertTrue(disabledSync)
+        let disabledData = SystemProxyConfiguration.disabled.winHttpSettingsBinaryData()
+        XCTAssertEqual(disabledData.count, 20)
+        let disabledFlags = disabledData.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt32.self) }
+        XCTAssertEqual(UInt32(littleEndian: disabledFlags), 0x01)
+    }
 }

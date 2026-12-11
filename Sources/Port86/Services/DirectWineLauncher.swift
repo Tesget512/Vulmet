@@ -452,18 +452,22 @@ extension BackendService {
 
             // Synchronize container-level High Resolution Mode (`RetinaMode="N"` or `"Y"`) into
             // `user.reg` on every non-IPC launch without ever modifying macOS system HiDPI.
+            // Always sync Windows registry proxy channels (WinINet, DefaultConnectionSettings,
+            // and 64/32-bit WinHTTP) even on Steam IPC handoff so child games spawned by an
+            // already-running Steam still observe live macOS system proxy toggles.
+            if let didSyncProxy = try? WineRegistryEditor.syncInternetSettingsProxy(
+                prefixPath: item.winePrefix,
+                proxy: effectiveAppProxy,
+                wineBinaryPath: baseEngine.runner,
+                wineserverPath: baseWineserverPath,
+                frameworksDir: baseEngine.frameworksDir
+            ), didSyncProxy {
+                proxySyncNote = effectiveAppProxy.isEnabled
+                    ? "[Vulmet Proxy] Synced WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=1 ProxyServer=\(effectiveAppProxy.windowsProxyServerValue() ?? "") ProxyOverride=\(effectiveAppProxy.windowsProxyOverrideValue())"
+                    : "[Vulmet Proxy] Reset WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=0 (macOS system proxy disabled)"
+            }
+
             if !steamIPCHandoff {
-                if let didSyncProxy = try? WineRegistryEditor.syncInternetSettingsProxy(
-                    prefixPath: item.winePrefix,
-                    proxy: effectiveAppProxy,
-                    wineBinaryPath: baseEngine.runner,
-                    wineserverPath: baseWineserverPath,
-                    frameworksDir: baseEngine.frameworksDir
-                ), didSyncProxy {
-                    proxySyncNote = effectiveAppProxy.isEnabled
-                        ? "[Vulmet Proxy] Synced Internet Settings ProxyEnable=1 ProxyServer=\(effectiveAppProxy.windowsProxyServerValue() ?? "") ProxyOverride=\(effectiveAppProxy.windowsProxyOverrideValue())"
-                        : "[Vulmet Proxy] Reset Internet Settings ProxyEnable=0 (macOS system proxy disabled)"
-                }
                 if let audioRepair = try? PrefixAudioHealthInspector.repair(prefixPath: item.winePrefix),
                    audioRepair.didChange {
                     var parts: [String] = []

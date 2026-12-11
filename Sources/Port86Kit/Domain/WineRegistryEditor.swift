@@ -49,6 +49,10 @@ public enum WineRegistryError: LocalizedError, Equatable {
 public enum WineRegistryEditor {
     public static let internetSettingsSection =
         "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings]"
+    public static let internetSettingsConnectionsSection =
+        "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\\\\Connections]"
+    public static let winHttpConnectionsWow64Section =
+        "[Software\\\\Wow6432Node\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\\\\Connections]"
 
     public static let winverSpecs: [String: WinverSpec] = [
         "win11": WinverSpec(
@@ -373,7 +377,8 @@ public enum WineRegistryEditor {
         if let sIdx = sectionIdx {
             var updatedKeys = Set<String>()
             var newBody: [String] = []
-            for i in (sIdx + 1)..<nextSectionIdx {
+            var i = sIdx + 1
+            while i < nextSectionIdx {
                 let line = lines[i]
                 if let parsed = splitRegLine(line) {
                     let norm = normalizedKeyForComparison(parsed.key)
@@ -382,13 +387,26 @@ public enum WineRegistryEditor {
                             newBody.append("\(replacement.key)=\(replacement.value)")
                             updatedKeys.insert(norm)
                         }
+                        var cursor = i
+                        while cursor + 1 < nextSectionIdx,
+                              lines[cursor].trimmingCharacters(in: .whitespaces).hasSuffix("\\") {
+                            cursor += 1
+                        }
+                        i = cursor + 1
                         continue
                     }
                     if removalNorms.contains(norm) {
+                        var cursor = i
+                        while cursor + 1 < nextSectionIdx,
+                              lines[cursor].trimmingCharacters(in: .whitespaces).hasSuffix("\\") {
+                            cursor += 1
+                        }
+                        i = cursor + 1
                         continue
                     }
                 }
                 newBody.append(line)
+                i += 1
             }
 
             var insertIdx = 0
@@ -451,20 +469,41 @@ public enum WineRegistryEditor {
         let targetLower = section.lowercased()
         let targetKeyNorm = normalizedKeyForComparison(key)
         var inSection = false
-        for rawLine in text.components(separatedBy: .newlines) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        let lines = text.components(separatedBy: .newlines)
+        var idx = 0
+        while idx < lines.count {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("[") {
                 let low = trimmed.lowercased()
                 inSection = (low == targetLower || low.hasPrefix(targetLower + " "))
+                idx += 1
                 continue
             }
             if inSection,
                let parsed = splitRegLine(trimmed),
                normalizedKeyForComparison(parsed.key) == targetKeyNorm {
-                return parsed.value
+                var combined = parsed.value
+                while combined.hasSuffix("\\"), idx + 1 < lines.count {
+                    combined.removeLast()
+                    idx += 1
+                    combined += lines[idx].trimmingCharacters(in: .whitespaces)
+                }
+                return combined
             }
+            idx += 1
         }
         return nil
+    }
+
+    /// Canonicalizes a Wine `hex:...` registry value for equality checks regardless of line wrapping or case.
+    public static func normalizeHexRegValue(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .replacingOccurrences(of: "\\", with: "")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .joined()
+            .lowercased()
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     public static func readSectionValues(in text: String, section: String) -> [String: String] {
@@ -844,6 +883,10 @@ public enum WineRegistryEditor {
         in userRegText: String,
         proxy: SystemProxyConfiguration
     ) -> String {
+        let defaultConnValue = SystemProxyConfiguration.wineRegHexValue(
+            from: proxy.defaultConnectionSettingsBinaryData()
+        )
+        var updated: String
         if proxy.isEnabled {
             var updates: [(key: String, value: String)] = [
                 ("\"ProxyEnable\"", "dword:00000001"),
@@ -852,19 +895,47 @@ public enum WineRegistryEditor {
             if let server = proxy.windowsProxyServerValue(), !server.isEmpty {
                 updates.append(("\"ProxyServer\"", "\"\(escapeRegString(server))\""))
             }
-            return applySectionMutations(
+            updated = applySectionMutations(
                 in: userRegText,
                 section: internetSettingsSection,
                 updates: updates
             )
+        } else {
+            updated = applySectionMutations(
+                in: userRegText,
+                section: internetSettingsSection,
+                updates: [
+                    ("\"ProxyEnable\"", "dword:00000000"),
+                ],
+                removals: ["\"ProxyServer\""]
+            )
         }
         return applySectionMutations(
-            in: userRegText,
-            section: internetSettingsSection,
+            in: updated,
+            section: internetSettingsConnectionsSection,
             updates: [
-                ("\"ProxyEnable\"", "dword:00000000"),
-            ],
-            removals: ["\"ProxyServer\""]
+                ("\"DefaultConnectionSettings\"", defaultConnValue),
+            ]
+        )
+    }
+
+    /// Pure string transform syncing `HKLM\Software\[Wow6432Node\]Microsoft\Windows\CurrentVersion\Internet Settings\Connections\WinHttpSettings`.
+    public static func applyWinHttpProxySettings(
+        in systemRegText: String,
+        proxy: SystemProxyConfiguration
+    ) -> String {
+        let winHttpValue = SystemProxyConfiguration.wineRegHexValue(
+            from: proxy.winHttpSettingsBinaryData()
+        )
+        let step1 = applySectionMutations(
+            in: systemRegText,
+            section: internetSettingsConnectionsSection,
+            updates: [("\"WinHttpSettings\"", winHttpValue)]
+        )
+        return applySectionMutations(
+            in: step1,
+            section: winHttpConnectionsWow64Section,
+            updates: [("\"WinHttpSettings\"", winHttpValue)]
         )
     }
 
@@ -881,25 +952,48 @@ public enum WineRegistryEditor {
         let root = try validatePrefixRoot(prefixPath)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let userRegURL = root.appendingPathComponent("user.reg")
+        let sysRegURL = root.appendingPathComponent("system.reg")
         let existingText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        let existingSysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
 
         let currentEnable = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyEnable\"")?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         let currentServer = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyServer\"")
         let currentOverride = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyOverride\"")
+        let currentDefaultConn = normalizeHexRegValue(
+            readRegValue(in: existingText, section: internetSettingsConnectionsSection, key: "\"DefaultConnectionSettings\"")
+        )
+        let currentWinHttp64 = normalizeHexRegValue(
+            readRegValue(in: existingSysText, section: internetSettingsConnectionsSection, key: "\"WinHttpSettings\"")
+        )
+        let currentWinHttp32 = normalizeHexRegValue(
+            readRegValue(in: existingSysText, section: winHttpConnectionsWow64Section, key: "\"WinHttpSettings\"")
+        )
 
         let desiredEnable = proxy.isEnabled ? "dword:00000001" : "dword:00000000"
         let desiredServer = proxy.windowsProxyServerValue().map { "\"\(escapeRegString($0))\"" }
         let desiredOverride = proxy.isEnabled ? "\"\(escapeRegString(proxy.windowsProxyOverrideValue()))\"" : nil
+        let desiredDefaultConn = normalizeHexRegValue(
+            SystemProxyConfiguration.wineRegHexValue(from: proxy.defaultConnectionSettingsBinaryData())
+        )
+        let desiredWinHttp = normalizeHexRegValue(
+            SystemProxyConfiguration.wineRegHexValue(from: proxy.winHttpSettingsBinaryData())
+        )
 
         let alreadyInSync: Bool
         if proxy.isEnabled {
             alreadyInSync = (currentEnable == desiredEnable)
                 && (currentServer == desiredServer)
                 && (currentOverride == desiredOverride)
+                && (currentDefaultConn == desiredDefaultConn)
+                && (currentWinHttp64 == desiredWinHttp)
+                && (currentWinHttp32 == desiredWinHttp)
         } else {
             alreadyInSync = (currentEnable == desiredEnable) && (currentServer == nil || currentServer == "\"\"")
+                && (currentDefaultConn == desiredDefaultConn)
+                && (currentWinHttp64 == desiredWinHttp)
+                && (currentWinHttp32 == desiredWinHttp)
         }
         if alreadyInSync {
             return false
@@ -919,6 +1013,8 @@ public enum WineRegistryEditor {
 
         let updated = applyInternetSettingsProxy(in: existingText, proxy: proxy)
         try updated.write(to: userRegURL, atomically: true, encoding: .utf8)
+        let updatedSys = applyWinHttpProxySettings(in: existingSysText, proxy: proxy)
+        try updatedSys.write(to: sysRegURL, atomically: true, encoding: .utf8)
         return true
     }
 
