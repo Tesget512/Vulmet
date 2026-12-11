@@ -752,6 +752,20 @@ extension BackendService {
                 label: "com.tesget512.vulmet.direct-wine.pipe.\(itemID.uuidString)",
                 qos: .utility
             )
+            final class BatchFlushState: @unchecked Sendable {
+                var buffer = CoalescedLogBatchBuffer()
+                var flushScheduled = false
+            }
+            let batchState = BatchFlushState()
+
+            let emitBatchOnQueue: @Sendable () -> Void = { [weak self] in
+                batchState.flushScheduled = false
+                guard let batch = batchState.buffer.drain(), !batch.isEmpty else { return }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.appendPreFilteredSessionBatch(itemID: itemID, batch: batch)
+                }
+            }
 
             let forwardChunk: @Sendable (Data) -> Void = { [weak self] data in
                 guard !data.isEmpty else { return }
@@ -762,13 +776,14 @@ extension BackendService {
                 let visible = lines.filter { !LogNoiseFilter.shouldSuppress(line: $0) }
                 let hudLines = lines.filter { AccelVKWSIStatsParser.parse(line: $0) != nil }
                 guard !visible.isEmpty || !hudLines.isEmpty else { return }
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    if !visible.isEmpty {
-                        self.appendVisibleSessionLines(itemID: itemID, lines: visible)
-                    }
-                    for line in hudLines {
-                        self.hudManager.ingestLogLine(line)
+                batchState.buffer.append(visibleLines: visible, hudLines: hudLines)
+                if batchState.buffer.shouldFlushImmediately {
+                    emitBatchOnQueue()
+                } else if !batchState.flushScheduled {
+                    batchState.flushScheduled = true
+                    drainQueue.asyncAfter(deadline: .now() + .milliseconds(120)) {
+                        _ = self
+                        emitBatchOnQueue()
                     }
                 }
             }
@@ -803,10 +818,14 @@ extension BackendService {
                     }
                     trailingLines.append(contentsOf: lineState.finish())
                     let visibleTrailing = trailingLines.filter { !LogNoiseFilter.shouldSuppress(line: $0) }
+                    let trailingHUD = trailingLines.filter { AccelVKWSIStatsParser.parse(line: $0) != nil }
+                    batchState.buffer.append(visibleLines: visibleTrailing, hudLines: trailingHUD)
+                    let finalBatch = batchState.buffer.drain()
+                    batchState.flushScheduled = false
                     DispatchQueue.main.async {
                         guard let self else { return }
-                        if !visibleTrailing.isEmpty {
-                            self.appendVisibleSessionLines(itemID: itemID, lines: visibleTrailing)
+                        if let finalBatch, !finalBatch.isEmpty {
+                            self.appendPreFilteredSessionBatch(itemID: itemID, batch: finalBatch)
                         }
                         self.flushSessionLogDecoder(itemID: itemID)
                         self.appendSessionLog(itemID: itemID, text: "\n[Process exited with code \(code)]\n")

@@ -44,6 +44,27 @@ extension BackendService {
         appendLiveLog(text)
     }
 
+    /// Applies a pre-filtered, off-main-thread coalesced log batch without re-running
+    /// `LogNoiseFilter` or `MissingRuntimeDetector` on the MainActor.
+    func appendPreFilteredSessionBatch(itemID: UUID, batch: CoalescedLogBatch) {
+        if !batch.text.isEmpty {
+            sessionLogStore.appendSessionLog(itemID: itemID, text: batch.text)
+            sessionLogStore.appendLiveLog(batch.text)
+            if let installerOperationID {
+                operations.appendLog(id: installerOperationID, text: batch.text)
+            }
+        }
+        if batch.detectedLocaleEmulatorHint && !detectedLocaleEmulatorHint {
+            detectedLocaleEmulatorHint = true
+        }
+        if !batch.detectedRuntimes.isEmpty {
+            mergeDetectedMissingRuntimes(batch.detectedRuntimes)
+        }
+        for line in batch.hudLines {
+            hudManager.ingestLogLine(line)
+        }
+    }
+
     func flushSessionLogDecoder(itemID: UUID) {
         guard var decoder = sessionLineDecoders.removeValue(forKey: itemID) else {
             return
