@@ -68,7 +68,7 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-macos-x86_64 --install
 ```
 
-To set an explicit version tag for `.app` metadata and `.zip` output, prepend `RELEASE_VERSION=v0.1.0-preview`.
+To set an explicit version tag for `.app` metadata and `.zip` output, prepend `RELEASE_VERSION=v0.2.0`.
 
 ### `scripts/build-app.sh` Options
 
