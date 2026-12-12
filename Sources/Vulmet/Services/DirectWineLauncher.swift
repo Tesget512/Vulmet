@@ -409,7 +409,7 @@ extension BackendService {
             )
         }
 
-        Task.detached(priority: .userInitiated) { [weak self] in
+        Task<Void, Never>.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             var baseEnv = ProcessInfo.processInfo.environment
             SteamCompat.stripInheritedProxyEnvironment(from: &baseEnv)
