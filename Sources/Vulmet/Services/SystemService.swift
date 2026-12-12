@@ -5,8 +5,74 @@ import VulmetKit
 // MARK: - System, Engine, Layer & Cache Domain Service
 /// Runtime discovery, hardware/audio doctor probes, Wine engine catalog installs, and shader cache ops.
 
+enum BackendRefreshDomain: Hashable, Sendable {
+    case discoverPaths
+    case doctor
+    case prefixAudioHealth
+    case win64Probe
+    case cache
+    case layers
+    case engines
+    case prefixes
+    case containerTemplates
+    case gcenxReleases
+}
+
+/// Lightweight per-`BackendService` refresh & single-flight task coordinator stored weakly via
+/// `NSMapTable`, keeping generation guards and cancellation out of `BackendService`'s stored layout.
+@MainActor
+final class BackendRefreshCoordinator {
+    private static let registry = NSMapTable<AnyObject, BackendRefreshCoordinator>.weakToStrongObjects()
+
+    private var tracker = AsyncGenerationTracker<BackendRefreshDomain>()
+    private var singleFlightTasks: [BackendRefreshDomain: Task<Void, Never>] = [:]
+
+    static func forService(_ service: BackendService) -> BackendRefreshCoordinator {
+        if let existing = registry.object(forKey: service) {
+            return existing
+        }
+        let created = BackendRefreshCoordinator()
+        registry.setObject(created, forKey: service)
+        return created
+    }
+
+    @discardableResult
+    func begin(_ domain: BackendRefreshDomain) -> UInt64 {
+        tracker.begin(domain)
+    }
+
+    func isLatest(_ token: UInt64, for domain: BackendRefreshDomain) -> Bool {
+        tracker.isLatest(token, for: domain)
+    }
+
+    @discardableResult
+    func invalidate(_ domain: BackendRefreshDomain) -> UInt64 {
+        cancelTask(for: domain)
+        return tracker.invalidate(domain)
+    }
+
+    func replaceTask(_ task: Task<Void, Never>?, for domain: BackendRefreshDomain) {
+        singleFlightTasks[domain]?.cancel()
+        singleFlightTasks[domain] = task
+    }
+
+    func clearTaskIfLatest(_ token: UInt64, for domain: BackendRefreshDomain) {
+        if tracker.isLatest(token, for: domain) {
+            singleFlightTasks[domain] = nil
+        }
+    }
+
+    func cancelTask(for domain: BackendRefreshDomain) {
+        singleFlightTasks.removeValue(forKey: domain)?.cancel()
+    }
+}
+
 @MainActor
 extension BackendService {
+    var refreshCoordinator: BackendRefreshCoordinator {
+        BackendRefreshCoordinator.forService(self)
+    }
+
     func isLayerInstalled(_ backend: GraphicsBackend) -> Bool {
         switch backend {
         case .wineNative:
@@ -93,6 +159,7 @@ extension BackendService {
     }
 
     func discoverPaths() {
+        refreshCoordinator.invalidate(.discoverPaths)
         let discovered = Self.discoverPathsSync(
             supportDir: vulmetSupportDir,
             bundleResourceURL: Bundle.main.resourceURL,
@@ -104,6 +171,7 @@ extension BackendService {
     }
 
     func discoverPathsAsync() async {
+        let generation = refreshCoordinator.begin(.discoverPaths)
         let supportDir = vulmetSupportDir
         let bundleResourceURL = Bundle.main.resourceURL
         let bundleURL = Bundle.main.bundleURL
@@ -116,12 +184,14 @@ extension BackendService {
                 currentDirectoryPath: cwdPath
             )
         }.value
+        guard refreshCoordinator.isLatest(generation, for: .discoverPaths) else { return }
         resolvedRuntimePath = discovered.runtimePath
         defaultWineEngineRoot = discovered.defaultWineEngineRoot
     }
 
 
     func refreshDoctor() async {
+        let generation = refreshCoordinator.begin(.doctor)
         let supportDir = vulmetSupportDir
         let runtimePath = resolvedRuntimePath
         let report = await Task.detached(priority: .utility) {
@@ -138,6 +208,7 @@ extension BackendService {
             let raw = (try? encoder.encode(doc)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
             return (doc, raw)
         }.value
+        guard refreshCoordinator.isLatest(generation, for: .doctor) else { return }
         doctorResponse = report.0
         rawDoctorJSON = report.1
         doctorState = .ready(report.0)
@@ -150,22 +221,30 @@ extension BackendService {
     }
 
     func refreshPrefixAudioHealth(prefixPath: String) {
+        let coordinator = refreshCoordinator
         let target = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else {
+            coordinator.invalidate(.prefixAudioHealth)
             prefixAudioHealth = nil
             return
         }
-        Task { @MainActor [weak self] in
+        let generation = coordinator.begin(.prefixAudioHealth)
+        let task = Task { @MainActor [weak self] in
             let health = await Task.detached(priority: .utility) {
                 PrefixAudioHealthInspector.inspect(prefixPath: target)
             }.value
-            self?.prefixAudioHealth = health
+            guard let self, !Task.isCancelled else { return }
+            guard self.refreshCoordinator.isLatest(generation, for: .prefixAudioHealth) else { return }
+            self.prefixAudioHealth = health
+            self.refreshCoordinator.clearTaskIfLatest(generation, for: .prefixAudioHealth)
         }
+        coordinator.replaceTask(task, for: .prefixAudioHealth)
     }
 
     func repairPrefixAudio(prefixPath: String) async {
         let target = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return }
+        let audioGeneration = refreshCoordinator.invalidate(.prefixAudioHealth)
         audioRepairStatusMessage = nil
         let result: Result<(PrefixAudioRepairResult, PrefixAudioHealth), Error> = await Task.detached(priority: .userInitiated) {
             do {
@@ -178,7 +257,9 @@ extension BackendService {
         }.value
         switch result {
         case .success(let (repaired, updated)):
-            prefixAudioHealth = updated
+            if refreshCoordinator.isLatest(audioGeneration, for: .prefixAudioHealth) {
+                prefixAudioHealth = updated
+            }
             if repaired.didChange {
                 audioRepairStatusMessage = "已清理 \(repaired.removedOverrides.count) 条异常 FAudio/XAudio2 原生覆写\(repaired.resetAudioDriverKey ? "并恢复 CoreAudio 音频驱动" : "")，Wine 内置 XAudio2/CoreAudio 已恢复。"
             } else {
@@ -190,6 +271,7 @@ extension BackendService {
     }
 
     func runWin64GraphicsProbe(prefixPath: String? = nil, backend: GraphicsBackend? = nil) async {
+        guard !isRunningWin64Probe else { return }
         let targetPrefix = (prefixPath ?? win64ProbePrefixPath).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetPrefix.isEmpty, FileManager.default.fileExists(atPath: targetPrefix) else {
             win64ProbeError = "请先选择一个有效的 Wine 容器目录。"
@@ -225,6 +307,8 @@ extension BackendService {
             win64ProbeError = "尚未安装 AccelVK，请先在「设置 → 图形转译层」安装 AccelVK。"
             return
         }
+        let probeGeneration = refreshCoordinator.begin(.win64Probe)
+        let audioGeneration = refreshCoordinator.invalidate(.prefixAudioHealth)
 
         let supportDir = vulmetSupportDir
         let bundleResURL = Bundle.main.resourceURL
@@ -354,40 +438,53 @@ extension BackendService {
             }
         }.value
 
+        guard refreshCoordinator.isLatest(probeGeneration, for: .win64Probe) else { return }
         isRunningWin64Probe = false
         switch outcome {
         case .success(let (parsed, audioHealth)):
             win64ProbeReport = parsed.report
             win64ProbeRawJSON = parsed.rawJSON
             win64ProbeSummary = parsed.summaryText
-            prefixAudioHealth = audioHealth
+            if refreshCoordinator.isLatest(audioGeneration, for: .prefixAudioHealth) {
+                prefixAudioHealth = audioHealth
+            }
             win64ProbeError = nil
         case .failure(let err):
             win64ProbeError = err.localizedDescription
-            refreshPrefixAudioHealth(prefixPath: targetPrefix)
+            if refreshCoordinator.isLatest(audioGeneration, for: .prefixAudioHealth) {
+                refreshPrefixAudioHealth(prefixPath: targetPrefix)
+            }
         }
     }
 
     func refreshCache() async {
+        let generation = refreshCoordinator.begin(.cache)
         let supportDir = vulmetSupportDir
         let knownPrefixes = prefixes.map(\.path)
         let native = await Task.detached(priority: .utility) {
             Self.scanShaderCacheNative(supportDir: supportDir, extraPrefixPaths: knownPrefixes)
         }.value
+        guard refreshCoordinator.isLatest(generation, for: .cache) else { return }
         cacheResponse = native
         cacheState = .ready(native)
     }
 
 
     func fetchGcenxReleases() async {
+        let generation = refreshCoordinator.begin(.gcenxReleases)
         isFetchingReleases = true
-        defer { isFetchingReleases = false }
+        defer {
+            if refreshCoordinator.isLatest(generation, for: .gcenxReleases) {
+                isFetchingReleases = false
+            }
+        }
         lastError = nil
         guard let url = URL(string: "https://api.github.com/repos/Gcenx/macOS_Wine_builds/releases?per_page=20") else { return }
         do {
             let preferredProxy = await resolvePreferredProxyAsync()
             let data = try await fetchDataWithProxyFallback(url: url, preferredProxy: preferredProxy)
             let decoded = try JSONDecoder().decode([GcenxRelease].self, from: data)
+            guard refreshCoordinator.isLatest(generation, for: .gcenxReleases) else { return }
             gcenxReleases = decoded.map { rel in
                 let filtered = rel.assets.filter { a in
                     WineEngineCapabilities.matchesGcenxAssetName(a.name)
@@ -395,6 +492,7 @@ extension BackendService {
                 return GcenxRelease(tagName: rel.tagName, name: rel.name, prerelease: rel.prerelease, publishedAt: rel.publishedAt, assets: filtered)
             }.filter { !$0.assets.isEmpty }
         } catch {
+            guard refreshCoordinator.isLatest(generation, for: .gcenxReleases) else { return }
             lastError = "获取 Gcenx 发行版列表失败：\(error.localizedDescription)"
         }
     }
@@ -1354,11 +1452,13 @@ extension BackendService {
     // MARK: - Graphics Translation Layers (D3DMetal-x86 / DXVK-macOS / DXMT)
 
     func refreshLayers() async {
+        let generation = refreshCoordinator.begin(.layers)
         let supportDir = vulmetSupportDir
         let runtimePath = resolvedRuntimePath
         let scanned = await Task.detached(priority: .utility) {
             Self.scanGraphicsLayersNative(supportDir: supportDir, resolvedRuntimePath: runtimePath)
         }.value
+        guard refreshCoordinator.isLatest(generation, for: .layers) else { return }
         graphicsLayers = scanned
         layersDir = defaultLayersRoot.path
         layersState = .ready(scanned)

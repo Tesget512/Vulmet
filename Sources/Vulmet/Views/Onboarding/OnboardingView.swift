@@ -286,24 +286,11 @@ struct OnboardingView: View {
 
     @ViewBuilder
     private var progressSection: some View {
-        if service.isDownloadingEngine {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(service.downloadStatusText.isEmpty
-                     ? l10n.t("正在下载推荐 Wine 引擎…", "Downloading recommended Wine engine…")
-                     : service.downloadStatusText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                ProgressView(value: service.downloadProgress, total: 1)
-            }
-        } else if let op = service.activeOperation {
-            VStack(alignment: .leading, spacing: 4) {
-                let line = op.detail.isEmpty ? op.phase : "\(op.phase) · \(op.detail)"
-                Text(line.isEmpty ? op.title : line)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                ProgressView(value: op.progress, total: 1)
-            }
-        }
+        OnboardingProgressSection(
+            isDownloadingEngine: service.isDownloadingEngine,
+            downloadProgress: service.downloadProgressStore,
+            operations: service.operations
+        )
     }
 
     @ViewBuilder
@@ -550,5 +537,33 @@ struct OnboardingView: View {
         ]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task { _ = await service.importLocalWineEngine(url: url) }
+    }
+}
+
+private struct OnboardingProgressSection: View {
+    let isDownloadingEngine: Bool
+    @ObservedObject var downloadProgress: DownloadProgressStore
+    @ObservedObject var operations: OperationCenter
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        if isDownloadingEngine {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(downloadProgress.downloadStatusText.isEmpty
+                     ? l10n.t("正在下载推荐 Wine 引擎…", "Downloading recommended Wine engine…")
+                     : downloadProgress.downloadStatusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ProgressView(value: downloadProgress.downloadProgress, total: 1)
+            }
+        } else if let op = operations.active.last {
+            VStack(alignment: .leading, spacing: 4) {
+                let line = op.detail.isEmpty ? op.phase : "\(op.phase) · \(op.detail)"
+                Text(line.isEmpty ? op.title : line)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ProgressView(value: op.progress, total: 1)
+            }
+        }
     }
 }

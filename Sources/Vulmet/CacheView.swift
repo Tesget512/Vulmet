@@ -11,6 +11,7 @@ struct CacheView: View {
     @State private var confirmCleanAll = false
     @State private var pendingCategoryClean: ShaderCacheCategory?
     @State private var pendingItemClean: ShaderCacheItem?
+    @State private var primaryPathExists: Bool = false
 
     private var visibleCategories: [ShaderCacheCategorySummary] {
         service.cacheResponse?.categories ?? []
@@ -94,6 +95,19 @@ struct CacheView: View {
         .onChange(of: visibleCategories.map(\.category)) { _, available in
             if !available.contains(selectedCategory), let first = available.first {
                 selectedCategory = first
+            }
+        }
+        .task(id: activeSummary?.primaryPath ?? "") {
+            let path = activeSummary?.primaryPath ?? ""
+            guard !path.isEmpty else {
+                primaryPathExists = false
+                return
+            }
+            let exists = await Task.detached(priority: .utility) {
+                FileManager.default.fileExists(atPath: path)
+            }.value
+            if !Task.isCancelled {
+                primaryPathExists = exists
             }
         }
         .confirmationDialog(
@@ -288,7 +302,7 @@ struct CacheView: View {
                         Image(systemName: "folder")
                     }
                     .controlSize(.small)
-                    .disabled(!FileManager.default.fileExists(atPath: summary.primaryPath))
+                    .disabled(!primaryPathExists)
                     .help(l10n.t("在访达中显示", "Reveal in Finder"))
                     .accessibilityLabel(l10n.t("在访达中显示", "Reveal in Finder"))
                 }
@@ -430,8 +444,14 @@ struct CacheView: View {
     // MARK: - Archive Import / Export Prompts
 
     private func revealExistingPath(_ path: String) {
-        guard FileManager.default.fileExists(atPath: path) else { return }
-        service.revealInFinder(path: path)
+        Task { @MainActor in
+            let exists = await Task.detached(priority: .userInitiated) {
+                FileManager.default.fileExists(atPath: path)
+            }.value
+            if exists {
+                service.revealInFinder(path: path)
+            }
+        }
     }
 
     private func exportArchivePrompt(exe: String) {

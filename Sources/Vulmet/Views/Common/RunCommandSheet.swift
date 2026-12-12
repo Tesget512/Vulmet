@@ -25,6 +25,8 @@ struct RunCommandSheet: View {
     @State private var category: AppCategory = .app
     @State private var isDropTargeted: Bool = false
     @State private var validationError: String? = nil
+    @State private var immediateInspectionPath: String? = nil
+    @State private var isSubmitting: Bool = false
 
     private var trimmedExePath: String {
         exePath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -86,6 +88,9 @@ struct RunCommandSheet: View {
         .frame(width: 640, height: 590)
         .onAppear {
             initializeState()
+        }
+        .task(id: trimmedExePath) {
+            await runDebouncedFileInspection(for: trimmedExePath)
         }
     }
 
@@ -159,12 +164,6 @@ struct RunCommandSheet: View {
                     )
                     .textFieldStyle(.roundedBorder)
                     .font(.caption.monospaced())
-                    .onChange(of: exePath) { _, newVal in
-                        let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            inspectSelectedFile(URL(fileURLWithPath: trimmed))
-                        }
-                    }
 
                     if let detectedKind {
                         Text(detectedKind.badgeText)
@@ -300,7 +299,7 @@ struct RunCommandSheet: View {
             }
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.defaultAction)
-            .disabled(!canRun)
+            .disabled(!canRun || isSubmitting)
         }
         .padding(14)
         .background(.bar)
@@ -322,16 +321,30 @@ struct RunCommandSheet: View {
         backend = service.recommendedDefaultBackend(isElectron: false)
 
         if let initialFileURL = request.initialFileURL {
+            immediateInspectionPath = initialFileURL.path
             exePath = initialFileURL.path
             customTitle = WineCommandInvocation.defaultTitle(forPath: initialFileURL.path)
-            inspectSelectedFile(initialFileURL)
         }
     }
 
     /// Inspects executable markers so Electron/Chromium apps default to safe software/WineD3D
     /// settings and installers/scripts avoid unnecessary D3D translation layers.
-    private func inspectSelectedFile(_ url: URL) {
-        let inspection = ChromiumCompatibility.detectElectronOrChromium(forExecutable: url)
+    @MainActor
+    private func runDebouncedFileInspection(for path: String) async {
+        guard !path.isEmpty else {
+            detectedElectronMarkers = []
+            return
+        }
+        if path != immediateInspectionPath {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+        }
+        let url = URL(fileURLWithPath: path)
+        let inspection = await Task.detached(priority: .utility) {
+            ChromiumCompatibility.detectElectronOrChromium(forExecutable: url)
+        }.value
+        guard !Task.isCancelled else { return }
+
         detectedElectronMarkers = inspection.markers
         if inspection.detected {
             chromiumCompatMode = inspection.recommendedMode
@@ -349,31 +362,37 @@ struct RunCommandSheet: View {
     }
 
     private func pickExecutable() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        var types: [UTType] = []
-        for ext in ["exe", "msi", "bat", "cmd"] {
-            if let t = UTType(filenameExtension: ext) {
-                types.append(t)
+        let prefixPath = selectedPrefixPath
+        Task { @MainActor in
+            let initialDir: URL? = await Task.detached(priority: .userInitiated) {
+                guard !prefixPath.isEmpty else { return nil }
+                let driveC = URL(fileURLWithPath: prefixPath).appendingPathComponent("drive_c", isDirectory: true)
+                return FileManager.default.fileExists(atPath: driveC.path) ? driveC : nil
+            }.value
+
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            var types: [UTType] = []
+            for ext in ["exe", "msi", "bat", "cmd"] {
+                if let t = UTType(filenameExtension: ext) {
+                    types.append(t)
+                }
             }
-        }
-        if !types.isEmpty {
-            panel.allowedContentTypes = types
-        }
-        if !selectedPrefixPath.isEmpty {
-            let driveC = URL(fileURLWithPath: selectedPrefixPath).appendingPathComponent("drive_c", isDirectory: true)
-            if FileManager.default.fileExists(atPath: driveC.path) {
-                panel.directoryURL = driveC
+            if !types.isEmpty {
+                panel.allowedContentTypes = types
             }
-        }
-        if panel.runModal() == .OK, let url = panel.url {
-            exePath = url.path
-            if customTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                customTitle = WineCommandInvocation.defaultTitle(forPath: url.path)
+            if let initialDir {
+                panel.directoryURL = initialDir
             }
-            inspectSelectedFile(url)
+            if panel.runModal() == .OK, let url = panel.url {
+                immediateInspectionPath = url.path
+                exePath = url.path
+                if customTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    customTitle = WineCommandInvocation.defaultTitle(forPath: url.path)
+                }
+            }
         }
     }
 
@@ -407,11 +426,11 @@ struct RunCommandSheet: View {
                     }
                     guard let url, WindowsExecutableKind.classify(path: url.path) != nil else { return }
                     DispatchQueue.main.async {
+                        immediateInspectionPath = url.path
                         exePath = url.path
                         if customTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             customTitle = WineCommandInvocation.defaultTitle(forPath: url.path)
                         }
-                        inspectSelectedFile(url)
                     }
                 }
                 return true
@@ -421,61 +440,83 @@ struct RunCommandSheet: View {
     }
 
     private func runNow() {
+        guard !isSubmitting else { return }
         validationError = nil
         let targetExe = trimmedExePath
         guard !targetExe.isEmpty else {
             validationError = l10n.t("请选择有效的可执行文件。", "Please choose an executable file.")
             return
         }
-        guard !selectedPrefixPath.isEmpty, FileManager.default.fileExists(atPath: selectedPrefixPath) else {
+        let prefixPath = selectedPrefixPath
+        guard !prefixPath.isEmpty else {
             validationError = l10n.t("目标容器目录不存在。", "Target container directory does not exist.")
             return
         }
 
-        let resolvedTitle = customTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? WineCommandInvocation.defaultTitle(forPath: targetExe)
-            : customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedCwd = workingDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? WineCommandInvocation.defaultWorkingDirectory(forPath: targetExe)
-            : workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let itemID = UUID()
-        var item = LibraryItem(
-            id: itemID,
-            title: addToLibrary ? resolvedTitle : "\(resolvedTitle) (临时)",
-            provider: .manual,
-            productID: addToLibrary ? "" : "temp-run:\(itemID.uuidString)",
-            productKind: category == .game ? .game : .application,
-            containerID: ContainerID.wine(selectedPrefixPath).rawValue,
-            category: category,
-            exePath: targetExe,
-            workingDir: resolvedCwd,
-            arguments: arguments.trimmingCharacters(in: .whitespacesAndNewlines),
-            wineRoot: "",
-            winePrefix: selectedPrefixPath,
-            graphicsBackend: backend,
-            chromiumCompatMode: chromiumCompatMode
-        )
-
-        let resolution = service.backendResolution(for: item)
-        let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? item.graphicsBackend
-
-        if addToLibrary {
-            item.title = resolvedTitle
-            let iconOut = store.iconDestinationPath(for: itemID)
-            if WindowsExecutableKind.classify(path: targetExe) == .exe,
-               FileManager.default.fileExists(atPath: targetExe),
-               PEIconExtractor.extractIconPNG(
-                   from: URL(fileURLWithPath: targetExe),
-                   to: URL(fileURLWithPath: iconOut)
-               ) {
-                item.iconPath = iconOut
+        isSubmitting = true
+        Task { @MainActor in
+            let prefixExists = await Task.detached(priority: .userInitiated) {
+                FileManager.default.fileExists(atPath: prefixPath)
+            }.value
+            isSubmitting = false
+            guard prefixExists else {
+                validationError = l10n.t("目标容器目录不存在。", "Target container directory does not exist.")
+                return
             }
-            store.add(item)
-            service.launchDirectWineItem(item, store: store, effectiveBackend: effectiveBackend)
-        } else {
-            service.launchDirectWineItem(item, store: nil, effectiveBackend: effectiveBackend)
+
+            let resolvedTitle = customTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? WineCommandInvocation.defaultTitle(forPath: targetExe)
+                : customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedCwd = workingDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? WineCommandInvocation.defaultWorkingDirectory(forPath: targetExe)
+                : workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let itemID = UUID()
+            var item = LibraryItem(
+                id: itemID,
+                title: addToLibrary ? resolvedTitle : "\(resolvedTitle) (临时)",
+                provider: .manual,
+                productID: addToLibrary ? "" : "temp-run:\(itemID.uuidString)",
+                productKind: category == .game ? .game : .application,
+                containerID: ContainerID.wine(prefixPath).rawValue,
+                category: category,
+                exePath: targetExe,
+                workingDir: resolvedCwd,
+                arguments: arguments.trimmingCharacters(in: .whitespacesAndNewlines),
+                wineRoot: "",
+                winePrefix: prefixPath,
+                graphicsBackend: backend,
+                chromiumCompatMode: chromiumCompatMode
+            )
+
+            let resolution = service.backendResolution(for: item)
+            let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? item.graphicsBackend
+
+            if addToLibrary {
+                item.title = resolvedTitle
+                store.add(item)
+                if WindowsExecutableKind.classify(path: targetExe) == .exe {
+                    let iconsDir = store.iconsDir
+                    let targetStore = store
+                    Task.detached(priority: .utility) {
+                        guard FileManager.default.fileExists(atPath: targetExe) else { return }
+                        try? FileManager.default.createDirectory(at: iconsDir, withIntermediateDirectories: true)
+                        let iconURL = iconsDir.appendingPathComponent("\(itemID.uuidString).png")
+                        if PEIconExtractor.extractIconPNG(
+                            from: URL(fileURLWithPath: targetExe),
+                            to: iconURL
+                        ) {
+                            await MainActor.run {
+                                targetStore.updateIconPath(id: itemID, iconPath: iconURL.path, forceRefresh: true)
+                            }
+                        }
+                    }
+                }
+                service.launchDirectWineItem(item, store: store, effectiveBackend: effectiveBackend)
+            } else {
+                service.launchDirectWineItem(item, store: nil, effectiveBackend: effectiveBackend)
+            }
+            dismiss()
         }
-        dismiss()
     }
 }

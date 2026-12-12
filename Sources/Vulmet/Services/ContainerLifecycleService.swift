@@ -130,6 +130,7 @@ final class LatestLineState: @unchecked Sendable {
 @MainActor
 extension BackendService {
     func refreshEngines() async {
+        let generation = refreshCoordinator.begin(.engines)
         let supportDir = vulmetSupportDir
         let runtimePath = resolvedRuntimePath
         let native = await Task.detached(priority: .utility) { () -> WineEnginesResponse in
@@ -143,25 +144,28 @@ extension BackendService {
                 runtime: rt
             )
         }.value
+        guard refreshCoordinator.isLatest(generation, for: .engines) else { return }
         enginesResponse = native
         enginesState = .ready(native)
     }
 
     func refreshPrefixes(extraPrefixes: [String] = []) async {
+        let generation = refreshCoordinator.begin(.prefixes)
         let supportDir = vulmetSupportDir
         let registryURL = ExternalPrefixRegistry.defaultRegistryURL(supportDir: supportDir)
-        let mountedExternal = ExternalPrefixRegistry.load(from: registryURL)
-        let nonEmptyExtra = Array(Set(
-            (extraPrefixes + mountedExternal)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-        ))
         let prefixesRoot = defaultPrefixesRoot
         let (native, hasLocalOnDisk) = await Task.detached(priority: .utility) {
+            let mountedExternal = ExternalPrefixRegistry.load(from: registryURL)
+            let nonEmptyExtra = Array(Set(
+                (extraPrefixes + mountedExternal)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            ))
             let scanned = Self.scanPrefixesNative(supportDir: supportDir, extraPrefixes: nonEmptyExtra)
             let hasLocal = !scanned.prefixes.isEmpty || Self.checkManagedContainersOnDisk(prefixesRoot: prefixesRoot)
             return (scanned, hasLocal)
         }.value
+        guard refreshCoordinator.isLatest(generation, for: .prefixes) else { return }
         prefixesDir = native.prefixesDir
         prefixes = native.prefixes
         setHasLocalContainersOnDisk(hasLocalOnDisk)
@@ -703,20 +707,25 @@ extension BackendService {
     }
 
     func refreshContainerTemplates() async {
+        let generation = refreshCoordinator.begin(.containerTemplates)
         let templatesRoot = vulmetSupportDir.appendingPathComponent("Templates", isDirectory: true)
         let count = await Task.detached(priority: .utility) {
             let entries = (try? FileManager.default.contentsOfDirectory(atPath: templatesRoot.path)) ?? []
             return entries.filter { !$0.hasPrefix(".") }.count
         }.value
+        guard refreshCoordinator.isLatest(generation, for: .containerTemplates) else { return }
         containerTemplateCount = count
     }
 
     func cleanContainerTemplates() async -> Int {
+        let generation = refreshCoordinator.begin(.containerTemplates)
         let supportDir = vulmetSupportDir
         let removed = await Task.detached(priority: .utility) {
             (try? WineRegistryEditor.cleanTemplates(supportDir: supportDir)) ?? 0
         }.value
-        containerTemplateCount = 0
+        if refreshCoordinator.isLatest(generation, for: .containerTemplates) {
+            containerTemplateCount = 0
+        }
         return removed
     }
 

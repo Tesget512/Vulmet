@@ -488,34 +488,63 @@ struct LibraryView: View {
         .background(Color.red.opacity(0.10))
     }
 
-    private func routeIncomingURL(_ url: URL) {
-        service.routeIncomingURL(url, preselectedPrefixPath: nil)
-    }
-
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
-        var accepted = false
-        for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                accepted = true
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    var resolvedURL: URL?
-                    if let u = item as? URL {
-                        resolvedURL = u
-                    } else if let data = item as? Data {
-                        resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
-                    } else if let nsurl = item as? NSURL {
-                        resolvedURL = nsurl as URL
-                    }
-                    if let resolvedURL {
-                        DispatchQueue.main.async {
-                            routeIncomingURL(resolvedURL)
-                        }
-                    }
-                }
-                break
+        final class CollectedDropURLs: @unchecked Sendable {
+            private let lock = NSLock()
+            private var urlsByIndex: [URL?]
+
+            init(count: Int) {
+                self.urlsByIndex = Array(repeating: nil, count: count)
+            }
+
+            func set(_ url: URL, at index: Int) {
+                lock.lock()
+                urlsByIndex[index] = url
+                lock.unlock()
+            }
+
+            func orderedURLs() -> [URL] {
+                lock.lock()
+                defer { lock.unlock() }
+                return urlsByIndex.compactMap { $0 }
             }
         }
-        return accepted
+
+        let fileProviders = providers.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+        }
+        guard !fileProviders.isEmpty else { return false }
+
+        let group = DispatchGroup()
+        let collected = CollectedDropURLs(count: fileProviders.count)
+        let targetService = service
+
+        for (index, provider) in fileProviders.enumerated() {
+            group.enter()
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                var resolvedURL: URL?
+                if let u = item as? URL {
+                    resolvedURL = u
+                } else if let data = item as? Data {
+                    resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let nsurl = item as? NSURL {
+                    resolvedURL = nsurl as URL
+                }
+                if let resolvedURL {
+                    collected.set(resolvedURL, at: index)
+                }
+                group.leave()
+            }
+        }
+
+        group.notify(queue: .main) {
+            let urls = collected.orderedURLs()
+            guard !urls.isEmpty else { return }
+            Task { @MainActor in
+                targetService.handleIncomingURLs(urls)
+            }
+        }
+        return true
     }
 
     @ViewBuilder
@@ -667,6 +696,7 @@ struct RunningSessionsToggleButton: View {
                     }
                 }
         }
+        .accessibilityLabel(l10n.t("实时日志", "Live Logs"))
         .keyboardShortcut("l", modifiers: .command)
         .help(showLiveLog ? l10n.t("收起运行日志 (⌘L)", "Hide Logs (⌘L)") : l10n.t("运行日志 (⌘L)", "Logs (⌘L)"))
     }

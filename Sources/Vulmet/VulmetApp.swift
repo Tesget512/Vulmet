@@ -23,12 +23,15 @@ final class DeckContainerNSView: NSView {
 /// AutoLayout constraint churn, and hidden-tab AX/focus/hit-testing leakage.
 struct AppKitRouteDeck<Route: Hashable, Content: View>: NSViewRepresentable {
     let activeRoute: Route
+    var parentIsActive: Bool = true
     let l10n: L10n
     let makeContent: (Route) -> Content
 
     final class Coordinator {
         var hostingViews: [Route: NSHostingView<AnyView>] = [:]
+        var activities: [Route: RouteActivityController] = [:]
         var currentActiveRoute: Route?
+        var currentParentIsActive: Bool = true
     }
 
     func makeCoordinator() -> Coordinator {
@@ -38,18 +41,41 @@ struct AppKitRouteDeck<Route: Hashable, Content: View>: NSViewRepresentable {
     func makeNSView(context: Context) -> DeckContainerNSView {
         let container = DeckContainerNSView(frame: .zero)
         mountIfNeeded(route: activeRoute, in: container, coordinator: context.coordinator)
-        updateVisibility(activeRoute: activeRoute, in: container, coordinator: context.coordinator)
+        updateVisibility(
+            activeRoute: activeRoute,
+            parentIsActive: parentIsActive,
+            in: container,
+            coordinator: context.coordinator
+        )
         return container
     }
 
     func updateNSView(_ container: DeckContainerNSView, context: Context) {
         let coordinator = context.coordinator
         guard coordinator.currentActiveRoute != activeRoute
+            || coordinator.currentParentIsActive != parentIsActive
             || coordinator.hostingViews[activeRoute] == nil else {
             return
         }
         mountIfNeeded(route: activeRoute, in: container, coordinator: coordinator)
-        updateVisibility(activeRoute: activeRoute, in: container, coordinator: coordinator)
+        updateVisibility(
+            activeRoute: activeRoute,
+            parentIsActive: parentIsActive,
+            in: container,
+            coordinator: coordinator
+        )
+    }
+
+    static func dismantleNSView(_ container: DeckContainerNSView, coordinator: Coordinator) {
+        for activity in coordinator.activities.values {
+            activity.setActive(false)
+        }
+        for host in coordinator.hostingViews.values {
+            host.removeFromSuperview()
+        }
+        coordinator.activities.removeAll()
+        coordinator.hostingViews.removeAll()
+        coordinator.currentActiveRoute = nil
     }
 
     private func mountIfNeeded(
@@ -58,30 +84,40 @@ struct AppKitRouteDeck<Route: Hashable, Content: View>: NSViewRepresentable {
         coordinator: Coordinator
     ) {
         guard coordinator.hostingViews[route] == nil else { return }
-        let rootView = AnyView(makeContent(route).environmentObject(l10n))
+        let activity = RouteActivityController(isActive: parentIsActive && route == activeRoute)
+        let rootView = AnyView(
+            makeContent(route)
+                .environmentObject(l10n)
+                .environment(\.routeActivity, activity)
+        )
         let host = NSHostingView(rootView: rootView)
         host.sizingOptions = []
         host.translatesAutoresizingMaskIntoConstraints = true
         host.autoresizingMask = [.width, .height]
         host.frame = container.bounds
         container.addSubview(host)
+        coordinator.activities[route] = activity
         coordinator.hostingViews[route] = host
     }
 
     private func updateVisibility(
         activeRoute: Route,
+        parentIsActive: Bool,
         in container: DeckContainerNSView,
         coordinator: Coordinator
     ) {
         coordinator.currentActiveRoute = activeRoute
+        coordinator.currentParentIsActive = parentIsActive
         for (route, host) in coordinator.hostingViews {
-            let shouldHide = (route != activeRoute)
+            let isRouteActive = (route == activeRoute)
+            let shouldHide = !isRouteActive
             if !shouldHide && host.frame != container.bounds {
                 host.frame = container.bounds
             }
             if host.isHidden != shouldHide {
                 host.isHidden = shouldHide
             }
+            coordinator.activities[route]?.setActive(parentIsActive && isRouteActive)
         }
     }
 }
@@ -185,11 +221,16 @@ final class OpenURLRouter {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var backendService: BackendService?
+    weak var libraryStore: LibraryStore?
     var openMainWindow: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        libraryStore?.flushPendingSave()
     }
 
     func application(_ sender: NSApplication, open urls: [URL]) {
@@ -408,11 +449,19 @@ private struct MainWindowView: View {
             detailArea
                 .navigationTitle(routeTitle(activeRoute))
                 .navigationSubtitle(routeSubtitle(activeRoute))
-                .searchable(
-                    text: $libraryToolbar.searchText,
-                    placement: .toolbar,
-                    prompt: l10n.t("搜索名称、路径或容器…", "Search title, path, or container…")
-                )
+                .background {
+                    // Scope toolbar search strictly to the ready Home library without altering
+                    // `detailArea`'s structural identity (preserving `AppKitRouteDeck` across tabs).
+                    if isLibraryToolbarVisible {
+                        Color.clear
+                            .allowsHitTesting(false)
+                            .searchable(
+                                text: $libraryToolbar.searchText,
+                                placement: .toolbar,
+                                prompt: l10n.t("搜索名称、路径或容器…", "Search title, path, or container…")
+                            )
+                    }
+                }
                 .toolbar {
                     if isLibraryToolbarVisible {
                         ToolbarItemGroup(placement: .primaryAction) {
@@ -503,10 +552,12 @@ private struct MainWindowView: View {
         .frame(minWidth: 900, minHeight: 620)
         .onAppear {
             appDelegate.backendService = service
+            appDelegate.libraryStore = libraryStore
             appDelegate.openMainWindow = { openWindow(id: "main") }
         }
         .task {
             appDelegate.backendService = service
+            appDelegate.libraryStore = libraryStore
             appDelegate.openMainWindow = { openWindow(id: "main") }
             OpenURLRouter.shared.handler = { urls in
                 service.handleIncomingURLs(urls)
@@ -522,11 +573,6 @@ private struct MainWindowView: View {
             guard oldRoute != newRoute else { return }
             let isColdMount = routeMountState.select(newRoute)
             RouteSwitchPerfLogger.trackSwitch(from: oldRoute, to: newRoute, isColdMount: isColdMount)
-        }
-        .onChange(of: libraryToolbar.searchText) { _, newText in
-            if !newText.isEmpty && activeRoute != .library {
-                selectedRoute = .library
-            }
         }
         .onChange(of: service.requestedTab) { _, nextTab in
             guard let nextTab else { return }

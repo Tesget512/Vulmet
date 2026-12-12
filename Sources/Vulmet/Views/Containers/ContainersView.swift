@@ -149,7 +149,10 @@ struct ContainersView: View {
 
             Button {
                 lastFontRefreshedPrefixPath = nil
-                Task { await service.refreshAll() }
+                let extra = Array(Set(store.items.compactMap {
+                    !$0.isLegacyCrossOverItem && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
+                }))
+                Task { await service.refreshAll(extraPrefixes: extra) }
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .rotationEffect(.degrees(service.isRefreshing ? 360 : 0))

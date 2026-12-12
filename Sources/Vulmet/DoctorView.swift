@@ -81,18 +81,33 @@ struct DoctorView: View {
         }
         }
         .onAppear {
-            if service.win64ProbePrefixPath.isEmpty {
-                let fallback = service.selectedPrefixPath.isEmpty
-                    ? (service.prefixes.first?.path ?? "")
-                    : service.selectedPrefixPath
-                if !fallback.isEmpty {
-                    service.win64ProbePrefixPath = fallback
-                    service.refreshPrefixAudioHealth(prefixPath: fallback)
-                }
-            } else {
-                service.refreshPrefixAudioHealth(prefixPath: service.win64ProbePrefixPath)
+            syncProbePrefixAndRefreshAudio()
+        }
+        .onRouteActiveChange { isActive in
+            if isActive {
+                syncProbePrefixAndRefreshAudio()
             }
         }
+        .onChange(of: service.prefixes.map(\.path)) { _, _ in
+            syncProbePrefixAndRefreshAudio()
+        }
+    }
+
+    private func syncProbePrefixAndRefreshAudio() {
+        let validPaths = Set(service.prefixes.map(\.path))
+        let current = service.win64ProbePrefixPath
+        if current.isEmpty || !validPaths.contains(current) {
+            let fallback: String
+            if !service.selectedPrefixPath.isEmpty && validPaths.contains(service.selectedPrefixPath) {
+                fallback = service.selectedPrefixPath
+            } else {
+                fallback = service.prefixes.first?.path ?? ""
+            }
+            if service.win64ProbePrefixPath != fallback {
+                service.win64ProbePrefixPath = fallback
+            }
+        }
+        service.refreshPrefixAudioHealth(prefixPath: service.win64ProbePrefixPath)
     }
 
     @ViewBuilder
@@ -101,7 +116,7 @@ struct DoctorView: View {
     private func win64ContainerProbeSection() -> some View {
         Section(l10n.t("容器图形与音频实测探针（Win64 内部回读）", "Container Graphics & Audio Probe (Win64 In-Prefix)")) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
+                HStack(spacing: 12) {
                     Picker(l10n.t("目标容器", "Container"), selection: Binding(
                         get: { service.win64ProbePrefixPath },
                         set: { newPath in
@@ -116,15 +131,19 @@ struct DoctorView: View {
                             Text(p.name).tag(p.path)
                         }
                     }
-                    .frame(maxWidth: 220)
+                    .frame(minWidth: 180, idealWidth: 240, maxWidth: 280)
 
                     Picker(l10n.t("图形后端", "Backend"), selection: $service.win64ProbeBackend) {
                         ForEach([GraphicsBackend.accelvk, .wineNative, .dxvk, .d3dmetal], id: \.self) { b in
                             Text(b.title(l10n)).tag(b)
                         }
                     }
-                    .frame(maxWidth: 200)
+                    .fixedSize(horizontal: true, vertical: false)
 
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 8) {
                     Spacer(minLength: 0)
 
                     if !service.win64ProbeRawJSON.isEmpty {
@@ -353,7 +372,10 @@ struct DoctorView: View {
             LabeledContent(l10n.t("独立 Wine 引擎", "Standalone Wine")) {
                 Text(doc.wineEngines.isEmpty
                      ? l10n.t("未检测到", "None detected")
-                     : doc.wineEngines.map { "\($0.name) (v\($0.version))" }.joined(separator: ", "))
+                     : doc.wineEngines.map { engine in
+                         let formatted = DoctorPresentation.formatEngineVersion(engine.version)
+                         return formatted.isEmpty ? engine.name : "\(engine.name) (\(formatted))"
+                     }.joined(separator: ", "))
                     .font(.caption)
                     .lineLimit(2)
                     .multilineTextAlignment(.trailing)

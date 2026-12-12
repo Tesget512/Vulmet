@@ -64,7 +64,48 @@ public enum ProcessTerminationResult: Equatable, Sendable {
     case failed(errnoCode: Int32)
 }
 
+/// Result of inspecting a single candidate process incarnation for Wine/Windows membership.
+public enum ProcessInspectionOutcome: Equatable, Sendable {
+    case record(RawProcessRecord)
+    case inaccessible
+    case transientFailure
+}
+
+private final class LockedProcessPIDNegativeCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cache: ProcessPIDNegativeCache
+
+    init(maxEntries: Int = 2048) {
+        self.cache = ProcessPIDNegativeCache(maxEntries: maxEntries)
+    }
+
+    func pruneAndFilterMisses(_ incarnations: [ProcessIncarnationKey]) -> [ProcessIncarnationKey] {
+        let livePIDs = Set(incarnations.map(\.pid))
+        lock.lock()
+        defer { lock.unlock() }
+        cache.prune(retaining: livePIDs)
+        return incarnations.filter { !cache.contains($0) }
+    }
+
+    func insertAll(_ keys: [ProcessIncarnationKey]) {
+        guard !keys.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        for key in keys {
+            cache.insert(key)
+        }
+    }
+
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        cache.removeAll()
+    }
+}
+
 public enum ContainerProcessMonitor {
+    private static let nonWineNegativeCache = LockedProcessPIDNegativeCache()
+
     private static let wineSystemServiceNames: Set<String> = [
         "wineserver",
         "services.exe",
@@ -289,6 +330,55 @@ public enum ContainerProcessMonitor {
         return false
     }
 
+    /// Returns `true` when `record` has a non-empty `WINEPREFIX` environment variable and
+    /// identifies as a Wine or Windows process (so it must never be placed in the non-Wine negative cache).
+    public static func isTrackedWineCandidate(_ record: RawProcessRecord) -> Bool {
+        guard let rawPrefix = record.environment["WINEPREFIX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPrefix.isEmpty else {
+            return false
+        }
+        return isWineOrWindowsProcess(record)
+    }
+
+    /// Pure-Swift cached process scan pipeline used by `listOwnProcessRecords()` and unit tests.
+    /// Prunes exited PIDs, skips `inspect` for incarnations present in `cache`, never negative-caches
+    /// Wine/Windows prefix candidates or transient failures, and negative-caches confirmed non-Wine
+    /// host processes keyed by `(pid, startTimeSec, startTimeUsec, comm)`.
+    public static func scanProcessIncarnations(
+        _ incarnations: [ProcessIncarnationKey],
+        cache: inout ProcessPIDNegativeCache,
+        inspect: (ProcessIncarnationKey) -> ProcessInspectionOutcome
+    ) -> [RawProcessRecord] {
+        let livePIDs = Set(incarnations.map(\.pid))
+        cache.prune(retaining: livePIDs)
+
+        var records: [RawProcessRecord] = []
+        for incarnation in incarnations {
+            if cache.contains(incarnation) {
+                continue
+            }
+            switch inspect(incarnation) {
+            case .record(let record):
+                if isTrackedWineCandidate(record) {
+                    records.append(record)
+                } else {
+                    cache.insert(incarnation)
+                }
+            case .inaccessible:
+                cache.insert(incarnation)
+            case .transientFailure:
+                break
+            }
+        }
+        return records
+    }
+
+    /// Clears the shared non-Wine process negative cache.
+    public static func resetNonWineNegativeCache() {
+        nonWineNegativeCache.removeAll()
+    }
+
     public static func summarizeCommand(executablePath: String, arguments: [String]) -> String {
         let filtered = arguments.filter { token in
             let base = URL(fileURLWithPath: token).lastPathComponent.lowercased()
@@ -510,19 +600,175 @@ public enum ContainerProcessMonitor {
     }
 
     public static func listOwnProcessRecords() -> [RawProcessRecord] {
-        let pids = collectAllPIDs()
-        guard !pids.isEmpty else { return [] }
-        let selfPID = getpid()
+        let incarnations = collectOwnProcessIncarnations()
+        guard !incarnations.isEmpty else {
+            nonWineNegativeCache.removeAll()
+            return []
+        }
+
+        let toInspect = nonWineNegativeCache.pruneAndFilterMisses(incarnations)
+        guard !toInspect.isEmpty else { return [] }
 
         var records: [RawProcessRecord] = []
-        records.reserveCapacity(min(pids.count, 128))
-        for pid in pids {
-            guard pid > 1, pid != selfPID else { continue }
-            if let record = inspectProcess(pid: pid) {
-                records.append(record)
+        var newlyNegative: [ProcessIncarnationKey] = []
+        for incarnation in toInspect {
+            switch inspectProcessOutcome(for: incarnation) {
+            case .record(let record):
+                if isTrackedWineCandidate(record) {
+                    records.append(record)
+                } else if incarnation.hasValidStartTime {
+                    newlyNegative.append(incarnation)
+                }
+            case .inaccessible:
+                if incarnation.hasValidStartTime {
+                    newlyNegative.append(incarnation)
+                }
+            case .transientFailure:
+                break
             }
         }
+        nonWineNegativeCache.insertAll(newlyNegative)
         return records
+    }
+
+    /// Fetches all processes owned by the current effective UID in a single `KERN_PROC_UID` sysctl
+    /// (falling back to `collectAllPIDs()` + `PROC_PIDTBSDINFO` if sysctl fails).
+    private static func collectOwnProcessIncarnations() -> [ProcessIncarnationKey] {
+        let selfPID = getpid()
+        let euid = geteuid()
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(euid)]
+        let stride = MemoryLayout<kinfo_proc>.stride
+        var procs: [kinfo_proc] = []
+        var actualSize = 0
+        var succeeded = false
+
+        for attempt in 0..<3 {
+            var size = 0
+            guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > 0 else {
+                break
+            }
+            let extraSlots = 32 * (1 << attempt)
+            let capacity = max(1, (size / stride) + extraSlots)
+            var buffer = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
+            var bufferBytes = capacity * stride
+            if sysctl(&mib, UInt32(mib.count), &buffer, &bufferBytes, nil, 0) == 0 {
+                procs = buffer
+                actualSize = min(bufferBytes, capacity * stride)
+                succeeded = actualSize > 0
+                break
+            }
+            if errno != ENOMEM {
+                break
+            }
+        }
+
+        if succeeded {
+            let count = min(procs.count, actualSize / stride)
+            var result: [ProcessIncarnationKey] = []
+            result.reserveCapacity(count)
+            for i in 0..<count {
+                let proc = procs[i]
+                let pid = proc.kp_proc.p_pid
+                guard pid > 1, pid != selfPID else { continue }
+                let start = proc.kp_proc.p_un.__p_starttime
+                let comm = withUnsafeBytes(of: proc.kp_proc.p_comm) { raw -> String in
+                    let bytes = raw.prefix { $0 != 0 }
+                    return String(decoding: bytes, as: UTF8.self)
+                }
+                result.append(ProcessIncarnationKey(
+                    pid: pid,
+                    startTimeSec: Int64(start.tv_sec),
+                    startTimeUsec: Int32(start.tv_usec),
+                    comm: comm
+                ))
+            }
+            return result
+        }
+
+        // Fallback: enumerate all PIDs and filter via PROC_PIDTBSDINFO.
+        let pids = collectAllPIDs()
+        guard !pids.isEmpty else { return [] }
+        let myUID = getuid()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        var fallback: [ProcessIncarnationKey] = []
+        fallback.reserveCapacity(min(pids.count, 128))
+        for pid in pids {
+            guard pid > 1, pid != selfPID else { continue }
+            var bsdInfo = proc_bsdinfo()
+            let gotInfo = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, bsdSize)
+            guard gotInfo == bsdSize, bsdInfo.pbi_uid == myUID else { continue }
+            let comm = withUnsafeBytes(of: bsdInfo.pbi_name) { raw -> String in
+                let bytes = raw.prefix { $0 != 0 }
+                return String(decoding: bytes, as: UTF8.self)
+            }
+            let resolvedComm: String
+            if !comm.isEmpty {
+                resolvedComm = comm
+            } else {
+                resolvedComm = withUnsafeBytes(of: bsdInfo.pbi_comm) { raw -> String in
+                    let bytes = raw.prefix { $0 != 0 }
+                    return String(decoding: bytes, as: UTF8.self)
+                }
+            }
+            fallback.append(ProcessIncarnationKey(
+                pid: pid,
+                startTimeSec: Int64(bitPattern: bsdInfo.pbi_start_tvsec),
+                startTimeUsec: Int32(truncatingIfNeeded: bsdInfo.pbi_start_tvusec),
+                comm: resolvedComm
+            ))
+        }
+        return fallback
+    }
+
+    private static func inspectProcessOutcome(for incarnation: ProcessIncarnationKey) -> ProcessInspectionOutcome {
+        let pid = incarnation.pid
+        guard pid > 0 else { return .transientFailure }
+
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        if sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) != 0 {
+            let err = errno
+            if err == EPERM || err == EACCES {
+                return .inaccessible
+            }
+            return .transientFailure
+        }
+        guard size > 0 else { return .transientFailure }
+
+        var buffer = Data(count: size)
+        var readErr: Int32 = 0
+        let ok = buffer.withUnsafeMutableBytes { raw -> Bool in
+            guard let ptr = raw.baseAddress else { return false }
+            if sysctl(&mib, UInt32(mib.count), ptr, &size, nil, 0) == 0 {
+                return true
+            }
+            readErr = errno
+            return false
+        }
+        guard ok else {
+            if readErr == EPERM || readErr == EACCES {
+                return .inaccessible
+            }
+            return .transientFailure
+        }
+        if size < buffer.count {
+            buffer = buffer.prefix(size)
+        }
+        guard let parsed = parseKernProcArgs2(buffer) else {
+            return .transientFailure
+        }
+
+        let startSeconds = TimeInterval(incarnation.startTimeSec)
+            + TimeInterval(incarnation.startTimeUsec) / 1_000_000.0
+        let startDate = startSeconds > 0 ? Date(timeIntervalSince1970: startSeconds) : nil
+
+        return .record(RawProcessRecord(
+            pid: pid,
+            executablePath: parsed.executablePath,
+            arguments: parsed.arguments,
+            environment: parsed.environment,
+            startTime: startDate
+        ))
     }
 
     public static func runningProcesses(forPrefix prefixPath: String, now: Date = Date()) -> [WineRunningProcess] {
@@ -1252,5 +1498,54 @@ public final class SteamInstallDirectoryCache: @unchecked Sendable {
 
         let tracked = trackedPaths.map { ($0, FileStatFingerprint.capture(atPath: $0)) }
         return CacheEntry(installDirName: resolvedInstallDirName, trackedFiles: tracked)
+    }
+}
+
+// MARK: - Pure-Swift Adaptive Idle Polling Backoff
+
+/// Adaptive polling cadence state machine for `LiveProcessSyncService`.
+/// Keeps polling responsive (`activeIntervalSeconds`, default 2s) whenever any game, handoff,
+/// installer, Steam task, or Wine prefix process is active, and backs off across consecutive
+/// idle polls (`[5s, 10s, 15s]` by default) to eliminate idle main-thread and sysctl wakeups.
+public struct LiveProcessPollingBackoff: Equatable, Sendable {
+    public let activeIntervalSeconds: TimeInterval
+    public let idleScheduleSeconds: [TimeInterval]
+    public private(set) var consecutiveIdlePolls: Int = 0
+
+    public init(
+        activeIntervalSeconds: TimeInterval = 2.0,
+        idleScheduleSeconds: [TimeInterval] = [5.0, 10.0, 15.0]
+    ) {
+        let clampedActive = max(0.5, activeIntervalSeconds)
+        self.activeIntervalSeconds = clampedActive
+        let sanitized = idleScheduleSeconds.map { max(clampedActive, $0) }
+        self.idleScheduleSeconds = sanitized.isEmpty ? [max(clampedActive, 15.0)] : sanitized
+    }
+
+    /// Current sleep interval before the next scheduled poll.
+    public var currentIntervalSeconds: TimeInterval {
+        guard consecutiveIdlePolls > 0 else { return activeIntervalSeconds }
+        let idx = min(consecutiveIdlePolls - 1, idleScheduleSeconds.count - 1)
+        return idleScheduleSeconds[idx]
+    }
+
+    public var currentIntervalNanoseconds: UInt64 {
+        UInt64((currentIntervalSeconds * 1_000_000_000.0).rounded())
+    }
+
+    /// Updates backoff state after a reconciliation pass and returns the next sleep interval in seconds.
+    @discardableResult
+    public mutating func recordPoll(hasActivity: Bool) -> TimeInterval {
+        if hasActivity {
+            consecutiveIdlePolls = 0
+        } else {
+            consecutiveIdlePolls = min(consecutiveIdlePolls + 1, idleScheduleSeconds.count)
+        }
+        return currentIntervalSeconds
+    }
+
+    /// Immediately resets backoff to the active cadence (e.g. on launch, handoff, or manual reconcile).
+    public mutating func resetToActive() {
+        consecutiveIdlePolls = 0
     }
 }

@@ -478,18 +478,24 @@ public enum OnboardingState: Equatable, Sendable {
         failure: String? = nil,
         fileManager: FileManager = .default
     ) -> OnboardingState {
+        if hasCachedSnapshot || libraryItemCount > 0 || containerCount > 0 || hasLocalContainersOnDisk {
+            return .ready
+        }
+        if let failure, !failure.isEmpty {
+            return .failed(failure)
+        }
+        if loading {
+            return .loading
+        }
         let usableEngineCount = WineEngineReadiness.usableStandaloneEngines(
             from: engines,
             fileManager: fileManager
         ).count
-        return deriveForColdStart(
-            loading: loading,
+        return derive(
+            loading: false,
             engineCount: usableEngineCount,
             containerCount: containerCount,
-            hasCachedSnapshot: hasCachedSnapshot,
-            libraryItemCount: libraryItemCount,
-            hasLocalContainersOnDisk: hasLocalContainersOnDisk,
-            failure: failure
+            failure: nil
         )
     }
 }

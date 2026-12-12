@@ -15,6 +15,128 @@ final class PrefixFontsStore: ObservableObject {
     }
 }
 
+/// Scoped observable store for high-frequency engine and graphics layer download progress so
+/// streaming ticks only invalidate active progress views instead of the entire `BackendService` graph.
+@MainActor
+final class DownloadProgressStore: ObservableObject {
+    struct EngineProgress: Equatable, Sendable {
+        var progress: Double = 0.0
+        var downloadedBytes: Int64 = 0
+        var expectedBytes: Int64 = 0
+        var phase: String = ""
+        var statusText: String = ""
+    }
+
+    struct LayerProgress: Equatable, Sendable {
+        var phase: String = ""
+        var progress: Double = 0.0
+        var statusText: String = ""
+    }
+
+    @Published private(set) var engine = EngineProgress()
+    @Published private(set) var layer = LayerProgress()
+
+    private var lastEngineEmitTime: CFAbsoluteTime = 0
+    private var lastLayerEmitTime: CFAbsoluteTime = 0
+    private let minUpdateInterval: TimeInterval
+    private let minProgressDelta: Double
+
+    init(minUpdateInterval: TimeInterval = 0.1, minProgressDelta: Double = 0.005) {
+        self.minUpdateInterval = minUpdateInterval
+        self.minProgressDelta = minProgressDelta
+    }
+
+    var downloadProgress: Double { engine.progress }
+    var downloadedBytes: Int64 { engine.downloadedBytes }
+    var expectedBytes: Int64 { engine.expectedBytes }
+    var downloadPhase: String { engine.phase }
+    var downloadStatusText: String { engine.statusText }
+
+    var layerDownloadPhase: String { layer.phase }
+    var layerDownloadProgress: Double { layer.progress }
+    var layerDownloadStatusText: String { layer.statusText }
+
+    func updateEngineProgress(
+        progress: Double? = nil,
+        downloadedBytes: Int64? = nil,
+        expectedBytes: Int64? = nil,
+        phase: String? = nil,
+        statusText: String? = nil,
+        force: Bool = false
+    ) {
+        var next = engine
+        if let progress { next.progress = progress }
+        if let downloadedBytes { next.downloadedBytes = downloadedBytes }
+        if let expectedBytes { next.expectedBytes = expectedBytes }
+        if let phase { next.phase = phase }
+        if let statusText { next.statusText = statusText }
+        guard next != engine else { return }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let phaseChanged = next.phase != engine.phase
+        let isBoundary = next.progress <= 0.0 || next.progress >= 1.0
+        if !force && !phaseChanged && !isBoundary {
+            let elapsed = now - lastEngineEmitTime
+            let progressDelta = abs(next.progress - engine.progress)
+            if elapsed < minUpdateInterval && progressDelta < minProgressDelta {
+                return
+            }
+        }
+        lastEngineEmitTime = now
+        engine = next
+    }
+
+    func resetEngineProgress(progress: Double = 0.0) {
+        let next = EngineProgress(
+            progress: progress,
+            downloadedBytes: 0,
+            expectedBytes: 0,
+            phase: "",
+            statusText: ""
+        )
+        lastEngineEmitTime = CFAbsoluteTimeGetCurrent()
+        guard next != engine else { return }
+        engine = next
+    }
+
+    func updateLayerProgress(
+        phase: String? = nil,
+        progress: Double? = nil,
+        statusText: String? = nil,
+        force: Bool = false
+    ) {
+        var next = layer
+        if let phase { next.phase = phase }
+        if let progress { next.progress = progress }
+        if let statusText { next.statusText = statusText }
+        guard next != layer else { return }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let phaseChanged = next.phase != layer.phase
+        let isBoundary = next.progress <= 0.0 || next.progress >= 1.0
+        if !force && !phaseChanged && !isBoundary {
+            let elapsed = now - lastLayerEmitTime
+            let progressDelta = abs(next.progress - layer.progress)
+            if elapsed < minUpdateInterval && progressDelta < minProgressDelta {
+                return
+            }
+        }
+        lastLayerEmitTime = now
+        layer = next
+    }
+
+    func resetLayerProgress(progress: Double = 0.0) {
+        let next = LayerProgress(
+            phase: "",
+            progress: progress,
+            statusText: ""
+        )
+        lastLayerEmitTime = CFAbsoluteTimeGetCurrent()
+        guard next != layer else { return }
+        layer = next
+    }
+}
+
 /// Central `@MainActor` coordinator for container discovery, engine/layer management, Steam
 /// integration, app launches, performance HUD, and long-running background operations.
 ///
@@ -57,11 +179,28 @@ final class BackendService: ObservableObject {
     @Published var gcenxReleases: [GcenxRelease] = []
     @Published var isFetchingReleases: Bool = false
     @Published var isDownloadingEngine: Bool = false
-    @Published var downloadProgress: Double = 0.0
-    @Published var downloadedBytes: Int64 = 0
-    @Published var expectedBytes: Int64 = 0
-    @Published var downloadPhase: String = ""
-    @Published var downloadStatusText: String = ""
+    let downloadProgressStore = DownloadProgressStore()
+
+    var downloadProgress: Double {
+        get { downloadProgressStore.downloadProgress }
+        set { downloadProgressStore.updateEngineProgress(progress: newValue, force: true) }
+    }
+    var downloadedBytes: Int64 {
+        get { downloadProgressStore.downloadedBytes }
+        set { downloadProgressStore.updateEngineProgress(downloadedBytes: newValue, force: true) }
+    }
+    var expectedBytes: Int64 {
+        get { downloadProgressStore.expectedBytes }
+        set { downloadProgressStore.updateEngineProgress(expectedBytes: newValue, force: true) }
+    }
+    var downloadPhase: String {
+        get { downloadProgressStore.downloadPhase }
+        set { downloadProgressStore.updateEngineProgress(phase: newValue, force: true) }
+    }
+    var downloadStatusText: String {
+        get { downloadProgressStore.downloadStatusText }
+        set { downloadProgressStore.updateEngineProgress(statusText: newValue, force: true) }
+    }
 
     @Published var graphicsLayers: [GraphicsLayerStatus] = []
     @Published var layersState: ResourceState<[GraphicsLayerStatus]> = .loading
@@ -75,9 +214,18 @@ final class BackendService: ObservableObject {
     @Published var isFetchingLayerReleases: Bool = false
     @Published var isInstallingLayer: Bool = false
     @Published var activeLayerKind: String = ""
-    @Published var layerDownloadPhase: String = ""
-    @Published var layerDownloadProgress: Double = 0.0
-    @Published var layerDownloadStatusText: String = ""
+    var layerDownloadPhase: String {
+        get { downloadProgressStore.layerDownloadPhase }
+        set { downloadProgressStore.updateLayerProgress(phase: newValue, force: true) }
+    }
+    var layerDownloadProgress: Double {
+        get { downloadProgressStore.layerDownloadProgress }
+        set { downloadProgressStore.updateLayerProgress(progress: newValue, force: true) }
+    }
+    var layerDownloadStatusText: String {
+        get { downloadProgressStore.layerDownloadStatusText }
+        set { downloadProgressStore.updateLayerProgress(statusText: newValue, force: true) }
+    }
 
     @Published var isRefreshing: Bool = false
     @Published var hasCachedStartupSnapshot: Bool = false
@@ -876,5 +1024,39 @@ final class BackendService: ObservableObject {
             group.addTask { await self.refreshContainerTemplates() }
         }
         saveStartupSnapshot()
+    }
+
+    func listSaveDirectoriesAsync(for item: LibraryItem) async -> [ContainerSaveDirectory] {
+        let root = item.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !root.isEmpty else { return [] }
+        return await Task.detached(priority: .utility) {
+            ContainerSaveDirectoryLocator.listSaveDirectories(forContainerRoot: root)
+        }.value
+    }
+
+    func openSaveDirectoryAsync(_ kind: ContainerSaveDirectoryKind, for item: LibraryItem) {
+        let root = item.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !root.isEmpty else { return }
+        Task { @MainActor in
+            let bestPath = await Task.detached(priority: .userInitiated) {
+                let dirs = ContainerSaveDirectoryLocator.listSaveDirectories(forContainerRoot: root)
+                if let match = dirs.first(where: { $0.kind == kind }) {
+                    return ContainerSaveDirectoryLocator.bestOpenablePath(for: match, containerRoot: root)
+                }
+                return root
+            }.value
+            NSWorkspace.shared.open(URL(fileURLWithPath: bestPath, isDirectory: true))
+        }
+    }
+
+    func openSaveDirectoryAsync(_ directory: ContainerSaveDirectory, for item: LibraryItem) {
+        let root = item.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !root.isEmpty else { return }
+        Task { @MainActor in
+            let bestPath = await Task.detached(priority: .userInitiated) {
+                ContainerSaveDirectoryLocator.bestOpenablePath(for: directory, containerRoot: root)
+            }.value
+            NSWorkspace.shared.open(URL(fileURLWithPath: bestPath, isDirectory: true))
+        }
     }
 }

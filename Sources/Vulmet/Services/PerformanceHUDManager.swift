@@ -166,6 +166,7 @@ private final class SystemMetricsPoller: @unchecked Sendable {
 }
 
 private struct SessionTarget: Sendable {
+    let key: HUDSessionTargetKey
     let pid: pid_t
     let prefixPath: String?
     let normalizedPrefixes: Set<String>
@@ -177,11 +178,41 @@ private struct WindowTrackingSnapshot: Sendable {
     let isForeground: Bool
 }
 
+private final class HUDNegativeProcessCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cache = ProcessPIDNegativeCache()
+
+    func contains(_ key: ProcessIncarnationKey) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache.contains(key)
+    }
+
+    func insert(_ key: ProcessIncarnationKey) {
+        lock.lock()
+        defer { lock.unlock() }
+        cache.insert(key)
+    }
+
+    func prune(retaining livePIDs: Set<Int32>) {
+        lock.lock()
+        defer { lock.unlock() }
+        cache.prune(retaining: livePIDs)
+    }
+
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        cache.removeAll()
+    }
+}
+
 private final class HUDRuntimeResources: @unchecked Sendable {
     private let lock = NSLock()
     private var pollTimer: DispatchSourceTimer?
     private var trackingTimer: DispatchSourceTimer?
     private var workspaceObservers: [NSObjectProtocol] = []
+    let negativeProcessCache = HUDNegativeProcessCache()
 
     var hasPollTimer: Bool {
         lock.lock()
@@ -232,6 +263,10 @@ private final class HUDRuntimeResources: @unchecked Sendable {
         setWorkspaceObservers([])
     }
 
+    func clearNegativeProcessCache() {
+        negativeProcessCache.removeAll()
+    }
+
     deinit {
         pollTimer?.cancel()
         trackingTimer?.cancel()
@@ -246,6 +281,14 @@ private enum GameWindowTracker {
     private struct ProcessSnapshot {
         let childrenByParent: [Int32: [Int32]]
         let commByPID: [Int32: String]
+        let incarnationByPID: [Int32: ProcessIncarnationKey]
+        let livePIDs: Set<Int32>
+    }
+
+    private enum WinePrefixProbeResult {
+        case prefix(String)
+        case noWinePrefix
+        case transientFailure
     }
 
     static func normalizePathString(_ raw: String) -> String {
@@ -259,7 +302,8 @@ private enum GameWindowTracker {
     static func probe(
         targets: [SessionTarget],
         frontmostAppPID: pid_t?,
-        ownPID: pid_t
+        ownPID: pid_t,
+        negativeCache: HUDNegativeProcessCache
     ) -> WindowTrackingSnapshot {
         guard !targets.isEmpty else {
             return WindowTrackingSnapshot(window: nil, isForeground: false)
@@ -270,6 +314,7 @@ private enum GameWindowTracker {
         }
 
         let processSnapshot = fetchProcessSnapshot()
+        negativeCache.prune(retaining: processSnapshot.livePIDs)
         let eligibleWindowOwnerPIDs = Set(
             candidates.compactMap { candidate -> Int32? in
                 guard candidate.layer == 0,
@@ -284,13 +329,16 @@ private enum GameWindowTracker {
             }
         )
 
+        var winePrefixCacheForTick: [Int32: String?] = [:]
         var fallbackMatch: HUDWindowCandidate?
         for target in targets {
             let matchingPIDs = collectMatchingPIDs(
                 for: target,
                 processSnapshot: processSnapshot,
                 windowOwnerPIDs: eligibleWindowOwnerPIDs,
-                ownPID: ownPID
+                ownPID: ownPID,
+                negativeCache: negativeCache,
+                winePrefixCacheForTick: &winePrefixCacheForTick
             )
             guard let window = HUDWindowAnchorCalculator.selectBestGameWindow(
                 from: candidates,
@@ -366,7 +414,7 @@ private enum GameWindowTracker {
         for attempt in 0..<3 {
             var size: Int = 0
             guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else {
-                return ProcessSnapshot(childrenByParent: [:], commByPID: [:])
+                return ProcessSnapshot(childrenByParent: [:], commByPID: [:], incarnationByPID: [:], livePIDs: [])
             }
 
             let extraSlots = 32 * (1 << attempt)
@@ -380,18 +428,22 @@ private enum GameWindowTracker {
                 break
             }
             if errno != ENOMEM {
-                return ProcessSnapshot(childrenByParent: [:], commByPID: [:])
+                return ProcessSnapshot(childrenByParent: [:], commByPID: [:], incarnationByPID: [:], livePIDs: [])
             }
         }
 
         guard succeeded else {
-            return ProcessSnapshot(childrenByParent: [:], commByPID: [:])
+            return ProcessSnapshot(childrenByParent: [:], commByPID: [:], incarnationByPID: [:], livePIDs: [])
         }
 
         let count = min(procs.count, actualSize / stride)
         var childrenByParent: [Int32: [Int32]] = [:]
         var commByPID: [Int32: String] = [:]
+        var incarnationByPID: [Int32: ProcessIncarnationKey] = [:]
+        var livePIDs = Set<Int32>()
         commByPID.reserveCapacity(count)
+        incarnationByPID.reserveCapacity(count)
+        livePIDs.reserveCapacity(count)
 
         for i in 0..<count {
             let proc = procs[i]
@@ -404,15 +456,30 @@ private enum GameWindowTracker {
                 return String(decoding: bytes, as: UTF8.self)
             }
             commByPID[pid] = comm
+            livePIDs.insert(pid)
+            let start = proc.kp_proc.p_un.__p_starttime
+            incarnationByPID[pid] = ProcessIncarnationKey(
+                pid: pid,
+                startTimeSec: Int64(start.tv_sec),
+                startTimeUsec: Int32(start.tv_usec),
+                comm: comm
+            )
         }
-        return ProcessSnapshot(childrenByParent: childrenByParent, commByPID: commByPID)
+        return ProcessSnapshot(
+            childrenByParent: childrenByParent,
+            commByPID: commByPID,
+            incarnationByPID: incarnationByPID,
+            livePIDs: livePIDs
+        )
     }
 
     private static func collectMatchingPIDs(
         for target: SessionTarget,
         processSnapshot: ProcessSnapshot,
         windowOwnerPIDs: Set<Int32>,
-        ownPID: pid_t
+        ownPID: pid_t,
+        negativeCache: HUDNegativeProcessCache,
+        winePrefixCacheForTick: inout [Int32: String?]
     ) -> Set<Int32> {
         var matching: Set<Int32> = []
         if target.pid > 0 && target.pid != ownPID {
@@ -437,7 +504,29 @@ private enum GameWindowTracker {
             }
 
             for pid in inspectPIDs {
-                if processHasMatchingWinePrefix(pid: pid, targetPrefixes: target.normalizedPrefixes) {
+                let detectedPrefix: String?
+                if let cachedForTick = winePrefixCacheForTick[pid] {
+                    detectedPrefix = cachedForTick
+                } else if let incarnation = processSnapshot.incarnationByPID[pid],
+                          negativeCache.contains(incarnation) {
+                    winePrefixCacheForTick[pid] = .some(nil)
+                    detectedPrefix = nil
+                } else {
+                    switch inspectWinePrefix(pid: pid) {
+                    case .prefix(let normalizedPrefix):
+                        winePrefixCacheForTick[pid] = normalizedPrefix
+                        detectedPrefix = normalizedPrefix
+                    case .noWinePrefix:
+                        if let incarnation = processSnapshot.incarnationByPID[pid] {
+                            negativeCache.insert(incarnation)
+                        }
+                        winePrefixCacheForTick[pid] = .some(nil)
+                        detectedPrefix = nil
+                    case .transientFailure:
+                        detectedPrefix = nil
+                    }
+                }
+                if let detectedPrefix, target.normalizedPrefixes.contains(detectedPrefix) {
                     addProcessTree(
                         rootPID: pid,
                         childrenByParent: processSnapshot.childrenByParent,
@@ -490,29 +579,36 @@ private enum GameWindowTracker {
         return lowerComm == prefix || lowerComm.hasPrefix(prefix) || prefix.hasPrefix(lowerComm) && lowerComm.count >= 4
     }
 
-    private static func processHasMatchingWinePrefix(
-        pid: pid_t,
-        targetPrefixes: Set<String>
-    ) -> Bool {
-        guard pid > 0, !targetPrefixes.isEmpty else { return false }
+    private static func inspectWinePrefix(pid: pid_t) -> WinePrefixProbeResult {
+        guard pid > 0 else { return .transientFailure }
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: Int = 0
-        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0,
-              size > MemoryLayout<Int32>.size else {
-            return false
+        if sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) != 0 {
+            let err = errno
+            if err == EPERM || err == EACCES {
+                return .noWinePrefix
+            }
+            return .transientFailure
+        }
+        guard size > MemoryLayout<Int32>.size else {
+            return .noWinePrefix
         }
 
         var buffer = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, u_int(mib.count), &buffer, &size, nil, 0) == 0 else {
-            return false
+        if sysctl(&mib, u_int(mib.count), &buffer, &size, nil, 0) != 0 {
+            let err = errno
+            if err == EPERM || err == EACCES {
+                return .noWinePrefix
+            }
+            return .transientFailure
         }
         let validSize = min(size, buffer.count)
         guard validSize > MemoryLayout<Int32>.size else {
-            return false
+            return .noWinePrefix
         }
 
         let argc: Int32 = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
-        guard argc >= 0 else { return false }
+        guard argc >= 0 else { return .transientFailure }
 
         var idx = MemoryLayout<Int32>.size
         // Skip saved exec_path string.
@@ -552,12 +648,13 @@ private enum GameWindowTracker {
             if length > prefixKey.count,
                buffer[start..<(start + prefixKey.count)].elementsEqual(prefixKey) {
                 let value = String(decoding: buffer[(start + prefixKey.count)..<end], as: UTF8.self)
-                if targetPrefixes.contains(normalizePathString(value)) {
-                    return true
+                let normalized = normalizePathString(value)
+                if !normalized.isEmpty {
+                    return .prefix(normalized)
                 }
             }
         }
-        return false
+        return .noWinePrefix
     }
 }
 
@@ -640,6 +737,7 @@ final class PerformanceHUDManager: ObservableObject {
         activeSessionOverrides[id] = override
         activeSessionOrder.removeAll { $0 == id }
         activeSessionOrder.append(id)
+        LiveProcessSyncService.shared.notifyActivity()
         reconcileVisibility()
     }
 
@@ -649,6 +747,15 @@ final class PerformanceHUDManager: ObservableObject {
         prefixPath: String?,
         executableName: String?
     ) {
+        let incomingKey = HUDSessionTargetKey(
+            pid: pid,
+            prefixPath: prefixPath,
+            executableName: executableName
+        )
+        if sessionTargets[id]?.key == incomingKey {
+            return
+        }
+
         var normalizedPrefixes: Set<String> = []
         let trimmedPrefix = prefixPath?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let raw = trimmedPrefix, !raw.isEmpty {
@@ -658,12 +765,16 @@ final class PerformanceHUDManager: ObservableObject {
             normalizedPrefixes.insert(GameWindowTracker.normalizePathString(url.resolvingSymlinksInPath().path))
         }
         sessionTargets[id] = SessionTarget(
+            key: incomingKey,
             pid: pid,
             prefixPath: trimmedPrefix,
             normalizedPrefixes: normalizedPrefixes,
             executableName: executableName
         )
-        if !activeSessionOrder.isEmpty && effectiveMode != .off {
+        if HUDTrackingPolicy.shouldRunWindowTracking(
+            activeSessionCount: activeSessionOrder.count,
+            effectiveMode: effectiveMode
+        ) {
             requestWindowTrackingSync()
         }
     }
@@ -720,7 +831,10 @@ final class PerformanceHUDManager: ObservableObject {
             return
         }
 
-        if !activeSessionOrder.isEmpty {
+        if HUDTrackingPolicy.shouldRunWindowTracking(
+            activeSessionCount: activeSessionOrder.count,
+            effectiveMode: target
+        ) {
             startPolling()
             startWindowTracking()
             if isAnchoredTargetForeground, let boundsCG = anchoredWindowBoundsCG {
@@ -896,7 +1010,12 @@ final class PerformanceHUDManager: ObservableObject {
     }
 
     private func requestWindowTrackingSync() {
-        guard !activeSessionOrder.isEmpty, effectiveMode != .off else { return }
+        guard HUDTrackingPolicy.shouldRunWindowTracking(
+            activeSessionCount: activeSessionOrder.count,
+            effectiveMode: effectiveMode
+        ) else {
+            return
+        }
         if trackingInFlight {
             trackingNeedsResync = true
             return
@@ -915,12 +1034,14 @@ final class PerformanceHUDManager: ObservableObject {
         let generation = trackingGeneration
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let ownPID = ProcessInfo.processInfo.processIdentifier
+        let negativeCache = resources.negativeProcessCache
 
         metricsQueue.async { [weak self] in
             let snapshot = GameWindowTracker.probe(
                 targets: targets,
                 frontmostAppPID: frontmostPID,
-                ownPID: ownPID
+                ownPID: ownPID,
+                negativeCache: negativeCache
             )
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -991,6 +1112,12 @@ final class PerformanceHUDManager: ObservableObject {
     }
 
     private func startWindowTracking() {
+        guard HUDTrackingPolicy.shouldRunWindowTracking(
+            activeSessionCount: activeSessionOrder.count,
+            effectiveMode: effectiveMode
+        ) else {
+            return
+        }
         registerWorkspaceObserversIfNeeded()
         guard !resources.hasTrackingTimer else { return }
         let timer = DispatchSource.makeTimerSource(queue: metricsQueue)
@@ -1002,7 +1129,15 @@ final class PerformanceHUDManager: ObservableObject {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             Task { @MainActor [weak self] in
-                self?.requestWindowTrackingSync()
+                guard let self else { return }
+                guard HUDTrackingPolicy.shouldRunWindowTracking(
+                    activeSessionCount: self.activeSessionOrder.count,
+                    effectiveMode: self.effectiveMode
+                ) else {
+                    self.stopWindowTracking()
+                    return
+                }
+                self.requestWindowTrackingSync()
             }
         }
         resources.setTrackingTimer(timer)
@@ -1012,6 +1147,7 @@ final class PerformanceHUDManager: ObservableObject {
     private func stopWindowTracking() {
         resources.setTrackingTimer(nil)
         resources.removeWorkspaceObservers()
+        resources.clearNegativeProcessCache()
         trackingNeedsResync = false
     }
 

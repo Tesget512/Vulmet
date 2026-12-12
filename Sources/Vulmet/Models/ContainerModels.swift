@@ -159,10 +159,10 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         case .custom: tag = l10n.t("自定义", "Custom")
         }
         let defaultMark = isDefault ? l10n.t(" · 默认", " · Default") : ""
-        let trimmedVersion = version.trimmingCharacters(in: .whitespacesAndNewlines)
-        let verLabel = trimmedVersion.lowercased().hasPrefix("wine-") || trimmedVersion.lowercased().hasPrefix("v")
-            ? trimmedVersion
-            : "v\(trimmedVersion)"
+        let verLabel = DoctorPresentation.formatEngineVersion(version)
+        if verLabel.isEmpty {
+            return "\(name) (\(tag)\(defaultMark))"
+        }
         return "\(name) (\(verLabel) · \(tag)\(defaultMark))"
     }
 

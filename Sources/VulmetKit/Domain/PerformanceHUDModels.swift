@@ -553,3 +553,179 @@ public enum HUDWindowAnchorCalculator {
         return false
     }
 }
+
+// MARK: - Process Negative Cache, HUD Target Dedup & Generation Guards
+
+/// Process incarnation fingerprint used to safely negative-cache non-Wine host processes.
+/// Including `startTimeSec`, `startTimeUsec`, and `comm` ensures PID reuse and in-place
+/// `execve` transitions (which preserve PID and start time while changing `p_comm`)
+/// automatically invalidate stale entries.
+public struct ProcessIncarnationKey: Hashable, Sendable {
+    public let pid: Int32
+    public let startTimeSec: Int64
+    public let startTimeUsec: Int32
+    public let comm: String
+
+    public init(
+        pid: Int32,
+        startTimeSec: Int64,
+        startTimeUsec: Int32,
+        comm: String = ""
+    ) {
+        self.pid = pid
+        self.startTimeSec = startTimeSec
+        self.startTimeUsec = startTimeUsec
+        self.comm = comm
+    }
+
+    public var hasValidStartTime: Bool {
+        startTimeSec > 0 || startTimeUsec > 0
+    }
+}
+
+/// Bounded negative cache of confirmed non-Wine host processes keyed by PID + incarnation metadata.
+/// Automatically invalidates on PID reuse (different start time) or `execve` (different `comm`),
+/// prunes exited PIDs, and enforces a hard capacity cap.
+public struct ProcessPIDNegativeCache: Equatable, Sendable {
+    public struct Incarnation: Equatable, Sendable {
+        public let startTimeSec: Int64
+        public let startTimeUsec: Int32
+        public let comm: String
+
+        public init(startTimeSec: Int64, startTimeUsec: Int32, comm: String = "") {
+            self.startTimeSec = startTimeSec
+            self.startTimeUsec = startTimeUsec
+            self.comm = comm
+        }
+    }
+
+    public let maxEntries: Int
+    private var entriesByPID: [Int32: Incarnation] = [:]
+    private var insertionOrder: [Int32] = []
+
+    public init(maxEntries: Int = 2048) {
+        self.maxEntries = max(16, maxEntries)
+    }
+
+    public var count: Int { entriesByPID.count }
+    public var isEmpty: Bool { entriesByPID.isEmpty }
+
+    public func contains(_ key: ProcessIncarnationKey) -> Bool {
+        guard let cached = entriesByPID[key.pid] else { return false }
+        return cached.startTimeSec == key.startTimeSec
+            && cached.startTimeUsec == key.startTimeUsec
+            && cached.comm == key.comm
+    }
+
+    public mutating func insert(_ key: ProcessIncarnationKey) {
+        guard key.pid > 0, key.hasValidStartTime else { return }
+        let incarnation = Incarnation(
+            startTimeSec: key.startTimeSec,
+            startTimeUsec: key.startTimeUsec,
+            comm: key.comm
+        )
+        if entriesByPID[key.pid] == nil {
+            insertionOrder.append(key.pid)
+        }
+        entriesByPID[key.pid] = incarnation
+        enforceCapacity()
+    }
+
+    public mutating func remove(pid: Int32) {
+        if entriesByPID.removeValue(forKey: pid) != nil {
+            insertionOrder.removeAll { $0 == pid }
+        }
+    }
+
+    /// Prunes any cached PIDs not present in `livePIDs`, keeping memory bounded to live host processes.
+    public mutating func prune(retaining livePIDs: Set<Int32>) {
+        guard !entriesByPID.isEmpty else { return }
+        var removedAny = false
+        for pid in Array(entriesByPID.keys) where !livePIDs.contains(pid) {
+            entriesByPID.removeValue(forKey: pid)
+            removedAny = true
+        }
+        if removedAny {
+            insertionOrder.removeAll { entriesByPID[$0] == nil }
+        }
+    }
+
+    public mutating func removeAll() {
+        entriesByPID.removeAll()
+        insertionOrder.removeAll()
+    }
+
+    private mutating func enforceCapacity() {
+        while entriesByPID.count > maxEntries, !insertionOrder.isEmpty {
+            let oldest = insertionOrder.removeFirst()
+            entriesByPID.removeValue(forKey: oldest)
+        }
+        if entriesByPID.count > maxEntries {
+            let overflow = entriesByPID.count - maxEntries
+            for pid in entriesByPID.keys.prefix(overflow) {
+                entriesByPID.removeValue(forKey: pid)
+            }
+        }
+    }
+}
+
+/// Canonical identity of a HUD tracking target used to deduplicate redundant `updateSessionTarget` calls.
+public struct HUDSessionTargetKey: Equatable, Sendable {
+    public let pid: Int32
+    public let prefixPath: String
+    public let executableName: String
+
+    public init(pid: Int32, prefixPath: String?, executableName: String?) {
+        self.pid = pid
+        self.prefixPath = Self.normalizePrefix(prefixPath)
+        self.executableName = executableName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func normalizePrefix(_ raw: String?) -> String {
+        guard var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return ""
+        }
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+}
+
+/// Pure-Swift scheduling policy governing whether the high-frequency HUD window tracker may run.
+public enum HUDTrackingPolicy {
+    public static func shouldRunWindowTracking(
+        activeSessionCount: Int,
+        effectiveMode: HUDDisplayMode
+    ) -> Bool {
+        activeSessionCount > 0 && effectiveMode != .off
+    }
+}
+
+/// Pure-Swift per-domain monotonic generation tracker that rejects stale out-of-order async completions.
+public struct AsyncGenerationTracker<Domain: Hashable & Sendable>: Equatable, Sendable {
+    private var generations: [Domain: UInt64] = [:]
+
+    public init() {}
+
+    @discardableResult
+    public mutating func begin(_ domain: Domain) -> UInt64 {
+        let next = (generations[domain] ?? 0) &+ 1
+        let safeNext = next == 0 ? 1 : next
+        generations[domain] = safeNext
+        return safeNext
+    }
+
+    public func isLatest(_ token: UInt64, for domain: Domain) -> Bool {
+        generations[domain] == token
+    }
+
+    @discardableResult
+    public mutating func invalidate(_ domain: Domain) -> UInt64 {
+        begin(domain)
+    }
+
+    public func currentGeneration(for domain: Domain) -> UInt64 {
+        generations[domain] ?? 0
+    }
+}

@@ -34,6 +34,9 @@ struct ScanSteamGamesSheet: View {
     @State private var isLoadingContainers: Bool = true
     @State private var isScanning: Bool = false
     @State private var isImporting: Bool = false
+    @State private var scanTask: Task<Void, Never>? = nil
+    @State private var scanGeneration: UInt64 = 0
+    @State private var hasCompletedInitialLoad: Bool = false
 
     init(
         service: BackendService,
@@ -145,6 +148,11 @@ struct ScanSteamGamesSheet: View {
         .task {
             await initializeAndScan()
         }
+        .onDisappear {
+            scanGeneration &+= 1
+            scanTask?.cancel()
+            scanTask = nil
+        }
     }
 
     private var headerBar: some View {
@@ -193,9 +201,9 @@ struct ScanSteamGamesSheet: View {
                     .pickerStyle(.menu)
                     .controlSize(.small)
                     .disabled(isScanning || isImporting)
-                    .onChange(of: selectedPrefixPath) { _, newValue in
-                        guard !newValue.isEmpty else { return }
-                        Task { await runScan(prefixPath: newValue) }
+                    .onChange(of: selectedPrefixPath) { oldValue, newValue in
+                        guard hasCompletedInitialLoad, !oldValue.isEmpty, oldValue != newValue, !newValue.isEmpty else { return }
+                        startScan(prefixPath: newValue)
                     }
                 } else {
                     Label(selectedContainerName, systemImage: "shippingbox")
@@ -213,7 +221,7 @@ struct ScanSteamGamesSheet: View {
                 .disabled(isScanning || isImporting || selectedPrefixPath.isEmpty)
 
                 Button {
-                    Task { await runScan(prefixPath: selectedPrefixPath) }
+                    startScan(prefixPath: selectedPrefixPath)
                 } label: {
                     Label(l10n.t("重新扫描", "Rescan"), systemImage: "arrow.clockwise")
                 }
@@ -245,13 +253,14 @@ struct ScanSteamGamesSheet: View {
                             .help(url.path)
                         Button {
                             extraLibraryURLs.removeAll { $0.path == url.path }
-                            Task { await runScan(prefixPath: selectedPrefixPath) }
+                            startScan(prefixPath: selectedPrefixPath)
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 8, weight: .bold))
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .disabled(isImporting)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -407,8 +416,10 @@ struct ScanSteamGamesSheet: View {
     }
 
     private func initializeAndScan() async {
+        hasCompletedInitialLoad = false
         isLoadingContainers = true
         let found = await service.discoverSteamContainers(libraryItems: store.items)
+        guard !Task.isCancelled else { return }
         discoveredContainers = found
 
         let preferredNorm = initialPrefixPath.map(ContainerProcessMonitor.normalizePrefixPath) ?? ""
@@ -420,31 +431,43 @@ struct ScanSteamGamesSheet: View {
             selectedPrefixPath = ContainerProcessMonitor.normalizePrefixPath(fallback)
         }
         isLoadingContainers = false
+        hasCompletedInitialLoad = true
 
         guard !selectedPrefixPath.isEmpty else { return }
-        await runScan(prefixPath: selectedPrefixPath)
+        startScan(prefixPath: selectedPrefixPath)
     }
 
-    private func runScan(prefixPath: String) async {
+    private func startScan(prefixPath: String) {
+        let trimmed = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        scanTask?.cancel()
+        scanGeneration &+= 1
+        let generation = scanGeneration
+        let extraURLs = extraLibraryURLs
         isScanning = true
-        let useInitialHints = initialPrefixPath.map {
-            ContainerProcessMonitor.normalizePrefixPath($0) == ContainerProcessMonitor.normalizePrefixPath(prefixPath)
-        } ?? false
-        let result = await service.scanSteamGames(
-            inPrefix: prefixPath,
-            itemExePath: useInitialHints ? initialItemExePath : nil,
-            itemWorkingDir: useInitialHints ? initialItemWorkingDir : nil,
-            extraLibraryURLs: extraLibraryURLs
-        )
-        resolvedSteamRoot = result.steamRoot
-        scanResponse = result.response
-        let imported = service.importedSteamAppIDs(in: store, prefixPath: prefixPath)
-        selectedAppIDs = Set(
-            result.response.apps
-                .filter { $0.installed && !imported.contains($0.appid) }
-                .map(\.appid)
-        )
-        isScanning = false
+
+        scanTask = Task { @MainActor in
+            let useInitialHints = initialPrefixPath.map {
+                ContainerProcessMonitor.normalizePrefixPath($0) == ContainerProcessMonitor.normalizePrefixPath(trimmed)
+            } ?? false
+            let result = await service.scanSteamGames(
+                inPrefix: trimmed,
+                itemExePath: useInitialHints ? initialItemExePath : nil,
+                itemWorkingDir: useInitialHints ? initialItemWorkingDir : nil,
+                extraLibraryURLs: extraURLs
+            )
+            guard !Task.isCancelled, scanGeneration == generation else { return }
+            resolvedSteamRoot = result.steamRoot
+            scanResponse = result.response
+            let imported = service.importedSteamAppIDs(in: store, prefixPath: trimmed)
+            selectedAppIDs = Set(
+                result.response.apps
+                    .filter { $0.installed && !imported.contains($0.appid) }
+                    .map(\.appid)
+            )
+            isScanning = false
+            scanTask = nil
+        }
     }
 
     private func promptAddExtraLibrary() {
@@ -460,10 +483,11 @@ struct ScanSteamGamesSheet: View {
         if !extraLibraryURLs.contains(where: { $0.standardizedFileURL.path == url.standardizedFileURL.path }) {
             extraLibraryURLs.append(url.standardizedFileURL)
         }
-        Task { await runScan(prefixPath: selectedPrefixPath) }
+        startScan(prefixPath: selectedPrefixPath)
     }
 
     private func commitImport() async {
+        guard !isImporting else { return }
         guard let steamRoot = resolvedSteamRoot else { return }
         let imported = importedAppIDs
         let toImport = installedGames.filter { !imported.contains($0.appid) && selectedAppIDs.contains($0.appid) }

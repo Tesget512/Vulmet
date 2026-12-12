@@ -12,6 +12,16 @@ private enum LibraryItemConfigTab: String, CaseIterable, Identifiable {
 }
 
 struct EditLibraryItemSheet: View {
+    private struct DraftProbeKey: Equatable {
+        let exePath: String
+        let workingDir: String
+        let winePrefix: String
+        let effectivePrefix: String
+        let linkedSourceFolder: String
+        let isManagedSteamClient: Bool
+        let hasPrefixSummary: Bool
+    }
+
     @ObservedObject var service: BackendService
     @ObservedObject var store: LibraryStore
     @EnvironmentObject var l10n: L10n
@@ -28,6 +38,12 @@ struct EditLibraryItemSheet: View {
     @State private var virtualDesktopPreset: VirtualDesktopPreset = .hd720
     @State private var copiedCommandPreview = false
     @State private var appliedPresetBanner: String?
+    @State private var detectedDraftElectronMarkers: [String] = []
+    @State private var exePathMissingOnDisk: Bool = false
+    @State private var workingDirMissingOnDisk: Bool = false
+    @State private var fallbackPrefixEngineSlot: ContainerEngineSlotConfig?
+    @State private var hasCompletedInitialProbe: Bool = false
+    @State private var iconRefreshToken: Int = 0
 
     init(service: BackendService, store: LibraryStore, item: LibraryItem) {
         self.service = service
@@ -42,7 +58,7 @@ struct EditLibraryItemSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                LibraryItemIcon(item: draft, size: 32)
+                LibraryItemIcon(item: draft, size: 32, revision: store.coverRevision &+ iconRefreshToken)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(draft.title.isEmpty ? l10n.t("编辑程序配置", "Configure Program") : draft.title)
                         .font(.headline)
@@ -140,21 +156,37 @@ struct EditLibraryItemSheet: View {
 
                     Section(l10n.t("图标", "Icon")) {
                         HStack(spacing: 8) {
-                            LibraryItemIcon(item: draft, size: 40)
+                            LibraryItemIcon(item: draft, size: 40, revision: store.coverRevision &+ iconRefreshToken)
                             Button(l10n.t("从 .exe 提取", "Extract from .exe")) {
+                                let rawExe = draft.exePath
+                                let winePrefix = draft.winePrefix
+                                let itemID = draft.id
+                                let iconsDir = store.iconsDir
                                 Task {
-                                    if let host = service.resolveHostPath(forPath: draft.exePath, item: draft) {
-                                        let dst = store.iconDestinationPath(for: draft.id)
-                                        if await service.extractIcon(exeHostPath: host, outPngPath: dst) {
-                                            draft.iconPath = dst
+                                    let prepared = await Task.detached(priority: .userInitiated) { () -> (host: String, dst: String)? in
+                                        guard let host = Self.resolveHostPathSync(forPath: rawExe, winePrefix: winePrefix) else {
+                                            return nil
                                         }
+                                        try? FileManager.default.createDirectory(at: iconsDir, withIntermediateDirectories: true)
+                                        let dst = iconsDir.appendingPathComponent("\(itemID.uuidString).png").path
+                                        return (host, dst)
+                                    }.value
+                                    guard let prepared else { return }
+                                    if await service.extractIcon(exeHostPath: prepared.host, outPngPath: prepared.dst) {
+                                        store.notifyArtworkChanged(paths: [prepared.dst])
+                                        iconRefreshToken &+= 1
+                                        draft.iconPath = prepared.dst
                                     }
                                 }
                             }
                             Button(l10n.t("选择图片…", "Choose Image…")) {
                                 let p = NSOpenPanel()
                                 p.allowedContentTypes = [.png, .icns, .jpeg]
-                                if p.runModal() == .OK, let u = p.url { draft.iconPath = u.path }
+                                if p.runModal() == .OK, let u = p.url {
+                                    AppIconCache.shared.invalidate(path: u.path)
+                                    iconRefreshToken &+= 1
+                                    draft.iconPath = u.path
+                                }
                             }
                             if !draft.iconPath.isEmpty {
                                 Button(l10n.t("清除", "Clear"), role: .destructive) { draft.iconPath = "" }
@@ -651,6 +683,22 @@ struct EditLibraryItemSheet: View {
             .padding(.vertical, 12)
         }
         .frame(width: 660, height: 620)
+        .task(id: draftProbeKey) {
+            await runDebouncedDraftProbe(for: draftProbeKey)
+        }
+    }
+
+    private var draftProbeKey: DraftProbeKey {
+        let effectivePrefix = originalWinePrefix.isEmpty ? draft.winePrefix : originalWinePrefix
+        return DraftProbeKey(
+            exePath: draft.exePath.trimmingCharacters(in: .whitespacesAndNewlines),
+            workingDir: draft.workingDir.trimmingCharacters(in: .whitespacesAndNewlines),
+            winePrefix: draft.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines),
+            effectivePrefix: effectivePrefix.trimmingCharacters(in: .whitespacesAndNewlines),
+            linkedSourceFolder: draft.linkedSourceFolder?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            isManagedSteamClient: isManagedSteamClient,
+            hasPrefixSummary: service.prefixSummary(forPath: effectivePrefix) != nil
+        )
     }
 
     private var isSteamEntry: Bool {
@@ -688,10 +736,11 @@ struct EditLibraryItemSheet: View {
         if let summary = service.prefixSummary(forPath: effectivePrefix) {
             resolution = service.resolveEffectiveEngine(for: summary).resolution
         } else {
-            let meta = effectivePrefix.isEmpty
-                ? [:]
-                : WineFontManager.readPrefixMetadata(root: URL(fileURLWithPath: effectivePrefix, isDirectory: true))
-            let slot = ContainerEngineSlotConfig.parse(metadata: meta)
+            let slot = fallbackPrefixEngineSlot ?? ContainerEngineSlotConfig(
+                followGlobalEngine: true,
+                pinnedWineRoot: nil,
+                lastBootedWineRoot: nil
+            )
             resolution = ContainerEnginePolicy.resolveEffectiveWineRoot(
                 itemWineRoot: nil,
                 containerWineRoot: slot.pinnedWineRoot,
@@ -761,17 +810,35 @@ struct EditLibraryItemSheet: View {
             exePath: exe,
             prefixPath: draft.winePrefix
         )
-        let isElectron = ChromiumCompatibility.isElectronOrChromiumApp(
-            exePath: exe,
-            mode: draft.chromiumCompatMode,
-            prefixPath: draft.winePrefix
-        )
+        let isElectron = (draft.chromiumCompatMode != .off) || !detectedDraftElectronMarkers.isEmpty
         let resolution = service.backendResolution(for: draft)
         let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? draft.graphicsBackend
         let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
         let effectiveHUD = service.hudManager.effectiveMode(for: draft.hudOverride) != .off
 
-        let baseEngine = service.resolveEffectiveEngine(for: draft).engine
+        let baseEngine: WineEngineInfo?
+        if let summary = service.prefixSummary(forPath: draft.winePrefix) {
+            let resolved = ContainerEnginePolicy.resolveEffectiveWineRoot(
+                itemWineRoot: draft.wineRoot,
+                containerWineRoot: summary.wineRoot,
+                containerFollowsGlobal: summary.followGlobalEngine,
+                globalDefaultWineRoot: service.preferredWineRoot
+            )
+            baseEngine = service.resolveWineEngine(forRoot: resolved.wineRoot)
+        } else {
+            let slot = fallbackPrefixEngineSlot ?? ContainerEngineSlotConfig(
+                followGlobalEngine: true,
+                pinnedWineRoot: nil,
+                lastBootedWineRoot: nil
+            )
+            let resolved = ContainerEnginePolicy.resolveEffectiveWineRoot(
+                itemWineRoot: draft.wineRoot,
+                containerWineRoot: slot.pinnedWineRoot,
+                containerFollowsGlobal: slot.followGlobalEngine,
+                globalDefaultWineRoot: service.preferredWineRoot
+            )
+            baseEngine = service.resolveWineEngine(forRoot: resolved.wineRoot)
+        }
         let wineBin = baseEngine?.runner ?? "/path/to/wine"
         let wineRoot = baseEngine?.wineRoot ?? draft.wineRoot
         let accelVKDir = service.installedLayerPath(for: .accelvk)
@@ -850,43 +917,121 @@ struct EditLibraryItemSheet: View {
         return nil
     }
 
-    private var detectedDraftElectronMarkers: [String] {
-        if let hostExe = service.resolveHostPathStrict(forPath: draft.exePath, item: draft) {
-            let res = ChromiumCompatibility.detectElectronOrChromium(
-                forExecutable: URL(fileURLWithPath: hostExe)
-            )
-            if res.detected { return res.markers }
-        }
-        if let linked = draft.linkedSourceFolder, !linked.isEmpty {
-            let res = ChromiumCompatibility.detectElectronOrChromium(
-                atDirectory: URL(fileURLWithPath: linked)
-            )
-            if res.detected { return res.markers }
-        }
-        return []
-    }
-
     private var softPathWarning: String? {
         if isManagedSteamClient {
             return nil
         }
         let exe = draft.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !exe.isEmpty && (exe.contains("/") || exe.contains("\\") || exe.contains(":")) {
-            if service.resolveHostPathStrict(forPath: exe, item: draft) == nil {
-                return l10n.t(
-                    "提示：当前无法在磁盘定位该可执行文件，请检查路径或目标容器是否存在。",
-                    "Warning: Executable path could not be resolved inside the target prefix/host."
-                )
-            }
+        if Self.looksLikeFilesystemPath(exe) && exePathMissingOnDisk {
+            return l10n.t(
+                "提示：当前无法在磁盘定位该可执行文件，请检查路径或目标容器是否存在。",
+                "Warning: Executable path could not be resolved inside the target prefix/host."
+            )
         }
         let wd = draft.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !wd.isEmpty && (wd.contains("/") || wd.contains("\\") || wd.contains(":")) {
-            if service.resolveHostPathStrict(forPath: wd, item: draft) == nil {
-                return l10n.t(
-                    "提示：工作目录当前在磁盘上不可见，请确认目录是否正确。",
-                    "Warning: Working directory could not be resolved on disk."
+        if Self.looksLikeFilesystemPath(wd) && workingDirMissingOnDisk {
+            return l10n.t(
+                "提示：工作目录当前在磁盘上不可见，请确认目录是否正确。",
+                "Warning: Working directory could not be resolved on disk."
+            )
+        }
+        return nil
+    }
+
+    @MainActor
+    private func runDebouncedDraftProbe(for key: DraftProbeKey) async {
+        if hasCompletedInitialProbe {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+        }
+
+        let result = await Task.detached(priority: .utility) { () -> (
+            markers: [String],
+            exeMissing: Bool,
+            wdMissing: Bool,
+            slot: ContainerEngineSlotConfig?
+        ) in
+            let hostExe = Self.resolveHostPathStrictSync(forPath: key.exePath, winePrefix: key.winePrefix)
+            let exeMissing = !key.isManagedSteamClient
+                && Self.looksLikeFilesystemPath(key.exePath)
+                && hostExe == nil
+            let wdMissing = !key.isManagedSteamClient
+                && Self.looksLikeFilesystemPath(key.workingDir)
+                && Self.resolveHostPathStrictSync(forPath: key.workingDir, winePrefix: key.winePrefix) == nil
+
+            var markers: [String] = []
+            if let hostExe {
+                let res = ChromiumCompatibility.detectElectronOrChromium(
+                    forExecutable: URL(fileURLWithPath: hostExe)
                 )
+                if res.detected {
+                    markers = res.markers
+                }
             }
+            if markers.isEmpty && !key.linkedSourceFolder.isEmpty {
+                let res = ChromiumCompatibility.detectElectronOrChromium(
+                    atDirectory: URL(fileURLWithPath: key.linkedSourceFolder)
+                )
+                if res.detected {
+                    markers = res.markers
+                }
+            }
+
+            let slot: ContainerEngineSlotConfig?
+            if !key.hasPrefixSummary && !key.effectivePrefix.isEmpty {
+                let meta = WineFontManager.readPrefixMetadata(
+                    root: URL(fileURLWithPath: key.effectivePrefix, isDirectory: true)
+                )
+                slot = ContainerEngineSlotConfig.parse(metadata: meta)
+            } else {
+                slot = nil
+            }
+
+            return (markers, exeMissing, wdMissing, slot)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        detectedDraftElectronMarkers = result.markers
+        exePathMissingOnDisk = result.exeMissing
+        workingDirMissingOnDisk = result.wdMissing
+        fallbackPrefixEngineSlot = result.slot
+        hasCompletedInitialProbe = true
+    }
+
+    private nonisolated static func looksLikeFilesystemPath(_ value: String) -> Bool {
+        !value.isEmpty && (value.contains("/") || value.contains("\\") || value.contains(":"))
+    }
+
+    private nonisolated static func resolveHostPathStrictSync(forPath rawPath: String, winePrefix: String) -> String? {
+        let fm = FileManager.default
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if fm.fileExists(atPath: trimmed) {
+            return trimmed
+        }
+        if trimmed.count >= 2 && trimmed[trimmed.index(after: trimmed.startIndex)] == ":" && trimmed.uppercased().hasPrefix("C") {
+            guard !winePrefix.isEmpty else { return nil }
+            let rel = String(trimmed.dropFirst(2))
+                .replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let host = URL(fileURLWithPath: winePrefix).appendingPathComponent("drive_c").appendingPathComponent(rel).path
+            return fm.fileExists(atPath: host) ? host : nil
+        }
+        return nil
+    }
+
+    private nonisolated static func resolveHostPathSync(forPath rawPath: String, winePrefix: String) -> String? {
+        if let strict = resolveHostPathStrictSync(forPath: rawPath, winePrefix: winePrefix) {
+            return strict
+        }
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 2 && trimmed[trimmed.index(after: trimmed.startIndex)] == ":" && trimmed.uppercased().hasPrefix("C"),
+           !winePrefix.isEmpty {
+            let rel = String(trimmed.dropFirst(2))
+                .replacingOccurrences(of: "\\", with: "/")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let host = URL(fileURLWithPath: winePrefix).appendingPathComponent("drive_c").appendingPathComponent(rel).path
+            return URL(fileURLWithPath: host).deletingLastPathComponent().path
         }
         return nil
     }

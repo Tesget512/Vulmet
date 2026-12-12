@@ -50,32 +50,60 @@ enum SteamArtworkService {
         let coversDir = store.coversDir
         let iconsDir = store.iconsDir
 
+        var pendingIconUpdates: [(id: UUID, path: String)] = []
+        var pendingInvalidatedCovers: [String] = []
+
+        func flushArtworkBatch() {
+            guard !pendingIconUpdates.isEmpty || !pendingInvalidatedCovers.isEmpty else { return }
+            let iconBatch = pendingIconUpdates
+            let coverBatch = pendingInvalidatedCovers
+            pendingIconUpdates.removeAll(keepingCapacity: true)
+            pendingInvalidatedCovers.removeAll(keepingCapacity: true)
+
+            store.performBatchUpdate {
+                for coverPath in coverBatch {
+                    AppIconCache.shared.invalidate(path: coverPath)
+                }
+                for update in iconBatch {
+                    store.updateIconPath(id: update.id, iconPath: update.path)
+                }
+                if !coverBatch.isEmpty && iconBatch.isEmpty {
+                    store.coverRevision &+= 1
+                }
+            }
+        }
+
         for item in candidates {
             if Task.isCancelled { break }
             let appID = item.resolvedSteamAppID
             guard SteamArtworkResolver.isValidAppID(appID) else { continue }
-            let steamRoot = resolveSteamRoot(for: item, fallbackPrefixPath: managedSteamPrefixPath)
+
+            let customCoverEmpty = item.customCoverPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let currentIcon = item.iconPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let coverDest = SteamArtworkResolver.cachedCoverURL(appID: appID, coversDirectory: coversDir)
+            let probe = await Task.detached(priority: .utility) { () -> (steamRoot: URL?, needsCover: Bool, needsIcon: Bool) in
+                let fm = FileManager.default
+                let root = resolveSteamRoot(for: item, fallbackPrefixPath: managedSteamPrefixPath)
+                let needsCover = customCoverEmpty && !fm.fileExists(atPath: coverDest.path)
+                let needsIcon = currentIcon.isEmpty || !fm.fileExists(atPath: currentIcon)
+                return (root, needsCover, needsIcon)
+            }.value
+            if Task.isCancelled { break }
 
             // 1. Backfill cover art (local librarycache -> Steam CDN with proxy)
-            if item.customCoverPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let dest = SteamArtworkResolver.cachedCoverURL(appID: appID, coversDirectory: coversDir)
-                if !FileManager.default.fileExists(atPath: dest.path) {
-                    if let resolved = await SteamArtworkResolver.fetchAndCacheCover(
-                        appID: appID,
-                        coversDirectory: coversDir,
-                        steamRoot: steamRoot,
-                        proxyURL: preferredProxyURL
-                    ) {
-                        AppIconCache.shared.invalidate(path: resolved)
-                        store.coverRevision &+= 1
-                    }
+            if probe.needsCover {
+                if let resolved = await SteamArtworkResolver.fetchAndCacheCover(
+                    appID: appID,
+                    coversDirectory: coversDir,
+                    steamRoot: probe.steamRoot,
+                    proxyURL: preferredProxyURL
+                ) {
+                    pendingInvalidatedCovers.append(resolved)
                 }
             }
 
             // 2. Backfill icon (PE icon from game .exe / local librarycache icon)
-            let currentIcon = item.iconPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            let needsIcon = currentIcon.isEmpty || !FileManager.default.fileExists(atPath: currentIcon)
-            if needsIcon, let steamRoot {
+            if probe.needsIcon, let steamRoot = probe.steamRoot, !Task.isCancelled {
                 let destIconURL = iconsDir.appendingPathComponent("steam-icon-\(appID).png")
                 let extractedPath = await Task.detached(priority: .utility) {
                     SteamArtworkResolver.resolveAndCacheGameIcon(
@@ -86,9 +114,15 @@ enum SteamArtworkService {
                     )
                 }.value
                 if let extractedPath, !Task.isCancelled {
-                    store.updateIconPath(id: item.id, iconPath: extractedPath)
+                    pendingIconUpdates.append((id: item.id, path: extractedPath))
                 }
             }
+
+            if pendingIconUpdates.count + pendingInvalidatedCovers.count >= 6 {
+                flushArtworkBatch()
+            }
         }
+
+        flushArtworkBatch()
     }
 }

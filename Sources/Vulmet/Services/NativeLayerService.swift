@@ -346,8 +346,7 @@ extension BackendService {
             if ownsOp {
                 isInstallingLayer = false
                 activeLayerKind = ""
-                layerDownloadPhase = ""
-                layerDownloadStatusText = ""
+                downloadProgressStore.resetLayerProgress()
                 activeDownloadOperationID = nil
             }
         }
@@ -402,8 +401,12 @@ extension BackendService {
 
         // Stage 1: Download archive (0% -> 75% of span)
         let dlSpan = progressSpan * 0.75
-        layerDownloadPhase = "downloading"
-        layerDownloadStatusText = "\(prefixLabel)下载中 0% · \(primary.name)"
+        downloadProgressStore.updateLayerProgress(
+            phase: "downloading",
+            progress: progressBase,
+            statusText: "\(prefixLabel)下载中 0% · \(primary.name)",
+            force: true
+        )
         operations.update(id: opID, phase: "\(prefixLabel)下载中…", detail: primary.name, progress: progressBase)
 
         let throttle = ProgressThrottle(interval: 0.1)
@@ -415,10 +418,14 @@ extension BackendService {
                 let frac = total > 0 ? min(1.0, max(0.0, Double(written) / Double(total))) : 0.0
                 let pct = Int(frac * 100.0)
                 let overall = min(1.0, progressBase + frac * dlSpan)
-                self.layerDownloadProgress = overall
                 let wStr = formatByteCount(UInt64(max(0, written)))
                 let tStr = total > 0 ? formatByteCount(UInt64(total)) : "?"
-                self.layerDownloadStatusText = "\(prefixLabel)下载中 \(pct)% · \(wStr) / \(tStr)"
+                let statusText = "\(prefixLabel)下载中 \(pct)% · \(wStr) / \(tStr)"
+                self.downloadProgressStore.updateLayerProgress(
+                    progress: overall,
+                    statusText: statusText,
+                    force: isComplete
+                )
                 self.operations.update(
                     id: opID,
                     phase: "\(prefixLabel)下载中 \(pct)%",
@@ -452,9 +459,12 @@ extension BackendService {
         }
 
         // Stage 2: Confirm verified SHA-256 returned by the single-pass download verifier (75% -> 85% of span)
-        layerDownloadPhase = "verifying"
-        layerDownloadProgress = progressBase + progressSpan * 0.78
-        layerDownloadStatusText = "\(prefixLabel)校验 SHA-256…"
+        downloadProgressStore.updateLayerProgress(
+            phase: "verifying",
+            progress: progressBase + progressSpan * 0.78,
+            statusText: "\(prefixLabel)校验 SHA-256…",
+            force: true
+        )
         operations.update(
             id: opID,
             phase: "\(prefixLabel)校验 SHA-256…",
@@ -473,9 +483,12 @@ extension BackendService {
         }
 
         // Stage 3: Extract & Install off @MainActor (85% -> 100% of span)
-        layerDownloadPhase = "extracting"
-        layerDownloadProgress = progressBase + progressSpan * 0.86
-        layerDownloadStatusText = "\(prefixLabel)正在解压安装…"
+        downloadProgressStore.updateLayerProgress(
+            phase: "extracting",
+            progress: progressBase + progressSpan * 0.86,
+            statusText: "\(prefixLabel)正在解压安装…",
+            force: true
+        )
         operations.update(
             id: opID,
             phase: "\(prefixLabel)正在解压安装…",
@@ -504,8 +517,11 @@ extension BackendService {
 
         switch installResult {
         case .success:
-            layerDownloadProgress = progressBase + progressSpan
-            layerDownloadStatusText = "\(prefixLabel)完成"
+            downloadProgressStore.updateLayerProgress(
+                progress: progressBase + progressSpan,
+                statusText: "\(prefixLabel)完成",
+                force: true
+            )
             if kind == .d3dmetal {
                 await discoverPathsAsync()
             }
@@ -538,8 +554,7 @@ extension BackendService {
         defer {
             isInstallingLayer = false
             activeLayerKind = ""
-            layerDownloadPhase = ""
-            layerDownloadStatusText = ""
+            downloadProgressStore.resetLayerProgress()
             activeDownloadOperationID = nil
         }
 
@@ -553,9 +568,12 @@ extension BackendService {
             if cancelledOperationIDs.contains(opID) { return false }
             if kind == .vkd3dProton,
                let bundled = VKD3DProtonPatchInspector.locateBundledPatchedArchive(bundleResourceURL: Bundle.main.resourceURL) {
-                layerDownloadPhase = "extracting"
-                layerDownloadProgress = base + span * 0.4
-                layerDownloadStatusText = "\(stepLabel) 安装内置补丁版 \(bundled.version)…"
+                downloadProgressStore.updateLayerProgress(
+                    phase: "extracting",
+                    progress: base + span * 0.4,
+                    statusText: "\(stepLabel) 安装内置补丁版 \(bundled.version)…",
+                    force: true
+                )
                 operations.update(
                     id: opID,
                     phase: "\(stepLabel) 安装内置补丁版 \(bundled.version)…",
@@ -581,8 +599,11 @@ extension BackendService {
                 }.value
                 switch bundledResult {
                 case .success:
-                    layerDownloadProgress = base + span
-                    layerDownloadStatusText = "\(stepLabel) 完成"
+                    downloadProgressStore.updateLayerProgress(
+                        progress: base + span,
+                        statusText: "\(stepLabel) 完成",
+                        force: true
+                    )
                     continue
                 case .failure(let err):
                     let msg = "\(stepLabel) 安装内置补丁版失败：\(err.localizedDescription)"
@@ -591,7 +612,11 @@ extension BackendService {
                     return false
                 }
             }
-            layerDownloadStatusText = "\(stepLabel) 获取 Release…"
+            downloadProgressStore.updateLayerProgress(
+                progress: base,
+                statusText: "\(stepLabel) 获取 Release…",
+                force: true
+            )
             operations.update(id: opID, phase: "\(stepLabel) 获取 Release…", progress: base)
             let releases: [GcenxRelease]
             do {

@@ -16,6 +16,7 @@ private struct LiveProcessScanResult: Sendable {
     let normalizedByRawPrefix: [String: String]
     let liveIDs: Set<UUID>
     let matchedPrimaryByItem: [UUID: WineRunningProcess]
+    let hasAnyRunningProcess: Bool
 }
 
 /// Lightweight periodic reconciler that binds Home card "Running / Stop" state to real alive
@@ -33,10 +34,16 @@ final class LiveProcessSyncService {
     }
 
     private var monitorTask: Task<Void, Never>?
+    private var sleepTask: Task<Void, Never>?
+    private var sleepGeneration: UInt64 = 0
+    private var activeReconcileTask: Task<Void, Never>?
+    private var reconcileGeneration: UInt64 = 0
     private weak var boundService: BackendService?
     private weak var boundStore: LibraryStore?
     private var handoffSessions: [UUID: HandoffTrackedSession] = [:]
     private let steamInstallDirCache = SteamInstallDirectoryCache()
+    private var pollingBackoff = LiveProcessPollingBackoff()
+    private var lastNonEmptyObservedPrefixes: Set<String> = []
 
     private init() {}
 
@@ -45,10 +52,15 @@ final class LiveProcessSyncService {
         boundStore = store
         guard monitorTask == nil else { return }
 
+        pollingBackoff.resetToActive()
         monitorTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                await self?.reconcileOnce()
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self else { return }
+                if self.activeReconcileTask == nil {
+                    await self.runReconcilePass()
+                }
+                guard !Task.isCancelled else { return }
+                await self.sleepForNextPoll()
             }
         }
     }
@@ -56,6 +68,21 @@ final class LiveProcessSyncService {
     func stopMonitoring() {
         monitorTask?.cancel()
         monitorTask = nil
+        sleepGeneration &+= 1
+        sleepTask?.cancel()
+        sleepTask = nil
+        reconcileGeneration &+= 1
+        activeReconcileTask?.cancel()
+        activeReconcileTask = nil
+        lastNonEmptyObservedPrefixes.removeAll()
+    }
+
+    /// Resets idle backoff immediately to the active 2s cadence and wakes any long idle sleep.
+    func notifyActivity() {
+        pollingBackoff.resetToActive()
+        sleepGeneration &+= 1
+        sleepTask?.cancel()
+        sleepTask = nil
     }
 
     func registerHandoffSession(item: LibraryItem, startedAt: Date, store: LibraryStore?) {
@@ -65,6 +92,7 @@ final class LiveProcessSyncService {
             store: store,
             consecutiveEmptyPolls: 0
         )
+        notifyActivity()
     }
 
     func cancelHandoffSession(itemID: UUID) {
@@ -72,7 +100,39 @@ final class LiveProcessSyncService {
     }
 
     func reconcileNow() async {
-        await reconcileOnce()
+        notifyActivity()
+        if let existing = activeReconcileTask {
+            await existing.value
+        }
+        await runReconcilePass()
+    }
+
+    private func runReconcilePass() async {
+        reconcileGeneration &+= 1
+        let gen = reconcileGeneration
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.reconcileOnce()
+        }
+        activeReconcileTask = task
+        await task.value
+        if reconcileGeneration == gen {
+            activeReconcileTask = nil
+        }
+    }
+
+    private func sleepForNextPoll() async {
+        let nanos = pollingBackoff.currentIntervalNanoseconds
+        sleepGeneration &+= 1
+        let gen = sleepGeneration
+        let task = Task<Void, Never> {
+            _ = try? await Task.sleep(nanoseconds: nanos)
+        }
+        sleepTask = task
+        await task.value
+        if sleepGeneration == gen {
+            sleepTask = nil
+        }
     }
 
     nonisolated private static func buildMatchInput(
@@ -102,6 +162,12 @@ final class LiveProcessSyncService {
     private func reconcileOnce() async {
         guard let service = boundService else { return }
         let storeItems = boundStore?.items ?? []
+        let hasActiveServiceWork = !service.sessionProcesses.isEmpty
+            || !handoffSessions.isEmpty
+            || service.isGameRunning
+            || service.isInstallingApp
+            || service.isSteamBusy
+            || storeItems.contains(where: { SteamGameSessionTracker.shared.isTracking(itemID: $0.id) })
 
         var candidateItems: [LibraryItem] = storeItems.filter {
             !$0.isLegacyCrossOverItem && !$0.winePrefix.isEmpty
@@ -134,6 +200,7 @@ final class LiveProcessSyncService {
         }
         guard hasCandidatePrefixes else {
             service.sessionLogStore.syncLiveRunningItemIDs([])
+            pollingBackoff.recordPoll(hasActivity: hasActiveServiceWork)
             return
         }
 
@@ -161,24 +228,28 @@ final class LiveProcessSyncService {
                     grouped: [:],
                     normalizedByRawPrefix: normalizedByRawPrefix,
                     liveIDs: [],
-                    matchedPrimaryByItem: [:]
+                    matchedPrimaryByItem: [:],
+                    hasAnyRunningProcess: false
                 )
             }
 
             let grouped = ContainerProcessMonitor.runningProcessesByPrefix(
                 forPrefixes: Array(prefixesToScan)
             )
+            let hasAnyRunningProcess = grouped.values.contains { !$0.isEmpty }
 
             var liveIDs = Set<UUID>()
             var matchedPrimaryByItem: [UUID: WineRunningProcess] = [:]
-            for item in itemSnapshots {
-                let normPrefix = normalizedPrefix(for: item.winePrefix)
-                guard let procs = grouped[normPrefix], !procs.isEmpty else { continue }
-                let input = Self.buildMatchInput(for: item, installDirCache: installDirCache)
-                let matched = LibraryItemProcessMatcher.matchProcesses(for: input, in: procs)
-                if let primary = matched.first {
-                    liveIDs.insert(item.id)
-                    matchedPrimaryByItem[item.id] = primary
+            if hasAnyRunningProcess {
+                for item in itemSnapshots {
+                    let normPrefix = normalizedPrefix(for: item.winePrefix)
+                    guard let procs = grouped[normPrefix], !procs.isEmpty else { continue }
+                    let input = Self.buildMatchInput(for: item, installDirCache: installDirCache)
+                    let matched = LibraryItemProcessMatcher.matchProcesses(for: input, in: procs)
+                    if let primary = matched.first {
+                        liveIDs.insert(item.id)
+                        matchedPrimaryByItem[item.id] = primary
+                    }
                 }
             }
 
@@ -186,33 +257,53 @@ final class LiveProcessSyncService {
                 grouped: grouped,
                 normalizedByRawPrefix: normalizedByRawPrefix,
                 liveIDs: liveIDs,
-                matchedPrimaryByItem: matchedPrimaryByItem
+                matchedPrimaryByItem: matchedPrimaryByItem,
+                hasAnyRunningProcess: hasAnyRunningProcess
             )
         }.value
         guard !Task.isCancelled else { return }
 
-        guard !scanResult.grouped.isEmpty else {
-            service.sessionLogStore.syncLiveRunningItemIDs([])
-            return
-        }
-
-        let prefixSummariesByPath: [String: PrefixSummary] = ContainerProcessMonitor.mapByNormalizedPrefixPath(
-            service.prefixes,
-            path: \.path,
-            normalizer: { rawPath in
-                scanResult.normalizedByRawPrefix[rawPath]
-                    ?? ContainerProcessMonitor.normalizePrefixPath(rawPath)
-            }
-        )
-        for (normPrefix, procs) in scanResult.grouped {
-            let summary = prefixSummariesByPath[normPrefix]
-            let wineRoot = (summary?.wineRoot?.isEmpty == false) ? summary?.wineRoot : service.preferredWineRoot
-            SteamLifecycleGuard.shared.updateObservedProcesses(
-                prefixPath: normPrefix,
-                processes: procs,
-                wineRoot: wineRoot,
-                frameworksDir: nil
+        if scanResult.hasAnyRunningProcess || !lastNonEmptyObservedPrefixes.isEmpty {
+            let prefixSummariesByPath: [String: PrefixSummary] = ContainerProcessMonitor.mapByNormalizedPrefixPath(
+                service.prefixes,
+                path: \.path,
+                normalizer: { rawPath in
+                    scanResult.normalizedByRawPrefix[rawPath]
+                        ?? ContainerProcessMonitor.normalizePrefixPath(rawPath)
+                }
             )
+            var nextNonEmptyPrefixes = Set<String>()
+            for (normPrefix, procs) in scanResult.grouped {
+                if !procs.isEmpty {
+                    nextNonEmptyPrefixes.insert(normPrefix)
+                    let summary = prefixSummariesByPath[normPrefix]
+                    let wineRoot = (summary?.wineRoot?.isEmpty == false) ? summary?.wineRoot : service.preferredWineRoot
+                    SteamLifecycleGuard.shared.updateObservedProcesses(
+                        prefixPath: normPrefix,
+                        processes: procs,
+                        wineRoot: wineRoot,
+                        frameworksDir: nil
+                    )
+                } else if lastNonEmptyObservedPrefixes.contains(normPrefix) {
+                    let summary = prefixSummariesByPath[normPrefix]
+                    let wineRoot = (summary?.wineRoot?.isEmpty == false) ? summary?.wineRoot : service.preferredWineRoot
+                    SteamLifecycleGuard.shared.updateObservedProcesses(
+                        prefixPath: normPrefix,
+                        processes: [],
+                        wineRoot: wineRoot,
+                        frameworksDir: nil
+                    )
+                }
+            }
+            for vanishedPrefix in lastNonEmptyObservedPrefixes where scanResult.grouped[vanishedPrefix] == nil {
+                SteamLifecycleGuard.shared.updateObservedProcesses(
+                    prefixPath: vanishedPrefix,
+                    processes: [],
+                    wineRoot: service.preferredWineRoot,
+                    frameworksDir: nil
+                )
+            }
+            lastNonEmptyObservedPrefixes = nextNonEmptyPrefixes
         }
 
         service.sessionLogStore.syncLiveRunningItemIDs(scanResult.liveIDs)
@@ -248,5 +339,15 @@ final class LiveProcessSyncService {
                 }
             }
         }
+
+        let currentStoreItems = boundStore?.items ?? []
+        let hasPostReconcileActivity = scanResult.hasAnyRunningProcess
+            || !service.sessionProcesses.isEmpty
+            || !handoffSessions.isEmpty
+            || service.isGameRunning
+            || service.isInstallingApp
+            || service.isSteamBusy
+            || currentStoreItems.contains(where: { SteamGameSessionTracker.shared.isTracking(itemID: $0.id) })
+        pollingBackoff.recordPoll(hasActivity: hasPostReconcileActivity)
     }
 }

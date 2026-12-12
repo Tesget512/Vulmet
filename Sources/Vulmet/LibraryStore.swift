@@ -16,6 +16,14 @@ final class LibraryStore: ObservableObject {
     let iconsDir: URL
     let coversDir: URL
 
+    private let persistenceQueue = DispatchQueue(
+        label: "org.vulmet.library-store.persistence",
+        qos: .utility
+    )
+    private var pendingSaveTask: Task<Void, Never>?
+    private var batchDepth: Int = 0
+    private var needsSaveAfterBatch: Bool = false
+
     init() {
         self.supportDir = VulmetPaths.supportDirectory()
         self.libraryURL = supportDir.appendingPathComponent("library.json")
@@ -127,14 +135,98 @@ final class LibraryStore: ObservableObject {
     }
 
     func save() {
+        if batchDepth > 0 {
+            needsSaveAfterBatch = true
+            return
+        }
+        scheduleCoalescedSave()
+    }
+
+    /// Groups multiple library mutations so persistence runs once after the batch completes.
+    func performBatchUpdate(_ updates: () -> Void) {
+        batchDepth += 1
+        updates()
+        batchDepth -= 1
+        if batchDepth == 0 && needsSaveAfterBatch {
+            needsSaveAfterBatch = false
+            scheduleCoalescedSave()
+        }
+    }
+
+    /// Synchronously drains any pending save onto disk (used on app termination or in tests).
+    func flushPendingSave() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        needsSaveAfterBatch = false
+        let snapshot = items
+        let supportDir = self.supportDir
+        let libraryURL = self.libraryURL
+        persistenceQueue.sync {
+            Self.writeSnapshotSync(snapshot, supportDir: supportDir, libraryURL: libraryURL)
+        }
+    }
+
+    /// Asynchronously flushes any pending save off `@MainActor`.
+    func flushPendingSaveAsync() async {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        needsSaveAfterBatch = false
+        let snapshot = items
+        let supportDir = self.supportDir
+        let libraryURL = self.libraryURL
+        await withCheckedContinuation { continuation in
+            persistenceQueue.async {
+                Self.writeSnapshotSync(snapshot, supportDir: supportDir, libraryURL: libraryURL)
+                continuation.resume()
+            }
+        }
+    }
+
+    private func scheduleCoalescedSave() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.pendingSaveTask = nil
+            let snapshot = self.items
+            let supportDir = self.supportDir
+            let libraryURL = self.libraryURL
+            self.persistenceQueue.async {
+                Self.writeSnapshotSync(snapshot, supportDir: supportDir, libraryURL: libraryURL)
+            }
+        }
+    }
+
+    private nonisolated static func writeSnapshotSync(
+        _ snapshot: [LibraryItem],
+        supportDir: URL,
+        libraryURL: URL
+    ) {
         let fm = FileManager.default
         try? fm.createDirectory(at: supportDir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(items) {
+        if let data = try? encoder.encode(snapshot) {
             try? data.write(to: libraryURL, options: .atomic)
         }
+    }
+
+    private func removeManagedFilesAsync(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        persistenceQueue.async {
+            let fm = FileManager.default
+            for path in paths {
+                try? fm.removeItem(atPath: path)
+            }
+        }
+    }
+
+    func notifyArtworkChanged(paths: [String] = []) {
+        for path in paths where !path.isEmpty {
+            AppIconCache.shared.invalidate(path: path)
+        }
+        coverRevision &+= 1
     }
 
     // MARK: - CRUD & Container Synchronization
@@ -163,17 +255,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func delete(id: UUID) {
-        if let item = items.first(where: { $0.id == id }) {
-            if !item.iconPath.isEmpty, item.iconPath.hasPrefix(iconsDir.path) {
-                try? FileManager.default.removeItem(atPath: item.iconPath)
-            }
-            if !item.customCoverPath.isEmpty, item.customCoverPath.hasPrefix(coversDir.path) {
-                try? FileManager.default.removeItem(atPath: item.customCoverPath)
-                AppIconCache.shared.invalidate(path: item.customCoverPath)
-            }
-        }
-        items.removeAll { $0.id == id }
-        save()
+        deleteItems(ids: [id])
     }
 
     private func normalizedPath(_ raw: String) -> String {
@@ -197,12 +279,23 @@ final class LibraryStore: ObservableObject {
 
     func deleteItems(ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
-        for item in items where ids.contains(item.id) {
-            if !item.iconPath.isEmpty && item.iconPath.hasPrefix(iconsDir.path) {
-                try? FileManager.default.removeItem(atPath: item.iconPath)
-            }
+        let records = items.map {
+            LibraryItemArtworkRecord(id: $0.id, iconPath: $0.iconPath, customCoverPath: $0.customCoverPath)
+        }
+        let plan = LibraryArtworkPolicy.deletionCleanupPlan(
+            items: records,
+            deletingIDs: ids,
+            iconsDirectory: iconsDir,
+            coversDirectory: coversDir
+        )
+        for path in plan.cachePathsToInvalidate {
+            AppIconCache.shared.invalidate(path: path)
         }
         items.removeAll { ids.contains($0.id) }
+        removeManagedFilesAsync(plan.managedFilesToRemove)
+        if plan.shouldBumpRevision {
+            coverRevision &+= 1
+        }
         save()
     }
 
@@ -220,18 +313,26 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    func updateIconPath(id: UUID, iconPath: String) {
+    func updateIconPath(id: UUID, iconPath: String, forceRefresh: Bool = false) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        guard items[idx].iconPath != iconPath else { return }
+        let oldPath = items[idx].iconPath
+        let transition = LibraryArtworkPolicy.nextCoverRevision(
+            current: coverRevision,
+            oldPath: oldPath,
+            newPath: iconPath,
+            forceRefresh: forceRefresh
+        )
+        guard transition.didChange else { return }
+        for path in transition.invalidatedPaths {
+            AppIconCache.shared.invalidate(path: path)
+        }
         items[idx].iconPath = iconPath
-        AppIconCache.shared.invalidate(path: iconPath)
-        coverRevision &+= 1
+        coverRevision = transition.nextRevision
         save()
     }
 
     @discardableResult
     func pruneAutoSyncedSteamNonGameTools() -> Int {
-        let fm = FileManager.default
         var removedIDs: [UUID] = []
         var removedAppIDs: [String] = []
         for item in items where item.isSteamGame {
@@ -246,10 +347,13 @@ final class LibraryStore: ObservableObject {
         }
         guard !removedIDs.isEmpty else { return 0 }
         deleteItems(ids: Set(removedIDs))
-        for appID in removedAppIDs where !appID.isEmpty {
-            let staleCover = SteamArtworkResolver.cachedCoverURL(appID: appID, coversDirectory: coversDir)
-            try? fm.removeItem(at: staleCover)
+        let staleCoverPaths = removedAppIDs.compactMap { appID -> String? in
+            guard !appID.isEmpty else { return nil }
+            let path = SteamArtworkResolver.cachedCoverURL(appID: appID, coversDirectory: coversDir).path
+            AppIconCache.shared.invalidate(path: path)
+            return path
         }
+        removeManagedFilesAsync(staleCoverPaths)
         return removedIDs.count
     }
 
@@ -263,6 +367,16 @@ final class LibraryStore: ObservableObject {
         guard updated > items[idx].totalPlayTimeSeconds else { return }
         items[idx].totalPlayTimeSeconds = updated
         save()
+    }
+
+    /// Pure, zero-I/O candidate cover path for view rendering. Existence checks and image decoding
+    /// happen asynchronously in `AppIconCache.shared.loadImage(forPath:)`.
+    func candidateCoverPath(for item: LibraryItem) -> String? {
+        LibraryArtworkPolicy.candidateCoverPath(
+            customCoverPath: item.customCoverPath,
+            steamAppID: item.resolvedSteamAppID,
+            coversDirectory: coversDir
+        )
     }
 
     func resolvedCoverPath(for item: LibraryItem) -> String? {
@@ -288,8 +402,10 @@ final class LibraryStore: ObservableObject {
         let ext = sourceImageURL.pathExtension.isEmpty ? "png" : sourceImageURL.pathExtension.lowercased()
         let destURL = coversDir.appendingPathComponent("custom-\(id.uuidString).\(ext)")
         let oldPath = items[idx].customCoverPath
-        if !oldPath.isEmpty && oldPath.hasPrefix(coversDir.path) && oldPath != destURL.path {
-            try? fm.removeItem(atPath: oldPath)
+        if !oldPath.isEmpty && oldPath != destURL.path {
+            if LibraryArtworkPolicy.isManagedFile(oldPath, inside: coversDir) {
+                try? fm.removeItem(atPath: oldPath)
+            }
             AppIconCache.shared.invalidate(path: oldPath)
         }
         if fm.fileExists(atPath: destURL.path) {
@@ -297,8 +413,17 @@ final class LibraryStore: ObservableObject {
         }
         do {
             try fm.copyItem(at: sourceImageURL, to: destURL)
-            AppIconCache.shared.invalidate(path: destURL.path)
+            let transition = LibraryArtworkPolicy.nextCoverRevision(
+                current: coverRevision,
+                oldPath: oldPath,
+                newPath: destURL.path,
+                forceRefresh: true
+            )
+            for path in transition.invalidatedPaths {
+                AppIconCache.shared.invalidate(path: path)
+            }
             items[idx].customCoverPath = destURL.path
+            coverRevision = transition.nextRevision
             save()
             return destURL.path
         } catch {
@@ -310,11 +435,20 @@ final class LibraryStore: ObservableObject {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         let oldPath = items[idx].customCoverPath
         if !oldPath.isEmpty {
-            if oldPath.hasPrefix(coversDir.path) {
-                try? FileManager.default.removeItem(atPath: oldPath)
+            if LibraryArtworkPolicy.isManagedFile(oldPath, inside: coversDir) {
+                removeManagedFilesAsync([oldPath])
             }
-            AppIconCache.shared.invalidate(path: oldPath)
+            let transition = LibraryArtworkPolicy.nextCoverRevision(
+                current: coverRevision,
+                oldPath: oldPath,
+                newPath: "",
+                forceRefresh: true
+            )
+            for path in transition.invalidatedPaths {
+                AppIconCache.shared.invalidate(path: path)
+            }
             items[idx].customCoverPath = ""
+            coverRevision = transition.nextRevision
             save()
         }
     }

@@ -32,19 +32,19 @@ extension BackendService {
             let payload = String(trimmed.dropFirst(prefix.count))
             let parts = payload.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
             if parts.count == 2 {
+                var nextProgress: Double?
                 let nums = parts[0].split(separator: "/")
                 if nums.count == 2, let cur = Double(nums[0]), let tot = Double(nums[1]), tot > 0 {
-                    operations.update(
-                        id: operationID,
-                        progress: min(1.0, max(0.0, cur / tot))
-                    )
+                    nextProgress = min(1.0, max(0.0, cur / tot))
                 }
                 let msg = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !msg.isEmpty {
+                let nextMessage = msg.isEmpty ? nil : msg
+                if nextProgress != nil || nextMessage != nil {
                     operations.update(
                         id: operationID,
-                        phase: msg,
-                        detail: msg
+                        phase: nextMessage,
+                        detail: nextMessage,
+                        progress: nextProgress
                     )
                 }
             }

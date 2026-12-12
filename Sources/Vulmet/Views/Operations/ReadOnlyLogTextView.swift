@@ -11,6 +11,8 @@ struct ReadOnlyLogTextView: NSViewRepresentable {
     var horizontalInset: CGFloat = 4
     var verticalInset: CGFloat = 4
 
+    private static let anchorByteLength = 128
+
     static func boundedTail(
         _ raw: String,
         maxLines: Int = 400,
@@ -18,7 +20,7 @@ struct ReadOnlyLogTextView: NSViewRepresentable {
     ) -> String {
         guard !raw.isEmpty else { return "" }
         let charLimited: Substring
-        if maxCharacters > 0, raw.count > maxCharacters {
+        if maxCharacters > 0, raw.utf8.count > maxCharacters, raw.count > maxCharacters {
             let start = raw.index(raw.endIndex, offsetBy: -maxCharacters, limitedBy: raw.startIndex) ?? raw.startIndex
             charLimited = raw[start...]
         } else {
@@ -119,14 +121,21 @@ struct ReadOnlyLogTextView: NSViewRepresentable {
 
     private func updateContent(in textView: NSTextView, coordinator: Coordinator) {
         let isPlaceholder = text.isEmpty && !placeholder.isEmpty
-        let rendered = isPlaceholder
-            ? placeholder
-            : Self.boundedTail(text, maxLines: maxLines, maxCharacters: maxCharacters)
+        let configUnchanged = coordinator.lastWasPlaceholder == isPlaceholder
+            && coordinator.lastFontSize == fontSize
+            && coordinator.lastMaxLines == maxLines
+            && coordinator.lastMaxCharacters == maxCharacters
 
-        if coordinator.lastRenderedText == rendered,
-           coordinator.lastWasPlaceholder == isPlaceholder,
-           coordinator.lastFontSize == fontSize {
-            return
+        if configUnchanged {
+            if isPlaceholder {
+                if coordinator.lastRawText == placeholder {
+                    return
+                }
+            } else if text.utf8.count == coordinator.lastRawUTF8Count,
+                      Self.anchorsMatchEqual(text, coordinator: coordinator),
+                      coordinator.lastRawText == text {
+                return
+            }
         }
 
         let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
@@ -136,38 +145,186 @@ struct ReadOnlyLogTextView: NSViewRepresentable {
             .foregroundColor: color,
         ]
 
-        if let storage = textView.textStorage {
-            let canAppendIncrementally = !isPlaceholder
-                && !coordinator.lastWasPlaceholder
-                && coordinator.lastFontSize == fontSize
-                && !coordinator.lastRenderedText.isEmpty
-                && rendered.count > coordinator.lastRenderedText.count
-                && rendered.hasPrefix(coordinator.lastRenderedText)
-                && storage.length == coordinator.lastRenderedUTF16Length
+        if !isPlaceholder,
+           configUnchanged,
+           let storage = textView.textStorage,
+           storage.length == coordinator.lastRenderedUTF16Length,
+           let appended = Self.detectAppendedSuffix(in: text, coordinator: coordinator) {
+            let appendedCharCount = appended.count
+            if maxCharacters <= 0 || appendedCharCount < maxCharacters {
+                let appendedNewlines = Self.countNewlines(in: appended)
+                let appendedEndsWithNewline = appended.utf8.last == 0x0A
+                var newCharCount = coordinator.lastRenderedCharCount + appendedCharCount
+                var newLineBreakCount = coordinator.lastRenderedLineBreakCount + appendedNewlines
+                let newEndsWithNewline = appended.isEmpty ? coordinator.lastRenderedEndedWithNewline : appendedEndsWithNewline
 
-            if canAppendIncrementally {
-                let suffix = String(rendered.dropFirst(coordinator.lastRenderedText.count))
                 storage.beginEditing()
-                storage.append(NSAttributedString(string: suffix, attributes: attributes))
+                storage.append(NSAttributedString(string: String(appended), attributes: attributes))
+                Self.trimLeadingOverflowIfNeeded(
+                    in: storage,
+                    charCount: &newCharCount,
+                    lineBreakCount: &newLineBreakCount,
+                    endsWithNewline: newEndsWithNewline,
+                    maxLines: maxLines,
+                    maxCharacters: maxCharacters
+                )
                 storage.endEditing()
-            } else {
-                storage.beginEditing()
-                storage.setAttributedString(NSAttributedString(string: rendered, attributes: attributes))
-                storage.endEditing()
+
+                coordinator.lastRawText = text
+                coordinator.lastRawUTF8Count = text.utf8.count
+                if coordinator.lastRawHeadAnchor.count < Self.anchorByteLength {
+                    coordinator.lastRawHeadAnchor = Self.headAnchor(of: text)
+                }
+                coordinator.lastRawTailAnchor = Self.tailAnchor(of: text)
+                coordinator.lastRenderedUTF16Length = storage.length
+                coordinator.lastRenderedCharCount = newCharCount
+                coordinator.lastRenderedLineBreakCount = newLineBreakCount
+                coordinator.lastRenderedEndedWithNewline = newEndsWithNewline
+                if autoScrollToBottom {
+                    scheduleScrollToEnd(coordinator: coordinator)
+                }
+                return
             }
+        }
+
+        let rendered = isPlaceholder
+            ? placeholder
+            : Self.boundedTail(text, maxLines: maxLines, maxCharacters: maxCharacters)
+
+        if let storage = textView.textStorage {
+            storage.beginEditing()
+            storage.setAttributedString(NSAttributedString(string: rendered, attributes: attributes))
+            storage.endEditing()
         } else {
             textView.font = font
             textView.textColor = color
             textView.string = rendered
         }
 
-        coordinator.lastRenderedText = rendered
+        coordinator.lastRawText = isPlaceholder ? placeholder : text
+        coordinator.lastRawUTF8Count = isPlaceholder ? placeholder.utf8.count : text.utf8.count
+        coordinator.lastRawHeadAnchor = isPlaceholder ? [] : Self.headAnchor(of: text)
+        coordinator.lastRawTailAnchor = isPlaceholder ? [] : Self.tailAnchor(of: text)
         coordinator.lastRenderedUTF16Length = textView.textStorage?.length ?? rendered.utf16.count
+        coordinator.lastRenderedCharCount = rendered.count
+        coordinator.lastRenderedLineBreakCount = Self.countNewlines(in: rendered[...])
+        coordinator.lastRenderedEndedWithNewline = rendered.utf8.last == 0x0A
         coordinator.lastWasPlaceholder = isPlaceholder
         coordinator.lastFontSize = fontSize
+        coordinator.lastMaxLines = maxLines
+        coordinator.lastMaxCharacters = maxCharacters
 
         if autoScrollToBottom && !isPlaceholder {
             scheduleScrollToEnd(coordinator: coordinator)
+        }
+    }
+
+    private static func headAnchor(of text: String) -> [UInt8] {
+        let utf8 = text.utf8
+        guard !utf8.isEmpty else { return [] }
+        return Array(utf8.prefix(anchorByteLength))
+    }
+
+    private static func tailAnchor(of text: String) -> [UInt8] {
+        let utf8 = text.utf8
+        let count = utf8.count
+        guard count > 0 else { return [] }
+        let take = min(count, anchorByteLength)
+        let start = utf8.index(utf8.endIndex, offsetBy: -take)
+        return Array(utf8[start..<utf8.endIndex])
+    }
+
+    private static func anchorsMatchEqual(_ text: String, coordinator: Coordinator) -> Bool {
+        let utf8 = text.utf8
+        if !coordinator.lastRawHeadAnchor.isEmpty,
+           !utf8.prefix(coordinator.lastRawHeadAnchor.count).elementsEqual(coordinator.lastRawHeadAnchor) {
+            return false
+        }
+        if !coordinator.lastRawTailAnchor.isEmpty {
+            let take = coordinator.lastRawTailAnchor.count
+            guard utf8.count >= take else { return false }
+            let start = utf8.index(utf8.endIndex, offsetBy: -take)
+            if !utf8[start..<utf8.endIndex].elementsEqual(coordinator.lastRawTailAnchor) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// O(1) anchored boundary check for append-only log growth without O(N) prefix scanning.
+    private static func detectAppendedSuffix(in text: String, coordinator: Coordinator) -> Substring? {
+        let prevCount = coordinator.lastRawUTF8Count
+        let utf8 = text.utf8
+        guard prevCount > 0, utf8.count > prevCount else { return nil }
+        guard !coordinator.lastRawHeadAnchor.isEmpty,
+              !coordinator.lastRawTailAnchor.isEmpty else {
+            return nil
+        }
+        guard utf8.prefix(coordinator.lastRawHeadAnchor.count).elementsEqual(coordinator.lastRawHeadAnchor) else {
+            return nil
+        }
+        let boundaryUTF8 = utf8.index(utf8.startIndex, offsetBy: prevCount)
+        let tailStart = utf8.index(boundaryUTF8, offsetBy: -coordinator.lastRawTailAnchor.count)
+        guard utf8[tailStart..<boundaryUTF8].elementsEqual(coordinator.lastRawTailAnchor),
+              let boundaryIndex = boundaryUTF8.samePosition(in: text) else {
+            return nil
+        }
+        return text[boundaryIndex...]
+    }
+
+    private static func countNewlines(in slice: Substring) -> Int {
+        var count = 0
+        for byte in slice.utf8 where byte == 0x0A {
+            count += 1
+        }
+        return count
+    }
+
+    private static func trimLeadingOverflowIfNeeded(
+        in storage: NSTextStorage,
+        charCount: inout Int,
+        lineBreakCount: inout Int,
+        endsWithNewline: Bool,
+        maxLines: Int,
+        maxCharacters: Int
+    ) {
+        let effectiveLines = { (breaks: Int) -> Int in
+            endsWithNewline ? breaks : (breaks + 1)
+        }
+        let needsCharTrim = maxCharacters > 0 && charCount > maxCharacters
+        let needsLineTrim = maxLines > 0 && effectiveLines(lineBreakCount) > maxLines
+        guard needsCharTrim || needsLineTrim else { return }
+
+        let current = storage.string
+        var cursor = current.startIndex
+        var droppedUTF16 = 0
+
+        if maxCharacters > 0, charCount > maxCharacters {
+            var toDrop = charCount - maxCharacters
+            while toDrop > 0 && cursor < current.endIndex {
+                let ch = current[cursor]
+                if ch == "\n" { lineBreakCount -= 1 }
+                droppedUTF16 += ch.utf16.count
+                charCount -= 1
+                toDrop -= 1
+                cursor = current.index(after: cursor)
+            }
+        }
+
+        if maxLines > 0 {
+            while effectiveLines(lineBreakCount) > maxLines && cursor < current.endIndex {
+                let ch = current[cursor]
+                droppedUTF16 += ch.utf16.count
+                charCount -= 1
+                cursor = current.index(after: cursor)
+                if ch == "\n" {
+                    lineBreakCount -= 1
+                }
+            }
+        }
+
+        if droppedUTF16 > 0, droppedUTF16 <= storage.length {
+            storage.deleteCharacters(in: NSRange(location: 0, length: droppedUTF16))
         }
     }
 
@@ -183,10 +340,18 @@ struct ReadOnlyLogTextView: NSViewRepresentable {
 
     final class Coordinator {
         weak var textView: NSTextView?
-        var lastRenderedText: String = ""
+        var lastRawText: String = ""
+        var lastRawUTF8Count: Int = 0
+        var lastRawHeadAnchor: [UInt8] = []
+        var lastRawTailAnchor: [UInt8] = []
         var lastRenderedUTF16Length: Int = 0
+        var lastRenderedCharCount: Int = 0
+        var lastRenderedLineBreakCount: Int = 0
+        var lastRenderedEndedWithNewline: Bool = false
         var lastWasPlaceholder: Bool = false
         var lastFontSize: CGFloat = 0
+        var lastMaxLines: Int = 0
+        var lastMaxCharacters: Int = 0
         var pendingScroll: Bool = false
     }
 }

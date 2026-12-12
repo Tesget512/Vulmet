@@ -28,6 +28,7 @@ struct BatchScanSheet: View {
     @State private var shortcuts: [DiscoveredShortcut] = []
     @State private var selectedIDs: Set<String> = []
     @State private var isScanning: Bool = false
+    @State private var isImporting: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,7 +36,9 @@ struct BatchScanSheet: View {
                 Label(l10n.t("批量扫描导入 (Steam 库 / 容器快捷方式)", "Batch Scan & Import"), systemImage: "magnifyingglass.circle")
                     .font(.headline)
                 Spacer()
-                Button(l10n.t("关闭", "Close")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(l10n.t("关闭", "Close")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isImporting)
             }
             .padding(14)
             .background(.bar)
@@ -48,6 +51,7 @@ struct BatchScanSheet: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
+                .disabled(isImporting)
 
                 HStack(spacing: 8) {
                     Picker(l10n.t("关联容器：", "Target Prefix:"), selection: $selectedPrefixPath) {
@@ -57,10 +61,12 @@ struct BatchScanSheet: View {
                         ForEach(service.detectedWineEngines) { e in Text(e.pickerLabel(l10n)).tag(e.wineRoot) }
                     }
                 }
+                .disabled(isImporting)
 
                 if tab == .steamCommonFolder {
                     HStack(spacing: 8) {
                         TextField("/path/to/steamapps/common", text: $rootFolder).textFieldStyle(.roundedBorder).font(.caption.monospaced())
+                            .disabled(isImporting)
                         Button(l10n.t("选择…", "Browse…")) {
                             let p = NSOpenPanel()
                             p.canChooseDirectories = true
@@ -68,16 +74,17 @@ struct BatchScanSheet: View {
                             if p.runModal() == .OK, let u = p.url { rootFolder = u.path }
                         }
                         .controlSize(.small)
+                        .disabled(isImporting)
                         Button(l10n.t("扫描子目录", "Scan")) { Task { await scanCommonFolders() } }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                            .disabled(rootFolder.isEmpty || isScanning)
+                            .disabled(rootFolder.isEmpty || isScanning || isImporting)
                     }
                 } else {
                     Button(l10n.t("扫描容器快捷方式", "Scan Shortcuts")) { Task { await scanExistingShortcuts() } }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(selectedPrefixPath.isEmpty || isScanning)
+                        .disabled(selectedPrefixPath.isEmpty || isScanning || isImporting)
                 }
 
                 if isScanning { ProgressView(l10n.t("正在扫描…", "Scanning…")) }
@@ -112,27 +119,51 @@ struct BatchScanSheet: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .disabled(isImporting)
                 }
                 .scrollContentBackground(.hidden)
             }
             .padding(16)
 
             Divider()
-            HStack {
+            HStack(spacing: 8) {
                 Spacer()
-                Button(l10n.t("批量导入选中项", "Import Selected")) {
+                if isImporting {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Button(
+                    isImporting
+                        ? l10n.t("正在导入…", "Importing…")
+                        : l10n.t("批量导入选中项", "Import Selected")
+                ) {
                     Task { await commitBatchImport() }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(selectedIDs.isEmpty || selectedPrefixPath.isEmpty)
+                .disabled(selectedIDs.isEmpty || selectedPrefixPath.isEmpty || isScanning || isImporting)
             }
             .padding(14)
             .background(.bar)
         }
         .frame(width: 640, height: 520)
+        .interactiveDismissDisabled(isImporting)
         .onAppear {
-            if selectedPrefixPath.isEmpty { selectedPrefixPath = service.prefixes.first?.path ?? "" }
-            if wineRoot.isEmpty { wineRoot = service.preferredWineRoot }
+            let validPrefixPaths = Set(service.prefixes.map(\.path))
+            if selectedPrefixPath.isEmpty || !validPrefixPaths.contains(selectedPrefixPath) {
+                if !service.selectedPrefixPath.isEmpty && validPrefixPaths.contains(service.selectedPrefixPath) {
+                    selectedPrefixPath = service.selectedPrefixPath
+                } else {
+                    selectedPrefixPath = service.prefixes.first?.path ?? ""
+                }
+            }
+            let validEngineRoots = Set(service.detectedWineEngines.map(\.wineRoot))
+            if wineRoot.isEmpty || (!validEngineRoots.isEmpty && !validEngineRoots.contains(wineRoot)) {
+                if !service.preferredWineRoot.isEmpty && (validEngineRoots.isEmpty || validEngineRoots.contains(service.preferredWineRoot)) {
+                    wineRoot = service.preferredWineRoot
+                } else {
+                    wineRoot = service.detectedWineEngines.first?.wineRoot ?? ""
+                }
+            }
         }
     }
 
@@ -168,6 +199,11 @@ struct BatchScanSheet: View {
     }
 
     private func commitBatchImport() async {
+        guard !isImporting else { return }
+        isImporting = true
+        defer { isImporting = false }
+
+        let resolvedWineRoot = wineRoot.trimmingCharacters(in: .whitespacesAndNewlines)
         if tab == .steamCommonFolder {
             for hit in folderHits where selectedIDs.contains(hit.folderURL.path) {
                 guard let linked = await service.linkGreenFolder(prefixPath: selectedPrefixPath, sourceURL: hit.folderURL),
@@ -184,7 +220,7 @@ struct BatchScanSheet: View {
                     exePath: rec.windowsPath ?? rec.path,
                     workingDir: rec.windowsWorkdir ?? "",
                     iconPath: okIcon ? iconOut : "",
-                    wineRoot: "",
+                    wineRoot: resolvedWineRoot,
                     winePrefix: selectedPrefixPath,
                     graphicsBackend: resolvedBackend,
                     chromiumCompatMode: detection.recommendedMode,
@@ -211,7 +247,7 @@ struct BatchScanSheet: View {
                     workingDir: sc.workingDir,
                     arguments: sc.arguments,
                     iconPath: iconPath,
-                    wineRoot: "",
+                    wineRoot: resolvedWineRoot,
                     winePrefix: selectedPrefixPath,
                     graphicsBackend: .wineNative,
                     chromiumCompatMode: detectedCompat

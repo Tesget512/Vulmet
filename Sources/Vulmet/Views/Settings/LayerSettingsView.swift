@@ -48,16 +48,7 @@ struct LayerSettingsView: View {
             default:
                 Form {
                     if service.isInstallingLayer {
-                        Section(l10n.t("安装进度", "Installation Progress")) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(service.layerDownloadStatusText.isEmpty
-                                     ? l10n.t("正在安装图形转译层…", "Installing graphics layer…")
-                                     : service.layerDownloadStatusText)
-                                    .font(.caption)
-                                ProgressView(value: service.layerDownloadProgress)
-                                    .progressViewStyle(.linear)
-                            }
-                        }
+                        LayerDownloadProgressSection(downloadProgress: service.downloadProgressStore)
                     }
 
                     accelVKStackSection
@@ -208,7 +199,10 @@ struct LayerSettingsView: View {
                         HStack(spacing: 6) {
                             Text("D3DMetal-x86")
                                 .font(.headline)
-                            if let ver = layer?.version, !ver.isEmpty {
+                            if let ver = DoctorPresentation.formatLayerVersionBadge(
+                                layer?.version,
+                                zhLocale: l10n.language == .zhHans
+                            ) {
                                 BadgeChip(text: ver, tint: .accentColor)
                             }
                             StatusPill(
@@ -288,7 +282,10 @@ struct LayerSettingsView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(title).font(.subheadline.weight(.semibold))
-                        if let version = layer?.version, !version.isEmpty {
+                        if let version = DoctorPresentation.formatLayerVersionBadge(
+                            layer?.version,
+                            zhLocale: l10n.language == .zhHans
+                        ) {
                             BadgeChip(text: version, tint: .blue)
                         }
                         StatusPill(
@@ -362,5 +359,23 @@ struct LayerSettingsView: View {
         ]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task { _ = await service.importLocalLayer(kind: kind, url: url) }
+    }
+}
+
+private struct LayerDownloadProgressSection: View {
+    @ObservedObject var downloadProgress: DownloadProgressStore
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        Section(l10n.t("安装进度", "Installation Progress")) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(downloadProgress.layerDownloadStatusText.isEmpty
+                     ? l10n.t("正在安装图形转译层…", "Installing graphics layer…")
+                     : downloadProgress.layerDownloadStatusText)
+                    .font(.caption)
+                ProgressView(value: downloadProgress.layerDownloadProgress)
+                    .progressViewStyle(.linear)
+            }
+        }
     }
 }

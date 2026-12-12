@@ -112,26 +112,7 @@ struct EngineSettingsView: View {
             }
 
             if service.isDownloadingEngine {
-                Section(l10n.t("下载与安装进度", "Download & Install Progress")) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text(service.downloadStatusText.isEmpty
-                                 ? l10n.t("正在准备 Wine 引擎…", "Preparing Wine engine…")
-                                 : service.downloadStatusText)
-                                .font(.caption)
-                                .lineLimit(2)
-                            Spacer()
-                            Text("\(Int((service.downloadProgress * 100).rounded()))%")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        ProgressView(value: service.downloadProgress, total: 1)
-                            .progressViewStyle(.linear)
-                    }
-                    .padding(.vertical, 2)
-                }
+                EngineDownloadProgressSection(downloadProgress: service.downloadProgressStore)
             }
 
             // Section 1: Installed & Available Engines
@@ -842,12 +823,7 @@ struct EngineSettingsView: View {
     }
 
     private func formattedVersionTag(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let low = trimmed.lowercased()
-        if low.hasPrefix("wine-") || low.hasPrefix("v") {
-            return trimmed
-        }
-        return "v\(trimmed)"
+        DoctorPresentation.formatEngineVersion(raw)
     }
 
     private func importLocalEngine() {
@@ -867,5 +843,33 @@ struct EngineSettingsView: View {
         ]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task { _ = await service.importLocalWineEngine(url: url) }
+    }
+}
+
+private struct EngineDownloadProgressSection: View {
+    @ObservedObject var downloadProgress: DownloadProgressStore
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        Section(l10n.t("下载与安装进度", "Download & Install Progress")) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(downloadProgress.downloadStatusText.isEmpty
+                         ? l10n.t("正在准备 Wine 引擎…", "Preparing Wine engine…")
+                         : downloadProgress.downloadStatusText)
+                        .font(.caption)
+                        .lineLimit(2)
+                    Spacer()
+                    Text("\(Int((downloadProgress.downloadProgress * 100).rounded()))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                ProgressView(value: downloadProgress.downloadProgress, total: 1)
+                    .progressViewStyle(.linear)
+            }
+            .padding(.vertical, 2)
+        }
     }
 }

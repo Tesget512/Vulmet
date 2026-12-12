@@ -640,12 +640,15 @@ extension BackendService {
             )
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.downloadedBytes = written
-                self.expectedBytes = total
                 let localFraction = total > 0 ? min(1.0, max(0.0, Double(written) / Double(total))) : 0.0
                 let combined = min(1.0, max(0.0, progressBase + localFraction * progressSpan))
-                self.downloadProgress = combined
-                self.downloadStatusText = formatted
+                self.downloadProgressStore.updateEngineProgress(
+                    progress: combined,
+                    downloadedBytes: written,
+                    expectedBytes: total,
+                    statusText: formatted,
+                    force: isComplete
+                )
                 self.operations.update(
                     id: operationID,
                     phase: "下载 \(label)",
@@ -725,7 +728,7 @@ extension BackendService {
                     throw CancellationError()
                 }
                 if let note = attempt.note {
-                    downloadStatusText = note
+                    downloadProgressStore.updateEngineProgress(statusText: note, force: true)
                     operations.update(id: operationID, phase: "下载 \(label)", detail: note)
                     appendConsole("[download] \(note)")
                 }
@@ -830,19 +833,24 @@ extension BackendService {
                 guard defaultThrottle.shouldEmit(force: isComplete) else { return }
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.downloadedBytes = written
-                    self.expectedBytes = total
-                    self.downloadProgress = total > 0 ? min(1.0, max(0.0, Double(written) / Double(total))) : 0.0
-                    let pct = Int(self.downloadProgress * 100.0)
+                    let progress = total > 0 ? min(1.0, max(0.0, Double(written) / Double(total))) : 0.0
+                    let pct = Int(progress * 100.0)
                     let wStr = formatByteCount(UInt64(max(0, written)))
                     let tStr = total > 0 ? formatByteCount(UInt64(total)) : "?"
-                    self.downloadStatusText = "\(pct)% · \(wStr) / \(tStr)"
+                    let statusText = "\(pct)% · \(wStr) / \(tStr)"
+                    self.downloadProgressStore.updateEngineProgress(
+                        progress: progress,
+                        downloadedBytes: written,
+                        expectedBytes: total,
+                        statusText: statusText,
+                        force: isComplete
+                    )
                     if let activeDownloadOperationID = self.activeDownloadOperationID {
                         self.operations.update(
                             id: activeDownloadOperationID,
                             phase: "下载",
-                            detail: self.downloadStatusText,
-                            progress: self.downloadProgress
+                            detail: statusText,
+                            progress: progress
                         )
                     }
                 }

@@ -113,7 +113,7 @@ struct VulmetMenuBarView: View {
                 _ = await service.launchManagedSteam(language: l10n.language.steamLanguage)
             }
         } else {
-            service.launchLibraryItem(item, store: store)
+            service.launchLibraryItem(item, store: store, steamLanguage: l10n.language.steamLanguage)
         }
     }
 

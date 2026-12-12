@@ -18,14 +18,21 @@ func promptAndSetCustomCover(for item: LibraryItem, store: LibraryStore, l10n: L
     _ = store.setCustomCover(id: item.id, sourceImageURL: url)
 }
 
+private struct ArtworkLoadKey: Equatable {
+    let path: String
+    let revision: Int
+}
+
 struct LibraryCoverBanner: View {
     let coverPath: String
     let height: CGFloat
+    let revision: Int
     @State private var loadedImage: NSImage?
 
-    init(coverPath: String, height: CGFloat = 96) {
+    init(coverPath: String, height: CGFloat = 96, revision: Int = 0) {
         self.coverPath = coverPath
         self.height = height
+        self.revision = revision
         _loadedImage = State(initialValue: AppIconCache.shared.cachedImage(forPath: coverPath))
     }
 
@@ -47,7 +54,7 @@ struct LibraryCoverBanner: View {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
             )
-        .task(id: coverPath) {
+        .task(id: ArtworkLoadKey(path: coverPath, revision: revision)) {
             guard !coverPath.isEmpty else {
                 loadedImage = nil
                 return
@@ -70,11 +77,13 @@ private struct LibraryCardMediaHeader: View {
 
     let item: LibraryItem
     let coverPath: String?
+    let coverRevision: Int
     @State private var loadedImage: NSImage?
 
-    init(item: LibraryItem, coverPath: String?) {
+    init(item: LibraryItem, coverPath: String?, coverRevision: Int = 0) {
         self.item = item
         self.coverPath = coverPath
+        self.coverRevision = coverRevision
         let path = coverPath ?? ""
         _loadedImage = State(initialValue: path.isEmpty ? nil : AppIconCache.shared.cachedImage(forPath: path))
     }
@@ -97,7 +106,7 @@ private struct LibraryCardMediaHeader: View {
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
-                        LibraryItemIcon(item: item, size: Self.placeholderIconSize)
+                        LibraryItemIcon(item: item, size: Self.placeholderIconSize, revision: coverRevision)
                             .shadow(color: Color.black.opacity(0.08), radius: 5, y: 2)
                     }
                 }
@@ -110,7 +119,7 @@ private struct LibraryCardMediaHeader: View {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
             )
-            .task(id: coverPath ?? "") {
+            .task(id: ArtworkLoadKey(path: coverPath ?? "", revision: coverRevision)) {
                 let path = coverPath ?? ""
                 guard !path.isEmpty else {
                     loadedImage = nil
@@ -131,11 +140,13 @@ private struct LibraryCardMediaHeader: View {
 struct LibraryItemIcon: View {
     let item: LibraryItem
     let size: CGFloat
+    let revision: Int
     @State private var loadedImage: NSImage?
 
-    init(item: LibraryItem, size: CGFloat) {
+    init(item: LibraryItem, size: CGFloat, revision: Int = 0) {
         self.item = item
         self.size = size
+        self.revision = revision
         _loadedImage = State(initialValue: AppIconCache.shared.cachedImage(forPath: item.iconPath))
     }
 
@@ -166,7 +177,7 @@ struct LibraryItemIcon: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
         )
-        .task(id: item.iconPath) {
+        .task(id: ArtworkLoadKey(path: item.iconPath, revision: revision)) {
             let path = item.iconPath
             guard !path.isEmpty else {
                 if loadedImage != nil {
@@ -178,7 +189,6 @@ struct LibraryItemIcon: View {
                 loadedImage = cached
                 return
             }
-            loadedImage = nil
             let decoded = await AppIconCache.shared.loadImage(forPath: path)
             if !Task.isCancelled {
                 loadedImage = decoded
@@ -241,7 +251,7 @@ struct LibraryItemCard: View {
     }
 
     private var coverPath: String? {
-        store.resolvedCoverPath(for: item)
+        store.candidateCoverPath(for: item)
     }
 
     private var isPersistedInStore: Bool {
@@ -250,7 +260,7 @@ struct LibraryItemCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            LibraryCardMediaHeader(item: item, coverPath: coverPath)
+            LibraryCardMediaHeader(item: item, coverPath: coverPath, coverRevision: store.coverRevision)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
@@ -417,12 +427,11 @@ struct LibraryItemCard: View {
         Button(l10n.t("在访达中显示", "Reveal in Finder")) {
             service.revealItemDirectory(item)
         }
-        let saveDirs = service.saveDirectories(for: item)
-        if !saveDirs.isEmpty {
+        if !item.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             Menu(l10n.t("打开存档 / 配置目录", "Open Save / Config Folder")) {
-                ForEach(saveDirs) { dir in
-                    Button(l10n.t(dir.kind.labelZH, dir.kind.labelEN)) {
-                        service.openSaveDirectory(dir, for: item)
+                ForEach(ContainerSaveDirectoryKind.allCases) { kind in
+                    Button(l10n.t(kind.labelZH, kind.labelEN)) {
+                        service.openSaveDirectoryAsync(kind, for: item)
                     }
                 }
             }
@@ -556,7 +565,7 @@ struct LibraryItemListRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            LibraryItemIcon(item: item, size: 36)
+            LibraryItemIcon(item: item, size: 36, revision: store.coverRevision)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -634,12 +643,11 @@ struct LibraryItemListRow: View {
                     Button(l10n.t("在访达中显示", "Reveal in Finder")) {
                         service.revealItemDirectory(item)
                     }
-                    let saveDirs = service.saveDirectories(for: item)
-                    if !saveDirs.isEmpty {
+                    if !item.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Menu(l10n.t("打开存档 / 配置目录", "Open Save / Config Folder")) {
-                            ForEach(saveDirs) { dir in
-                                Button(l10n.t(dir.kind.labelZH, dir.kind.labelEN)) {
-                                    service.openSaveDirectory(dir, for: item)
+                            ForEach(ContainerSaveDirectoryKind.allCases) { kind in
+                                Button(l10n.t(kind.labelZH, kind.labelEN)) {
+                                    service.openSaveDirectoryAsync(kind, for: item)
                                 }
                             }
                         }
@@ -699,12 +707,11 @@ struct LibraryItemListRow: View {
             Button(l10n.t("在访达中显示", "Reveal in Finder")) {
                 service.revealItemDirectory(item)
             }
-            let saveDirs = service.saveDirectories(for: item)
-            if !saveDirs.isEmpty {
+            if !item.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Menu(l10n.t("打开存档 / 配置目录", "Open Save / Config Folder")) {
-                    ForEach(saveDirs) { dir in
-                        Button(l10n.t(dir.kind.labelZH, dir.kind.labelEN)) {
-                            service.openSaveDirectory(dir, for: item)
+                    ForEach(ContainerSaveDirectoryKind.allCases) { kind in
+                        Button(l10n.t(kind.labelZH, kind.labelEN)) {
+                            service.openSaveDirectoryAsync(kind, for: item)
                         }
                     }
                 }

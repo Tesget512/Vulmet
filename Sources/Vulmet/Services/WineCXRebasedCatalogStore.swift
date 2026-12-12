@@ -75,11 +75,14 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             cancellable: true
         )
         backend.activeDownloadOperationID = operationID
-        backend.downloadPhase = "downloading"
-        backend.downloadProgress = 0.0
-        backend.downloadedBytes = 0
-        backend.expectedBytes = Int64(asset.size)
-        backend.downloadStatusText = "准备下载 \(displayTitle)…"
+        backend.downloadProgressStore.updateEngineProgress(
+            progress: 0.0,
+            downloadedBytes: 0,
+            expectedBytes: Int64(asset.size),
+            phase: "downloading",
+            statusText: "准备下载 \(displayTitle)…",
+            force: true
+        )
 
         let preferredProxy = await backend.resolvePreferredProxyAsync()
         backend.appendConsole(
@@ -106,8 +109,7 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             backend.operations.fail(id: operationID, error: message)
             backend.activeDownloadOperationID = nil
             backend.isDownloadingEngine = false
-            backend.downloadPhase = ""
-            backend.downloadStatusText = ""
+            backend.downloadProgressStore.resetEngineProgress()
             installingTag = nil
             return false
         }
@@ -149,9 +151,12 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             return failInstall("\(displayTitle) 下载失败：\(error.localizedDescription)")
         }
 
-        backend.downloadPhase = "verifying"
-        backend.downloadProgress = 0.86
-        backend.downloadStatusText = "正在校验 SHA-256…"
+        backend.downloadProgressStore.updateEngineProgress(
+            progress: 0.86,
+            phase: "verifying",
+            statusText: "正在校验 SHA-256…",
+            force: true
+        )
         backend.operations.update(id: operationID, phase: "校验 SHA-256", detail: asset.name, progress: 0.86)
 
         if let expectedSha256, computedSha256.lowercased() != expectedSha256.lowercased() {
@@ -163,9 +168,12 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             )
         }
 
-        backend.downloadPhase = "extracting"
-        backend.downloadProgress = 0.90
-        backend.downloadStatusText = "正在解压 \(asset.name)…"
+        backend.downloadProgressStore.updateEngineProgress(
+            progress: 0.90,
+            phase: "extracting",
+            statusText: "正在解压 \(asset.name)…",
+            force: true
+        )
         backend.operations.update(id: operationID, phase: "解压与部署", detail: asset.name, progress: 0.90)
 
         let createDirsResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
@@ -198,8 +206,11 @@ final class WineCXRebasedCatalogStore: ObservableObject {
         // Keep the extracted relative tree intact so `@loader_path` links between Wine/bin and Wine/lib stay valid.
         let wineSubdir = WineCXRebasedCatalog.relativeSubdir(of: wineRootURL, inside: stagingDir)
 
-        backend.downloadProgress = 0.94
-        backend.downloadStatusText = "正在清除隔离属性并读取精确版本…"
+        backend.downloadProgressStore.updateEngineProgress(
+            progress: 0.94,
+            statusText: "正在清除隔离属性并读取精确版本…",
+            force: true
+        )
         backend.operations.update(id: operationID, phase: "验证版本", detail: wineSubdir, progress: 0.94)
 
         await backend.stripQuarantineAttribute(at: stagingDir)
@@ -286,9 +297,7 @@ final class WineCXRebasedCatalogStore: ObservableObject {
         )
         backend.isDownloadingEngine = false
         backend.activeDownloadOperationID = nil
-        backend.downloadPhase = ""
-        backend.downloadStatusText = ""
-        backend.downloadProgress = 1.0
+        backend.downloadProgressStore.resetEngineProgress(progress: 1.0)
         installingTag = nil
         backend.finishOperation(
             id: operationID,

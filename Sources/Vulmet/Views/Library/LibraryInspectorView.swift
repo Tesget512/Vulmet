@@ -3,6 +3,11 @@ import VulmetKit
 import SwiftUI
 
 struct LibraryInspectorView: View {
+    private struct InspectorCoverKey: Equatable {
+        let path: String
+        let revision: Int
+    }
+
     @ObservedObject var service: BackendService
     @ObservedObject var store: LibraryStore
     @ObservedObject private var sessionStatus: SessionStatusStore
@@ -17,6 +22,9 @@ struct LibraryInspectorView: View {
     @State private var showSaveBackupsSheet = false
     @State private var autoBackupWhenOpeningSheet = false
     @State private var showPEDependencySheet = false
+    @State private var saveDirs: [ContainerSaveDirectory] = []
+    @State private var loadedCoverKey: InspectorCoverKey?
+    @State private var loadedCoverImage: NSImage?
 
     init(
         service: BackendService,
@@ -52,6 +60,34 @@ struct LibraryInspectorView: View {
                 .padding(16)
             }
             .scrollContentBackground(.hidden)
+            .task(id: item.winePrefix) {
+                saveDirs = []
+                let loaded = await service.listSaveDirectoriesAsync(for: item)
+                if !Task.isCancelled {
+                    saveDirs = loaded
+                }
+            }
+            .task(id: InspectorCoverKey(path: store.candidateCoverPath(for: item) ?? "", revision: store.coverRevision)) {
+                let key = InspectorCoverKey(
+                    path: store.candidateCoverPath(for: item) ?? "",
+                    revision: store.coverRevision
+                )
+                guard !key.path.isEmpty else {
+                    loadedCoverKey = key
+                    loadedCoverImage = nil
+                    return
+                }
+                if let cached = AppIconCache.shared.cachedImage(forPath: key.path) {
+                    loadedCoverKey = key
+                    loadedCoverImage = cached
+                    return
+                }
+                let decoded = await AppIconCache.shared.loadImage(forPath: key.path)
+                if !Task.isCancelled {
+                    loadedCoverKey = key
+                    loadedCoverImage = decoded
+                }
+            }
             .sheet(isPresented: $showSaveBackupsSheet) {
                 SaveBackupsSheet(
                     service: service,
@@ -80,15 +116,38 @@ struct LibraryInspectorView: View {
         let isRunning = sessionStatus.isItemRunning(item.id)
         let issue = service.itemHealthIssue(item)
         let resolution = service.backendResolution(for: item)
-        let coverPath = store.resolvedCoverPath(for: item)
+        let coverKey = InspectorCoverKey(
+            path: store.candidateCoverPath(for: item) ?? "",
+            revision: store.coverRevision
+        )
+        let coverImage: NSImage? = {
+            if loadedCoverKey == coverKey {
+                return loadedCoverImage
+            }
+            return coverKey.path.isEmpty ? nil : AppIconCache.shared.cachedImage(forPath: coverKey.path)
+        }()
         let isPersisted = store.items.contains(where: { $0.id == item.id })
 
         return VStack(alignment: .leading, spacing: 14) {
-            if let coverPath {
-                LibraryCoverBanner(coverPath: coverPath, height: 118)
+            if let coverImage {
+                Color.primary.opacity(0.05)
+                    .overlay {
+                        Image(nsImage: coverImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fill)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 118)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+                    )
             }
             HStack(alignment: .center, spacing: 12) {
-                LibraryItemIcon(item: item, size: 56)
+                LibraryItemIcon(item: item, size: 56, revision: store.coverRevision)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.title)
                         .font(.title3.weight(.semibold))
@@ -348,12 +407,11 @@ struct LibraryInspectorView: View {
                 service.revealItemDirectory(item)
             }
 
-            let saveDirs = service.saveDirectories(for: item)
             if !saveDirs.isEmpty {
                 Menu {
                     ForEach(saveDirs) { dir in
                         Button {
-                            service.openSaveDirectory(dir, for: item)
+                            service.openSaveDirectoryAsync(dir, for: item)
                         } label: {
                             Label(
                                 l10n.t(dir.kind.labelZH, dir.kind.labelEN),
@@ -597,14 +655,11 @@ struct LibraryInspectorView: View {
         let resolved = service.resolveEffectiveEngine(for: item)
         let engineName: String
         if let match = resolved.engine {
-            let ver = match.version.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ver = DoctorPresentation.formatEngineVersion(match.version)
             if ver.isEmpty || match.name.localizedCaseInsensitiveContains(ver) {
                 engineName = match.name
             } else {
-                let formattedVer = (ver.lowercased().hasPrefix("v") || ver.lowercased().hasPrefix("wine-"))
-                    ? ver
-                    : "v\(ver)"
-                engineName = "\(match.name) \(formattedVer)"
+                engineName = "\(match.name) \(ver)"
             }
         } else {
             let fallback = service.engineDisplayName(forWineRoot: resolved.resolution.wineRoot)

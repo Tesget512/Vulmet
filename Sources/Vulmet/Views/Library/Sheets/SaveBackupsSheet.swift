@@ -12,6 +12,7 @@ struct SaveBackupsSheet: View {
 
     @State private var backups: [SaveBackupRecord] = []
     @State private var saveDirectories: [ContainerSaveDirectory] = []
+    @State private var hostSymlinkPaths: Set<String> = []
     @State private var isWorking = false
     @State private var statusBanner: String?
     @State private var errorBanner: String?
@@ -93,7 +94,7 @@ struct SaveBackupsSheet: View {
                         .foregroundStyle(.secondary)
                     } else {
                         ForEach(existingSaveDirectories) { dir in
-                            let isHostSymlink = SaveBackupManager.isExternalSymlinkDirectory(dir.path)
+                            let isHostSymlink = hostSymlinkPaths.contains(dir.path)
                             HStack(spacing: 8) {
                                 Image(systemName: isHostSymlink ? "link" : "folder.fill")
                                     .font(.caption)
@@ -117,7 +118,7 @@ struct SaveBackupsSheet: View {
                                 }
                                 Spacer(minLength: 4)
                                 Button {
-                                    service.openSaveDirectory(dir, for: item)
+                                    service.openSaveDirectoryAsync(dir, for: item)
                                 } label: {
                                     Image(systemName: "arrow.up.forward.square")
                                 }
@@ -160,8 +161,12 @@ struct SaveBackupsSheet: View {
             HStack {
                 Button {
                     let dir = SaveBackupManager.itemBackupDirectory(itemID: item.id.uuidString)
-                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    NSWorkspace.shared.open(dir)
+                    Task { @MainActor in
+                        await Task.detached(priority: .userInitiated) {
+                            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        }.value
+                        NSWorkspace.shared.open(dir)
+                    }
                 } label: {
                     Label(l10n.t("打开备份目录", "Open Backups Folder"), systemImage: "folder")
                 }
@@ -283,12 +288,23 @@ struct SaveBackupsSheet: View {
 
     private func reloadData() async {
         let itemID = item.id.uuidString
-        let dirs = service.saveDirectories(for: item)
-        let loadedBackups = await Task.detached(priority: .userInitiated) {
-            SaveBackupManager.listBackups(itemID: itemID)
+        let containerRoot = item.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let loaded = await Task.detached(priority: .userInitiated) { () -> (dirs: [ContainerSaveDirectory], symlinks: Set<String>, backups: [SaveBackupRecord]) in
+            let dirs = containerRoot.isEmpty
+                ? []
+                : ContainerSaveDirectoryLocator.listSaveDirectories(forContainerRoot: containerRoot)
+            var symlinks = Set<String>()
+            for dir in dirs where dir.exists {
+                if SaveBackupManager.isExternalSymlinkDirectory(dir.path) {
+                    symlinks.insert(dir.path)
+                }
+            }
+            let backups = SaveBackupManager.listBackups(itemID: itemID)
+            return (dirs, symlinks, backups)
         }.value
-        saveDirectories = dirs
-        backups = loadedBackups
+        saveDirectories = loaded.dirs
+        hostSymlinkPaths = loaded.symlinks
+        backups = loaded.backups
     }
 
     private func createSnapshot() {

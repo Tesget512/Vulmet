@@ -18,6 +18,8 @@ struct IncomingFileActionSheet: View {
     @State private var customTitle: String = ""
     @State private var category: AppCategory = .game
     @State private var launchAfterAdd: Bool = false
+    @State private var initialDefaultBackend: GraphicsBackend = .wineNative
+    @State private var initialDefaultCategory: AppCategory = .game
 
     private var filePath: String { request.fileURL.path }
     private var fileName: String { request.fileURL.lastPathComponent }
@@ -54,6 +56,22 @@ struct IncomingFileActionSheet: View {
         .frame(width: 580, height: 540)
         .onAppear {
             initializeState()
+        }
+        .task(id: request.fileURL) {
+            let fileURL = request.fileURL
+            let inspection = await Task.detached(priority: .userInitiated) {
+                ChromiumCompatibility.detectElectronOrChromium(forExecutable: fileURL)
+            }.value
+            guard !Task.isCancelled else { return }
+            if inspection.detected {
+                chromiumCompatMode = inspection.recommendedMode
+                if backend == initialDefaultBackend {
+                    backend = service.recommendedDefaultBackend(isElectron: true)
+                }
+                if category == initialDefaultCategory {
+                    category = .app
+                }
+            }
         }
     }
 
@@ -352,18 +370,15 @@ struct IncomingFileActionSheet: View {
             selectedAction = .installer
         }
 
-        let inspection = ChromiumCompatibility.detectElectronOrChromium(forExecutable: request.fileURL)
-        if inspection.detected {
-            chromiumCompatMode = inspection.recommendedMode
-            backend = service.recommendedDefaultBackend(isElectron: true)
-            category = .app
-        } else {
-            chromiumCompatMode = .off
-            backend = (request.kind == .msi || request.kind == .bat || request.kind == .cmd)
-                ? .wineNative
-                : service.recommendedDefaultBackend(isElectron: false)
-            category = request.kind == .exe ? .game : .app
-        }
+        chromiumCompatMode = .off
+        let defaultBackend: GraphicsBackend = (request.kind == .msi || request.kind == .bat || request.kind == .cmd)
+            ? .wineNative
+            : service.recommendedDefaultBackend(isElectron: false)
+        let defaultCategory: AppCategory = request.kind == .exe ? .game : .app
+        backend = defaultBackend
+        category = defaultCategory
+        initialDefaultBackend = defaultBackend
+        initialDefaultCategory = defaultCategory
     }
 
     private func performSelectedAction() {
@@ -404,7 +419,7 @@ struct IncomingFileActionSheet: View {
                 ? WineCommandInvocation.defaultTitle(forPath: filePath)
                 : customTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             let itemID = UUID()
-            var item = LibraryItem(
+            let item = LibraryItem(
                 id: itemID,
                 title: resolvedTitle,
                 provider: .manual,
@@ -418,16 +433,25 @@ struct IncomingFileActionSheet: View {
                 graphicsBackend: backend,
                 chromiumCompatMode: chromiumCompatMode
             )
-            let iconOut = store.iconDestinationPath(for: itemID)
-            if request.kind == .exe,
-               FileManager.default.fileExists(atPath: filePath),
-               PEIconExtractor.extractIconPNG(
-                   from: URL(fileURLWithPath: filePath),
-                   to: URL(fileURLWithPath: iconOut)
-               ) {
-                item.iconPath = iconOut
-            }
             store.add(item)
+            if request.kind == .exe {
+                let exePath = filePath
+                let iconsDir = store.iconsDir
+                let targetStore = store
+                Task.detached(priority: .utility) {
+                    guard FileManager.default.fileExists(atPath: exePath) else { return }
+                    try? FileManager.default.createDirectory(at: iconsDir, withIntermediateDirectories: true)
+                    let iconURL = iconsDir.appendingPathComponent("\(itemID.uuidString).png")
+                    if PEIconExtractor.extractIconPNG(
+                        from: URL(fileURLWithPath: exePath),
+                        to: iconURL
+                    ) {
+                        await MainActor.run {
+                            targetStore.updateIconPath(id: itemID, iconPath: iconURL.path, forceRefresh: true)
+                        }
+                    }
+                }
+            }
             if launchAfterAdd {
                 service.launchLibraryItem(item, store: store)
             }

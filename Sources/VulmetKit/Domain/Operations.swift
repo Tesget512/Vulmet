@@ -104,14 +104,17 @@ public final class OperationCenter: ObservableObject {
     ) {
         guard let index = operations.firstIndex(where: { $0.id == id }) else { return }
         guard operations[index].status == .running else { return }
-        if let phase { operations[index].phase = phase }
-        if let detail { operations[index].detail = detail }
+        var updated = operations[index]
+        if let phase { updated.phase = phase }
+        if let detail { updated.detail = detail }
         if let progress {
-            operations[index].progress = max(
-                operations[index].progress,
+            updated.progress = max(
+                updated.progress,
                 min(1, max(0, progress))
             )
         }
+        guard updated != operations[index] else { return }
+        operations[index] = updated
     }
 
     public func appendLog(
@@ -124,49 +127,62 @@ public final class OperationCenter: ObservableObject {
               let index = operations.firstIndex(where: { $0.id == id }) else {
             return
         }
-        operations[index].log += text.hasSuffix("\n") ? text : text + "\n"
-        operations[index].log = LogBuffer.clampedTail(
-            operations[index].log,
+        var updated = operations[index]
+        updated.log += text.hasSuffix("\n") ? text : text + "\n"
+        updated.log = LogBuffer.clampedTail(
+            updated.log,
             limit: limit,
             keeping: keeping
         )
+        guard updated != operations[index] else { return }
+        operations[index] = updated
     }
 
     public func complete(id: UUID, phase: String? = nil, detail: String? = nil) {
         guard let index = operations.firstIndex(where: { $0.id == id }) else { return }
         guard operations[index].status == .running else { return }
-        if let phase { operations[index].phase = phase }
-        if let detail { operations[index].detail = detail }
-        operations[index].status = .completed
-        operations[index].progress = 1
-        operations[index].isCancellable = false
+        var updated = operations[index]
+        if let phase { updated.phase = phase }
+        if let detail { updated.detail = detail }
+        updated.status = .completed
+        updated.progress = 1
+        updated.isCancellable = false
+        operations[index] = updated
     }
 
     public func fail(id: UUID, error: String) {
         guard let index = operations.firstIndex(where: { $0.id == id }) else { return }
         guard operations[index].status == .running else { return }
-        operations[index].status = .failed(error)
-        operations[index].detail = error
-        operations[index].isCancellable = false
+        var updated = operations[index]
+        updated.status = .failed(error)
+        updated.detail = error
+        updated.isCancellable = false
+        operations[index] = updated
     }
 
     public func cancel(id: UUID, detail: String? = nil) {
         guard let index = operations.firstIndex(where: { $0.id == id }) else { return }
-        if operations[index].status == .running {
-            operations[index].status = .cancelled
-            operations[index].isCancellable = false
+        var updated = operations[index]
+        if updated.status == .running {
+            updated.status = .cancelled
+            updated.isCancellable = false
         }
         if let detail, !detail.isEmpty {
-            operations[index].detail = detail
+            updated.detail = detail
         }
+        guard updated != operations[index] else { return }
+        operations[index] = updated
     }
 
     public func setCancelDetail(id: UUID, phase: String? = nil, detail: String) {
         guard let index = operations.firstIndex(where: { $0.id == id }) else { return }
-        if let phase { operations[index].phase = phase }
-        operations[index].detail = detail
-        operations[index].status = .cancelled
-        operations[index].isCancellable = false
+        var updated = operations[index]
+        if let phase { updated.phase = phase }
+        updated.detail = detail
+        updated.status = .cancelled
+        updated.isCancellable = false
+        guard updated != operations[index] else { return }
+        operations[index] = updated
     }
 
     public func dismiss(id: UUID) {

@@ -705,3 +705,133 @@ public enum SteamArtworkResolver {
         return nil
     }
 }
+
+/// Lightweight descriptor of a library item's artwork paths for pure-Swift deletion/revision planning.
+public struct LibraryItemArtworkRecord: Equatable, Sendable {
+    public let id: UUID
+    public let iconPath: String
+    public let customCoverPath: String
+
+    public init(id: UUID, iconPath: String, customCoverPath: String) {
+        self.id = id
+        self.iconPath = iconPath
+        self.customCoverPath = customCoverPath
+    }
+}
+
+/// Computed cleanup plan for deleting one or more library items without touching unmanaged user files.
+public struct LibraryArtworkCleanupPlan: Equatable, Sendable {
+    public let managedFilesToRemove: [String]
+    public let cachePathsToInvalidate: [String]
+    public let shouldBumpRevision: Bool
+
+    public init(
+        managedFilesToRemove: [String],
+        cachePathsToInvalidate: [String],
+        shouldBumpRevision: Bool
+    ) {
+        self.managedFilesToRemove = managedFilesToRemove
+        self.cachePathsToInvalidate = cachePathsToInvalidate
+        self.shouldBumpRevision = shouldBumpRevision
+    }
+}
+
+/// Pure-Swift policy helpers shared by `LibraryStore` for zero-I/O cover path selection,
+/// bulk-deletion artwork cleanup, and deterministic `coverRevision` invalidation.
+public enum LibraryArtworkPolicy {
+    public static func isManagedFile(_ path: String, inside directory: URL) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let dirPath = directory.standardizedFileURL.path
+        let prefix = dirPath.hasSuffix("/") ? dirPath : (dirPath + "/")
+        let candidate = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+        return candidate.hasPrefix(prefix)
+    }
+
+    /// Pure, zero-I/O candidate cover path for view rendering (never hits `FileManager`).
+    public static func candidateCoverPath(
+        customCoverPath: String,
+        steamAppID: String,
+        coversDirectory: URL
+    ) -> String? {
+        let custom = customCoverPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            return custom
+        }
+        let appID = steamAppID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !appID.isEmpty {
+            return SteamArtworkResolver.cachedCoverURL(appID: appID, coversDirectory: coversDirectory).path
+        }
+        return nil
+    }
+
+    /// Computes all managed icon/cover files to remove and cache paths to invalidate when deleting `ids`.
+    public static func deletionCleanupPlan(
+        items: [LibraryItemArtworkRecord],
+        deletingIDs: Set<UUID>,
+        iconsDirectory: URL,
+        coversDirectory: URL
+    ) -> LibraryArtworkCleanupPlan {
+        guard !deletingIDs.isEmpty else {
+            return LibraryArtworkCleanupPlan(
+                managedFilesToRemove: [],
+                cachePathsToInvalidate: [],
+                shouldBumpRevision: false
+            )
+        }
+        var filesToRemove: [String] = []
+        var cachePaths: [String] = []
+        var seenFiles = Set<String>()
+        var seenCache = Set<String>()
+
+        for item in items where deletingIDs.contains(item.id) {
+            let icon = item.iconPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !icon.isEmpty {
+                if seenCache.insert(icon).inserted {
+                    cachePaths.append(icon)
+                }
+                if isManagedFile(icon, inside: iconsDirectory), seenFiles.insert(icon).inserted {
+                    filesToRemove.append(icon)
+                }
+            }
+            let cover = item.customCoverPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cover.isEmpty {
+                if seenCache.insert(cover).inserted {
+                    cachePaths.append(cover)
+                }
+                if isManagedFile(cover, inside: coversDirectory), seenFiles.insert(cover).inserted {
+                    filesToRemove.append(cover)
+                }
+            }
+        }
+
+        return LibraryArtworkCleanupPlan(
+            managedFilesToRemove: filesToRemove,
+            cachePathsToInvalidate: cachePaths,
+            shouldBumpRevision: !cachePaths.isEmpty
+        )
+    }
+
+    /// Computes the next `coverRevision` and paths to invalidate when replacing or clearing artwork,
+    /// guaranteeing same-path overwrites still increment `coverRevision`.
+    public static func nextCoverRevision(
+        current: Int,
+        oldPath: String,
+        newPath: String,
+        forceRefresh: Bool
+    ) -> (nextRevision: Int, invalidatedPaths: [String], didChange: Bool) {
+        let oldTrimmed = oldPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newTrimmed = newPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard forceRefresh || oldTrimmed != newTrimmed else {
+            return (current, [], false)
+        }
+        var invalidated: [String] = []
+        if !oldTrimmed.isEmpty {
+            invalidated.append(oldTrimmed)
+        }
+        if !newTrimmed.isEmpty && newTrimmed != oldTrimmed {
+            invalidated.append(newTrimmed)
+        }
+        return (current &+ 1, invalidated, true)
+    }
+}

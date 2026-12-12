@@ -19,24 +19,21 @@ struct GeneralSettingsView: View {
         })
     }
 
-    private var d3dMetalStatusLabel: String? {
-        guard service.isD3DMetalAvailable else { return nil }
-        let layerVersion = installedD3DMetalLayer?.version?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let airconv = service.doctorResponse?.airconvVersion
-        if let layerVersion, !layerVersion.isEmpty {
-            if layerVersion.localizedCaseInsensitiveContains("airconv") {
-                return "D3DMetal-x86 · \(layerVersion)"
-            }
-            if let airconv {
-                return "D3DMetal-x86 \(layerVersion) · AIRCONV v\(airconv)"
-            }
-            return "D3DMetal-x86 \(layerVersion)"
-        }
-        if let airconv {
-            return "D3DMetal-x86 · AIRCONV v\(airconv)"
-        }
-        return "D3DMetal-x86"
+    private var installedAccelVKLayer: GraphicsLayerStatus? {
+        service.graphicsLayers.first(where: {
+            $0.kind == ManagedLayerKind.accelvk.rawValue && $0.installed
+        })
+    }
+
+    private var graphicsStackSummary: GeneralGraphicsStackSummary {
+        DoctorPresentation.graphicsStackSummary(
+            accelVKInstalled: service.isAccelVKInstalled,
+            accelVKStackComplete: service.isAccelVKStackComplete,
+            accelVKVersion: installedAccelVKLayer?.version,
+            d3dMetalInstalled: service.isD3DMetalAvailable,
+            d3dMetalVersion: installedD3DMetalLayer?.version,
+            airconvVersion: service.doctorResponse?.airconvVersion
+        )
     }
 
     var body: some View {
@@ -103,14 +100,28 @@ struct GeneralSettingsView: View {
 
                     Divider()
 
-                    ContainerLabeledRow(l10n.t("内置图形运行时", "Built-in Graphics Runtime")) {
+                    let stackSummary = graphicsStackSummary
+                    ContainerLabeledRow(
+                        l10n.t("图形转译栈", "Graphics Stack"),
+                        subtitle: l10n.t(stackSummary.zhD3DMetalStatus, stackSummary.enD3DMetalStatus)
+                    ) {
                         HStack(spacing: 8) {
-                            if let statusLabel = d3dMetalStatusLabel {
-                                Text(statusLabel)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.primary)
+                            if service.isAccelVKInstalled || service.isAccelVKStackComplete {
+                                StatusPill(
+                                    label: l10n.t(stackSummary.zhAccelVKStatus, stackSummary.enAccelVKStatus),
+                                    ok: stackSummary.accelVKReady
+                                )
+                                if let zhBadge = stackSummary.zhAccelVKVersionBadge,
+                                   let enBadge = stackSummary.enAccelVKVersionBadge {
+                                    BadgeChip(text: l10n.t(zhBadge, enBadge), tint: .blue)
+                                }
+                            } else if stackSummary.d3dMetalInstalled {
+                                StatusPill(
+                                    label: l10n.t("D3DMetal-x86 已就绪", "D3DMetal-x86 Ready"),
+                                    ok: true
+                                )
                             } else {
-                                Text(l10n.t("未安装（可选）", "Not Installed (Optional)"))
+                                Text(l10n.t("仅内置 WineD3D（可选）", "WineD3D Only (Optional)"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -126,7 +137,8 @@ struct GeneralSettingsView: View {
                     ContainerLabeledRow(l10n.t("默认 Wine 引擎", "Default Wine Engine")) {
                         HStack(spacing: 8) {
                             if let preferred = service.preferredWineEngine {
-                                Text("\(preferred.name) v\(preferred.version)")
+                                let formattedVersion = DoctorPresentation.formatEngineVersion(preferred.version)
+                                Text(formattedVersion.isEmpty ? preferred.name : "\(preferred.name) · \(formattedVersion)")
                                     .font(.caption)
                                     .foregroundStyle(.primary)
                             } else {

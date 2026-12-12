@@ -56,6 +56,37 @@ public struct DoctorCapabilityRow: Equatable, Sendable, Identifiable {
     }
 }
 
+public struct GeneralGraphicsStackSummary: Equatable, Sendable {
+    public let accelVKReady: Bool
+    public let zhAccelVKStatus: String
+    public let enAccelVKStatus: String
+    public let zhAccelVKVersionBadge: String?
+    public let enAccelVKVersionBadge: String?
+    public let d3dMetalInstalled: Bool
+    public let zhD3DMetalStatus: String
+    public let enD3DMetalStatus: String
+
+    public init(
+        accelVKReady: Bool,
+        zhAccelVKStatus: String,
+        enAccelVKStatus: String,
+        zhAccelVKVersionBadge: String?,
+        enAccelVKVersionBadge: String?,
+        d3dMetalInstalled: Bool,
+        zhD3DMetalStatus: String,
+        enD3DMetalStatus: String
+    ) {
+        self.accelVKReady = accelVKReady
+        self.zhAccelVKStatus = zhAccelVKStatus
+        self.enAccelVKStatus = enAccelVKStatus
+        self.zhAccelVKVersionBadge = zhAccelVKVersionBadge
+        self.enAccelVKVersionBadge = enAccelVKVersionBadge
+        self.d3dMetalInstalled = d3dMetalInstalled
+        self.zhD3DMetalStatus = zhD3DMetalStatus
+        self.enD3DMetalStatus = enD3DMetalStatus
+    }
+}
+
 /// Pure-Swift state presentation rules for `DoctorView` so status badges never contradict
 /// the actual installed graphics layers or host runtime capabilities.
 public enum DoctorPresentation {
@@ -164,5 +195,124 @@ public enum DoctorPresentation {
         )
 
         return [nativeRow, winetricksRow, cabRow]
+    }
+
+    /// Formats a Wine engine version string without introducing double prefixes such as `vwine-11.23`.
+    public static func formatEngineVersion(_ rawVersion: String) -> String {
+        let trimmed = rawVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("wine-") || lower.hasPrefix("wine ") || lower.hasPrefix("winecx") {
+            return trimmed
+        }
+        if (trimmed.first == "v" || trimmed.first == "V"),
+           let second = trimmed.dropFirst().first,
+           second.isASCII && second.isNumber {
+            return trimmed
+        }
+        if let first = trimmed.first, first.isASCII && first.isNumber {
+            return "v\(trimmed)"
+        }
+        return trimmed
+    }
+
+    /// Formats a graphics layer version badge, replacing raw local-import archive/folder stems
+    /// (e.g. `AccelVK-macos-x86_64`) that lack a semantic version with a localized label.
+    public static func formatLayerVersionBadge(_ rawVersion: String?, zhLocale: Bool) -> String? {
+        guard let rawVersion else { return nil }
+        let trimmed = rawVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let hasSemanticVersion = trimmed.range(
+            of: #"(?i)(?:^|[^a-z0-9])v?\d+\.\d+"#,
+            options: .regularExpression
+        ) != nil
+        if hasSemanticVersion {
+            return trimmed
+        }
+
+        let hasPlatformToken = trimmed.range(
+            of: #"(?i)(?:^|[^a-z0-9])(macos|macosx|osx|darwin|x86_64|x86-64|amd64|x64|arm64|aarch64|universal)(?:$|[^a-z0-9])"#,
+            options: .regularExpression
+        ) != nil
+        if hasPlatformToken {
+            return zhLocale ? "本地导入" : "Local Import"
+        }
+
+        return trimmed
+    }
+
+    /// Builds the unified graphics stack summary for `GeneralSettingsView`, separating AccelVK
+    /// readiness from optional D3DMetal-x86 status so installed stacks are never misreported.
+    public static func graphicsStackSummary(
+        accelVKInstalled: Bool,
+        accelVKStackComplete: Bool,
+        accelVKVersion: String?,
+        d3dMetalInstalled: Bool,
+        d3dMetalVersion: String?,
+        airconvVersion: Int?
+    ) -> GeneralGraphicsStackSummary {
+        let zhAccelVKStatus: String
+        let enAccelVKStatus: String
+        if accelVKStackComplete {
+            zhAccelVKStatus = "AccelVK (RADV) 已就绪"
+            enAccelVKStatus = "AccelVK (RADV) Ready"
+        } else if accelVKInstalled {
+            zhAccelVKStatus = "AccelVK (RADV) 未完整安装"
+            enAccelVKStatus = "AccelVK (RADV) Incomplete"
+        } else {
+            zhAccelVKStatus = "未安装"
+            enAccelVKStatus = "Not Installed"
+        }
+
+        let zhAccelVKBadge = (accelVKInstalled || accelVKStackComplete)
+            ? formatLayerVersionBadge(accelVKVersion, zhLocale: true)
+            : nil
+        let enAccelVKBadge = (accelVKInstalled || accelVKStackComplete)
+            ? formatLayerVersionBadge(accelVKVersion, zhLocale: false)
+            : nil
+
+        let zhD3DMetalStatus: String
+        let enD3DMetalStatus: String
+        if d3dMetalInstalled {
+            let zhVer = formatLayerVersionBadge(d3dMetalVersion, zhLocale: true)
+            let enVer = formatLayerVersionBadge(d3dMetalVersion, zhLocale: false)
+            zhD3DMetalStatus = formatD3DMetalStatusLine(versionBadge: zhVer, airconvVersion: airconvVersion)
+            enD3DMetalStatus = formatD3DMetalStatusLine(versionBadge: enVer, airconvVersion: airconvVersion)
+        } else {
+            zhD3DMetalStatus = "D3DMetal-x86：未安装（可选）"
+            enD3DMetalStatus = "D3DMetal-x86: Not Installed (Optional)"
+        }
+
+        return GeneralGraphicsStackSummary(
+            accelVKReady: accelVKStackComplete,
+            zhAccelVKStatus: zhAccelVKStatus,
+            enAccelVKStatus: enAccelVKStatus,
+            zhAccelVKVersionBadge: zhAccelVKBadge,
+            enAccelVKVersionBadge: enAccelVKBadge,
+            d3dMetalInstalled: d3dMetalInstalled,
+            zhD3DMetalStatus: zhD3DMetalStatus,
+            enD3DMetalStatus: enD3DMetalStatus
+        )
+    }
+
+    private static func formatD3DMetalStatusLine(
+        versionBadge: String?,
+        airconvVersion: Int?
+    ) -> String {
+        if let versionBadge, !versionBadge.isEmpty {
+            if versionBadge.localizedCaseInsensitiveContains("airconv") {
+                return "D3DMetal-x86 · \(versionBadge)"
+            }
+            if let airconvVersion {
+                return "D3DMetal-x86 \(versionBadge) · AIRCONV v\(airconvVersion)"
+            }
+            return "D3DMetal-x86 · \(versionBadge)"
+        }
+        if let airconvVersion {
+            return "D3DMetal-x86 · AIRCONV v\(airconvVersion)"
+        }
+        return "D3DMetal-x86"
     }
 }

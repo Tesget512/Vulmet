@@ -7,7 +7,7 @@ struct SettingsView: View {
     @Binding var section: SettingsSection
     @EnvironmentObject var l10n: L10n
 
-    @State private var mountState: RouteMountState<SettingsSection>
+    @State private var isParentRouteActive = true
 
     init(
         service: BackendService,
@@ -17,7 +17,6 @@ struct SettingsView: View {
         self.service = service
         self.store = store
         self._section = section
-        _mountState = State(initialValue: RouteMountState(initialRoute: section.wrappedValue))
     }
 
     var body: some View {
@@ -42,7 +41,11 @@ struct SettingsView: View {
 
             Divider()
 
-            AppKitRouteDeck(activeRoute: section, l10n: l10n) { activeSection in
+            AppKitRouteDeck(
+                activeRoute: section,
+                parentIsActive: isParentRouteActive,
+                l10n: l10n
+            ) { activeSection in
                 switch activeSection {
                 case .general:
                     AnyView(GeneralSettingsView(service: service, store: store) { next in
@@ -60,23 +63,19 @@ struct SettingsView: View {
             }
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         }
-        .onChange(of: section) { _, next in
-            mountState.select(next)
+        .onRouteActiveChange { isActive in
+            isParentRouteActive = isActive
         }
         .onChange(of: service.requestedSettingsSection) { _, requested in
             if let requested {
                 section = requested
-                mountState.select(requested)
                 service.requestedSettingsSection = nil
             }
         }
         .onAppear {
             if let requested = service.requestedSettingsSection {
                 section = requested
-                mountState.select(requested)
                 service.requestedSettingsSection = nil
-            } else {
-                mountState.select(section)
             }
         }
     }
