@@ -54,7 +54,7 @@ final class AppUpdateAndMenuBarTests: XCTestCase {
         """
         let releases = try AppUpdateChecker.parseReleasesJSON(Data(json.utf8))
         let status = AppUpdateChecker.evaluate(currentVersion: "v0.1.0-preview-5d426ab", releases: releases)
-        guard case let .updateAvailable(_, latest, releaseURL, downloadURL, _) = status else {
+        guard case let .updateAvailable(_, latest, releaseURL, downloadURL, _, _, _, _) = status else {
             XCTFail("Expected updateAvailable, got \(status)")
             return
         }

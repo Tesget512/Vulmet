@@ -6,6 +6,7 @@ struct SettingsView: View {
     let store: LibraryStore
     @Binding var section: SettingsSection
     @EnvironmentObject var l10n: L10n
+    @Environment(\.routeActivity) private var routeActivity
 
     @State private var isParentRouteActive = true
 
@@ -64,7 +65,9 @@ struct SettingsView: View {
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         }
         .onRouteActiveChange { isActive in
-            isParentRouteActive = isActive
+            if isParentRouteActive != isActive {
+                isParentRouteActive = isActive
+            }
         }
         .onChange(of: service.requestedSettingsSection) { _, requested in
             if let requested {
@@ -73,6 +76,9 @@ struct SettingsView: View {
             }
         }
         .onAppear {
+            if let active = routeActivity?.isActive, isParentRouteActive != active {
+                isParentRouteActive = active
+            }
             if let requested = service.requestedSettingsSection {
                 section = requested
                 service.requestedSettingsSection = nil

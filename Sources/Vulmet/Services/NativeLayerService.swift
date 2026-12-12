@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 import VulmetKit
@@ -175,14 +176,19 @@ extension BackendService {
             throw NSError(domain: "VulmetGitHub", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid GitHub repo URL"])
         }
         let proxy = await resolvePreferredProxyAsync()
-        let data = try await fetchDataWithProxyFallback(url: url, preferredProxy: proxy)
+        let data = try await fetchDataWithProxyFallback(
+            url: url,
+            preferredProxy: proxy,
+            allowMetadataMirrorFallback: true
+        )
         return try JSONDecoder().decode([GcenxRelease].self, from: data)
     }
 
     func fetchDataWithProxyFallback(
         url: URL,
         preferredProxy: (url: String, host: String, port: Int)?,
-        allowThirdPartyMirrors: Bool = true
+        allowThirdPartyMirrors: Bool = true,
+        allowMetadataMirrorFallback: Bool = false
     ) async throws -> Data {
         let systemProxy = await resolveSystemProxyAsync()
         let hasSystemProxy = systemProxy.isEnabled || preferredProxy != nil
@@ -191,9 +197,10 @@ extension BackendService {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.timeoutIntervalForRequest = timeout
             cfg.timeoutIntervalForResource = 60
+            DownloadSourceResolver.applyNoCachePolicy(to: cfg)
             cfg.httpAdditionalHeaders = [
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "Vulmet/1.0",
+                "User-Agent": "Vulmet/0.2.0",
             ]
             switch mode {
             case .system:
@@ -209,7 +216,15 @@ extension BackendService {
         func fetchOnce(targetURL: URL, mode: URLSessionProxyMode, timeout: TimeInterval) async throws -> Data {
             let session = makeSession(mode: mode, timeout: timeout)
             defer { session.invalidateAndCancel() }
-            let (data, response) = try await session.data(from: targetURL)
+            let request = DownloadSourceResolver.makeNoCacheURLRequest(
+                url: targetURL,
+                timeout: timeout,
+                additionalHeaders: [
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "Vulmet/0.2.0",
+                ]
+            )
+            let (data, response) = try await session.data(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 throw NSError(
                     domain: "VulmetHTTP",
@@ -217,14 +232,32 @@ extension BackendService {
                     userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
                 )
             }
+            if allowMetadataMirrorFallback && DownloadSourceResolver.isMirrorableGitHubAPIURL(url) {
+                let trimmed = data.drop(while: { $0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D })
+                guard trimmed.first == UInt8(ascii: "[") || trimmed.first == UInt8(ascii: "{") else {
+                    throw NSError(
+                        domain: "VulmetHTTP",
+                        code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "返回内容非有效 GitHub JSON 响应"]
+                    )
+                }
+            }
             return data
         }
 
-        let candidates = DownloadSourceResolver.candidateURLs(
-            for: url,
-            preferMirrorsFirst: !hasSystemProxy,
-            allowThirdPartyMirrors: allowThirdPartyMirrors
-        )
+        let candidates: [DownloadSourceCandidate]
+        if allowMetadataMirrorFallback && DownloadSourceResolver.isMirrorableGitHubAPIURL(url) {
+            candidates = DownloadSourceResolver.metadataCandidateURLs(
+                for: url,
+                preferOfficialFirst: true
+            )
+        } else {
+            candidates = DownloadSourceResolver.candidateURLs(
+                for: url,
+                preferMirrorsFirst: !hasSystemProxy,
+                allowThirdPartyMirrors: allowThirdPartyMirrors
+            )
+        }
         var lastError: Error?
         for (idx, candidate) in candidates.enumerated() {
             let isLast = idx == candidates.count - 1
@@ -250,22 +283,335 @@ extension BackendService {
         )
     }
 
-    func checkForAppUpdates() async {
+    func scheduleAutomaticUpdateCheckIfNeeded() {
+        guard !didScheduleAutoUpdateCheck else { return }
+        didScheduleAutoUpdateCheck = true
+        let defaults = UserDefaults.standard
+        let enabled = AppUpdateChecker.isAutoCheckEnabled(in: defaults)
+        let lastChecked = AppUpdateChecker.lastCheckDate(in: defaults)
+        guard AppUpdateChecker.shouldPerformAutomaticCheck(
+            autoCheckEnabled: enabled,
+            lastCheckedAt: lastChecked
+        ) else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self else { return }
+            // Re-check preference right before executing in case user toggled it off.
+            guard AppUpdateChecker.isAutoCheckEnabled(in: UserDefaults.standard) else { return }
+            await self.checkForAppUpdates(silent: true)
+        }
+    }
+
+    func checkForAppUpdates(silent: Bool = false) async {
+        if case .checking = appUpdateStatus { return }
         let current = AppUpdateChecker.currentAppVersion()
-        appUpdateStatus = .checking
+        let previousStatus = appUpdateStatus
+        if !silent {
+            appUpdateStatus = .checking
+        }
         do {
             let proxy = await resolvePreferredProxyAsync()
             let data = try await fetchDataWithProxyFallback(
                 url: AppUpdateChecker.apiURL,
-                preferredProxy: proxy
+                preferredProxy: proxy,
+                allowMetadataMirrorFallback: true
             )
             let releases = try AppUpdateChecker.parseReleasesJSON(data)
-            appUpdateStatus = AppUpdateChecker.evaluate(currentVersion: current, releases: releases)
+            let evaluated = AppUpdateChecker.evaluate(currentVersion: current, releases: releases)
+            AppUpdateChecker.recordLastCheckDate(Date(), in: UserDefaults.standard)
+            if silent {
+                switch evaluated {
+                case .updateAvailable:
+                    appUpdateStatus = evaluated
+                case .upToDate, .noReleasesYet:
+                    if case .idle = previousStatus {
+                        appUpdateStatus = evaluated
+                    }
+                default:
+                    break
+                }
+            } else {
+                appUpdateStatus = evaluated
+            }
         } catch {
-            appUpdateStatus = .failed(
-                currentVersion: current,
-                message: error.localizedDescription,
-                releasesPageURL: AppUpdateChecker.releasesPageURL
+            if silent {
+                appendConsole("[updater] silent update check skipped due to error: \(error.localizedDescription)")
+            } else {
+                appUpdateStatus = .failed(
+                    currentVersion: current,
+                    message: error.localizedDescription,
+                    releasesPageURL: AppUpdateChecker.releasesPageURL
+                )
+            }
+        }
+    }
+
+    /// Downloads the announced `.zip` release through the non-caching GitHub acceleration pipeline,
+    /// strictly verifies its official `.sha256` sidecar, extracts into an isolated temporary folder,
+    /// and validates `CFBundleIdentifier == org.vulmet.app` plus `codesign --verify --deep --strict`.
+    @discardableResult
+    func downloadAndPrepareAppUpdate() async -> Bool {
+        guard !appUpdateInstallState.isBusy else { return false }
+        guard case let .updateAvailable(_, latestVersion, _, downloadURL, _, sha256URL, assetName, assetSize) = appUpdateStatus,
+              let archiveURL = downloadURL,
+              let sidecarURL = sha256URL else {
+            return false
+        }
+
+        let resolvedAssetName = assetName ?? archiveURL.lastPathComponent
+        guard resolvedAssetName.lowercased().hasSuffix(".zip") else {
+            appUpdateInstallState = .failed(
+                version: latestVersion,
+                message: "当前发布包不是 .zip 格式，请通过「查看发布页」手动下载。"
+            )
+            return false
+        }
+
+        appUpdateInstallState = .downloading(version: latestVersion)
+        downloadProgressStore.updateAppUpdateProgress(
+            progress: 0.0,
+            downloadedBytes: 0,
+            expectedBytes: assetSize ?? 0,
+            phase: "downloading",
+            statusText: "正在从官方源获取 SHA-256 校验值…",
+            sourceLabel: "github.com",
+            force: true
+        )
+        let operationID = operations.start(
+            kind: .engineInstall,
+            title: "更新 Vulmet \(latestVersion)",
+            phase: "获取 SHA-256 校验值…",
+            detail: resolvedAssetName,
+            cancellable: true
+        )
+
+        let stagingRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vulmet-self-update-\(UUID().uuidString)", isDirectory: true)
+        let zipFileURL = stagingRoot.appendingPathComponent(resolvedAssetName)
+        let extractDir = stagingRoot.appendingPathComponent("extracted", isDirectory: true)
+
+        func failUpdate(_ message: String) -> Bool {
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: stagingRoot)
+            }
+            appUpdateInstallState = .failed(version: latestVersion, message: message)
+            downloadProgressStore.resetAppUpdateProgress()
+            operations.fail(id: operationID, error: message)
+            return false
+        }
+
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
+            }.value
+        } catch {
+            return failUpdate("无法创建更新临时目录：\(error.localizedDescription)")
+        }
+
+        let preferredProxy = await resolvePreferredProxyAsync()
+        let expectedSha256: String
+        do {
+            // Trust anchor: always fetch `.sha256` sidecar from official GitHub origin only.
+            let sidecarData = try await fetchDataWithProxyFallback(
+                url: sidecarURL,
+                preferredProxy: preferredProxy,
+                allowThirdPartyMirrors: false,
+                allowMetadataMirrorFallback: false
+            )
+            guard let sidecarText = String(data: sidecarData, encoding: .utf8),
+                  let parsed = LayerCatalog.parseSha256(from: sidecarText, expectedFilename: resolvedAssetName) else {
+                throw DownloadChecksumError.sidecarParseFailed(url: sidecarURL.absoluteString, filename: resolvedAssetName)
+            }
+            expectedSha256 = parsed
+        } catch {
+            return failUpdate("获取官方 SHA-256 校验文件失败：\(error.localizedDescription)")
+        }
+
+        let speedTracker = DownloadSpeedTracker()
+        let throttle = ProgressThrottle(interval: 0.1)
+        let progressHandler: @Sendable (Int64, Int64) -> Void = { [weak self] written, total in
+            let isComplete = total > 0 && written >= total
+            guard throttle.shouldEmit(force: isComplete) else { return }
+            let speed = speedTracker.record(totalBytesWritten: written)
+            let formatted = NativeRuntimeInstaller.formatDownloadProgress(
+                label: "Vulmet \(latestVersion)",
+                writtenBytes: written,
+                totalBytes: total,
+                bytesPerSecond: speed
+            )
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let frac = total > 0 ? min(1.0, max(0.0, Double(written) / Double(total))) : 0.0
+                let overall = frac * 0.85
+                self.downloadProgressStore.updateAppUpdateProgress(
+                    progress: overall,
+                    downloadedBytes: written,
+                    expectedBytes: total,
+                    phase: "downloading",
+                    statusText: formatted,
+                    force: isComplete
+                )
+                self.operations.update(
+                    id: operationID,
+                    phase: "下载更新 \(Int(frac * 100))%",
+                    detail: formatted,
+                    progress: overall
+                )
+            }
+        }
+        let onSourceChanged: @Sendable (DownloadSourceCandidate) -> Void = { [weak self] candidate in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let sourceText = candidate.isMirror
+                    ? "实时加速：\(candidate.label)"
+                    : "官方源：\(candidate.label)"
+                self.downloadProgressStore.updateAppUpdateProgress(
+                    phase: "downloading",
+                    sourceLabel: sourceText,
+                    force: true
+                )
+            }
+        }
+
+        let verifiedSha: String
+        do {
+            verifiedSha = try await downloadArchiveWithFallback(
+                url: archiveURL,
+                to: zipFileURL,
+                expectedHint: assetSize ?? 0,
+                preferredProxy: preferredProxy,
+                progressBase: 0.0,
+                progressSpan: 0.85,
+                label: "Vulmet \(latestVersion)",
+                operationID: operationID,
+                expectedSha256: expectedSha256,
+                requireSha256: true,
+                customProgress: progressHandler,
+                onSourceChanged: onSourceChanged
+            )
+        } catch {
+            if cancelledOperationIDs.contains(operationID) {
+                Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: stagingRoot)
+                }
+                appUpdateInstallState = .idle
+                downloadProgressStore.resetAppUpdateProgress()
+                return false
+            }
+            return failUpdate("下载更新包失败：\(error.localizedDescription)")
+        }
+
+        appUpdateInstallState = .verifying(version: latestVersion)
+        downloadProgressStore.updateAppUpdateProgress(
+            progress: 0.90,
+            phase: "verifying",
+            statusText: "SHA-256 校验通过，正在解压并验证签名…",
+            force: true
+        )
+        operations.update(id: operationID, phase: "解压与签名校验", detail: resolvedAssetName, progress: 0.90)
+
+        let extractRes = await runExecutableDirect(
+            path: "/usr/bin/ditto",
+            arguments: ["-x", "-k", zipFileURL.path, extractDir.path]
+        )
+        guard extractRes.exitCode == 0 else {
+            return failUpdate("解压更新包失败：\(extractRes.stderr)")
+        }
+
+        let validatedResult: Result<ValidatedAppBundleInfo, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let appURL = try AppUpdateInstaller.findSingleAppBundle(in: extractDir)
+                let info = try AppUpdateInstaller.validateExtractedAppBundle(
+                    at: appURL,
+                    expectedBundleID: AppUpdateInstaller.expectedBundleIdentifier
+                )
+                return .success(info)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch validatedResult {
+        case .success(let info):
+            await stripQuarantineAttribute(at: info.appURL)
+            downloadProgressStore.updateAppUpdateProgress(
+                progress: 1.0,
+                phase: "ready",
+                statusText: "校验通过（SHA-256 & 代码签名），可立即安装并重启",
+                force: true
+            )
+            appUpdateInstallState = .readyToInstall(
+                version: latestVersion,
+                stagedAppPath: info.appURL.path,
+                stagingRootPath: stagingRoot.path,
+                sha256: verifiedSha
+            )
+            finishOperation(
+                id: operationID,
+                phase: "更新包已就绪",
+                detail: "Vulmet \(latestVersion) (\(info.bundleIdentifier))",
+                autoDismissDelay: 2.0
+            )
+            appendConsole("[updater] staged verified Vulmet \(latestVersion) at \(info.appURL.path) (sha256: \(verifiedSha.prefix(16))…)")
+            return true
+        case .failure(let error):
+            return failUpdate(error.localizedDescription)
+        }
+    }
+
+    /// Spawns a detached atomic-replacement & relaunch script for `/Applications/Vulmet.app`
+    /// and terminates the running instance cleanly so zero duplicate `.app` bundles remain.
+    func installPreparedAppUpdateAndRelaunch() {
+        guard case let .readyToInstall(version, stagedAppPath, stagingRootPath, _) = appUpdateInstallState else {
+            return
+        }
+        let stagedAppURL = URL(fileURLWithPath: stagedAppPath, isDirectory: true)
+        let stagingRootURL = URL(fileURLWithPath: stagingRootPath, isDirectory: true)
+        let targetAppURL = AppUpdateInstaller.canonicalAppURL
+        let targetParent = targetAppURL.deletingLastPathComponent().path
+
+        guard FileManager.default.fileExists(atPath: stagedAppURL.path) else {
+            appUpdateInstallState = .failed(version: version, message: "暂存更新包已失效，请重新下载。")
+            return
+        }
+        guard FileManager.default.isWritableFile(atPath: targetParent) else {
+            appUpdateInstallState = .failed(
+                version: version,
+                message: AppUpdateInstallError.targetNotWritable(targetParent).localizedDescription
+            )
+            return
+        }
+
+        appUpdateInstallState = .installing(version: version)
+        let scriptBody = AppUpdateInstaller.buildPostExitInstallScript(
+            stagedAppURL: stagedAppURL,
+            targetAppURL: targetAppURL,
+            stagingRootURL: stagingRootURL,
+            waitForPID: ProcessInfo.processInfo.processIdentifier
+        )
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vulmet-apply-update-\(UUID().uuidString).sh")
+        do {
+            try scriptBody.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+            proc.arguments = ["-c", "\"$1\"; rm -f \"$1\"", "--", scriptURL.path]
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            appendConsole("[updater] launched atomic update helper for Vulmet \(version); terminating current app for relaunch")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                NSApplication.shared.terminate(nil)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: scriptURL)
+            appUpdateInstallState = .failed(
+                version: version,
+                message: "无法启动安装助手：\(error.localizedDescription)"
             )
         }
     }

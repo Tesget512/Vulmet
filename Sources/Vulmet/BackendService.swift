@@ -33,11 +33,22 @@ final class DownloadProgressStore: ObservableObject {
         var statusText: String = ""
     }
 
+    struct AppUpdateProgress: Equatable, Sendable {
+        var progress: Double = 0.0
+        var downloadedBytes: Int64 = 0
+        var expectedBytes: Int64 = 0
+        var phase: String = ""
+        var statusText: String = ""
+        var sourceLabel: String = ""
+    }
+
     @Published private(set) var engine = EngineProgress()
     @Published private(set) var layer = LayerProgress()
+    @Published private(set) var appUpdate = AppUpdateProgress()
 
     private var lastEngineEmitTime: CFAbsoluteTime = 0
     private var lastLayerEmitTime: CFAbsoluteTime = 0
+    private var lastAppUpdateEmitTime: CFAbsoluteTime = 0
     private let minUpdateInterval: TimeInterval
     private let minProgressDelta: Double
 
@@ -134,6 +145,52 @@ final class DownloadProgressStore: ObservableObject {
         lastLayerEmitTime = CFAbsoluteTimeGetCurrent()
         guard next != layer else { return }
         layer = next
+    }
+
+    func updateAppUpdateProgress(
+        progress: Double? = nil,
+        downloadedBytes: Int64? = nil,
+        expectedBytes: Int64? = nil,
+        phase: String? = nil,
+        statusText: String? = nil,
+        sourceLabel: String? = nil,
+        force: Bool = false
+    ) {
+        var next = appUpdate
+        if let progress { next.progress = progress }
+        if let downloadedBytes { next.downloadedBytes = downloadedBytes }
+        if let expectedBytes { next.expectedBytes = expectedBytes }
+        if let phase { next.phase = phase }
+        if let statusText { next.statusText = statusText }
+        if let sourceLabel { next.sourceLabel = sourceLabel }
+        guard next != appUpdate else { return }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let phaseChanged = next.phase != appUpdate.phase || next.sourceLabel != appUpdate.sourceLabel
+        let isBoundary = next.progress <= 0.0 || next.progress >= 1.0
+        if !force && !phaseChanged && !isBoundary {
+            let elapsed = now - lastAppUpdateEmitTime
+            let progressDelta = abs(next.progress - appUpdate.progress)
+            if elapsed < minUpdateInterval && progressDelta < minProgressDelta {
+                return
+            }
+        }
+        lastAppUpdateEmitTime = now
+        appUpdate = next
+    }
+
+    func resetAppUpdateProgress(progress: Double = 0.0) {
+        let next = AppUpdateProgress(
+            progress: progress,
+            downloadedBytes: 0,
+            expectedBytes: 0,
+            phase: "",
+            statusText: "",
+            sourceLabel: ""
+        )
+        lastAppUpdateEmitTime = CFAbsoluteTimeGetCurrent()
+        guard next != appUpdate else { return }
+        appUpdate = next
     }
 }
 
@@ -273,6 +330,7 @@ final class BackendService: ObservableObject {
     @Published var pendingRunCommandRequest: RunCommandRequest?
     @Published var pendingInstallRequest: InstallExecutableRequest?
     @Published var appUpdateStatus: AppUpdateStatus = .idle
+    @Published var appUpdateInstallState: AppUpdateInstallState = .idle
     @Published var requestedContainerID: ContainerID?
     @Published var lastClonePerformance: ClonePerformance?
     @Published var defaultWineEngineRoot: String?
@@ -290,6 +348,14 @@ final class BackendService: ObservableObject {
     let hudManager = PerformanceHUDManager()
     private var autoDismissTasks: [UUID: Task<Void, Never>] = [:]
     private var operationsActiveCancellable: AnyCancellable?
+    var didScheduleAutoUpdateCheck: Bool = false
+
+    var hasAvailableAppUpdate: Bool {
+        if case .updateAvailable = appUpdateStatus {
+            return true
+        }
+        return false
+    }
 
     var isBusy: Bool {
         hasActiveOperation
@@ -299,6 +365,7 @@ final class BackendService: ObservableObject {
             || isFetchingReleases
             || isFetchingLayerReleases
             || isSteamBusy
+            || appUpdateInstallState.isBusy
     }
 
     var activeOperation: OperationRecord? {

@@ -225,7 +225,7 @@ extension BackendService {
         let target = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else {
             coordinator.invalidate(.prefixAudioHealth)
-            prefixAudioHealth = nil
+            _ = PrefixAudioHealthUpdatePolicy.applyIfChanged(current: &prefixAudioHealth, next: nil)
             return
         }
         let generation = coordinator.begin(.prefixAudioHealth)
@@ -235,7 +235,7 @@ extension BackendService {
             }.value
             guard let self, !Task.isCancelled else { return }
             guard self.refreshCoordinator.isLatest(generation, for: .prefixAudioHealth) else { return }
-            self.prefixAudioHealth = health
+            _ = PrefixAudioHealthUpdatePolicy.applyIfChanged(current: &self.prefixAudioHealth, next: health)
             self.refreshCoordinator.clearTaskIfLatest(generation, for: .prefixAudioHealth)
         }
         coordinator.replaceTask(task, for: .prefixAudioHealth)
@@ -258,7 +258,7 @@ extension BackendService {
         switch result {
         case .success(let (repaired, updated)):
             if refreshCoordinator.isLatest(audioGeneration, for: .prefixAudioHealth) {
-                prefixAudioHealth = updated
+                _ = PrefixAudioHealthUpdatePolicy.applyIfChanged(current: &prefixAudioHealth, next: updated)
             }
             if repaired.didChange {
                 audioRepairStatusMessage = "已清理 \(repaired.removedOverrides.count) 条异常 FAudio/XAudio2 原生覆写\(repaired.resetAudioDriverKey ? "并恢复 CoreAudio 音频驱动" : "")，Wine 内置 XAudio2/CoreAudio 已恢复。"
@@ -446,7 +446,7 @@ extension BackendService {
             win64ProbeRawJSON = parsed.rawJSON
             win64ProbeSummary = parsed.summaryText
             if refreshCoordinator.isLatest(audioGeneration, for: .prefixAudioHealth) {
-                prefixAudioHealth = audioHealth
+                _ = PrefixAudioHealthUpdatePolicy.applyIfChanged(current: &prefixAudioHealth, next: audioHealth)
             }
             win64ProbeError = nil
         case .failure(let err):
@@ -482,7 +482,11 @@ extension BackendService {
         guard let url = URL(string: "https://api.github.com/repos/Gcenx/macOS_Wine_builds/releases?per_page=20") else { return }
         do {
             let preferredProxy = await resolvePreferredProxyAsync()
-            let data = try await fetchDataWithProxyFallback(url: url, preferredProxy: preferredProxy)
+            let data = try await fetchDataWithProxyFallback(
+                url: url,
+                preferredProxy: preferredProxy,
+                allowMetadataMirrorFallback: true
+            )
             let decoded = try JSONDecoder().decode([GcenxRelease].self, from: data)
             guard refreshCoordinator.isLatest(generation, for: .gcenxReleases) else { return }
             gcenxReleases = decoded.map { rel in

@@ -41,6 +41,20 @@ struct VulmetMenuBarView: View {
     var body: some View {
         let snap = snapshot
 
+        if case let .updateAvailable(_, latest, _, _, _, _, _, _) = service.appUpdateStatus {
+            Button {
+                service.requestedSettingsSection = .general
+                service.requestedTab = .settings
+                bringMainWindowToFront()
+            } label: {
+                Label(
+                    l10n.t("发现新版本 \(latest)…", "Update Available: \(latest)…"),
+                    systemImage: "arrow.down.circle.fill"
+                )
+            }
+            Divider()
+        }
+
         if !snap.runningItems.isEmpty {
             Section(l10n.t("运行中 (\(snap.runningItems.count))", "Running (\(snap.runningItems.count))")) {
                 ForEach(snap.runningItems) { entry in

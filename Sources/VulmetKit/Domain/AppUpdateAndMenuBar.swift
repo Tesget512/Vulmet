@@ -57,15 +57,25 @@ public struct AppVersion: Comparable, Equatable, Sendable {
 public struct VulmetReleaseAsset: Codable, Equatable, Sendable {
     public let name: String
     public let browserDownloadURL: String
+    public let size: Int64?
 
     enum CodingKeys: String, CodingKey {
         case name
         case browserDownloadURL = "browser_download_url"
+        case size
     }
 
-    public init(name: String, browserDownloadURL: String) {
+    public init(name: String, browserDownloadURL: String, size: Int64? = nil) {
         self.name = name
         self.browserDownloadURL = browserDownloadURL
+        self.size = size
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        browserDownloadURL = try c.decode(String.self, forKey: .browserDownloadURL)
+        size = try c.decodeIfPresent(Int64.self, forKey: .size)
     }
 }
 
@@ -128,7 +138,10 @@ public enum AppUpdateStatus: Equatable, Sendable {
         latestVersion: String,
         releaseURL: URL,
         downloadURL: URL?,
-        publishedAt: String?
+        publishedAt: String?,
+        sha256URL: URL? = nil,
+        assetName: String? = nil,
+        assetSize: Int64? = nil
     )
     case noReleasesYet(currentVersion: String, releasesPageURL: URL)
     case failed(currentVersion: String, message: String, releasesPageURL: URL)
@@ -138,24 +151,90 @@ public enum AppUpdateChecker {
     public static let repository = "Tesget512/Vulmet"
     public static let apiURL = URL(string: "https://api.github.com/repos/Tesget512/Vulmet/releases?per_page=10")!
     public static let releasesPageURL = URL(string: "https://github.com/Tesget512/Vulmet/releases")!
+    public static let autoCheckInterval: TimeInterval = 24 * 60 * 60
 
     public static func currentAppVersion(bundle: Bundle = .main) -> String {
-        let buildVer = (bundle.infoDictionary?["VulmetBuildVersion"] as? String)?
+        currentAppVersion(infoDictionary: bundle.infoDictionary)
+    }
+
+    /// Resolves the user-facing semantic version, prioritizing `CFBundleShortVersionString`
+    /// so 4-segment `CFBundleVersion` build counters (e.g. `0.2.0.97`) never distort display or comparison.
+    public static func currentAppVersion(infoDictionary: [String: Any]?) -> String {
+        let shortVer = (infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let shortVer, !shortVer.isEmpty, AppVersion(parsing: shortVer) != nil {
+            return shortVer
+        }
+        let buildVer = (infoDictionary?["VulmetBuildVersion"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let buildVer, !buildVer.isEmpty, AppVersion(parsing: buildVer) != nil {
             return buildVer
         }
-        let bundleVer = (bundle.infoDictionary?["CFBundleVersion"] as? String)?
+        let bundleVer = (infoDictionary?["CFBundleVersion"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let bundleVer, !bundleVer.isEmpty, AppVersion(parsing: bundleVer) != nil {
             return bundleVer
         }
-        let shortVer = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
         if let shortVer, !shortVer.isEmpty {
             return shortVer
         }
         return "0.2.0"
+    }
+
+    public static func isAutoCheckEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: VulmetDefaults.Keys.autoCheckUpdates) != nil else {
+            return true
+        }
+        return defaults.bool(forKey: VulmetDefaults.Keys.autoCheckUpdates)
+    }
+
+    public static func lastCheckDate(in defaults: UserDefaults = .standard) -> Date? {
+        let ts = defaults.double(forKey: VulmetDefaults.Keys.lastUpdateCheckAt)
+        guard ts > 0 else { return nil }
+        return Date(timeIntervalSince1970: ts)
+    }
+
+    public static func recordLastCheckDate(_ date: Date = Date(), in defaults: UserDefaults = .standard) {
+        defaults.set(date.timeIntervalSince1970, forKey: VulmetDefaults.Keys.lastUpdateCheckAt)
+    }
+
+    public static func shouldPerformAutomaticCheck(
+        autoCheckEnabled: Bool,
+        lastCheckedAt: Date?,
+        now: Date = Date(),
+        interval: TimeInterval = autoCheckInterval
+    ) -> Bool {
+        guard autoCheckEnabled else { return false }
+        guard let lastCheckedAt else { return true }
+        return now.timeIntervalSince(lastCheckedAt) >= interval
+    }
+
+    /// Matches the preferred macOS `.zip` update archive and its corresponding `.sha256` sidecar.
+    public static func selectZipAndSha256Assets(
+        in assets: [VulmetReleaseAsset]
+    ) -> (primary: VulmetReleaseAsset?, sha256: VulmetReleaseAsset?) {
+        let zipAsset = assets.first(where: {
+            let lower = $0.name.lowercased()
+            return lower.hasSuffix(".zip") && lower.contains("macos")
+        }) ?? assets.first(where: {
+            $0.name.lowercased().hasSuffix(".zip")
+        }) ?? assets.first(where: {
+            $0.name.lowercased().hasSuffix(".dmg")
+        })
+
+        guard let primary = zipAsset else {
+            return (nil, nil)
+        }
+
+        let primaryLower = primary.name.lowercased()
+        let shaAsset = assets.first(where: {
+            let lower = $0.name.lowercased()
+            return lower == "\(primaryLower).sha256" || lower == "\(primaryLower).sha256sum"
+        }) ?? assets.first(where: {
+            let lower = $0.name.lowercased()
+            return lower.hasSuffix(".sha256") || lower.hasSuffix(".sha256sum") || lower == "sha256sums"
+        })
+        return (primary, shaAsset)
     }
 
     public static func parseReleasesJSON(_ data: Data) throws -> [VulmetReleaseInfo] {
@@ -192,11 +271,9 @@ public enum AppUpdateChecker {
         }
 
         let releaseURL = URL(string: latest.htmlURL) ?? releasesPageURL
-        let preferredAsset = latest.assets.first(where: {
-            let lower = $0.name.lowercased()
-            return lower.hasSuffix(".dmg") || lower.hasSuffix(".zip")
-        })
-        let downloadURL = preferredAsset.flatMap { URL(string: $0.browserDownloadURL) }
+        let selected = selectZipAndSha256Assets(in: latest.assets)
+        let downloadURL = selected.primary.flatMap { URL(string: $0.browserDownloadURL) }
+        let sha256URL = selected.sha256.flatMap { URL(string: $0.browserDownloadURL) }
 
         if let currentParsed = AppVersion(parsing: currentVersion),
            let latestParsed = AppVersion(parsing: latest.tagName) {
@@ -206,7 +283,10 @@ public enum AppUpdateChecker {
                     latestVersion: latest.tagName,
                     releaseURL: releaseURL,
                     downloadURL: downloadURL,
-                    publishedAt: latest.publishedAt
+                    publishedAt: latest.publishedAt,
+                    sha256URL: sha256URL,
+                    assetName: selected.primary?.name,
+                    assetSize: selected.primary?.size
                 )
             }
             return .upToDate(
@@ -222,7 +302,10 @@ public enum AppUpdateChecker {
                 latestVersion: latest.tagName,
                 releaseURL: releaseURL,
                 downloadURL: downloadURL,
-                publishedAt: latest.publishedAt
+                publishedAt: latest.publishedAt,
+                sha256URL: sha256URL,
+                assetName: selected.primary?.name,
+                assetSize: selected.primary?.size
             )
         }
         return .upToDate(

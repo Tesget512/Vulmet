@@ -319,13 +319,14 @@ final class SystemProxyAndDownloadCDNTests: XCTestCase {
 
     func testDownloadSourceResolverGeneratesMirrorsAndSteamCDNFallbacks() {
         let ghRelease = URL(string: "https://github.com/dappermint/winecx-gptk/releases/download/runtime-v4.9.0/Libraries.tar.gz")!
-        // Proactive CDN acceleration (default / no proxy): CDN mirrors come first, official GitHub last as fallback
+        // Proactive non-caching acceleration (default / no proxy): verified passthrough mirrors come first, official GitHub last as fallback
         let ghProactive = DownloadSourceResolver.candidateURLs(for: ghRelease)
-        XCTAssertGreaterThanOrEqual(ghProactive.count, 4)
+        XCTAssertEqual(ghProactive.count, DownloadSourceResolver.githubMirrorPrefixes.count + 1)
         XCTAssertEqual(ghProactive.first?.isMirror, true)
-        XCTAssertEqual(ghProactive.first?.url.absoluteString, "https://cdn.gh-proxy.com/" + ghRelease.absoluteString)
+        XCTAssertEqual(ghProactive.first?.url.absoluteString, "https://gh-proxy.org/" + ghRelease.absoluteString)
         XCTAssertEqual(ghProactive.last?.url, ghRelease)
         XCTAssertEqual(ghProactive.last?.isMirror, false)
+        XCTAssertFalse(ghProactive.contains(where: { $0.url.host?.contains("jsdelivr") == true }))
 
         // Proxy-enabled mode (preferMirrorsFirst: false): official first, CDN mirrors immediately after
         let ghOfficialFirst = DownloadSourceResolver.candidateURLs(for: ghRelease, preferMirrorsFirst: false)
@@ -333,13 +334,11 @@ final class SystemProxyAndDownloadCDNTests: XCTestCase {
         XCTAssertEqual(ghOfficialFirst.first?.isMirror, false)
         XCTAssertTrue(ghOfficialFirst.dropFirst().allSatisfy { $0.isMirror && $0.url.absoluteString.contains(ghRelease.absoluteString) })
 
-        // Raw GitHub URL includes cdn.jsdelivr.net/gh/... + gh-proxy mirrors + official fallback
+        // Raw GitHub URL uses only live non-caching passthrough nodes + official fallback (never cdn.jsdelivr.net)
         let rawURL = URL(string: "https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks")!
         let rawCandidates = DownloadSourceResolver.candidateURLs(for: rawURL)
         XCTAssertTrue(rawCandidates.first?.isMirror == true)
-        XCTAssertTrue(rawCandidates.contains(where: {
-            $0.url.absoluteString == "https://cdn.jsdelivr.net/gh/Winetricks/winetricks@master/src/winetricks" && $0.isMirror
-        }))
+        XCTAssertFalse(rawCandidates.contains(where: { $0.url.absoluteString.contains("cdn.jsdelivr.net") }))
         XCTAssertEqual(rawCandidates.last?.url, rawURL)
 
         // release-assets.githubusercontent.com & LAVFilters GitHub release URLs are accelerated

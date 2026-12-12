@@ -263,6 +263,7 @@ struct GeneralSettingsView: View {
 private struct AppUpdateSectionContent: View {
     @ObservedObject var service: BackendService
     @EnvironmentObject private var l10n: L10n
+    @AppStorage(VulmetDefaults.Keys.autoCheckUpdates) private var autoCheckUpdates = true
 
     private var currentVersion: String {
         AppUpdateChecker.currentAppVersion()
@@ -276,10 +277,25 @@ private struct AppUpdateSectionContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ContainerLabeledRow(
+                l10n.t("启动时自动检查更新", "Automatically Check for Updates on Launch"),
+                subtitle: l10n.t(
+                    "冷启动完成后在后台静默检查新版本（每 24 小时最多一次），不阻塞主界面。",
+                    "Silently checks for new releases in the background after launch (at most once every 24 hours)."
+                )
+            ) {
+                Toggle("", isOn: $autoCheckUpdates)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+            }
+
+            Divider()
+
+            ContainerLabeledRow(
                 l10n.t("当前版本", "Current Version"),
                 subtitle: l10n.t(
-                    "仅在点击检查时请求 GitHub Releases (\(AppUpdateChecker.repository))，支持自动代理回退。",
-                    "Queries GitHub Releases (\(AppUpdateChecker.repository)) on demand with automatic proxy fallback."
+                    "检查 GitHub Releases (\(AppUpdateChecker.repository))，支持无代理实时加速回退与 SHA-256 强制校验。",
+                    "Checks GitHub Releases (\(AppUpdateChecker.repository)) with live non-caching fallback and strict SHA-256 verification."
                 )
             ) {
                 HStack(spacing: 8) {
@@ -297,7 +313,7 @@ private struct AppUpdateSectionContent: View {
                         }
                     }
                     .controlSize(.small)
-                    .disabled(isChecking)
+                    .disabled(isChecking || service.appUpdateInstallState.isBusy)
                 }
             }
 
@@ -323,25 +339,63 @@ private struct AppUpdateSectionContent: View {
                         .controlSize(.small)
                     }
                 }
-            case let .updateAvailable(_, latest, releaseURL, downloadURL, _):
+            case let .updateAvailable(_, latest, releaseURL, downloadURL, _, sha256URL, assetName, _):
                 Divider()
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .foregroundStyle(Color.accentColor)
-                    Text(l10n.t("发现新版本 \(latest)", "Update available: \(latest)"))
-                        .font(.caption.weight(.semibold))
-                    Spacer()
-                    if let downloadURL {
-                        Button(l10n.t("下载更新", "Download")) {
-                            NSWorkspace.shared.open(downloadURL)
+                let supportsInAppUpdate = (downloadURL != nil
+                    && sha256URL != nil
+                    && (assetName ?? downloadURL?.lastPathComponent ?? "").lowercased().hasSuffix(".zip"))
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                        Text(l10n.t("发现新版本 \(latest)", "Update available: \(latest)"))
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        switch service.appUpdateInstallState {
+                        case .readyToInstall(let stagedVer, _, _, _) where stagedVer == latest:
+                            Button {
+                                service.installPreparedAppUpdateAndRelaunch()
+                            } label: {
+                                Label(
+                                    l10n.t("立即安装并重启", "Install & Relaunch Now"),
+                                    systemImage: "arrow.triangle.2.circlepath.circle.fill"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        case .downloading, .verifying, .installing:
+                            ProgressView()
+                                .controlSize(.small)
+                        default:
+                            if supportsInAppUpdate {
+                                Button {
+                                    Task { await service.downloadAndPrepareAppUpdate() }
+                                } label: {
+                                    Label(
+                                        l10n.t("应用内加速更新", "Download & Verify"),
+                                        systemImage: "arrow.down.circle.fill"
+                                    )
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            } else if let downloadURL {
+                                Button(l10n.t("下载更新", "Download")) {
+                                    NSWorkspace.shared.open(downloadURL)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
                         }
-                        .buttonStyle(.borderedProminent)
+                        Button(l10n.t("查看发布页", "View Release")) {
+                            NSWorkspace.shared.open(releaseURL)
+                        }
                         .controlSize(.small)
                     }
-                    Button(l10n.t("发布说明", "Release Notes")) {
-                        NSWorkspace.shared.open(releaseURL)
-                    }
-                    .controlSize(.small)
+
+                    AppUpdateInstallProgressView(
+                        installState: service.appUpdateInstallState,
+                        progressStore: service.downloadProgressStore
+                    )
                 }
             case let .noReleasesYet(_, releasesPageURL):
                 Divider()
@@ -372,6 +426,67 @@ private struct AppUpdateSectionContent: View {
                     }
                     .controlSize(.small)
                 }
+            }
+        }
+    }
+}
+
+private struct AppUpdateInstallProgressView: View {
+    let installState: AppUpdateInstallState
+    @ObservedObject var progressStore: DownloadProgressStore
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        switch installState {
+        case .idle:
+            EmptyView()
+        case .downloading, .verifying:
+            let prog = progressStore.appUpdate
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: prog.progress)
+                    .progressViewStyle(.linear)
+                HStack(spacing: 8) {
+                    Text(prog.statusText.isEmpty
+                         ? l10n.t("正在准备下载更新…", "Preparing update download…")
+                         : prog.statusText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if !prog.sourceLabel.isEmpty {
+                        Text(prog.sourceLabel)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        case let .readyToInstall(version, _, _, sha256):
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.shield.fill")
+                    .foregroundStyle(.green)
+                Text(l10n.t(
+                    "\(version) 已通过 SHA-256（\(sha256.prefix(12))…）与代码签名校验，点击「立即安装并重启」完成原子替换。",
+                    "\(version) verified (SHA-256 \(sha256.prefix(12))… & code signature). Click Install & Relaunch to apply."
+                ))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+        case .installing(let version):
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text(l10n.t("正在安装 \(version) 并重启 Vulmet…", "Installing \(version) and relaunching Vulmet…"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        case let .failed(_, message):
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
         }
     }

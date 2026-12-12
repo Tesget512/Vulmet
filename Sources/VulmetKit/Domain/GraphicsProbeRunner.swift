@@ -674,6 +674,17 @@ public struct PrefixAudioHealth: Equatable, Sendable {
     }
 }
 
+/// Equality-guarded updater for `PrefixAudioHealth?` so redundant inspections never emit
+/// unnecessary `ObservableObject.objectWillChange` invalidations when state is unchanged.
+public enum PrefixAudioHealthUpdatePolicy {
+    @discardableResult
+    public static func applyIfChanged(current: inout PrefixAudioHealth?, next: PrefixAudioHealth?) -> Bool {
+        guard current != next else { return false }
+        current = next
+        return true
+    }
+}
+
 public struct PrefixAudioRepairResult: Equatable, Sendable {
     public let removedOverrides: [String]
     public let resetAudioDriverKey: Bool

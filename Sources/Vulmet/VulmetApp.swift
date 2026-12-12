@@ -30,6 +30,9 @@ struct AppKitRouteDeck<Route: Hashable, Content: View>: NSViewRepresentable {
     final class Coordinator {
         var hostingViews: [Route: NSHostingView<AnyView>] = [:]
         var activities: [Route: RouteActivityController] = [:]
+        var desiredActive: [Route: Bool] = [:]
+        var pendingActivityFlush: Bool = false
+        var isDismantled: Bool = false
         var currentActiveRoute: Route?
         var currentParentIsActive: Bool = true
     }
@@ -67,15 +70,20 @@ struct AppKitRouteDeck<Route: Hashable, Content: View>: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ container: DeckContainerNSView, coordinator: Coordinator) {
-        for activity in coordinator.activities.values {
-            activity.setActive(false)
-        }
+        coordinator.isDismantled = true
+        coordinator.desiredActive.removeAll()
+        let activities = Array(coordinator.activities.values)
         for host in coordinator.hostingViews.values {
             host.removeFromSuperview()
         }
         coordinator.activities.removeAll()
         coordinator.hostingViews.removeAll()
         coordinator.currentActiveRoute = nil
+        DispatchQueue.main.async {
+            for activity in activities {
+                activity.setActive(false)
+            }
+        }
     }
 
     private func mountIfNeeded(
@@ -108,6 +116,7 @@ struct AppKitRouteDeck<Route: Hashable, Content: View>: NSViewRepresentable {
     ) {
         coordinator.currentActiveRoute = activeRoute
         coordinator.currentParentIsActive = parentIsActive
+        var needsAsyncFlush = false
         for (route, host) in coordinator.hostingViews {
             let isRouteActive = (route == activeRoute)
             let shouldHide = !isRouteActive
@@ -117,7 +126,23 @@ struct AppKitRouteDeck<Route: Hashable, Content: View>: NSViewRepresentable {
             if host.isHidden != shouldHide {
                 host.isHidden = shouldHide
             }
-            coordinator.activities[route]?.setActive(parentIsActive && isRouteActive)
+            let targetActive = parentIsActive && isRouteActive
+            coordinator.desiredActive[route] = targetActive
+            if let activity = coordinator.activities[route], activity.isActive != targetActive {
+                needsAsyncFlush = true
+            }
+        }
+        // Never mutate child-observed route activity synchronously inside `updateNSView`;
+        // coalesce onto the next main runloop turn to prevent `AttributeGraph` re-entrancy.
+        if needsAsyncFlush && !coordinator.pendingActivityFlush {
+            coordinator.pendingActivityFlush = true
+            DispatchQueue.main.async {
+                coordinator.pendingActivityFlush = false
+                guard !coordinator.isDismantled else { return }
+                for (route, targetActive) in coordinator.desiredActive {
+                    coordinator.activities[route]?.setActive(targetActive)
+                }
+            }
         }
     }
 }
@@ -568,6 +593,7 @@ private struct MainWindowView: View {
             }))
             await service.refreshAll(extraPrefixes: extra)
             LiveProcessSyncService.shared.startMonitoring(service: service, store: libraryStore)
+            service.scheduleAutomaticUpdateCheckIfNeeded()
         }
         .onChange(of: activeRoute) { oldRoute, newRoute in
             guard oldRoute != newRoute else { return }
@@ -632,6 +658,7 @@ private struct MainWindowView: View {
                 SidebarRouteRow(
                     route: route,
                     title: routeTitle(route),
+                    hasAvailableUpdate: route == .settings && service.hasAvailableAppUpdate,
                     sessionStatus: service.sessionLogStore.status
                 )
                 .tag(route)
@@ -758,10 +785,20 @@ private struct DetailRouteDeckView: View {
 private struct SidebarRouteRow: View {
     let route: AppRoute
     let title: String
+    let hasAvailableUpdate: Bool
     @ObservedObject var sessionStatus: SessionStatusStore
 
     var body: some View {
-        Label(title, systemImage: route.systemImage)
-            .badge(route == .library && sessionStatus.runningSessionCount > 0 ? sessionStatus.runningSessionCount : 0)
+        HStack(spacing: 6) {
+            Label(title, systemImage: route.systemImage)
+            if hasAvailableUpdate {
+                Spacer(minLength: 4)
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: 7, height: 7)
+                    .accessibilityLabel("Update available")
+            }
+        }
+        .badge(route == .library && sessionStatus.runningSessionCount > 0 ? sessionStatus.runningSessionCount : 0)
     }
 }

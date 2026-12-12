@@ -36,7 +36,11 @@ final class WineCXRebasedCatalogStore: ObservableObject {
         }
         do {
             let preferredProxy = await backend.resolvePreferredProxyAsync()
-            let data = try await backend.fetchDataWithProxyFallback(url: url, preferredProxy: preferredProxy)
+            let data = try await backend.fetchDataWithProxyFallback(
+                url: url,
+                preferredProxy: preferredProxy,
+                allowMetadataMirrorFallback: true
+            )
             let parsed = try WineCXRebasedCatalog.parseReleases(from: data)
             releases = parsed
             backend.appendConsole("[engine] fetched \(parsed.count) release(s) from \(WineCXRebasedCatalog.repository)")
@@ -333,7 +337,8 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.timeoutIntervalForRequest = 15
             cfg.timeoutIntervalForResource = 30
-            cfg.httpAdditionalHeaders = ["User-Agent": "Vulmet/1.0"]
+            DownloadSourceResolver.applyNoCachePolicy(to: cfg)
+            cfg.httpAdditionalHeaders = ["User-Agent": "Vulmet/0.2.0"]
             switch mode {
             case .system:
                 break
@@ -345,7 +350,12 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             let session = URLSession(configuration: cfg)
             defer { session.invalidateAndCancel() }
             do {
-                let (data, response) = try await session.data(from: sidecarURL)
+                let request = DownloadSourceResolver.makeNoCacheURLRequest(
+                    url: sidecarURL,
+                    timeout: 15,
+                    additionalHeaders: ["User-Agent": "Vulmet/0.2.0"]
+                )
+                let (data, response) = try await session.data(for: request)
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     throw NSError(
                         domain: "VulmetHTTP",

@@ -40,6 +40,10 @@ public enum VulmetDefaults {
         // Safe to remove once pre-Vulmet preferences are no longer supported.
         public static let legacyDottedMenuBarEnabled = "vulmet.menuBarEnabled"
         public static let legacyMenuBarEnabled = "port86MenuBarEnabled"
+
+        // Dot-free keys for SwiftUI `@AppStorage` automatic update check preferences & throttling.
+        public static let autoCheckUpdates = "vulmetAutoCheckUpdates"
+        public static let lastUpdateCheckAt = "vulmetLastUpdateCheckAt"
     }
 
     /// Copies a legacy key's value into `newKey` when `newKey` has not been set yet.

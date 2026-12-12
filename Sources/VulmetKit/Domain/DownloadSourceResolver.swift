@@ -39,14 +39,15 @@ public enum DownloadChecksumError: LocalizedError, Equatable {
     }
 }
 
-/// Resolves official download URLs + verified mainland-China-accessible CDN mirror fallbacks
-/// and enforces strict SHA-256 verification (deleting corrupted/tampered artifacts immediately).
+/// Resolves official download URLs + verified direct-access live-passthrough GitHub acceleration
+/// nodes (no edge-cached `cdn.jsdelivr.net`) and enforces strict SHA-256 verification
+/// (deleting corrupted/tampered artifacts immediately).
 public enum DownloadSourceResolver {
-    /// Verified public GitHub release/raw acceleration mirrors tested for direct mainland access
-    /// and byte-for-byte SHA-256 fidelity.
+    /// Empirically verified direct no-proxy GitHub live-passthrough acceleration prefixes
+    /// tested for HTTPS reachability, freshness, and 100% byte-for-byte SHA-256 fidelity.
     public static let githubMirrorPrefixes: [String] = [
+        "https://gh-proxy.org/",
         "https://cdn.gh-proxy.com/",
-        "https://gh-proxy.com/",
         "https://v6.gh-proxy.com/",
     ]
 
@@ -57,16 +58,42 @@ public enum DownloadSourceResolver {
         URL(string: "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe")!,
     ]
 
+    /// Builds a `URLRequest` explicitly bypassing local and remote caches so downloads and
+    /// GitHub metadata queries always receive fresh origin bytes.
+    public static func makeNoCacheURLRequest(
+        url: URL,
+        timeout: TimeInterval = 20,
+        additionalHeaders: [String: String] = [:]
+    ) -> URLRequest {
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
+            timeoutInterval: timeout
+        )
+        request.setValue("no-cache, no-store, max-age=0", forHTTPHeaderField: "Cache-Control")
+        request.setValue("no-cache", forHTTPHeaderField: "Pragma")
+        for (key, value) in additionalHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        return request
+    }
+
+    /// Configures a `URLSessionConfiguration` to ignore local and remote HTTP caches.
+    public static func applyNoCachePolicy(to configuration: URLSessionConfiguration) {
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        configuration.urlCache = nil
+    }
+
     /// Returns ordered download candidates for `url`.
     /// - Parameter preferMirrorsFirst: When `true` (default, e.g. direct mainland network without proxy),
-    ///   GitHub release/raw/archive/asset links proactively prioritize verified CDN acceleration mirrors
-    ///   (`cdn.gh-proxy.com`, `gh-proxy.com`, `v6.gh-proxy.com`, plus `cdn.jsdelivr.net/gh/...` for raw files)
+    ///   GitHub release/raw/archive/asset links proactively prioritize verified live-passthrough
+    ///   acceleration nodes (`gh-proxy.org`, `cdn.gh-proxy.com`, `v6.gh-proxy.com`)
     ///   while keeping the official GitHub origin as a guaranteed fallback.
     ///   When `false` (e.g. user has an active system proxy), the official origin is tried first with
-    ///   fast fallback to CDN mirrors.
+    ///   fast fallback to live-passthrough acceleration nodes.
     /// - Parameter allowThirdPartyMirrors: When `false`, untrusted third-party proxy mirrors
-    ///   (`gh-proxy.com`, `cdn.jsdelivr.net`, etc.) are excluded and only official upstream HTTPS
-    ///   endpoints are returned. Callers downloading without a trusted SHA-256 MUST pass `false`.
+    ///   are excluded and only official upstream HTTPS endpoints are returned. Callers downloading
+    ///   without a trusted SHA-256 MUST pass `false`.
     public static func candidateURLs(
         for url: URL,
         preferMirrorsFirst: Bool = true,
@@ -93,7 +120,7 @@ public enum DownloadSourceResolver {
             return candidates
         }
 
-        // GitHub Release archives, assets, sidecars, and raw files -> proactive CDN acceleration + official fallback
+        // GitHub Release archives, assets, and raw files -> live-passthrough acceleration + official fallback
         if allowThirdPartyMirrors && isMirrorableGitHubURL(url) {
             var mirrorCandidates: [DownloadSourceCandidate] = []
             for prefix in githubMirrorPrefixes {
@@ -106,13 +133,6 @@ public enum DownloadSourceResolver {
                     ))
                 }
             }
-            if let jsDelivr = jsDelivrURL(for: url), seen.insert(jsDelivr.absoluteString).inserted {
-                mirrorCandidates.append(DownloadSourceCandidate(
-                    url: jsDelivr,
-                    isMirror: true,
-                    label: jsDelivr.host ?? "cdn.jsdelivr.net"
-                ))
-            }
             if preferMirrorsFirst {
                 return mirrorCandidates + candidates
             }
@@ -120,6 +140,33 @@ public enum DownloadSourceResolver {
         }
 
         return candidates
+    }
+
+    /// Returns ordered candidates for GitHub Releases API metadata requests (`api.github.com/repos/...`).
+    /// Always prioritizes the official GitHub API origin when `preferOfficialFirst` is `true`, and
+    /// falls back to verified live-passthrough acceleration nodes if direct/unproxied API access is
+    /// blocked or rate-limited.
+    public static func metadataCandidateURLs(
+        for url: URL,
+        preferOfficialFirst: Bool = true
+    ) -> [DownloadSourceCandidate] {
+        let official = DownloadSourceCandidate(url: url, isMirror: false, label: url.host ?? "official")
+        guard isMirrorableGitHubAPIURL(url) else {
+            return [official]
+        }
+        var seen = Set<String>([url.absoluteString])
+        var mirrors: [DownloadSourceCandidate] = []
+        for prefix in githubMirrorPrefixes {
+            let mirrorString = prefix + url.absoluteString
+            if let mirrorURL = URL(string: mirrorString), seen.insert(mirrorURL.absoluteString).inserted {
+                mirrors.append(DownloadSourceCandidate(
+                    url: mirrorURL,
+                    isMirror: true,
+                    label: mirrorURL.host ?? "github-accel"
+                ))
+            }
+        }
+        return preferOfficialFirst ? ([official] + mirrors) : (mirrors + [official])
     }
 
     /// Integrity-aware candidate resolver: third-party proxy mirrors are ONLY permitted when a valid
@@ -167,41 +214,12 @@ public enum DownloadSourceResolver {
         return trimmed
     }
 
-    /// Converts a GitHub raw file URL (`raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>` or
-    /// `github.com/<owner>/<repo>/raw/<ref>/<path>`) into a `cdn.jsdelivr.net/gh/<owner>/<repo>@<ref>/<path>` URL.
-    public static func jsDelivrURL(for url: URL) -> URL? {
+    public static func isMirrorableGitHubAPIURL(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased() else {
-            return nil
+            return false
         }
-        let components = url.pathComponents.filter { $0 != "/" }
-        if host == "raw.githubusercontent.com" {
-            guard components.count >= 4 else { return nil }
-            let owner = components[0]
-            let repo = components[1]
-            let ref: String
-            let fileParts: ArraySlice<String>
-            if components.count >= 6 && components[2] == "refs" && (components[3] == "heads" || components[3] == "tags") {
-                ref = components[4]
-                fileParts = components[5...]
-            } else {
-                ref = components[2]
-                fileParts = components[3...]
-            }
-            guard !fileParts.isEmpty else { return nil }
-            let path = fileParts.joined(separator: "/")
-            return URL(string: "https://cdn.jsdelivr.net/gh/\(owner)/\(repo)@\(ref)/\(path)")
-        }
-        if host == "github.com", components.count >= 5, components[2].lowercased() == "raw" {
-            let owner = components[0]
-            let repo = components[1]
-            let ref = components[3]
-            let fileParts = components[4...]
-            guard !fileParts.isEmpty else { return nil }
-            let path = fileParts.joined(separator: "/")
-            return URL(string: "https://cdn.jsdelivr.net/gh/\(owner)/\(repo)@\(ref)/\(path)")
-        }
-        return nil
+        return host == "api.github.com" && url.path.lowercased().hasPrefix("/repos/")
     }
 
     public static func isMirrorableGitHubURL(_ url: URL) -> Bool {

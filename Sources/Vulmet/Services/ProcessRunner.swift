@@ -577,7 +577,8 @@ extension BackendService {
         expectedSha256: String? = nil,
         requireSha256: Bool = false,
         customProgress: (@Sendable (Int64, Int64) -> Void)? = nil,
-        postDownloadValidator: (@Sendable (URL) throws -> Void)? = nil
+        postDownloadValidator: (@Sendable (URL) throws -> Void)? = nil,
+        onSourceChanged: (@Sendable (DownloadSourceCandidate) -> Void)? = nil
     ) async throws -> String {
         try await downloadFileWithProxyFallback(
             url: url,
@@ -592,7 +593,8 @@ extension BackendService {
             expectedSha256: expectedSha256,
             requireSha256: requireSha256,
             customProgress: customProgress,
-            postDownloadValidator: postDownloadValidator
+            postDownloadValidator: postDownloadValidator,
+            onSourceChanged: onSourceChanged
         )
     }
 
@@ -610,7 +612,8 @@ extension BackendService {
         expectedSha256: String? = nil,
         requireSha256: Bool = false,
         customProgress: (@Sendable (Int64, Int64) -> Void)? = nil,
-        postDownloadValidator: (@Sendable (URL) throws -> Void)? = nil
+        postDownloadValidator: (@Sendable (URL) throws -> Void)? = nil,
+        onSourceChanged: (@Sendable (DownloadSourceCandidate) -> Void)? = nil
     ) async throws -> String {
         let normalizedSha = try DownloadSourceResolver.validateExpectedSHA256(
             expectedSha256,
@@ -685,8 +688,8 @@ extension BackendService {
             let attempts: [(mode: URLSessionProxyMode, note: String?)]
             if candidate.isMirror {
                 let mirrorNote: String? = idx == 0
-                    ? "\(label) · 使用国内 GitHub CDN 加速源（\(candidate.label)）…"
-                    : "\(label) · 切换国内 GitHub CDN 加速源（\(candidate.label)）…"
+                    ? "\(label) · 使用 GitHub 实时加速通道（\(candidate.label)）…"
+                    : "\(label) · 切换 GitHub 实时加速通道（\(candidate.label)）…"
                 if hasSystemProxy {
                     attempts = [
                         (.direct, mirrorNote),
@@ -727,8 +730,11 @@ extension BackendService {
                 if cancelledOperationIDs.contains(operationID) {
                     throw CancellationError()
                 }
+                onSourceChanged?(candidate)
                 if let note = attempt.note {
-                    downloadProgressStore.updateEngineProgress(statusText: note, force: true)
+                    if customProgress == nil {
+                        downloadProgressStore.updateEngineProgress(statusText: note, force: true)
+                    }
                     operations.update(id: operationID, phase: "下载 \(label)", detail: note)
                     appendConsole("[download] \(note)")
                 }
@@ -801,6 +807,7 @@ extension BackendService {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = requestTimeout
         cfg.timeoutIntervalForResource = 1200
+        DownloadSourceResolver.applyNoCachePolicy(to: cfg)
         switch proxyMode {
         case .system:
             // Default CFNetwork configuration natively follows macOS system proxy & ExceptionsList.
@@ -865,7 +872,12 @@ extension BackendService {
                 continuation: cont
             )
             let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-            let task = session.downloadTask(with: url)
+            let request = DownloadSourceResolver.makeNoCacheURLRequest(
+                url: url,
+                timeout: requestTimeout,
+                additionalHeaders: ["User-Agent": "Vulmet/0.2.0"]
+            )
+            let task = session.downloadTask(with: request)
             currentTask = task
             currentSession = session
             self.activeDownloadTask = task

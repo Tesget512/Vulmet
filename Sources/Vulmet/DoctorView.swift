@@ -120,6 +120,7 @@ struct DoctorView: View {
                     Picker(l10n.t("目标容器", "Container"), selection: Binding(
                         get: { service.win64ProbePrefixPath },
                         set: { newPath in
+                            guard service.win64ProbePrefixPath != newPath else { return }
                             service.win64ProbePrefixPath = newPath
                             service.refreshPrefixAudioHealth(prefixPath: newPath)
                         }
@@ -131,14 +132,14 @@ struct DoctorView: View {
                             Text(p.name).tag(p.path)
                         }
                     }
-                    .frame(minWidth: 180, idealWidth: 240, maxWidth: 280)
+                    .frame(minWidth: 165, idealWidth: 220, maxWidth: 260)
 
                     Picker(l10n.t("图形后端", "Backend"), selection: $service.win64ProbeBackend) {
                         ForEach([GraphicsBackend.accelvk, .wineNative, .dxvk, .d3dmetal], id: \.self) { b in
                             Text(b.title(l10n)).tag(b)
                         }
                     }
-                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: 215, idealWidth: 235, maxWidth: 270)
 
                     Spacer(minLength: 0)
                 }
