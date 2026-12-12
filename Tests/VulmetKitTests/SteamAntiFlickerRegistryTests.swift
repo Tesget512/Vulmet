@@ -220,7 +220,7 @@ final class SteamAntiFlickerRegistryTests: XCTestCase {
                 )
                 XCTAssertEqual(
                     args,
-                    ["-forcedesktopscaling", "1.5", "-language", "schinese", "-silent", "-applaunch", "570"]
+                    ["-forcedesktopscaling", "1.5", "-cef-disable-hevc", "-language", "schinese", "-silent", "-applaunch", "570"]
                 )
             }
         }
@@ -286,9 +286,11 @@ final class SteamAntiFlickerRegistryTests: XCTestCase {
         XCTAssertEqual(lines, [
             #"WINE|reg add HKCU\Software\Valve\Steam /v GPUAccelWebViews /t REG_DWORD /d 0 /f"#,
             #"WINE|reg add HKCU\Software\Valve\Steam /v GPUAccelWebViewsV3 /t REG_DWORD /d 0 /f"#,
+            #"WINE|reg add HKCU\Software\Valve\Steam /v H264HWAccel /t REG_DWORD /d 0 /f"#,
             "WINESERVER|-w",
             #"WINE|reg add HKCU\Software\Valve\Steam /v GPUAccelWebViews /t REG_DWORD /d 1 /f"#,
             #"WINE|reg add HKCU\Software\Valve\Steam /v GPUAccelWebViewsV3 /t REG_DWORD /d 1 /f"#,
+            #"WINE|reg add HKCU\Software\Valve\Steam /v H264HWAccel /t REG_DWORD /d 0 /f"#,
             "WINESERVER|-w",
         ])
 

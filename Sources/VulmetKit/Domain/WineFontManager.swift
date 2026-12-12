@@ -464,11 +464,15 @@ public enum WineFontManager {
         "Consolas", "Courier New",
         "SimSun", "NSimSun", "Microsoft YaHei", "Microsoft YaHei UI",
         "Microsoft JhengHei", "MingLiU", "PMingLiU", "SimHei", "KaiTi", "FangSong",
+        "Microsoft JhengHei Bold", "Microsoft JhengHei UI", "Microsoft JhengHei UI Bold", "Microsoft JhengHei UI Light",
+        "MingLiU-ExtB", "MingLiU_HKSCS", "MingLiU_HKSCS-ExtB", "PMingLiU-ExtB",
         "\u{5FAE}\u{8F6F}\u{96C5}\u{9ED1}", "\u{5FAE}\u{8EDF}\u{6B63}\u{9ED1}\u{9AD4}",
         "\u{5B8B}\u{4F53}", "\u{65B0}\u{5B8B}\u{4F53}", "\u{7D30}\u{660E}\u{9AD4}", "\u{65B0}\u{7D30}\u{660E}\u{9AD4}",
         "\u{9ED1}\u{4F53}", "\u{4EFF}\u{5B8B}", "\u{6977}\u{4F53}",
         "MS Gothic", "MS PGothic", "MS UI Gothic", "MS Mincho", "MS PMincho",
-        "Meiryo", "Meiryo UI", "Yu Gothic", "Yu Gothic UI", "Yu Mincho",
+        "Meiryo", "Meiryo Bold", "Meiryo UI", "Meiryo UI Bold",
+        "Yu Gothic", "Yu Gothic UI", "Yu Gothic UI Bold", "Yu Gothic UI Light",
+        "Yu Gothic UI Semibold", "Yu Gothic UI Semilight", "Yu Mincho",
         "\u{FF2D}\u{FF33} \u{30B4}\u{30B7}\u{30C3}\u{30AF}",
         "\u{FF2D}\u{FF33} \u{FF30}\u{30B4}\u{30B7}\u{30C3}\u{30AF}",
         "\u{FF2D}\u{FF33} \u{660E}\u{671D}",
@@ -873,6 +877,7 @@ public enum WineFontManager {
         _ batch: FontRegistryMutationBatch,
         prefixRoot: URL,
         engine: WineRegistryEngineConfig,
+        flushWithWineserver: Bool = false,
         isPrefixOnline: ((String) -> Bool)? = nil
     ) throws {
         guard !batch.isEmpty else { return }
@@ -887,7 +892,7 @@ public enum WineFontManager {
 
         let plan = regImportCommandPlan(
             windowsRegPath: "C:\\windows\\temp\\\(fileName)",
-            flushWithWineserver: false
+            flushWithWineserver: flushWithWineserver
         )
         let res = WineRegistryCommandRunner.execute(
             plan: plan,

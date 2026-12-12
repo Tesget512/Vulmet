@@ -21,6 +21,93 @@ public struct ProxyEndpoint: Equatable, Hashable, Sendable {
     }
 }
 
+/// Explicit 4-domain container/app network proxy policy:
+/// - Domain 1 (Vulmet host): always honors macOS system proxy & uncached GitHub acceleration independently.
+/// - Domain 2 (Local loopback): `localhost;127.0.0.1;[::1];*.local;<local>` permanently bypassed.
+/// - Domain 3 (Steam container & download CDN): defaults to `.bypassSteamCDN` so high-concurrency
+///   Steam chunk downloads never funnel through a local HTTP proxy (`127.0.0.1:7890`).
+/// - Domain 4 (Windows apps): inherits container policy and supports per-app overrides.
+public enum NetworkProxyMode: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+    case bypassSteamCDN = "bypass_steam_cdn"
+    case direct = "direct"
+    case inheritSystem = "inherit_system"
+
+    public var id: String { rawValue }
+
+    public var labelZH: String {
+        switch self {
+        case .bypassSteamCDN: return "自动绕过 Steam CDN（推荐）"
+        case .direct: return "容器直连（关闭代理）"
+        case .inheritSystem: return "跟随 macOS 系统代理"
+        }
+    }
+
+    public var labelEN: String {
+        switch self {
+        case .bypassSteamCDN: return "Bypass Steam CDN (Recommended)"
+        case .direct: return "Direct (No Proxy)"
+        case .inheritSystem: return "Inherit macOS System Proxy"
+        }
+    }
+
+    public var descriptionZH: String {
+        switch self {
+        case .bypassSteamCDN:
+            return "继承系统代理，但自动豁免 Steam 下载 CDN、CM 及本地 302 反代域名，避免大流量分片经代理断流掉速。"
+        case .direct:
+            return "容器内写入 ProxyEnable=0 完全直连宿主机网络（保留本地回环与 /etc/hosts 302 反代）。"
+        case .inheritSystem:
+            return "将 macOS 系统代理完整同步进容器（始终保留 localhost/127.0.0.1 本地回环直连）。"
+        }
+    }
+
+    public var descriptionEN: String {
+        switch self {
+        case .bypassSteamCDN:
+            return "Inherits the macOS system proxy while bypassing Steam download CDNs, CM servers, and local #S302 loopback hosts to prevent chunk failures."
+        case .direct:
+            return "Sets ProxyEnable=0 inside the container for direct host networking while preserving loopback and /etc/hosts 302 rules."
+        case .inheritSystem:
+            return "Mirrors the active macOS system proxy into the container while preserving mandatory loopback bypasses."
+        }
+    }
+}
+
+/// Container-level `.vulmet-prefix.json` persistence helper for `NetworkProxyMode`.
+/// Legacy containers without `network_proxy_mode` losslessly default to `.bypassSteamCDN`.
+public enum ContainerProxyPolicy {
+    public static let metadataKey = "network_proxy_mode"
+    public static let defaultMode: NetworkProxyMode = .bypassSteamCDN
+
+    public static func resolve(metadata: [String: Any]) -> NetworkProxyMode {
+        guard let raw = metadata[metadataKey] as? String,
+              let parsed = NetworkProxyMode(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return defaultMode
+        }
+        return parsed
+    }
+
+    public static func read(prefixPath: String) -> NetworkProxyMode {
+        let root = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL
+        let meta = WineFontManager.readPrefixMetadata(root: root)
+        return resolve(metadata: meta)
+    }
+
+    public static func save(_ mode: NetworkProxyMode, prefixPath: String) {
+        let root = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL
+        WineFontManager.updatePrefixMetadata(root: root, fields: [metadataKey: mode.rawValue])
+    }
+
+    /// Resolves effective mode for an item inside a container:
+    /// explicit per-item override > container configured mode > default `.bypassSteamCDN`.
+    public static func effectiveMode(
+        itemOverride: NetworkProxyMode?,
+        containerMode: NetworkProxyMode
+    ) -> NetworkProxyMode {
+        itemOverride ?? containerMode
+    }
+}
+
 /// CrossOver-aligned macOS system proxy configuration backed solely by
 /// `CFNetworkCopySystemProxySettings()`. Never sniffs hardcoded ports such as `127.0.0.1:7890`.
 public struct SystemProxyConfiguration: Equatable, Sendable {
@@ -30,6 +117,26 @@ public struct SystemProxyConfiguration: Equatable, Sendable {
         "[::1]",
         "*.local",
         "<local>",
+    ]
+
+    public static let steamCDNBypassDomains: [String] = [
+        "*.steamcontent.com",
+        "*.steampipe.steamcontent.com",
+        "*.dl.eccdnx.com",
+        "*.steam.clngaa.com",
+        "*.pphimalayanrt.com",
+        "*.steamserver.net",
+        "*.akamaihd.net",
+        "*.cm.steampowered.com",
+        "*.sycontroller.com",
+        "*.steamstatic.com",
+        "*.wscdns.com",
+        "*.cdngslb.com",
+    ]
+
+    public static let steam302LoopbackBypassDomains: [String] = [
+        "store.steampowered.com",
+        "steamcommunity.com",
     ]
 
     public static let disabled = SystemProxyConfiguration(
@@ -289,6 +396,43 @@ public struct SystemProxyConfiguration: Equatable, Sendable {
         let merged = posixNoProxyValue(existing: env["NO_PROXY"] ?? env["no_proxy"] ?? "")
         env["NO_PROXY"] = merged
         env["no_proxy"] = merged
+    }
+
+    /// Resolves the effective container/app proxy configuration under the 4-domain boundary:
+    /// - `.direct`: forces `ProxyEnable=0` (direct networking) unless overridden by explicit `userEnv`.
+    /// - `.bypassSteamCDN`: preserves macOS system proxy for general traffic while bypassing
+    ///   mandatory loopback hosts, all Steam download CDN / CM domains, and (`#S302` detected)
+    ///   `store.steampowered.com` / `steamcommunity.com`.
+    /// - `.inheritSystem`: mirrors the active macOS system proxy with mandatory loopback bypasses.
+    public func resolvedForContainer(
+        mode: NetworkProxyMode,
+        hostsStatus: SteamHostsStatus = SteamHostsStatus(detected: false, matchedCount: 0, sampleDomains: [], markerHint: nil),
+        userEnv: [String: String] = [:]
+    ) -> SystemProxyConfiguration {
+        let base: SystemProxyConfiguration
+        switch mode {
+        case .direct:
+            base = .disabled
+        case .inheritSystem:
+            base = self
+        case .bypassSteamCDN:
+            guard isEnabled else {
+                base = .disabled
+                break
+            }
+            var extraBypass = Self.steamCDNBypassDomains
+            if hostsStatus.detected {
+                extraBypass.append(contentsOf: Self.steam302LoopbackBypassDomains)
+                extraBypass.append(contentsOf: hostsStatus.sampleDomains)
+            }
+            base = SystemProxyConfiguration(
+                httpProxy: httpProxy,
+                httpsProxy: httpsProxy,
+                socksProxy: socksProxy,
+                exceptionsList: exceptionsList + extraBypass
+            )
+        }
+        return base.effective(forUserEnv: userEnv)
     }
 
     /// Computes the effective proxy configuration for a single app after applying highest-priority `userEnv`

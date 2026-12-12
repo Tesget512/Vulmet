@@ -316,9 +316,42 @@ struct EditLibraryItemSheet: View {
                             }
 
                             Toggle(
-                                l10n.t("关闭 Steam 网页硬件加速 (GPUAccelWebViews=0)", "Disable Steam WebView GPU Acceleration"),
+                                l10n.t(
+                                    "Steam 客户端防闪烁与视频硬解保护",
+                                    "Steam Client Anti-Flicker & Safe Video Decode"
+                                ),
                                 isOn: $draft.steamAntiFlicker
                             )
+
+                            let previewBackendKind = GraphicsBackendKind(rawValue: draft.graphicsBackend.rawValue) ?? .wine
+                            let previewPolicy = SteamWebViewPolicy.resolve(
+                                backend: previewBackendKind,
+                                antiFlickerEnabled: draft.steamAntiFlicker
+                            )
+                            Text(previewPolicy.summaryLabel(isChinese: l10n.language == .zhHans))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Picker(
+                            l10n.t("网络代理边界", "Network Proxy Policy"),
+                            selection: $draft.networkProxyMode
+                        ) {
+                            Text(l10n.t("跟随容器默认", "Inherit Container Default"))
+                                .tag(NetworkProxyMode?.none)
+                            ForEach(NetworkProxyMode.allCases) { mode in
+                                Text(l10n.t(mode.labelZH, mode.labelEN))
+                                    .tag(Optional(mode))
+                            }
+                        }
+                        .pickerStyle(.menu)
+
+                        if let overrideProxy = draft.networkProxyMode {
+                            Text(l10n.t(overrideProxy.descriptionZH, overrideProxy.descriptionEN))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
 
                         if !isSteamEntry && !detectedDraftElectronMarkers.isEmpty {

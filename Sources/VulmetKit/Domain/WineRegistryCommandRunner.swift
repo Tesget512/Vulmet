@@ -6,6 +6,7 @@ public enum WineRegistryValueType: String, Equatable, Sendable {
     case dword = "REG_DWORD"
     case expandSZ = "REG_EXPAND_SZ"
     case binary = "REG_BINARY"
+    case multiSZ = "REG_MULTI_SZ"
 }
 
 public struct WineRegistryEngineConfig: Equatable, Sendable {
@@ -111,6 +112,7 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
     public static let winHttpConnectionsMachineKey = #"HKLM\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
     public static let winHttpConnectionsWow64Key = #"HKLM\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
     public static let displayClass0000Key = #"HKLM\System\CurrentControlSet\Control\Class\{4D36E968-E325-11CE-BFC1-08002BE10318}\0000"#
+    public static let hardwareDeviceMapVideoKey = #"HKLM\HARDWARE\DEVICEMAP\VIDEO"#
     public static let atiTechnologiesCBTKey = #"HKLM\Software\ATI Technologies\CBT"#
     public static let wineDbgKey = #"HKCU\Software\Wine\WineDbg"#
 
@@ -233,6 +235,28 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
         )
     }
 
+    public static func steamWebViewPolicyPlan(
+        policy: SteamWebViewPolicy,
+        clearStaleBuiltinStems: [String] = [],
+        flushWithWineserver: Bool = true
+    ) -> WineRegistryCommandPlan {
+        var invocations: [[String]] = policy.registryDwordPairs.map { pair in
+            regAddArguments(
+                key: valveSteamKey,
+                valueName: pair.name,
+                type: .dword,
+                data: String(pair.value)
+            )
+        }
+        for stem in clearStaleBuiltinStems {
+            invocations.append(regDeleteArguments(key: steamWebHelperAppDefaultsKey, valueName: stem))
+        }
+        return WineRegistryCommandPlan(
+            wineInvocations: invocations,
+            flushWithWineserver: flushWithWineserver
+        )
+    }
+
     public static func clearSteamWebHelperAppDefaultOverridesPlan(stems: [String]) -> WineRegistryCommandPlan {
         WineRegistryCommandPlan(
             wineInvocations: stems.map { stem in
@@ -315,6 +339,16 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
     ) -> WineRegistryCommandPlan {
         let invocations = entries.map { entry in
             regAddArguments(key: entry.key, valueName: entry.valueName, type: .sz, data: entry.data)
+        }
+        return WineRegistryCommandPlan(wineInvocations: invocations, flushWithWineserver: flushWithWineserver)
+    }
+
+    public static func displayDriverMetadataTypedPlan(
+        entries: [(key: String, valueName: String, type: WineRegistryValueType, data: String)],
+        flushWithWineserver: Bool = true
+    ) -> WineRegistryCommandPlan {
+        let invocations = entries.map { entry in
+            regAddArguments(key: entry.key, valueName: entry.valueName, type: entry.type, data: entry.data)
         }
         return WineRegistryCommandPlan(wineInvocations: invocations, flushWithWineserver: flushWithWineserver)
     }

@@ -6,15 +6,6 @@ import SwiftUI
 
 final class DeckContainerNSView: NSView {
     override var isFlipped: Bool { true }
-
-    override func layout() {
-        super.layout()
-        for subview in subviews where !subview.isHidden {
-            if subview.frame != bounds {
-                subview.frame = bounds
-            }
-        }
-    }
 }
 
 /// AppKit-backed lazy route deck that mounts each visited route once inside an isolated
@@ -100,10 +91,14 @@ struct AppKitRouteDeck<Route: Hashable, Content: View>: NSViewRepresentable {
         )
         let host = NSHostingView(rootView: rootView)
         host.sizingOptions = []
-        host.translatesAutoresizingMaskIntoConstraints = true
-        host.autoresizingMask = [.width, .height]
-        host.frame = container.bounds
+        host.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(host)
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            host.topAnchor.constraint(equalTo: container.topAnchor),
+            host.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
         coordinator.activities[route] = activity
         coordinator.hostingViews[route] = host
     }
@@ -120,9 +115,6 @@ struct AppKitRouteDeck<Route: Hashable, Content: View>: NSViewRepresentable {
         for (route, host) in coordinator.hostingViews {
             let isRouteActive = (route == activeRoute)
             let shouldHide = !isRouteActive
-            if !shouldHide && host.frame != container.bounds {
-                host.frame = container.bounds
-            }
             if host.isHidden != shouldHide {
                 host.isHidden = shouldHide
             }
@@ -474,22 +466,39 @@ private struct MainWindowView: View {
             detailArea
                 .navigationTitle(routeTitle(activeRoute))
                 .navigationSubtitle(routeSubtitle(activeRoute))
-                .background {
-                    // Scope toolbar search strictly to the ready Home library without altering
-                    // `detailArea`'s structural identity (preserving `AppKitRouteDeck` across tabs).
-                    if isLibraryToolbarVisible {
-                        Color.clear
-                            .allowsHitTesting(false)
-                            .searchable(
-                                text: $libraryToolbar.searchText,
-                                placement: .toolbar,
-                                prompt: l10n.t("搜索名称、路径或容器…", "Search title, path, or container…")
-                            )
-                    }
-                }
                 .toolbar {
                     if isLibraryToolbarVisible {
                         ToolbarItemGroup(placement: .primaryAction) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                TextField(
+                                    l10n.t("搜索名称、路径或容器…", "Search title, path, or container…"),
+                                    text: $libraryToolbar.searchText
+                                )
+                                .textFieldStyle(.plain)
+                                .font(.callout)
+                                .frame(width: 170)
+                                if !libraryToolbar.searchText.isEmpty {
+                                    Button {
+                                        libraryToolbar.searchText = ""
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color(nsColor: .controlBackgroundColor).opacity(0.75), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.75)
+                            )
+
                             Picker(
                                 l10n.t("视图模式", "View Mode"),
                                 selection: libraryViewModeBinding

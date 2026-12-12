@@ -17,6 +17,7 @@ struct WineAdvancedConfigCard: View {
     @EnvironmentObject private var l10n: L10n
     @State private var hasSteamExecutable = false
     @State private var selectedGamepadMode: GamepadInputMode = .auto
+    @State private var selectedProxyMode: NetworkProxyMode = ContainerProxyPolicy.defaultMode
 
     var body: some View {
         ContainerSectionCard {
@@ -135,6 +136,37 @@ struct WineAdvancedConfigCard: View {
 
                     Divider()
 
+                    // 1.75 Container Network Proxy Boundary
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(l10n.t("容器网络代理边界", "Container Network Proxy Policy"))
+                            .font(.subheadline.weight(.semibold))
+                        HStack(spacing: 8) {
+                            Picker("", selection: $selectedProxyMode) {
+                                ForEach(NetworkProxyMode.allCases) { mode in
+                                    Text(l10n.t(mode.labelZH, mode.labelEN)).tag(mode)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            Button(l10n.t("应用", "Apply")) {
+                                Task {
+                                    _ = await service.applyNetworkProxyMode(
+                                        prefixPath: prefix.path,
+                                        mode: selectedProxyMode
+                                    )
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(service.isBusy)
+                        }
+                        Text(l10n.t(selectedProxyMode.descriptionZH, selectedProxyMode.descriptionEN))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Divider()
+
                     // 2. Manual DLL Overrides
                     VStack(alignment: .leading, spacing: 8) {
                         Text(l10n.t("DLL 手动覆写", "Manual DLL Overrides"))
@@ -234,6 +266,7 @@ struct WineAdvancedConfigCard: View {
                 hasSteamExecutable = exists
             }
             selectedGamepadMode = detectedGamepad
+            selectedProxyMode = prefix.networkProxyMode
         }
     }
 }

@@ -71,6 +71,7 @@ public enum SteamIsolationManager {
     public static let valveSteamSection = "[Software\\\\Valve\\\\Steam]"
     public static let gpuAccelWebViewsKey = "\"GPUAccelWebViews\""
     public static let gpuAccelWebViewsV3Key = "\"GPUAccelWebViewsV3\""
+    public static let h264HWAccelKey = "\"H264HWAccel\""
 
     /// Zeroes Wine's 16-byte DOS-stub `"Wine builtin DLL"` marker at PE offset `0x40`
     /// so Wine loads the app-local DLL copy in `Steam/bin/cef/cef.win*` as native instead
@@ -416,53 +417,45 @@ public enum SteamIsolationManager {
     /// Writes CrossOver 26.3's zero-invasion Steam anti-flicker policy to `user.reg`:
     /// `HKCU\Software\Valve\Steam\GPUAccelWebViews = dword:00000000` (when `disableGPUAccel == true`)
     /// or `dword:00000001` (when `disableGPUAccel == false`).
-    /// When `wineBinaryPath` is provided and executable, executes `wine reg add` + `wineserver -w`
-    /// in a clean MoltenVK-free environment and falls back to `WineRegistryEditor` text write on failure.
+    /// Delegates directly to the single-source-of-truth `SteamWebViewPolicyApplier`.
     @discardableResult
     public static func applyGPUAccelWebViewsPolicy(
         prefixPath: String,
         disableGPUAccel: Bool,
         wineBinaryPath: String? = nil,
         wineserverPath: String? = nil,
-        frameworksDir: String? = nil
+        frameworksDir: String? = nil,
+        disableHardwareVideoDecode: Bool = true
     ) throws -> Bool {
-        let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let policy = SteamWebViewPolicy(
+            mode: disableGPUAccel
+                ? .softwareFallback
+                : (disableHardwareVideoDecode ? .hardwareAcceleratedSafeVideo : .hardwareAcceleratedFull),
+            disableGPUAccelWebViews: disableGPUAccel,
+            disableHardwareVideoDecode: disableHardwareVideoDecode,
+            clearStaleBuiltinWebHelperOverrides: !disableGPUAccel,
+            cefExtraArgs: disableHardwareVideoDecode ? ["-cef-disable-hevc"] : []
+        )
+        _ = try SteamWebViewPolicyApplier.apply(
+            policy,
+            prefixPath: prefixPath,
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        )
+        return disableGPUAccel
+    }
 
-        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
-            if let engine = WineRegistryEngineConfig.resolve(
-                wineBinaryPath: wineBinaryPath,
-                wineserverPath: wineserverPath,
-                frameworksDir: frameworksDir
-            ) {
-                let plan = WineRegistryCommandPlan.gpuAccelWebViewsPlan(disableGPUAccel: disableGPUAccel)
-                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
-                if result.succeeded {
-                    return disableGPUAccel
-                }
-                if WineRegistryCommandRunner.isPrefixOnline(root.path) {
-                    throw WineRegistryError.registryCommandFailedWhileOnline(
-                        prefixPath: root.path,
-                        exitCode: result.lastExitCode,
-                        stderr: result.stderr
-                    )
-                }
-            }
-
-            let userRegURL = root.appendingPathComponent("user.reg")
-            let value = disableGPUAccel ? "dword:00000000" : "dword:00000001"
-            try WineRegistryEditor.updateRegistryFile(at: userRegURL, createIfMissing: true) { existing in
-                WineRegistryEditor.applySectionMutations(
-                    in: existing,
-                    section: valveSteamSection,
-                    updates: [
-                        (gpuAccelWebViewsKey, value),
-                        (gpuAccelWebViewsV3Key, value),
-                    ]
-                )
-            }
-            return disableGPUAccel
+    /// Returns `true` iff `[Software\\Valve\\Steam]` sets `"H264HWAccel"=dword:00000000`.
+    public static func parseH264HWAccelDisabled(userReg: String) -> Bool {
+        guard let raw = WineRegistryEditor.readRegValue(
+            in: userReg,
+            section: valveSteamSection,
+            key: h264HWAccelKey
+        ) else {
+            return false
         }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "dword:00000000"
     }
 
     /// Returns `true` iff `[Software\\Valve\\Steam]` sets `"GPUAccelWebViewsV3"=dword:00000000`
@@ -579,7 +572,11 @@ public enum SteamIsolationManager {
         mode: SteamCEFMode,
         resumeUpdates: Bool,
         dxvkSources: SteamDXVKSources?,
-        disableGPUAccelWebViews: Bool = true
+        disableGPUAccelWebViews: Bool = true,
+        policy: SteamWebViewPolicy? = nil,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
     ) throws -> SteamIsolationResult {
         let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
         let fm = FileManager.default
@@ -651,6 +648,13 @@ public enum SteamIsolationManager {
         }
 
         // Update user.reg AppDefaults for steamwebhelper.exe directly (never affecting child 3D games).
+        let effectivePolicy = policy ?? SteamWebViewPolicy(
+            mode: disableGPUAccelWebViews ? .softwareFallback : .hardwareAcceleratedSafeVideo,
+            disableGPUAccelWebViews: disableGPUAccelWebViews,
+            disableHardwareVideoDecode: true,
+            clearStaleBuiltinWebHelperOverrides: !disableGPUAccelWebViews,
+            cefExtraArgs: ["-cef-disable-hevc"]
+        )
         let userRegURL = root.appendingPathComponent("user.reg")
         try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
             try WineRegistryEditor.updateRegistryFile(at: userRegURL, createIfMissing: true) { existingUser in
@@ -661,7 +665,7 @@ public enum SteamIsolationManager {
                         section: appDefaultsSection,
                         updates: overrideStems.map { ("\"\($0)\"", "\"native,builtin\"") }
                     )
-                } else if mode == .inProcessDisableGPU && disableGPUAccelWebViews {
+                } else if mode == .inProcessDisableGPU && effectivePolicy.disableGPUAccelWebViews {
                     // Only force builtin wined3d for steamwebhelper.exe when GPUAccelWebViews is disabled
                     // (WineD3D-only backend). Never force builtin when GPUAccelWebViews=1 on AccelVK/D3DMetal,
                     // because WineD3D GL 4.1 fails ANGLE D3D11 CreateQuery (0x8876086A) and causes CEF 126
@@ -679,25 +683,23 @@ public enum SteamIsolationManager {
                         removals: Set(overrideStems.map { "\"\($0)\"" })
                     )
                 }
-                let gpuValue = disableGPUAccelWebViews ? "dword:00000000" : "dword:00000001"
-                userText = WineRegistryEditor.applySectionMutations(
-                    in: userText,
-                    section: valveSteamSection,
-                    updates: [
-                        (gpuAccelWebViewsKey, gpuValue),
-                        (gpuAccelWebViewsV3Key, gpuValue),
-                    ]
-                )
                 return userText
             }
         }
+        _ = try SteamWebViewPolicyApplier.apply(
+            effectivePolicy,
+            prefixPath: root.path,
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        )
 
         return SteamIsolationResult(
             dxvkIsolated: dxvkDeployed,
             cefDirs: deployedDirPaths,
             updatesPaused: shouldPauseUpdates,
             registryUpdated: true,
-            gpuAccelWebViewsDisabled: disableGPUAccelWebViews
+            gpuAccelWebViewsDisabled: effectivePolicy.disableGPUAccelWebViews
         )
     }
 
@@ -721,6 +723,15 @@ public enum SteamIsolationManager {
             antiFlickerEnabled: false,
             retinaEnabled: retinaEnabled,
             prefixDPI: prefixDPI
+        )
+        let policy = SteamWebViewPolicy.resolve(
+            backend: backend,
+            antiFlickerEnabled: antiFlickerEnabled
+        )
+        args = SteamCompat.applyWebViewPolicyArgs(
+            exePath: "steam.exe",
+            args: args,
+            policy: policy
         )
         if let language {
             args += ["-language", language.rawValue]

@@ -176,17 +176,38 @@ struct GeneralSettingsView: View {
                     title: l10n.t("Steam 兼容与网络", "Steam Compatibility & Network"),
                     systemImage: "network"
                 ) {
+                    let defaultSteamBackendKind = GraphicsBackendKind(
+                        rawValue: service.recommendedDefaultBackend(isElectron: false).rawValue
+                    ) ?? .wine
+                    let effectiveSteamPolicy = SteamWebViewPolicy.resolve(
+                        backend: defaultSteamBackendKind,
+                        antiFlickerEnabled: service.globalSteamAntiFlicker
+                    )
                     ContainerLabeledRow(
                         l10n.t("Steam 客户端防闪烁", "Steam Client Anti-Flicker"),
-                        subtitle: l10n.t(
-                            "写入 GPUAccelWebViews=0 注册表策略，不影响子游戏",
-                            "Applies GPUAccelWebViews=0 registry policy for Steam only"
-                        )
+                        subtitle: effectiveSteamPolicy.summaryLabel(isChinese: l10n.language == .zhHans)
                     ) {
                         Toggle("", isOn: $service.globalSteamAntiFlicker)
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.small)
+                    }
+
+                    Divider()
+
+                    let managedSteamPrefix = service.prefixes.first(where: {
+                        ContainerProcessMonitor.normalizePrefixPath($0.path)
+                            == ContainerProcessMonitor.normalizePrefixPath(service.managedSteamPrefixURL.path)
+                    })
+                    let activeProxyMode = managedSteamPrefix?.networkProxyMode ?? ContainerProxyPolicy.defaultMode
+                    ContainerLabeledRow(
+                        l10n.t("容器默认代理边界", "Container Proxy Boundary"),
+                        subtitle: l10n.t(activeProxyMode.descriptionZH, activeProxyMode.descriptionEN)
+                    ) {
+                        BadgeChip(
+                            text: l10n.t(activeProxyMode.labelZH, activeProxyMode.labelEN),
+                            tint: activeProxyMode == .inheritSystem ? .orange : .green
+                        )
                     }
 
                     Divider()

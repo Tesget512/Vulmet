@@ -603,14 +603,33 @@ extension BackendService {
             var steamGPUAccelNote: String? = nil
             var steamWebHelperOverrideNote: String? = nil
             var steamScaleNote: String? = nil
+            var steamNativeConflictNote: String? = nil
+            var fontLinkHealNote: String? = nil
             var proxySyncNote: String? = nil
             var gpuMetadataNote: String? = nil
             var crashDialogNote: String? = nil
             let systemProxy = Self.resolveSystemProxySync()
-            let effectiveAppProxy = systemProxy.effective(forUserEnv: item.customEnv)
+            let containerProxyMode = ContainerProxyPolicy.read(prefixPath: item.winePrefix)
+            let effectiveProxyMode = ContainerProxyPolicy.effectiveMode(
+                itemOverride: item.networkProxyMode,
+                containerMode: containerProxyMode
+            )
+            let hostsStatus = SteamCompat.inspectHostsFile()
+            let effectiveAppProxy = systemProxy.resolvedForContainer(
+                mode: effectiveProxyMode,
+                hostsStatus: hostsStatus,
+                userEnv: item.customEnv
+            )
             var prefixRetina = fallbackRetina
             var prefixDPI = fallbackDPI
             let isSteamExe = SteamCompat.isSteamExecutable(exe)
+            let steamWebViewPolicy = SteamWebViewPolicy.resolve(
+                backend: backendKind,
+                antiFlickerEnabled: steamAntiFlickerOn
+            )
+            if isSteamExe && SteamCompat.detectNativeMacOSSteamRunning() {
+                steamNativeConflictNote = "[Vulmet Steam] Notice: Native macOS Steam (steam_osx) is currently running; logging into the same Steam account concurrently can trigger 'Session Replaced' disconnects. Consider quitting native Steam first."
+            }
             let baselineNonSteamPIDs: Set<Int32>
             let steamGameInstallDirName: String?
             if let steamGameAppID {
@@ -647,13 +666,14 @@ extension BackendService {
                 frameworksDir: baseEngine.frameworksDir
             ), didSyncProxy {
                 proxySyncNote = effectiveAppProxy.isEnabled
-                    ? "[Vulmet Proxy] Synced WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=1 ProxyServer=\(effectiveAppProxy.windowsProxyServerValue() ?? "") ProxyOverride=\(effectiveAppProxy.windowsProxyOverrideValue())"
-                    : "[Vulmet Proxy] Reset WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=0 (macOS system proxy disabled)"
+                    ? "[Vulmet Proxy] mode=\(effectiveProxyMode.rawValue) Synced WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=1 ProxyServer=\(effectiveAppProxy.windowsProxyServerValue() ?? "") ProxyOverride=\(effectiveAppProxy.windowsProxyOverrideValue())"
+                    : "[Vulmet Proxy] mode=\(effectiveProxyMode.rawValue) Reset WinINet + DefaultConnectionSettings + WinHTTP ProxyEnable=0 (direct networking)"
             }
 
             if let supplementedGPU = try? WineRegistryEditor.syncDisplayDriverMetadata(
                 prefixPath: item.winePrefix,
                 isAccelVK: backendKind == .accelvk,
+                forceClassResync: steamIPCHandoff,
                 wineBinaryPath: baseEngine.runner,
                 wineserverPath: baseWineserverPath,
                 frameworksDir: baseEngine.frameworksDir
@@ -661,7 +681,10 @@ extension BackendService {
                 gpuMetadataNote = "[Vulmet GPU] Supplemented Display Class registry metadata: \(supplementedGPU.joined(separator: ", "))"
             }
 
-            if (isSteamExe || steamGameAppID != nil) && !steamIPCHandoff {
+            // IPC-safe idempotent Steam health checks (run even when steamIPCHandoff == true):
+            // 1. Keep ShowCrashDialog=0 so helper crashes never block Steam behind a modal dialog.
+            // 2. Keep single-source-of-truth SteamWebViewPolicy synced via `wine reg add/delete`.
+            if isSteamExe || steamGameAppID != nil {
                 if (try? WineRegistryEditor.ensureCrashDialogDisabled(
                     prefixPath: item.winePrefix,
                     wineBinaryPath: baseEngine.runner,
@@ -670,9 +693,32 @@ extension BackendService {
                 )) == true {
                     crashDialogNote = "[Vulmet Steam] Disabled blocking WineDbg crash dialog (ShowCrashDialog=0) so steamwebhelper can auto-recover without freezing"
                 }
+                if let applyRes = try? SteamWebViewPolicyApplier.apply(
+                    steamWebViewPolicy,
+                    prefixPath: item.winePrefix,
+                    wineBinaryPath: baseEngine.runner,
+                    wineserverPath: baseWineserverPath,
+                    frameworksDir: baseEngine.frameworksDir
+                ) {
+                    let pairsSummary = steamWebViewPolicy.registryDwordPairs
+                        .map { "\($0.name)=\($0.value)" }
+                        .joined(separator: ", ")
+                    steamGPUAccelNote = "[Vulmet Steam] Policy=\(steamWebViewPolicy.mode.rawValue) (\(pairsSummary), regCmd=\(applyRes.usedWineRegistryCommand), modified=\(applyRes.didModifyRegistry))"
+                    if !applyRes.clearedStaleBuiltinOverrides.isEmpty {
+                        steamWebHelperOverrideNote = "[Vulmet Steam] Cleared conflicting builtin AppDefaults\\steamwebhelper.exe\\DllOverrides (\(applyRes.clearedStaleBuiltinOverrides.joined(separator: ", ")))"
+                    }
+                }
             }
 
             if !steamIPCHandoff {
+                if let healedFontLinks = try? WineFontManager.healStaleFontLinksIfNeeded(
+                    prefixPath: item.winePrefix,
+                    wineBinaryPath: baseEngine.runner,
+                    wineserverPath: baseWineserverPath,
+                    frameworksDir: baseEngine.frameworksDir
+                ), healedFontLinks > 0 {
+                    fontLinkHealNote = "[Vulmet Fonts] Healed \(healedFontLinks) stale FontLink\\SystemLink entry(ies) to installed pan-CJK font"
+                }
                 // Only direct-edit `user.reg` for audio repair when the prefix has no active
                 // `wineserver`/processes; otherwise live `wineserver` owns the registry in memory.
                 if !prefixHadRunningProcesses,
@@ -728,32 +774,6 @@ extension BackendService {
                 if let steamRoot = SteamIsolationManager.findSteamRoot(in: item.winePrefix),
                    (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: steamRoot)) == true {
                     steamInhibitClearedNote = "[Vulmet Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
-                }
-                let effectiveDisableGPUAccel = SteamCompat.shouldDisableGPUAccelWebViews(
-                    forBackend: backendKind,
-                    antiFlickerEnabled: steamAntiFlickerOn
-                )
-                if let applied = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(
-                    prefixPath: item.winePrefix,
-                    disableGPUAccel: effectiveDisableGPUAccel,
-                    wineBinaryPath: baseEngine.runner,
-                    wineserverPath: baseWineserverPath,
-                    frameworksDir: baseEngine.frameworksDir
-                ) {
-                    let flag = applied ? 0 : 1
-                    steamGPUAccelNote = "[Vulmet Steam] Applied HKCU\\Software\\Valve\\Steam\\GPUAccelWebViews=\(flag) & GPUAccelWebViewsV3=\(flag)"
-                }
-                if SteamCompat.shouldClearBuiltinWebHelperOverrides(
-                    forBackend: backendKind,
-                    antiFlickerEnabled: steamAntiFlickerOn
-                ),
-                   let cleared = try? SteamIsolationManager.clearStaleBuiltinSteamWebHelperOverrides(
-                       prefixPath: item.winePrefix,
-                       wineBinaryPath: baseEngine.runner,
-                       wineserverPath: baseWineserverPath,
-                       frameworksDir: baseEngine.frameworksDir
-                   ), !cleared.isEmpty {
-                    steamWebHelperOverrideNote = "[Vulmet Steam] Cleared conflicting builtin AppDefaults\\steamwebhelper.exe\\DllOverrides (\(cleared.joined(separator: ", "))) so CEF uses \(backendKind.rawValue) D3D11"
                 }
             }
 
@@ -819,7 +839,7 @@ extension BackendService {
                 engineCapabilities: baseEngine.resolvedCapabilities,
                 gamepadMode: item.gamepadMode,
                 sdlGameControllerConfig: item.sdlGameControllerConfig,
-                systemProxy: systemProxy
+                systemProxy: effectiveAppProxy
             ))
             var env = builtLaunch.env
             let engineAdaptation = builtLaunch.adaptation
@@ -868,6 +888,11 @@ extension BackendService {
                 )
                 let highDPIOff = appArgs.contains(where: { $0.lowercased() == "-disablehighdpi" })
                 steamScaleNote = "[Vulmet Steam] UI scale mode=\(steamUIScaleMode.rawValue) retina=\(prefixRetina) dpi=\(prefixDPI) factor=\(scaled.resolvedFactor ?? "unset") disableHighDPI=\(highDPIOff) STEAM_FORCE_DESKTOPUI_SCALING=\(env["STEAM_FORCE_DESKTOPUI_SCALING"] ?? "<unset>")"
+                appArgs = SteamCompat.applyWebViewPolicyArgs(
+                    exePath: exe,
+                    args: appArgs,
+                    policy: steamWebViewPolicy
+                )
             }
             if effectiveSteamAntiFlicker && !steamIPCHandoff {
                 appArgs = SteamCompat.mergeSteamLaunchArguments(
@@ -919,6 +944,8 @@ extension BackendService {
                 proxySyncNote ?? "",
                 gpuMetadataNote ?? "",
                 crashDialogNote ?? "",
+                steamNativeConflictNote ?? "",
+                fontLinkHealNote ?? "",
                 audioRepairNote ?? "",
                 engineAdaptation.msyncDowngradeLogMessage ?? "",
                 engineAdaptation.d3dMetalAdvisoryEN.map { "[Vulmet Engine] Note: \($0)" } ?? "",
@@ -1239,7 +1266,7 @@ extension BackendService {
                     let resyncWineserver = baseWineserverPath
                     let resyncFW = baseEngine.frameworksDir
                     Task.detached(priority: .utility) {
-                        try? await Task.sleep(nanoseconds: 10_000_000_000)
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
                         guard !ContainerProcessMonitor.runningProcesses(forPrefix: resyncPrefix).isEmpty else {
                             return
                         }
@@ -1251,7 +1278,7 @@ extension BackendService {
                             wineserverPath: resyncWineserver,
                             frameworksDir: resyncFW
                         )
-                        try? await Task.sleep(nanoseconds: 8_000_000_000)
+                        try? await Task.sleep(nanoseconds: 7_000_000_000)
                         guard !ContainerProcessMonitor.runningProcesses(forPrefix: resyncPrefix).isEmpty else {
                             return
                         }

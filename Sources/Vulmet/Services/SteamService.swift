@@ -39,6 +39,7 @@ extension BackendService {
             locale: trimmedLocale.isEmpty ? "zh_CN.UTF-8" : trimmedLocale,
             hudOverride: item.hudOverride,
             steamAntiFlicker: item.steamAntiFlicker,
+            networkProxyMode: item.networkProxyMode,
             wineRoot: item.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines),
             dllOverrides: item.dllOverrides,
             customEnv: item.customEnv,
@@ -86,6 +87,7 @@ extension BackendService {
         }
         item.hudOverride = config.hudOverride
         item.steamAntiFlicker = config.steamAntiFlicker
+        item.networkProxyMode = config.networkProxyMode
         let trimmedWineRoot = config.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedWineRoot.isEmpty {
             item.wineRoot = trimmedWineRoot
@@ -217,12 +219,22 @@ extension BackendService {
         // 1. Reuse already-installed Steam container if present.
         if preflight.alreadyInstalled {
             let defaultBackendKind = GraphicsBackendKind(rawValue: recommendedDefaultBackend(isElectron: false).rawValue) ?? .wine
-            let disableGPUAccel = SteamCompat.shouldDisableGPUAccelWebViews(
-                forBackend: defaultBackendKind,
+            let webViewPolicy = SteamWebViewPolicy.resolve(
+                backend: defaultBackendKind,
                 antiFlickerEnabled: globalSteamAntiFlicker
             )
+            let engineRunner = engine.runner
+            let engineWineserver = URL(fileURLWithPath: engine.wineRoot, isDirectory: true)
+                .appendingPathComponent("bin/wineserver").path
+            let engineFW = engine.frameworksDir
             let existingSteamRoot = await Task.detached(priority: .utility) { () -> URL? in
-                _ = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(prefixPath: steamPrefixURL.path, disableGPUAccel: disableGPUAccel)
+                _ = try? SteamWebViewPolicyApplier.apply(
+                    webViewPolicy,
+                    prefixPath: steamPrefixURL.path,
+                    wineBinaryPath: engineRunner,
+                    wineserverPath: engineWineserver,
+                    frameworksDir: engineFW
+                )
                 return SteamIsolationManager.findSteamRoot(in: steamPrefixURL.path)
             }.value
             setManagedSteamPrefixPath(steamPrefixURL.path)
@@ -529,9 +541,13 @@ extension BackendService {
         let layersRoot = defaultLayersRoot
         let mode = steamMode
         let wineRoot = engine.wineRoot
+        let engineRunner = engine.runner
+        let engineWineserver = URL(fileURLWithPath: engine.wineRoot, isDirectory: true)
+            .appendingPathComponent("bin/wineserver").path
+        let engineFW = engine.frameworksDir
         let defaultBackendKind = GraphicsBackendKind(rawValue: recommendedDefaultBackend(isElectron: false).rawValue) ?? .wine
-        let disableGPUAccel = SteamCompat.shouldDisableGPUAccelWebViews(
-            forBackend: defaultBackendKind,
+        let webViewPolicy = SteamWebViewPolicy.resolve(
+            backend: defaultBackendKind,
             antiFlickerEnabled: globalSteamAntiFlicker
         )
         let patchOutcome = await Task.detached(priority: .utility) { () -> (bootstrapReady: Bool, result: SteamIsolationResult?) in
@@ -549,12 +565,19 @@ extension BackendService {
                 mode: mode,
                 resumeUpdates: !bootstrapReady,
                 dxvkSources: sources,
-                disableGPUAccelWebViews: disableGPUAccel
+                disableGPUAccelWebViews: webViewPolicy.disableGPUAccelWebViews,
+                policy: webViewPolicy,
+                wineBinaryPath: engineRunner,
+                wineserverPath: engineWineserver,
+                frameworksDir: engineFW
             )
             if res == nil {
-                _ = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(
+                _ = try? SteamWebViewPolicyApplier.apply(
+                    webViewPolicy,
                     prefixPath: steamPrefixURL.path,
-                    disableGPUAccel: disableGPUAccel
+                    wineBinaryPath: engineRunner,
+                    wineserverPath: engineWineserver,
+                    frameworksDir: engineFW
                 )
             }
             return (bootstrapReady, res)
@@ -656,10 +679,16 @@ extension BackendService {
         let prefixPath = managedSteamPrefixURL.path
         let dxvkLayer = installedLayerPath(for: .dxvk) ?? installedLayerPath(for: .dxvkUpstream)
         let wineRoot = preferredWineRoot
+        let resolvedEngine = resolveWineEngine(forRoot: wineRoot)
+        let engineRunner = resolvedEngine?.runner
+        let engineWineserver = resolvedEngine.map {
+            URL(fileURLWithPath: $0.wineRoot, isDirectory: true).appendingPathComponent("bin/wineserver").path
+        }
+        let engineFW = resolvedEngine?.frameworksDir
         let layersRoot = defaultLayersRoot
         let defaultBackendKind = GraphicsBackendKind(rawValue: recommendedDefaultBackend(isElectron: false).rawValue) ?? .wine
-        let disableGPUAccel = SteamCompat.shouldDisableGPUAccelWebViews(
-            forBackend: defaultBackendKind,
+        let webViewPolicy = SteamWebViewPolicy.resolve(
+            backend: defaultBackendKind,
             antiFlickerEnabled: globalSteamAntiFlicker
         )
         let operationID = operations.start(
@@ -682,7 +711,11 @@ extension BackendService {
                     mode: mode,
                     resumeUpdates: resumeUpdates,
                     dxvkSources: sources,
-                    disableGPUAccelWebViews: disableGPUAccel
+                    disableGPUAccelWebViews: webViewPolicy.disableGPUAccelWebViews,
+                    policy: webViewPolicy,
+                    wineBinaryPath: engineRunner,
+                    wineserverPath: engineWineserver,
+                    frameworksDir: engineFW
                 )
                 return .success(res)
             } catch {
@@ -730,25 +763,30 @@ extension BackendService {
             dxvkInstalled: installedLayerPath(for: .dxvk) != nil,
             dxmtInstalled: installedLayerPath(for: .dxmt) != nil
         ).effective
-        let disableGPUAccel = SteamCompat.shouldDisableGPUAccelWebViews(
-            forBackend: effectiveBackendKind,
+        let webViewPolicy = SteamWebViewPolicy.resolve(
+            backend: effectiveBackendKind,
             antiFlickerEnabled: config?.steamAntiFlicker ?? globalSteamAntiFlicker
         )
+        let configuredWineRootPreflight = config?.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let preflightEngine = resolveWineEngine(forRoot: configuredWineRootPreflight)
+        let preflightRunner = preflightEngine?.runner
+        let preflightWineserver = preflightEngine.map {
+            URL(fileURLWithPath: $0.wineRoot, isDirectory: true).appendingPathComponent("bin/wineserver").path
+        }
+        let preflightFW = preflightEngine?.frameworksDir
         let launchCheck = await Task.detached(priority: .userInitiated) { () -> (URL?, Bool, Bool, SteamPrefixDisplaySettings?) in
             let root = SteamIsolationManager.findSteamRoot(in: prefixURL.path)
             var clearedInhibit = false
             if let root {
                 clearedInhibit = (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: root)) ?? false
             }
-            _ = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(
+            _ = try? SteamWebViewPolicyApplier.apply(
+                webViewPolicy,
                 prefixPath: prefixURL.path,
-                disableGPUAccel: disableGPUAccel
+                wineBinaryPath: preflightRunner,
+                wineserverPath: preflightWineserver,
+                frameworksDir: preflightFW
             )
-            if !disableGPUAccel {
-                _ = try? SteamIsolationManager.clearStaleBuiltinSteamWebHelperOverrides(
-                    prefixPath: prefixURL.path
-                )
-            }
             let isolated = SteamIsolationManager.isDXVKIsolated(prefixPath: prefixURL.path)
             let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: prefixURL.path)
             return (root, isolated, clearedInhibit, liveDisplay)
@@ -801,7 +839,7 @@ extension BackendService {
             mode: steamMode,
             language: userHasLanguage ? nil : language,
             appID: activeAppID,
-            antiFlickerEnabled: disableGPUAccel,
+            antiFlickerEnabled: config?.steamAntiFlicker ?? globalSteamAntiFlicker,
             retinaEnabled: false,
             prefixDPI: 96,
             dxvkIsolated: dxvkIsolated,
@@ -848,8 +886,9 @@ extension BackendService {
             winePrefix: prefixURL.path,
             graphicsBackend: effectiveBackend,
             hudOverride: config?.hudOverride ?? .inherit,
-            steamAntiFlicker: disableGPUAccel,
+            steamAntiFlicker: config?.steamAntiFlicker ?? globalSteamAntiFlicker,
             steamUIScaleOverride: config?.uiScaleMode,
+            networkProxyMode: config?.networkProxyMode,
             locale: effectiveLocale,
             dllOverrides: config?.dllOverrides ?? [:],
             virtualDesktopEnabled: config?.virtualDesktopEnabled ?? false,
@@ -900,10 +939,22 @@ extension BackendService {
             dxvkInstalled: installedLayerPath(for: .dxvk) != nil,
             dxmtInstalled: installedLayerPath(for: .dxmt) != nil
         ).effective
-        let disableGPUAccel = SteamCompat.shouldDisableGPUAccelWebViews(
-            forBackend: effectiveSteamBackend,
-            antiFlickerEnabled: gameItem.steamAntiFlicker && (config?.steamAntiFlicker ?? globalSteamAntiFlicker)
+        let antiFlickerPref = gameItem.steamAntiFlicker && (config?.steamAntiFlicker ?? globalSteamAntiFlicker)
+        let webViewPolicy = SteamWebViewPolicy.resolve(
+            backend: effectiveSteamBackend,
+            antiFlickerEnabled: antiFlickerPref
         )
+        let gameWineRootPreflight = gameItem.wineRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        let gamePolicyEngine = resolveWineEngine(
+            forRoot: gameWineRootPreflight.isEmpty
+                ? (prefixSummary(forPath: prefixURL.standardizedFileURL.path)?.wineRoot ?? preferredWineRoot)
+                : gameWineRootPreflight
+        )
+        let gamePolicyRunner = gamePolicyEngine?.runner
+        let gamePolicyWineserver = gamePolicyEngine.map {
+            URL(fileURLWithPath: $0.wineRoot, isDirectory: true).appendingPathComponent("bin/wineserver").path
+        }
+        let gamePolicyFW = gamePolicyEngine?.frameworksDir
 
         let prep = await Task.detached(priority: .userInitiated) { () -> (
             steamRoot: URL?,
@@ -922,16 +973,14 @@ extension BackendService {
             var clearedInhibit = false
             if !steamRunning, let root {
                 clearedInhibit = (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: root)) ?? false
-                _ = try? SteamIsolationManager.applyGPUAccelWebViewsPolicy(
-                    prefixPath: prefixURL.path,
-                    disableGPUAccel: disableGPUAccel
-                )
-                if !disableGPUAccel {
-                    _ = try? SteamIsolationManager.clearStaleBuiltinSteamWebHelperOverrides(
-                        prefixPath: prefixURL.path
-                    )
-                }
             }
+            _ = try? SteamWebViewPolicyApplier.apply(
+                webViewPolicy,
+                prefixPath: prefixURL.path,
+                wineBinaryPath: gamePolicyRunner,
+                wineserverPath: gamePolicyWineserver,
+                frameworksDir: gamePolicyFW
+            )
             let isolated = SteamIsolationManager.isDXVKIsolated(prefixPath: prefixURL.path)
             let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: prefixURL.path)
             return (root, steamRunning, isolated, clearedInhibit, liveDisplay)
@@ -1013,7 +1062,7 @@ extension BackendService {
                 mode: steamMode,
                 language: userHasLanguage ? nil : language,
                 appID: appID,
-                antiFlickerEnabled: disableGPUAccel,
+                antiFlickerEnabled: antiFlickerPref,
                 retinaEnabled: false,
                 prefixDPI: 96,
                 dxvkIsolated: prep.dxvkIsolated,
@@ -1031,7 +1080,7 @@ extension BackendService {
         launchItem.graphicsBackend = effectiveBackend
         launchItem.arguments = Self.joinShellArgs(finalArgs)
         launchItem.customEnv = mergedEnv
-        launchItem.steamAntiFlicker = disableGPUAccel
+        launchItem.steamAntiFlicker = antiFlickerPref
         launchItem.steamUIScaleOverride = gameItem.steamUIScaleOverride ?? config?.uiScaleMode
         launchItem.virtualDesktopEnabled = effectiveVirtualDesktop
         if launchItem.locale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

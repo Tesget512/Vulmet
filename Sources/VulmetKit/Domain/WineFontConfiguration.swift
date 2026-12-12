@@ -712,6 +712,123 @@ extension WineFontManager {
         }
     }
 
+    /// Known missing Windows CJK font filenames that Wine's `wine.inf` writes into
+    /// `FontLink\SystemLink` during prefix creation or `wineboot -u`.
+    private static let staleWindowsFontLinkMarkers: [String] = [
+        "MSGOTHIC.TTC",
+        "MEIRYO.TTC",
+        "MEIRYOB.TTC",
+        "YUGOTHM.TTC",
+        "YUGOTHB.TTC",
+        "YUGOTHL.TTC",
+        "MSMINCHO.TTC",
+        "SIMSUN.TTC",
+        "MINGLIU.TTC",
+    ]
+
+    /// Returns `true` when `system.reg`'s `FontLink\SystemLink` section references missing
+    /// Windows Japanese/CJK `.TTC` filenames instead of the installed pan-CJK font files.
+    public static func hasStaleFontLinks(in systemRegText: String) -> Bool {
+        let values = WineRegistryEditor.readSectionValues(in: systemRegText, section: systemLinkSection)
+        guard !values.isEmpty else { return false }
+        for (_, raw) in values {
+            let upper = raw.uppercased()
+            if staleWindowsFontLinkMarkers.contains(where: { upper.contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Idempotently repairs stale `FontLink\SystemLink` entries (such as `MSGOTHIC.TTC`,
+    /// `MEIRYO.TTC`, `YUGOTHM.TTC` written by `wineboot -u`) in prefixes with installed
+    /// managed pan-CJK fonts. Returns the number of healed entries (`0` if already clean).
+    @discardableResult
+    public static func healStaleFontLinksIfNeeded(
+        prefixPath: String,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil,
+        isPrefixOnline: ((String) -> Bool)? = nil
+    ) throws -> Int {
+        let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
+        let meta = readPrefixMetadata(root: root)
+        let fontMode = ((meta["font_mode"] as? String) ?? "").lowercased()
+        guard fontMode == "noto" || fontMode == "lxgw" || fontMode == "galgame-cn" else {
+            return 0
+        }
+        let fm = FileManager.default
+        let fontsDir = root.appendingPathComponent("drive_c/windows/Fonts", isDirectory: true)
+        let installedFiles = (meta["cjk_fonts_files"] as? [String]) ?? []
+        let primarySans = installedFiles.first(where: {
+            $0.lowercased().contains("sans") && fm.fileExists(atPath: fontsDir.appendingPathComponent($0).path)
+        }) ?? installedFiles.first(where: {
+            fm.fileExists(atPath: fontsDir.appendingPathComponent($0).path)
+        })
+        guard let sansFilename = primarySans, !sansFilename.isEmpty else {
+            return 0
+        }
+        let serifFilename = installedFiles.first(where: {
+            $0.lowercased().contains("serif") && fm.fileExists(atPath: fontsDir.appendingPathComponent($0).path)
+        }) ?? sansFilename
+
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let sysRegURL = root.appendingPathComponent("system.reg")
+            let sysSnapshot = try WineRegistryEditor.readRegistryFileWithEncoding(at: sysRegURL)
+            guard hasStaleFontLinks(in: sysSnapshot.text) else {
+                return 0
+            }
+
+            let serifTargetSet = Set(standardSerifReplacementKeys.map { $0.lowercased() })
+            let sansChain = [sansFilename]
+            let serifChain = (serifFilename.caseInsensitiveCompare(sansFilename) == .orderedSame)
+                ? [sansFilename]
+                : [serifFilename, sansFilename]
+
+            var batch = FontRegistryMutationBatch()
+            batch.systemLinkUpdates = fontLinkTargets.map { target in
+                let low = target.lowercased()
+                let chain = (fontMode == "noto" && serifTargetSet.contains(low)) ? serifChain : sansChain
+                return .init(name: target, values: chain)
+            }
+
+            let online = (isPrefixOnline ?? WineRegistryCommandRunner.isPrefixOnline)(root.path)
+            let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            )
+            if let engine {
+                try executeFontRegistryBatchOnline(
+                    batch,
+                    prefixRoot: root,
+                    engine: engine,
+                    flushWithWineserver: !online,
+                    isPrefixOnline: isPrefixOnline
+                )
+                return batch.systemLinkUpdates.count
+            }
+            if online {
+                throw WineFontError.activeWineserverRequiresEngine(root.path)
+            }
+
+            let linkUpdates = batch.systemLinkUpdates.map { entry in
+                let escaped = entry.values.map { WineRegistryEditor.escapeRegString($0) }
+                return (
+                    key: "\"\(WineRegistryEditor.escapeRegString(entry.name))\"",
+                    value: "str(7):\"\(escaped.joined(separator: "\\0"))\\0\""
+                )
+            }
+            let updated = WineRegistryEditor.applySectionMutations(
+                in: sysSnapshot.text,
+                section: systemLinkSection,
+                updates: linkUpdates
+            )
+            try WineRegistryEditor.writeRegistryFile(updated, to: sysRegURL, encoding: sysSnapshot.encoding)
+            return batch.systemLinkUpdates.count
+        }
+    }
+
     // MARK: - Prefix Metadata Helper
 
     public static let prefixMetadataFileName = ".vulmet-prefix.json"

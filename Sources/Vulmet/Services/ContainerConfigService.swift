@@ -62,6 +62,23 @@ extension BackendService {
         return GamepadConfig.parseMode(fromSystemReg: text)
     }
 
+    func applyNetworkProxyMode(
+        prefixPath: String?,
+        mode: NetworkProxyMode
+    ) async -> Bool {
+        lastError = nil
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
+            lastError = "A Wine container is required."
+            return false
+        }
+        await Task.detached(priority: .userInitiated) {
+            ContainerProxyPolicy.save(mode, prefixPath: targetRoot)
+        }.value
+        appendConsole("[prefix] Network proxy mode set to \(mode.rawValue) for \(targetRoot)")
+        await refreshPrefixes()
+        return true
+    }
+
     func applyGamepadMode(
         prefixPath: String?,
         wineRoot: String?,
@@ -476,6 +493,14 @@ extension BackendService {
             root: prefixURL,
             fields: [ContainerEnginePolicy.lastBootedWineRootKey: effectiveRoot]
         )
+        if let healed = try? WineFontManager.healStaleFontLinksIfNeeded(
+            prefixPath: prefixURL.path,
+            wineBinaryPath: effectiveEngine.runner,
+            wineserverPath: newServer,
+            frameworksDir: effectiveEngine.frameworksDir
+        ), healed > 0 {
+            onLog?("[Vulmet Fonts] Re-healed \(healed) FontLink\\SystemLink entry(ies) after wineboot -u")
+        }
         return true
     }
 

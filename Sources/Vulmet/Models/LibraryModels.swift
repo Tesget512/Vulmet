@@ -123,6 +123,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var hudOverride: HUDOverride = .inherit
     var steamAntiFlicker: Bool = true
     var steamUIScaleOverride: SteamUIScaleMode? = nil
+    var networkProxyMode: NetworkProxyMode? = nil
     var locale: String = "zh_CN.UTF-8"
     var dllOverrides: [String: String] = [:]
     var virtualDesktopEnabled: Bool = false
@@ -152,6 +153,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         case runnerMode, selectedBottle, legacyCrossOverBottleName
         case wineRoot, winePrefix, graphicsBackend
         case chromiumCompatMode, hudOverride, steamAntiFlicker, steamUIScaleOverride
+        case networkProxyMode
         case locale, useChineseLocale, dllOverrides, virtualDesktopEnabled, virtualDesktopResolution
         case gamepadMode, sdlGameControllerConfig
         case customEnv, options, noCache, profile
@@ -180,6 +182,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         hudOverride: HUDOverride = .inherit,
         steamAntiFlicker: Bool = true,
         steamUIScaleOverride: SteamUIScaleMode? = nil,
+        networkProxyMode: NetworkProxyMode? = nil,
         locale: String = "zh_CN.UTF-8",
         dllOverrides: [String: String] = [:],
         virtualDesktopEnabled: Bool = false,
@@ -222,6 +225,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         self.hudOverride = hudOverride
         self.steamAntiFlicker = steamAntiFlicker
         self.steamUIScaleOverride = steamUIScaleOverride
+        self.networkProxyMode = networkProxyMode
         self.locale = locale
         self.dllOverrides = dllOverrides
         self.virtualDesktopEnabled = virtualDesktopEnabled
@@ -281,6 +285,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         hudOverride = try c.decodeIfPresent(HUDOverride.self, forKey: .hudOverride) ?? .inherit
         steamAntiFlicker = try c.decodeIfPresent(Bool.self, forKey: .steamAntiFlicker) ?? true
         steamUIScaleOverride = try c.decodeIfPresent(SteamUIScaleMode.self, forKey: .steamUIScaleOverride)
+        networkProxyMode = try c.decodeIfPresent(NetworkProxyMode.self, forKey: .networkProxyMode)
         if let loc = try c.decodeIfPresent(String.self, forKey: .locale) {
             locale = loc
         } else {

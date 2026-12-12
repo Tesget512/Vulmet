@@ -36,6 +36,7 @@ public enum WineRegistryError: LocalizedError, Equatable {
     case registryFileReadFailed(path: String, reason: String)
     case registryFileWriteFailed(path: String, reason: String)
     case registryCommandFailedWhileOnline(prefixPath: String, exitCode: Int32, stderr: String)
+    case activeWineserverRequiresEngine(prefixPath: String)
 
     public var errorDescription: String? {
         switch self {
@@ -52,6 +53,8 @@ public enum WineRegistryError: LocalizedError, Equatable {
         case .registryCommandFailedWhileOnline(let prefixPath, let exitCode, let stderr):
             let detail = stderr.isEmpty ? "exit code \(exitCode)" : "exit code \(exitCode): \(stderr)"
             return "Wine registry command failed while prefix '\(prefixPath)' is actively running (\(detail)); refusing to overwrite .reg files on disk."
+        case .activeWineserverRequiresEngine(let prefixPath):
+            return "Prefix '\(prefixPath)' has an active wineserver; a valid Wine binary is required to update the registry via wine reg add/delete."
         }
     }
 }
@@ -90,6 +93,8 @@ public enum WineRegistryEditor {
         "[Software\\\\Wow6432Node\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\\\\Connections]"
     public static let displayClass0000Section =
         "[System\\\\ControlSet001\\\\Control\\\\Class\\\\{4D36E968-E325-11CE-BFC1-08002BE10318}\\\\0000]"
+    public static let hardwareDeviceMapVideoSection =
+        "[Hardware\\\\Devicemap\\\\Video]"
     public static let atiTechnologiesCBTSection =
         "[Software\\\\ATI Technologies\\\\CBT]"
     public static let wineDbgSection =
@@ -1285,7 +1290,24 @@ public enum WineRegistryEditor {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let effectiveRadeonVer = (radeonVer?.isEmpty == false) ? radeonVer! : "28.10.10"
             let releaseVer = "\(effectiveRadeonVer).01-261211a-AMD-Software-Adrenalin-Edition"
+            let adapterDesc = classValues.first(where: { $0.key.caseInsensitiveCompare("DriverDesc") == .orderedSame })?.value
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveAdapterString = (adapterDesc?.isEmpty == false) ? adapterDesc! : "AMD Radeon Graphics"
 
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "HardwareInformation.AdapterString",
+                value: effectiveAdapterString
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "DriverDate",
+                value: "12-12-2026"
+            )
             addIfMissing(
                 key: WineRegistryCommandPlan.displayClass0000Key,
                 section: displayClass0000Section,
@@ -1338,6 +1360,22 @@ public enum WineRegistryEditor {
                 value: releaseVer
             )
         } else if isNVIDIA {
+            let adapterDesc = classValues.first(where: { $0.key.caseInsensitiveCompare("DriverDesc") == .orderedSame })?.value
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "HardwareInformation.AdapterString",
+                value: (adapterDesc?.isEmpty == false) ? adapterDesc! : "NVIDIA Graphics"
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "DriverDate",
+                value: "12-12-2026"
+            )
             addIfMissing(
                 key: WineRegistryCommandPlan.displayClass0000Key,
                 section: displayClass0000Section,
@@ -1346,6 +1384,22 @@ public enum WineRegistryEditor {
                 value: "NVIDIA"
             )
         } else if isIntel {
+            let adapterDesc = classValues.first(where: { $0.key.caseInsensitiveCompare("DriverDesc") == .orderedSame })?.value
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "HardwareInformation.AdapterString",
+                value: (adapterDesc?.isEmpty == false) ? adapterDesc! : "Intel Graphics"
+            )
+            addIfMissing(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                section: displayClass0000Section,
+                existing: classValues,
+                name: "DriverDate",
+                value: "12-12-2026"
+            )
             addIfMissing(
                 key: WineRegistryCommandPlan.displayClass0000Key,
                 section: displayClass0000Section,
@@ -1354,7 +1408,152 @@ public enum WineRegistryEditor {
                 value: "Intel Corporation"
             )
         }
+
+        let videoMapValues = readSectionValues(in: systemRegText, section: hardwareDeviceMapVideoSection)
+        addIfMissing(
+            key: WineRegistryCommandPlan.hardwareDeviceMapVideoKey,
+            section: hardwareDeviceMapVideoSection,
+            existing: videoMapValues,
+            name: "\\Device\\Video0",
+            value: "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4D36E968-E325-11CE-BFC1-08002BE10318}\\0000"
+        )
+
         return missing
+    }
+
+    public struct DisplayPCISupplement: Equatable, Sendable {
+        public let key: String
+        public let section: String
+        public let valueName: String
+        public let type: WineRegistryValueType
+        public let data: String
+        public let multiSZValues: [String]
+    }
+
+    /// Scans `HKLM\SYSTEM\CurrentControlSet\Enum\PCI\VEN_XXXX&DEV_YYYY...` Display-class nodes
+    /// and ensures:
+    /// 1) The live PCI node's `HardwareID` (`REG_MULTI_SZ`) includes the Vulkan/DXGI zero-subsys/zero-rev
+    ///    identifier (`PCI\VEN_XXXX&DEV_YYYY&SUBSYS_00000000&REV_00`) and base `PCI\VEN_XXXX&DEV_YYYY`.
+    /// 2) A matching DXGI zero-subsys sibling `Enum\PCI\VEN_XXXX&DEV_YYYY&SUBSYS_00000000&REV_00\00000000`
+    ///    and `Control\DeviceClasses\{5B45201D-F2F2-4F3B-85BB-30FF1F953599}` interface exist so games
+    ///    like Shadow of the Tomb Raider (Nixxes `NxApp`) calling `SetupDiGetClassDevsW` +
+    ///    `SetupDiGetDeviceInstanceIdW` match the active DXGI adapter (`SubSysId=0, Revision=0`) and
+    ///    read `DriverDesc`/`DriverVersion` without showing "No graphics card installed".
+    public static func missingDisplayPCIHardwareIDs(
+        in systemRegText: String,
+        forceResync: Bool = false
+    ) -> [DisplayPCISupplement] {
+        let pattern = #"\[System\\\\ControlSet001\\\\Enum\\\\PCI\\\\(VEN_([0-9A-Fa-f]{4})&DEV_([0-9A-Fa-f]{4})[^\\\]]*)\\\\([^\\\]]+)\]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return []
+        }
+        let nsText = systemRegText as NSString
+        let matches = regex.matches(in: systemRegText, range: NSRange(location: 0, length: nsText.length))
+        var updates: [DisplayPCISupplement] = []
+        var seenSections = Set<String>()
+        var seenZeroSubsys = Set<String>()
+
+        for match in matches where match.numberOfRanges >= 5 {
+            let sectionHeader = nsText.substring(with: match.range(at: 0))
+            let sectionKeyLower = sectionHeader.lowercased()
+            guard seenSections.insert(sectionKeyLower).inserted else { continue }
+
+            let pciDeviceSegment = nsText.substring(with: match.range(at: 1))
+            let ven = nsText.substring(with: match.range(at: 2)).uppercased()
+            let dev = nsText.substring(with: match.range(at: 3)).uppercased()
+            let instanceSegment = nsText.substring(with: match.range(at: 4))
+            if instanceSegment.contains("\\\\") { continue }
+
+            let vals = readSectionValues(in: systemRegText, section: sectionHeader)
+            let cls = (vals["Class"] ?? "").lowercased()
+            let guid = (vals["ClassGUID"] ?? "").lowercased()
+            guard cls == "display" || guid.contains("4d36e968-e325-11ce-bfc1-08002be10318") else {
+                continue
+            }
+
+            let rawHW = readRegValue(in: systemRegText, section: sectionHeader, key: "\"HardwareID\"") ?? ""
+            var existingIDs = parseRegMultiSZ(rawHW)
+            if existingIDs.isEmpty {
+                existingIDs = ["PCI\\\(pciDeviceSegment)"]
+            }
+            let zeroSegment = "VEN_\(ven)&DEV_\(dev)&SUBSYS_00000000&REV_00"
+            let zeroSubsysID = "PCI\\\(zeroSegment)"
+            let baseVenDevID = "PCI\\VEN_\(ven)&DEV_\(dev)"
+            let existingLower = Set(existingIDs.map { $0.lowercased() })
+            var nextIDs = existingIDs
+            var changed = false
+            for extra in [zeroSubsysID, baseVenDevID] {
+                if !existingLower.contains(extra.lowercased()) {
+                    nextIDs.append(extra)
+                    changed = true
+                }
+            }
+            if changed || forceResync {
+                let regKey = #"HKLM\System\CurrentControlSet\Enum\PCI\"# + pciDeviceSegment + #"\"# + instanceSegment
+                updates.append(DisplayPCISupplement(
+                    key: regKey,
+                    section: sectionHeader,
+                    valueName: "HardwareID",
+                    type: .multiSZ,
+                    data: nextIDs.joined(separator: "\\0"),
+                    multiSZValues: nextIDs
+                ))
+            }
+
+            // Emit sibling zero-subsys Enum\PCI + DeviceClasses interface when hardware node has non-zero SUBSYS/REV.
+            if pciDeviceSegment.caseInsensitiveCompare(zeroSegment) != .orderedSame,
+               seenZeroSubsys.insert(zeroSegment.lowercased()).inserted {
+                let sibSection = "[System\\\\ControlSet001\\\\Enum\\\\PCI\\\\\(zeroSegment)\\\\\(instanceSegment)]"
+                let sibVals = readSectionValues(in: systemRegText, section: sibSection)
+                let dcGUID = "{5B45201D-F2F2-4F3B-85BB-30FF1F953599}"
+                let dcLeaf = "##?#PCI#\(zeroSegment)#\(instanceSegment)#\(dcGUID)"
+                let dcSection = "[System\\\\ControlSet001\\\\Control\\\\DeviceClasses\\\\\(dcGUID)\\\\\(dcLeaf)]"
+                let dcVals = readSectionValues(in: systemRegText, section: dcSection)
+                let needsSibling = forceResync || sibVals["Driver"] == nil || dcVals["DeviceInstance"] == nil
+                if needsSibling {
+                    let sibKey = #"HKLM\System\CurrentControlSet\Enum\PCI\"# + zeroSegment + #"\"# + instanceSegment
+                    let deviceDesc = vals["DeviceDesc"] ?? "Display Adapter"
+                    let driverRef = vals["Driver"] ?? #"{4D36E968-E325-11CE-BFC1-08002BE10318}\0000"#
+                    let sibMulti = [zeroSubsysID, baseVenDevID]
+                    updates.append(DisplayPCISupplement(key: sibKey, section: sibSection, valueName: "Class", type: .sz, data: "Display", multiSZValues: []))
+                    updates.append(DisplayPCISupplement(key: sibKey, section: sibSection, valueName: "ClassGUID", type: .sz, data: "{4d36e968-e325-11ce-bfc1-08002be10318}", multiSZValues: []))
+                    updates.append(DisplayPCISupplement(key: sibKey, section: sibSection, valueName: "DeviceDesc", type: .sz, data: deviceDesc, multiSZValues: []))
+                    updates.append(DisplayPCISupplement(key: sibKey, section: sibSection, valueName: "Driver", type: .sz, data: driverRef, multiSZValues: []))
+                    updates.append(DisplayPCISupplement(key: sibKey, section: sibSection, valueName: "HardwareID", type: .multiSZ, data: sibMulti.joined(separator: "\\0"), multiSZValues: sibMulti))
+
+                    let dcKey = #"HKLM\System\CurrentControlSet\Control\DeviceClasses\"# + dcGUID + #"\"# + dcLeaf
+                    let dcHashKey = dcKey + "\\#"
+                    let dcHashSection = "[System\\\\ControlSet001\\\\Control\\\\DeviceClasses\\\\\(dcGUID)\\\\\(dcLeaf)\\\\#]"
+                    let dcCtrlKey = dcHashKey + #"\Control"#
+                    let dcCtrlSection = "[System\\\\ControlSet001\\\\Control\\\\DeviceClasses\\\\\(dcGUID)\\\\\(dcLeaf)\\\\#\\\\Control]"
+                    let symLink = #"\\?\PCI#"# + zeroSegment + "#" + instanceSegment + "#" + dcGUID
+                    updates.append(DisplayPCISupplement(key: dcKey, section: dcSection, valueName: "DeviceInstance", type: .sz, data: "\(zeroSubsysID)\\\(instanceSegment)", multiSZValues: []))
+                    updates.append(DisplayPCISupplement(key: dcHashKey, section: dcHashSection, valueName: "SymbolicLink", type: .sz, data: symLink, multiSZValues: []))
+                    updates.append(DisplayPCISupplement(key: dcCtrlKey, section: dcCtrlSection, valueName: "Linked", type: .dword, data: "1", multiSZValues: []))
+                }
+            }
+        }
+        return updates
+    }
+
+    private static func parseRegMultiSZ(_ rawValue: String) -> [String] {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if trimmed.lowercased().hasPrefix("str(7):\"") {
+            var inner = String(trimmed.dropFirst("str(7):\"".count))
+            if inner.hasSuffix("\"") { inner.removeLast() }
+            let parts = inner.components(separatedBy: "\\0")
+            return parts
+                .map { $0.replacingOccurrences(of: "\\\\", with: "\\").trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        if trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"") && trimmed.count >= 2 {
+            let inner = String(trimmed.dropFirst().dropLast())
+                .replacingOccurrences(of: "\\\\", with: "\\")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return inner.isEmpty ? [] : [inner]
+        }
+        return []
     }
 
     /// Idempotently supplements missing Windows display-adapter driver metadata in `system.reg`.
@@ -1376,6 +1575,7 @@ public enum WineRegistryEditor {
             }
             let existingSysText = sysSnapshot.text
             var missing = missingDisplayDriverMetadata(in: existingSysText, isAccelVK: isAccelVK)
+            let missingPCI = missingDisplayPCIHardwareIDs(in: existingSysText, forceResync: forceClassResync)
             if forceClassResync {
                 // On cold `wineserver` boot, Wine's `win32u.so` display init recreates
                 // `Control\Class\{4D36E968-...}\0000` in memory and may not yet have flushed
@@ -1383,7 +1583,9 @@ public enum WineRegistryEditor {
                 // (`ProviderName`, `Catalyst_Version`, `ReleaseVersion`) so live registry queries
                 // immediately observe them without overwriting Wine's `DriverVersion` / `RadeonSoftwareVersion`.
                 let classValues = readSectionValues(in: existingSysText, section: displayClass0000Section)
-                let desc = (classValues.first(where: { $0.key.caseInsensitiveCompare("DriverDesc") == .orderedSame })?.value ?? "").lowercased()
+                let rawDesc = (classValues.first(where: { $0.key.caseInsensitiveCompare("DriverDesc") == .orderedSame })?.value ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let desc = rawDesc.lowercased()
                 let hasRadeonKey = classValues.keys.contains(where: { $0.caseInsensitiveCompare("RadeonSoftwareVersion") == .orderedSame })
                 let isAMD = isAccelVK || hasRadeonKey || desc.contains("radeon") || desc.contains("amd")
                 let isNVIDIA = !isAMD && (desc.contains("nvidia") || desc.contains("geforce") || desc.contains("rtx") || desc.contains("gtx"))
@@ -1393,6 +1595,15 @@ public enum WineRegistryEditor {
                         missing.append((key, section, name, value))
                     }
                 }
+                let effectiveAdapterString = !rawDesc.isEmpty ? rawDesc : (isAMD ? "AMD Radeon Graphics" : (isNVIDIA ? "NVIDIA Graphics" : "Intel Graphics"))
+                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "HardwareInformation.AdapterString", effectiveAdapterString)
+                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "DriverDate", "12-12-2026")
+                appendUnique(
+                    WineRegistryCommandPlan.hardwareDeviceMapVideoKey,
+                    hardwareDeviceMapVideoSection,
+                    "\\Device\\Video0",
+                    "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4D36E968-E325-11CE-BFC1-08002BE10318}\\0000"
+                )
                 if isAMD {
                     let radeonVer = classValues.first(where: { $0.key.caseInsensitiveCompare("RadeonSoftwareVersion") == .orderedSame })?.value
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1407,22 +1618,41 @@ public enum WineRegistryEditor {
                     appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "Intel Corporation")
                 }
             }
-            guard !missing.isEmpty else { return [] }
+            guard !missing.isEmpty || !missingPCI.isEmpty else { return [] }
 
             if let engine = WineRegistryEngineConfig.resolve(
                 wineBinaryPath: wineBinaryPath,
                 wineserverPath: wineserverPath,
                 frameworksDir: frameworksDir
             ) {
+                // Wine treats `HKLM\HARDWARE` as a volatile kernel hive where `reg add` returns
+                // exit code 1 ("Unable to access or create the specified registry key"), so exclude
+                // `HKLM\HARDWARE\DEVICEMAP\VIDEO` from the online `reg add` batch to avoid aborting
+                // the Display Class and Enum\PCI updates.
+                let regSafeMissing = missing.filter {
+                    !$0.key.lowercased().hasPrefix(#"hklm\hardware\"#)
+                }
                 // Never block on `wineserver -w` during live post-boot resync while Steam/games are running;
                 // `wine reg add` updates the live wineserver registry immediately and wineserver flushes asynchronously.
-                let plan = WineRegistryCommandPlan.displayDriverMetadataPlan(
-                    entries: missing.map { ($0.key, $0.valueName, $0.data) },
-                    flushWithWineserver: !forceClassResync
-                )
-                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
-                if try handleRuntimeCommandResult(result, prefixPath: root.path) {
-                    return missing.map(\.valueName)
+                var typedEntries: [(key: String, valueName: String, type: WineRegistryValueType, data: String)] =
+                    regSafeMissing.map { ($0.key, $0.valueName, .sz, $0.data) }
+                for pci in missingPCI {
+                    typedEntries.append((
+                        key: pci.key,
+                        valueName: pci.valueName,
+                        type: pci.type,
+                        data: pci.data
+                    ))
+                }
+                if !typedEntries.isEmpty {
+                    let plan = WineRegistryCommandPlan.displayDriverMetadataTypedPlan(
+                        entries: typedEntries,
+                        flushWithWineserver: !forceClassResync
+                    )
+                    let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                    if try handleRuntimeCommandResult(result, prefixPath: root.path) {
+                        return regSafeMissing.map(\.valueName) + missingPCI.map(\.valueName)
+                    }
                 }
             }
 
@@ -1436,8 +1666,26 @@ public enum WineRegistryEditor {
                     updates: items.map { ("\"\(escapeRegString($0.valueName))\"", "\"\(escapeRegString($0.data))\"") }
                 )
             }
+            for pci in missingPCI {
+                let formattedVal: String
+                switch pci.type {
+                case .multiSZ:
+                    let encoded = pci.multiSZValues.map { escapeRegString($0) }.joined(separator: "\\0")
+                    formattedVal = "str(7):\"\(encoded)\\0\""
+                case .dword:
+                    let num = UInt32(pci.data) ?? 1
+                    formattedVal = String(format: "dword:%08x", num)
+                default:
+                    formattedVal = "\"\(escapeRegString(pci.data))\""
+                }
+                updated = applySectionMutations(
+                    in: updated,
+                    section: pci.section,
+                    updates: [("\"\(escapeRegString(pci.valueName))\"", formattedVal)]
+                )
+            }
             try writeRegistryFile(updated, to: sysRegURL, encoding: sysSnapshot.encoding)
-            return missing.map(\.valueName)
+            return missing.map(\.valueName) + missingPCI.map(\.valueName)
         }
     }
 

@@ -423,6 +423,7 @@ extension BackendService {
         let installedVerbs = WinetricksRunner.readInstalledVerbs(prefixPath: path, recorded: recordedVerbs)
         let recordedPresets = (meta["presets_applied"] as? [String]) ?? []
         let slotConfig = ContainerEngineSlotConfig.parse(metadata: meta)
+        let proxyMode = ContainerProxyPolicy.resolve(metadata: meta)
 
         return PrefixSummary(
             name: dir.lastPathComponent,
@@ -445,7 +446,8 @@ extension BackendService {
             winetricksApplied: installedVerbs,
             presetsApplied: recordedPresets,
             accelvkDeployed: accelvkDeployed,
-            accelvkVersion: accelvkVersion
+            accelvkVersion: accelvkVersion,
+            networkProxyMode: proxyMode
         )
     }
 

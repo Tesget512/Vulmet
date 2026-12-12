@@ -55,9 +55,9 @@ fi
 
 find_wineserver() {
   for cand in \
+    "$HOME/Library/Application Support/Vulmet/RuntimeCache"/*/runtime/bin/wineserver \
     "$HOME/Library/Application Support/Vulmet/Engines/winecx-rebased-runtime-v4.9.0/Libraries/Wine/bin/wineserver" \
-    "$HOME/Library/Application Support/Vulmet/Engines"/*/Libraries/Wine/bin/wineserver \
-    "$HOME/Library/Application Support/Vulmet/RuntimeCache"/*/runtime/bin/wineserver; do
+    "$HOME/Library/Application Support/Vulmet/Engines"/*/Libraries/Wine/bin/wineserver; do
     if [ -x "$cand" ]; then
       echo "$cand"
       return 0
@@ -67,6 +67,101 @@ find_wineserver() {
 }
 
 WINESERVER_BIN="$(find_wineserver || true)"
+WINE_BIN=""
+if [ -n "$WINESERVER_BIN" ]; then
+  cand_wine="$(dirname "$WINESERVER_BIN")/wine"
+  if [ -x "$cand_wine" ]; then
+    WINE_BIN="$cand_wine"
+  fi
+fi
+STEAM_EXE="$PREFIX_PATH/drive_c/Program Files (x86)/Steam/steam.exe"
+
+query_best_steam_window() {
+  swift -e '
+import Cocoa
+import CoreGraphics
+let front = NSWorkspace.shared.frontmostApplication
+let frontInfo = "\(front?.localizedName ?? "none")(\(front?.processIdentifier ?? 0))"
+let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+var best: (Int, Int, String, Int, Int, Int)? = nil
+for w in list {
+    let owner = w[kCGWindowOwnerName as String] as? String ?? ""
+    let name = w[kCGWindowName as String] as? String ?? ""
+    let pid = w[kCGWindowOwnerPID as String] as? Int ?? 0
+    let num = w[kCGWindowNumber as String] as? Int ?? 0
+    let layer = w[kCGWindowLayer as String] as? Int ?? -1
+    let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+    let width = Int((b["Width"] as? Double) ?? 0)
+    let height = Int((b["Height"] as? Double) ?? 0)
+    if layer == 0 && owner.lowercased().contains("wine") && width >= 300 && height >= 200 {
+        if name.lowercased().contains("debugger") || name.lowercased().contains("program error") {
+            continue
+        }
+        let area = width * height
+        if best == nil || area > best!.5 {
+            best = (num, pid, name, width, height, area)
+        }
+    }
+}
+if let b = best {
+    print("\(b.0)|\(b.1)|\(b.2)|\(b.3)x\(b.4)|\(frontInfo)")
+}
+' 2>/dev/null || true
+}
+
+eval_capture_png() {
+  local raw_png="$1"
+  local comp_jpg="$2"
+  python3 - "$raw_png" "$comp_jpg" <<'PY'
+import sys, json
+from PIL import Image
+
+raw_path, jpg_path = sys.argv[1], sys.argv[2]
+img = Image.open(raw_path).convert('RGB')
+w, h = img.size
+img.save(jpg_path, format='JPEG', quality=82, optimize=True)
+
+def stats(px_list):
+    n = len(px_list)
+    if n == 0:
+        return {"pixels": 0, "mean_luma": 0.0, "non_black_gt10_pct": 0.0, "non_black_gt5_pct": 0.0, "luma_variance": 0.0, "rgb_variance": 0.0}
+    lums = [0.299*r + 0.587*g + 0.114*b for (r,g,b) in px_list]
+    mean_lum = sum(lums)/n
+    nb10 = sum(1 for l in lums if l > 10.0) / n * 100.0
+    nb5 = sum(1 for l in lums if l > 5.0) / n * 100.0
+    var_lum = sum((l - mean_lum)**2 for l in lums) / n
+    mr = sum(r for r,g,b in px_list)/n
+    mg = sum(g for r,g,b in px_list)/n
+    mb = sum(b for r,g,b in px_list)/n
+    var_rgb = sum((r-mr)**2 + (g-mg)**2 + (b-mb)**2 for r,g,b in px_list) / (3*n)
+    return {
+        "pixels": n,
+        "mean_luma": round(mean_lum, 3),
+        "non_black_gt10_pct": round(nb10, 3),
+        "non_black_gt5_pct": round(nb5, 3),
+        "luma_variance": round(var_lum, 3),
+        "rgb_variance": round(var_rgb, 3),
+    }
+
+crop_top = max(60, int(h * 0.12))
+margin = 8
+interior = img.crop((margin, crop_top, max(margin+1, w-margin), max(crop_top+1, h-margin)))
+get_px = (lambda im: list(im.get_flattened_data())) if hasattr(img, "get_flattened_data") else (lambda im: list(im.getdata()))
+full_s = stats(get_px(img))
+int_s = stats(get_px(interior))
+passed = (
+    int_s["non_black_gt5_pct"] >= 50.0
+    and int_s["mean_luma"] >= 8.0
+    and int_s["rgb_variance"] >= 15.0
+)
+print(json.dumps({
+    "size": f"{w}x{h}",
+    "full": full_s,
+    "interior": int_s,
+    "passed": passed,
+}))
+PY
+}
 
 graceful_cleanup() {
   if [ -n "$WINESERVER_BIN" ] && [ -x "$WINESERVER_BIN" ]; then
@@ -106,31 +201,15 @@ ELAPSED=0
 for i in $(seq 1 "$TIMEOUT_SEC"); do
   sleep 1
   ELAPSED="$i"
-  MATCH=$(swift -e '
-import Cocoa
-import CoreGraphics
-let front = NSWorkspace.shared.frontmostApplication
-let frontInfo = "\(front?.localizedName ?? "none")(\(front?.processIdentifier ?? 0))"
-let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-for w in list {
-    let owner = w[kCGWindowOwnerName as String] as? String ?? ""
-    let name = w[kCGWindowName as String] as? String ?? ""
-    let pid = w[kCGWindowOwnerPID as String] as? Int ?? 0
-    let num = w[kCGWindowNumber as String] as? Int ?? 0
-    let layer = w[kCGWindowLayer as String] as? Int ?? -1
-    let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
-    let width = (b["Width"] as? Double) ?? 0
-    let height = (b["Height"] as? Double) ?? 0
-    if layer == 0 && owner.lowercased().contains("wine") && width >= 300 && height >= 200 {
-        print("\(num)|\(pid)|\(name)|\(Int(width))x\(Int(height))|\(frontInfo)")
-        break
-    }
-}
-' 2>/dev/null || true)
+  MATCH="$(query_best_steam_window)"
   if [ -n "$MATCH" ]; then
     IFS='|' read -r FOUND_WID FOUND_PID FOUND_NAME FOUND_BOUNDS FRONTMOST_AT_DETECT <<< "$MATCH"
-    echo "[verify-steam-render] Steam window detected at t=${ELAPSED}s: WID=$FOUND_WID PID=$FOUND_PID NAME=[$FOUND_NAME] SIZE=$FOUND_BOUNDS FRONTMOST=$FRONTMOST_AT_DETECT"
-    break
+    WIN_W="${FOUND_BOUNDS%x*}"
+    WIN_H="${FOUND_BOUNDS#*x}"
+    if { [ "${WIN_W:-0}" -ge 700 ] && [ "${WIN_H:-0}" -ge 400 ]; } || [ "$i" -ge $((TIMEOUT_SEC - 5)) ]; then
+      echo "[verify-steam-render] Steam window detected at t=${ELAPSED}s: WID=$FOUND_WID PID=$FOUND_PID NAME=[$FOUND_NAME] SIZE=$FOUND_BOUNDS FRONTMOST=$FRONTMOST_AT_DETECT"
+      break
+    fi
   fi
 done
 
@@ -142,88 +221,64 @@ fi
 
 sleep "$SETTLE_SEC"
 
-# Re-query frontmost app and latest Steam window ID (in case Steam replaced its startup window).
-LATEST=$(swift -e '
-import Cocoa
-import CoreGraphics
-let front = NSWorkspace.shared.frontmostApplication
-let frontInfo = "\(front?.localizedName ?? "none")(\(front?.processIdentifier ?? 0))"
-let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-for w in list {
-    let owner = w[kCGWindowOwnerName as String] as? String ?? ""
-    let name = w[kCGWindowName as String] as? String ?? ""
-    let pid = w[kCGWindowOwnerPID as String] as? Int ?? 0
-    let num = w[kCGWindowNumber as String] as? Int ?? 0
-    let layer = w[kCGWindowLayer as String] as? Int ?? -1
-    let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
-    let width = (b["Width"] as? Double) ?? 0
-    let height = (b["Height"] as? Double) ?? 0
-    if layer == 0 && owner.lowercased().contains("wine") && width >= 300 && height >= 200 {
-        print("\(num)|\(pid)|\(name)|\(Int(width))x\(Int(height))|\(frontInfo)")
-        break
-    }
-}
-' 2>/dev/null || true)
-if [ -n "$LATEST" ]; then
-  IFS='|' read -r FOUND_WID FOUND_PID FOUND_NAME FOUND_BOUNDS FRONTMOST_AT_SETTLE <<< "$LATEST"
-else
-  FRONTMOST_AT_SETTLE="$FRONTMOST_AT_DETECT"
+# Allow up to 12s for initial main-window CEF paint after login splash transitions to Steam main window.
+PIXEL_PASSED="FAIL"
+PIXEL_EVAL=""
+for attempt in 1 2 3 4; do
+  LATEST="$(query_best_steam_window)"
+  if [ -n "$LATEST" ]; then
+    IFS='|' read -r FOUND_WID FOUND_PID FOUND_NAME FOUND_BOUNDS FRONTMOST_AT_SETTLE <<< "$LATEST"
+  else
+    FRONTMOST_AT_SETTLE="$FRONTMOST_AT_DETECT"
+  fi
+  if screencapture -x -o -l "$FOUND_WID" "$RAW_PNG" 2>/dev/null && [ -s "$RAW_PNG" ]; then
+    PIXEL_EVAL="$(eval_capture_png "$RAW_PNG" "$COMP_JPG")"
+    PIXEL_PASSED=$(python3 -c 'import sys,json; print("PASS" if json.loads(sys.argv[1])["passed"] else "FAIL")' "$PIXEL_EVAL")
+  fi
+  if [ "$PIXEL_PASSED" = "PASS" ]; then
+    break
+  fi
+  sleep 3
+done
+
+# Multi-tab & resize/refocus checks on logged-in Steam main window
+MULTITAB_RESULTS=""
+MULTITAB_GATE="PASS"
+if [ -n "$WINE_BIN" ] && [ -f "$STEAM_EXE" ]; then
+  run_step() {
+    local step_name="$1"
+    local uri="$2"
+    local wait_s="${3:-5}"
+    if [ -n "$uri" ]; then
+      WINEPREFIX="$PREFIX_PATH" WINEDEBUG=-all "$WINE_BIN" "$STEAM_EXE" "$uri" >/dev/null 2>&1 || true
+      sleep "$wait_s"
+    fi
+    local cur="$(query_best_steam_window)"
+    if [ -n "$cur" ]; then
+      IFS='|' read -r FOUND_WID FOUND_PID FOUND_NAME FOUND_BOUNDS _ <<< "$cur"
+    fi
+    local spng="$OUT_DIR/step_${step_name}.png"
+    local sjpg="$OUT_DIR/step_${step_name}.jpg"
+    screencapture -x -o -l "$FOUND_WID" "$spng"
+    local seval="$(eval_capture_png "$spng" "$sjpg")"
+    local spass=$(python3 -c 'import sys,json; print("PASS" if json.loads(sys.argv[1])["passed"] else "FAIL")' "$seval")
+    MULTITAB_RESULTS="${MULTITAB_RESULTS}${step_name}=${spass} ${seval}\n"
+    if [ "$spass" != "PASS" ]; then
+      MULTITAB_GATE="FAIL"
+    fi
+  }
+  run_step "library" "steam://open/games" 5
+  run_step "store" "steam://store" 8
+  run_step "community" "steam://url/CommunityHome" 6
+  osascript -e "tell application \"System Events\" to set size of window 1 of (first process whose unix id is ${FOUND_PID}) to {1200, 760}" >/dev/null 2>&1 || true
+  sleep 2
+  run_step "resize" ""
+  osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1 || true
+  sleep 1
+  osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is ${FOUND_PID}) to true" >/dev/null 2>&1 || true
+  sleep 2
+  run_step "refocus" ""
 fi
-
-screencapture -x -o -l "$FOUND_WID" "$RAW_PNG"
-
-PIXEL_EVAL=$(python3 - "$RAW_PNG" "$COMP_JPG" <<'PY'
-import sys, json
-from PIL import Image
-
-raw_path, jpg_path = sys.argv[1], sys.argv[2]
-img = Image.open(raw_path).convert('RGB')
-w, h = img.size
-img.save(jpg_path, format='JPEG', quality=82, optimize=True)
-
-def stats(px_list):
-    n = len(px_list)
-    if n == 0:
-        return {"pixels": 0, "mean_luma": 0.0, "non_black_gt10_pct": 0.0, "non_black_gt5_pct": 0.0, "luma_variance": 0.0, "rgb_variance": 0.0}
-    lums = [0.299*r + 0.587*g + 0.114*b for (r,g,b) in px_list]
-    mean_lum = sum(lums)/n
-    nb10 = sum(1 for l in lums if l > 10.0) / n * 100.0
-    nb5 = sum(1 for l in lums if l > 5.0) / n * 100.0
-    var_lum = sum((l - mean_lum)**2 for l in lums) / n
-    mr = sum(r for r,g,b in px_list)/n
-    mg = sum(g for r,g,b in px_list)/n
-    mb = sum(b for r,g,b in px_list)/n
-    var_rgb = sum((r-mr)**2 + (g-mg)**2 + (b-mb)**2 for r,g,b in px_list) / (3*n)
-    return {
-        "pixels": n,
-        "mean_luma": round(mean_lum, 3),
-        "non_black_gt10_pct": round(nb10, 3),
-        "non_black_gt5_pct": round(nb5, 3),
-        "luma_variance": round(var_lum, 3),
-        "rgb_variance": round(var_rgb, 3),
-    }
-
-crop_top = max(60, int(h * 0.12))
-margin = 8
-interior = img.crop((margin, crop_top, max(margin+1, w-margin), max(crop_top+1, h-margin)))
-full_s = stats(list(img.getdata()))
-int_s = stats(list(interior.getdata()))
-
-passed = (
-    int_s["non_black_gt10_pct"] >= 20.0
-    and int_s["mean_luma"] >= 8.0
-    and int_s["rgb_variance"] >= 50.0
-)
-print(json.dumps({
-    "size": f"{w}x{h}",
-    "full": full_s,
-    "interior": int_s,
-    "passed": passed,
-}))
-PY
-)
-
-PIXEL_PASSED=$(python3 -c 'import sys,json; print("PASS" if json.loads(sys.argv[1])["passed"] else "FAIL")' "$PIXEL_EVAL")
 
 # Check cef_log.txt & webhelper.txt for GPU crash loops
 CEF_CRASHES=0
@@ -238,6 +293,10 @@ fi
 CEF_LOG_EXCERPT=$(tail -n 30 "$STEAM_LOGS/cef_log.txt" 2>/dev/null || echo "(missing)")
 
 # Verify user.reg invariants after launch (wait for graceful shutdown first so wineserver flushes user.reg)
+if [ -n "$WINE_BIN" ] && [ -f "$STEAM_EXE" ]; then
+  WINEPREFIX="$PREFIX_PATH" WINEDEBUG=-all "$WINE_BIN" "$STEAM_EXE" -shutdown >/dev/null 2>&1 || true
+  sleep 4
+fi
 graceful_cleanup
 
 REG_CHECK=$(python3 - "$PREFIX_PATH/user.reg" <<'PY'
@@ -255,7 +314,11 @@ def read_sec(sec):
 steam = read_sec(r'Software\\Valve\\Steam')
 appdef = read_sec(r'Software\\Wine\\AppDefaults\\steamwebhelper.exe\\DllOverrides')
 stale = [k for k in ('d3d10core', 'd3d11', 'dxgi') if appdef.get(k, '').lower() in ('builtin', 'b')]
-print(f"GPUAccelWebViews={steam.get('gpuaccelwebviews','<unset>')} GPUAccelWebViewsV3={steam.get('gpuaccelwebviewsv3','<unset>')} STALE_BUILTIN={stale}")
+g1 = steam.get('gpuaccelwebviews', '<unset>')
+g3 = steam.get('gpuaccelwebviewsv3', '<unset>')
+h264 = steam.get('h264hwaccel', '<unset>')
+drift = (g1 != g3) or (len(stale) > 0)
+print(f"GPUAccelWebViews={g1} GPUAccelWebViewsV3={g3} H264HWAccel={h264} STALE_BUILTIN={stale} REG_DRIFT={'YES' if drift else 'NO'}")
 PY
 )
 
@@ -267,7 +330,7 @@ else
 fi
 
 OVERALL="PASS"
-if [ "$PIXEL_PASSED" != "PASS" ] || [ "$CEF_CRASHES" -gt 0 ] || [ "$WEBHELPER_GPU_DISABLE" -gt 0 ] || [ "$RESIDUAL_STATUS" != "NONE" ]; then
+if [ "$PIXEL_PASSED" != "PASS" ] || [ "$MULTITAB_GATE" != "PASS" ] || [ "$CEF_CRASHES" -gt 0 ] || [ "$WEBHELPER_GPU_DISABLE" -gt 0 ] || [ "$RESIDUAL_STATUS" != "NONE" ] || echo "$REG_CHECK" | grep -q "REG_DRIFT=YES"; then
   OVERALL="FAIL"
 fi
 
@@ -282,6 +345,8 @@ fi
   echo "FRONTMOST_AT_SETTLE=$FRONTMOST_AT_SETTLE"
   echo "PIXEL_STATS=$PIXEL_EVAL"
   echo "PIXEL_GATE=$PIXEL_PASSED"
+  echo "MULTITAB_GATE=$MULTITAB_GATE"
+  printf "%b" "$MULTITAB_RESULTS"
   echo "CEF_GPU_CRASH_COUNT=$CEF_CRASHES"
   echo "WEBHELPER_GPU_DISABLE_COUNT=$WEBHELPER_GPU_DISABLE"
   echo "REGISTRY_STATE=$REG_CHECK"

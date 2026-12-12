@@ -337,8 +337,14 @@ final class WineRegistryCommandTests: XCTestCase {
 
         """
         let nvMissing = WineRegistryEditor.missingDisplayDriverMetadata(in: nvidiaReg, isAccelVK: false)
-        XCTAssertEqual(nvMissing.map(\.valueName), ["ProviderName"])
-        XCTAssertEqual(nvMissing.first?.data, "NVIDIA")
+        XCTAssertEqual(
+            nvMissing.map(\.valueName),
+            ["HardwareInformation.AdapterString", "DriverDate", "ProviderName", "\\Device\\Video0"]
+        )
+        XCTAssertEqual(
+            nvMissing.first(where: { $0.valueName == "ProviderName" })?.data,
+            "NVIDIA"
+        )
     }
 
     func testEnsureCrashDialogDisabledWritesZeroWhenAbsentAndRespectsExplicitOverride() throws {

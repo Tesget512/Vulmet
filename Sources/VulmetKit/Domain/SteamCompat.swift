@@ -62,6 +62,7 @@ public struct SteamClientConfig: Codable, Equatable, Sendable {
     public var locale: String
     public var hudOverride: HUDOverride
     public var steamAntiFlicker: Bool
+    public var networkProxyMode: NetworkProxyMode?
     public var wineRoot: String
     public var dllOverrides: [String: String]
     public var customEnv: [String: String]
@@ -81,6 +82,7 @@ public struct SteamClientConfig: Codable, Equatable, Sendable {
         case locale
         case hudOverride
         case steamAntiFlicker
+        case networkProxyMode
         case wineRoot
         case dllOverrides
         case customEnv
@@ -101,6 +103,7 @@ public struct SteamClientConfig: Codable, Equatable, Sendable {
         locale: String = "zh_CN.UTF-8",
         hudOverride: HUDOverride = .inherit,
         steamAntiFlicker: Bool = true,
+        networkProxyMode: NetworkProxyMode? = nil,
         wineRoot: String = "",
         dllOverrides: [String: String] = [:],
         customEnv: [String: String] = [:],
@@ -119,6 +122,7 @@ public struct SteamClientConfig: Codable, Equatable, Sendable {
         self.locale = locale
         self.hudOverride = hudOverride
         self.steamAntiFlicker = steamAntiFlicker
+        self.networkProxyMode = networkProxyMode
         self.wineRoot = wineRoot
         self.dllOverrides = dllOverrides
         self.customEnv = customEnv
@@ -140,6 +144,7 @@ public struct SteamClientConfig: Codable, Equatable, Sendable {
         locale = try c.decodeIfPresent(String.self, forKey: .locale) ?? "zh_CN.UTF-8"
         hudOverride = try c.decodeIfPresent(HUDOverride.self, forKey: .hudOverride) ?? .inherit
         steamAntiFlicker = try c.decodeIfPresent(Bool.self, forKey: .steamAntiFlicker) ?? true
+        networkProxyMode = try c.decodeIfPresent(NetworkProxyMode.self, forKey: .networkProxyMode)
         wineRoot = try c.decodeIfPresent(String.self, forKey: .wineRoot) ?? ""
         dllOverrides = try c.decodeIfPresent([String: String].self, forKey: .dllOverrides) ?? [:]
         customEnv = try c.decodeIfPresent([String: String].self, forKey: .customEnv) ?? [:]
@@ -251,6 +256,253 @@ public enum SteamInstallPolicy {
     }
 }
 
+/// Effective CEF / WebView rendering mode resolved by the single-source-of-truth `SteamWebViewPolicy`.
+///
+/// Empirically verified on macOS 26 x86_64 + Wine-11.23 (`winemac.drv`) + AccelVK / DXVK:
+/// - `GPUAccelWebViews=0` forces CEF 126 `--disable-gpu --disable-gpu-compositing`, rendering a
+///   100% solid black window under `winemac.drv` on hardware D3D11 backends.
+/// - Keeping `GPUAccelWebViews=1` + `GPUAccelWebViewsV3=1` while disabling hardware video decode
+///   (`H264HWAccel=0` + `-cef-disable-hevc`, which passes `--disable-accelerated-video-decode --disable-ffmpeg-hevc`
+///   to `steamwebhelper.exe`) yields zero black screens, zero flicker, and zero GPU process crashes.
+public enum SteamWebViewRenderMode: String, Codable, Equatable, Sendable {
+    case hardwareAcceleratedSafeVideo = "hw_compositing_sw_video"
+    case hardwareAcceleratedFull = "hw_compositing_full"
+    case softwareFallback = "software_fallback"
+}
+
+/// Single Source of Truth for Steam / CEF (`steamwebhelper.exe`) GPU compositing, hardware video
+/// decoding, registry values, CLI flags, and stale AppDefaults cleanup across all backends.
+public struct SteamWebViewPolicy: Equatable, Sendable {
+    public struct RegistryDwordPair: Equatable, Sendable {
+        public let name: String
+        public let value: UInt32
+
+        public init(name: String, value: UInt32) {
+            self.name = name
+            self.value = value
+        }
+    }
+
+    public let mode: SteamWebViewRenderMode
+    public let disableGPUAccelWebViews: Bool
+    public let disableHardwareVideoDecode: Bool
+    public let clearStaleBuiltinWebHelperOverrides: Bool
+    public let registryDwordPairs: [RegistryDwordPair]
+    public let cefExtraArgs: [String]
+
+    public init(
+        mode: SteamWebViewRenderMode,
+        disableGPUAccelWebViews: Bool,
+        disableHardwareVideoDecode: Bool,
+        clearStaleBuiltinWebHelperOverrides: Bool,
+        cefExtraArgs: [String]
+    ) {
+        self.mode = mode
+        self.disableGPUAccelWebViews = disableGPUAccelWebViews
+        self.disableHardwareVideoDecode = disableHardwareVideoDecode
+        self.clearStaleBuiltinWebHelperOverrides = clearStaleBuiltinWebHelperOverrides
+        let gpuFlag: UInt32 = disableGPUAccelWebViews ? 0 : 1
+        let h264Flag: UInt32 = disableHardwareVideoDecode ? 0 : 1
+        self.registryDwordPairs = [
+            RegistryDwordPair(name: "GPUAccelWebViews", value: gpuFlag),
+            RegistryDwordPair(name: "GPUAccelWebViewsV3", value: gpuFlag),
+            RegistryDwordPair(name: "H264HWAccel", value: h264Flag),
+        ]
+        self.cefExtraArgs = cefExtraArgs
+    }
+
+    /// Resolves the canonical Steam WebView policy for `(backend, antiFlickerEnabled)`.
+    public static func resolve(
+        backend: GraphicsBackendKind,
+        antiFlickerEnabled: Bool
+    ) -> SteamWebViewPolicy {
+        switch backend {
+        case .accelvk, .dxvk, .d3dmetal, .dxmt:
+            if antiFlickerEnabled {
+                return SteamWebViewPolicy(
+                    mode: .hardwareAcceleratedSafeVideo,
+                    disableGPUAccelWebViews: false,
+                    disableHardwareVideoDecode: true,
+                    clearStaleBuiltinWebHelperOverrides: true,
+                    cefExtraArgs: ["-cef-disable-hevc"]
+                )
+            }
+            return SteamWebViewPolicy(
+                mode: .hardwareAcceleratedFull,
+                disableGPUAccelWebViews: false,
+                disableHardwareVideoDecode: false,
+                clearStaleBuiltinWebHelperOverrides: true,
+                cefExtraArgs: []
+            )
+        case .wine:
+            if antiFlickerEnabled {
+                return SteamWebViewPolicy(
+                    mode: .softwareFallback,
+                    disableGPUAccelWebViews: true,
+                    disableHardwareVideoDecode: true,
+                    clearStaleBuiltinWebHelperOverrides: false,
+                    cefExtraArgs: ["-cef-disable-hevc"]
+                )
+            }
+            return SteamWebViewPolicy(
+                mode: .hardwareAcceleratedFull,
+                disableGPUAccelWebViews: false,
+                disableHardwareVideoDecode: false,
+                clearStaleBuiltinWebHelperOverrides: true,
+                cefExtraArgs: []
+            )
+        }
+    }
+
+    public func summaryLabel(isChinese: Bool) -> String {
+        switch mode {
+        case .hardwareAcceleratedSafeVideo:
+            return isChinese
+                ? "GPU 合成开启 + 禁用视频硬解（H264HWAccel=0 + -cef-disable-hevc）"
+                : "GPU Compositing + Software Video Decode (H264HWAccel=0, -cef-disable-hevc)"
+        case .hardwareAcceleratedFull:
+            return isChinese
+                ? "完整 GPU 硬件加速（GPUAccelWebViews=1, H264HWAccel=1）"
+                : "Full GPU Acceleration (GPUAccelWebViews=1, H264HWAccel=1)"
+        case .softwareFallback:
+            return isChinese
+                ? "WineD3D 软件回退（GPUAccelWebViews=0, H264HWAccel=0）"
+                : "WineD3D Software Fallback (GPUAccelWebViews=0, H264HWAccel=0)"
+        }
+    }
+}
+
+public struct SteamWebViewPolicyApplyResult: Equatable, Sendable {
+    public let policy: SteamWebViewPolicy
+    public let usedWineRegistryCommand: Bool
+    public let clearedStaleBuiltinOverrides: [String]
+    public let didModifyRegistry: Bool
+
+    public init(
+        policy: SteamWebViewPolicy,
+        usedWineRegistryCommand: Bool,
+        clearedStaleBuiltinOverrides: [String],
+        didModifyRegistry: Bool
+    ) {
+        self.policy = policy
+        self.usedWineRegistryCommand = usedWineRegistryCommand
+        self.clearedStaleBuiltinOverrides = clearedStaleBuiltinOverrides
+        self.didModifyRegistry = didModifyRegistry
+    }
+}
+
+/// Unified transactional applier for `SteamWebViewPolicy`.
+/// Enforces live-`wineserver` safety: when the prefix has a live `wineserver`, updates MUST go
+/// through `wine reg add/delete` (refusing unsafe direct `user.reg` text overwrites that would
+/// race with `wineserver`'s in-memory registry hive).
+public enum SteamWebViewPolicyApplier {
+    @discardableResult
+    public static func apply(
+        _ policy: SteamWebViewPolicy,
+        prefixPath: String,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil,
+        isPrefixOnline: ((String) -> Bool)? = nil
+    ) throws -> SteamWebViewPolicyApplyResult {
+        let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let online = (isPrefixOnline ?? WineRegistryCommandRunner.isPrefixOnline)(root.path)
+            let userRegURL = root.appendingPathComponent("user.reg")
+            let existingText = WineRegistryEditor.readRegistryFileIfExists(at: userRegURL)
+            let staleOverrides = policy.clearStaleBuiltinWebHelperOverrides
+                ? SteamIsolationManager.staleBuiltinSteamWebHelperOverrideKeys(in: existingText)
+                : []
+
+            let alreadyMatches = !existingText.isEmpty
+                && staleOverrides.isEmpty
+                && registryMatches(policy: policy, in: existingText)
+            if alreadyMatches {
+                return SteamWebViewPolicyApplyResult(
+                    policy: policy,
+                    usedWineRegistryCommand: false,
+                    clearedStaleBuiltinOverrides: [],
+                    didModifyRegistry: false
+                )
+            }
+
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                let plan = WineRegistryCommandPlan.steamWebViewPolicyPlan(
+                    policy: policy,
+                    clearStaleBuiltinStems: staleOverrides,
+                    flushWithWineserver: !online
+                )
+                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                if result.succeeded {
+                    return SteamWebViewPolicyApplyResult(
+                        policy: policy,
+                        usedWineRegistryCommand: true,
+                        clearedStaleBuiltinOverrides: staleOverrides,
+                        didModifyRegistry: true
+                    )
+                }
+                if online || WineRegistryCommandRunner.isPrefixOnline(root.path) {
+                    throw WineRegistryError.registryCommandFailedWhileOnline(
+                        prefixPath: root.path,
+                        exitCode: result.lastExitCode,
+                        stderr: result.stderr
+                    )
+                }
+            } else if online {
+                throw WineRegistryError.activeWineserverRequiresEngine(prefixPath: root.path)
+            }
+
+            try WineRegistryEditor.updateRegistryFile(at: userRegURL, createIfMissing: true) { existing in
+                var text = WineRegistryEditor.applySectionMutations(
+                    in: existing,
+                    section: SteamIsolationManager.valveSteamSection,
+                    updates: policy.registryDwordPairs.map { pair in
+                        ("\"\(pair.name)\"", String(format: "dword:%08x", pair.value))
+                    }
+                )
+                if !staleOverrides.isEmpty {
+                    text = WineRegistryEditor.applySectionMutations(
+                        in: text,
+                        section: SteamIsolationManager.appDefaultsSection,
+                        updates: [],
+                        removals: Set(staleOverrides.map { "\"\($0)\"" })
+                    )
+                }
+                return text
+            }
+            return SteamWebViewPolicyApplyResult(
+                policy: policy,
+                usedWineRegistryCommand: false,
+                clearedStaleBuiltinOverrides: staleOverrides,
+                didModifyRegistry: true
+            )
+        }
+    }
+
+    public static func registryMatches(policy: SteamWebViewPolicy, in userReg: String) -> Bool {
+        for pair in policy.registryDwordPairs {
+            guard let raw = WineRegistryEditor.readRegValue(
+                in: userReg,
+                section: SteamIsolationManager.valveSteamSection,
+                key: "\"\(pair.name)\""
+            ) else {
+                return false
+            }
+            let expected = String(format: "dword:%08x", pair.value)
+            if raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != expected {
+                return false
+            }
+        }
+        return true
+    }
+}
+
 public enum SteamCompat {
     public static let antiFlickerArguments: [String] = [
         "-cef-disable-gpu",
@@ -317,12 +569,10 @@ public enum SteamCompat {
         forBackend backend: GraphicsBackendKind,
         antiFlickerEnabled: Bool
     ) -> Bool {
-        switch backend {
-        case .accelvk, .dxvk, .d3dmetal, .dxmt:
-            return false
-        case .wine:
-            return antiFlickerEnabled
-        }
+        SteamWebViewPolicy.resolve(
+            backend: backend,
+            antiFlickerEnabled: antiFlickerEnabled
+        ).disableGPUAccelWebViews
     }
 
     /// Returns `true` when `steamwebhelper.exe` must NOT be forced onto Wine builtin
@@ -334,7 +584,61 @@ public enum SteamCompat {
         forBackend backend: GraphicsBackendKind,
         antiFlickerEnabled: Bool = true
     ) -> Bool {
-        !shouldDisableGPUAccelWebViews(forBackend: backend, antiFlickerEnabled: antiFlickerEnabled)
+        SteamWebViewPolicy.resolve(
+            backend: backend,
+            antiFlickerEnabled: antiFlickerEnabled
+        ).clearStaleBuiltinWebHelperOverrides
+    }
+
+    /// Applies `SteamWebViewPolicy.cefExtraArgs` (e.g. `-cef-disable-hevc`) to `steam.exe`
+    /// arguments without duplicating flags and always keeping `-applaunch` tail intact.
+    public static func applyWebViewPolicyArgs(
+        exePath: String,
+        args: [String],
+        policy: SteamWebViewPolicy
+    ) -> [String] {
+        guard isSteamExecutable(exePath) else { return args }
+        var out = args
+        for flag in policy.cefExtraArgs {
+            if out.contains(where: { $0.caseInsensitiveCompare(flag) == .orderedSame }) {
+                continue
+            }
+            if let appLaunchIdx = out.firstIndex(where: { $0.lowercased() == "-applaunch" }) {
+                out.insert(flag, at: appLaunchIdx)
+            } else {
+                out.append(flag)
+            }
+        }
+        return out
+    }
+
+    /// Pure parser detecting whether macOS native `steam_osx` is present in `ps` output.
+    public static func isNativeMacOSSteamRunning(inProcessListing psOutput: String) -> Bool {
+        for rawLine in psOutput.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let low = trimmed.lowercased()
+            if low.contains("/steam_osx") || low == "steam_osx" || low.hasSuffix(" steam_osx") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Checks whether the host macOS native Steam (`steam_osx`) process is currently running.
+    public static func detectNativeMacOSSteamRunning() -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        process.arguments = ["-x", "steam_osx"]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
     }
 
     /// Resolves the effective graphics backend for `steam.exe`.

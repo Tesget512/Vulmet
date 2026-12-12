@@ -561,6 +561,7 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
     let presetsApplied: [String]
     let accelvkDeployed: Bool
     let accelvkVersion: String?
+    let networkProxyMode: NetworkProxyMode
 
     var id: String { path }
     var resolvedFontMode: FontPolicyMode { FontPolicyMode.fromCLI(fontMode) }
@@ -589,6 +590,7 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         case presetsApplied = "presets_applied"
         case accelvkDeployed = "accelvk_deployed"
         case accelvkVersion = "accelvk_version"
+        case networkProxyMode = "network_proxy_mode"
     }
 
     init(
@@ -612,7 +614,8 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         winetricksApplied: [String],
         presetsApplied: [String],
         accelvkDeployed: Bool = false,
-        accelvkVersion: String? = nil
+        accelvkVersion: String? = nil,
+        networkProxyMode: NetworkProxyMode = ContainerProxyPolicy.defaultMode
     ) {
         self.name = name
         self.path = path
@@ -636,6 +639,7 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         self.presetsApplied = presetsApplied
         self.accelvkDeployed = accelvkDeployed
         self.accelvkVersion = accelvkVersion
+        self.networkProxyMode = networkProxyMode
     }
 
     init(from decoder: Decoder) throws {
@@ -667,6 +671,8 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         presetsApplied = try c.decodeIfPresent([String].self, forKey: .presetsApplied) ?? []
         accelvkDeployed = try c.decodeIfPresent(Bool.self, forKey: .accelvkDeployed) ?? false
         accelvkVersion = try c.decodeIfPresent(String.self, forKey: .accelvkVersion)
+        networkProxyMode = try c.decodeIfPresent(NetworkProxyMode.self, forKey: .networkProxyMode)
+            ?? ContainerProxyPolicy.defaultMode
     }
 }
 

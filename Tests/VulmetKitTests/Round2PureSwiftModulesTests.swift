@@ -474,7 +474,7 @@ final class Round2PureSwiftModulesTests: XCTestCase {
         )
         XCTAssertFalse(d3dMetalFallbackArgs.contains("-cef-disable-gpu"))
         XCTAssertFalse(d3dMetalFallbackArgs.contains("-cef-disable-gpu-compositing"))
-        XCTAssertEqual(d3dMetalFallbackArgs, ["-language", "schinese"])
+        XCTAssertEqual(d3dMetalFallbackArgs, ["-cef-disable-hevc", "-language", "schinese"])
     }
 
     // MARK: - 6. DesktopAppShortcutBuilder Round 1 Polish Test

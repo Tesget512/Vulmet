@@ -87,7 +87,7 @@ final class SteamCompatAndHUDTests: XCTestCase {
         )
         XCTAssertFalse(dxvkArgs.contains("-cef-disable-gpu"))
         XCTAssertFalse(dxvkArgs.contains("-cef-disable-gpu-compositing"))
-        XCTAssertEqual(dxvkArgs, ["-language", "english"])
+        XCTAssertEqual(dxvkArgs, ["-cef-disable-hevc", "-language", "english"])
 
         let d3dMetalArgs = SteamIsolationManager.buildSteamLaunchArguments(
             mode: .inProcessDisableGPU,
@@ -101,7 +101,7 @@ final class SteamCompatAndHUDTests: XCTestCase {
         )
         XCTAssertFalse(d3dMetalArgs.contains("-cef-disable-gpu"))
         XCTAssertFalse(d3dMetalArgs.contains("-cef-disable-gpu-compositing"))
-        XCTAssertEqual(d3dMetalArgs, [])
+        XCTAssertEqual(d3dMetalArgs, ["-cef-disable-hevc"])
     }
 
     func testHostsInspectorDetectsSteam302LoopbackEntries() {
