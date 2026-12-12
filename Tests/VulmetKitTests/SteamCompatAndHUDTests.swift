@@ -439,6 +439,13 @@ final class SteamCompatAndHUDTests: XCTestCase {
         XCTAssertFalse(SteamCompat.shouldDisableGPUAccelWebViews(forBackend: .dxmt, antiFlickerEnabled: true))
         XCTAssertTrue(SteamCompat.shouldDisableGPUAccelWebViews(forBackend: .wine, antiFlickerEnabled: true))
 
+        // Hardware FL11+ backends must NEVER be paired with steamwebhelper.exe=builtin overrides.
+        XCTAssertTrue(SteamCompat.shouldClearBuiltinWebHelperOverrides(forBackend: .accelvk, antiFlickerEnabled: true))
+        XCTAssertTrue(SteamCompat.shouldClearBuiltinWebHelperOverrides(forBackend: .dxvk, antiFlickerEnabled: true))
+        XCTAssertTrue(SteamCompat.shouldClearBuiltinWebHelperOverrides(forBackend: .d3dmetal, antiFlickerEnabled: true))
+        XCTAssertTrue(SteamCompat.shouldClearBuiltinWebHelperOverrides(forBackend: .dxmt, antiFlickerEnabled: true))
+        XCTAssertFalse(SteamCompat.shouldClearBuiltinWebHelperOverrides(forBackend: .wine, antiFlickerEnabled: true))
+
         let promoRDNA = SteamCompat.resolveEffectiveSteamBackend(
             requested: .wine,
             hasAMDRDNA: true,

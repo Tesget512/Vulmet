@@ -200,7 +200,7 @@ extension BackendService {
             DownloadSourceResolver.applyNoCachePolicy(to: cfg)
             cfg.httpAdditionalHeaders = [
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "Vulmet/0.2.0",
+                "User-Agent": "Vulmet/0.2.1",
             ]
             switch mode {
             case .system:
@@ -221,7 +221,7 @@ extension BackendService {
                 timeout: timeout,
                 additionalHeaders: [
                     "Accept": "application/vnd.github+json",
-                    "User-Agent": "Vulmet/0.2.0",
+                    "User-Agent": "Vulmet/0.2.1",
                 ]
             )
             let (data, response) = try await session.data(for: request)
@@ -375,14 +375,14 @@ extension BackendService {
             downloadedBytes: 0,
             expectedBytes: assetSize ?? 0,
             phase: "downloading",
-            statusText: "正在从官方源获取 SHA-256 校验值…",
+            statusText: "正在准备下载更新…",
             sourceLabel: "github.com",
             force: true
         )
         let operationID = operations.start(
             kind: .engineInstall,
             title: "更新 Vulmet \(latestVersion)",
-            phase: "获取 SHA-256 校验值…",
+            phase: "准备下载更新…",
             detail: resolvedAssetName,
             cancellable: true
         )
@@ -464,9 +464,7 @@ extension BackendService {
         let onSourceChanged: @Sendable (DownloadSourceCandidate) -> Void = { [weak self] candidate in
             DispatchQueue.main.async {
                 guard let self else { return }
-                let sourceText = candidate.isMirror
-                    ? "实时加速：\(candidate.label)"
-                    : "官方源：\(candidate.label)"
+                let sourceText = candidate.label
                 self.downloadProgressStore.updateAppUpdateProgress(
                     phase: "downloading",
                     sourceLabel: sourceText,
@@ -507,10 +505,10 @@ extension BackendService {
         downloadProgressStore.updateAppUpdateProgress(
             progress: 0.90,
             phase: "verifying",
-            statusText: "SHA-256 校验通过，正在解压并验证签名…",
+            statusText: "正在解压并校验更新…",
             force: true
         )
-        operations.update(id: operationID, phase: "解压与签名校验", detail: resolvedAssetName, progress: 0.90)
+        operations.update(id: operationID, phase: "解压与校验", detail: resolvedAssetName, progress: 0.90)
 
         let extractRes = await runExecutableDirect(
             path: "/usr/bin/ditto",
@@ -539,7 +537,7 @@ extension BackendService {
             downloadProgressStore.updateAppUpdateProgress(
                 progress: 1.0,
                 phase: "ready",
-                statusText: "校验通过（SHA-256 & 代码签名），可立即安装并重启",
+                statusText: "更新已就绪，点击「立即安装并重启」应用",
                 force: true
             )
             appUpdateInstallState = .readyToInstall(

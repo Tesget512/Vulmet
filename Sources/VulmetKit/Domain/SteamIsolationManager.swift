@@ -497,6 +497,80 @@ public enum SteamIsolationManager {
         return parseGPUAccelWebViewsDisabled(userReg: text)
     }
 
+    /// Returns the `overrideStems` keys inside `[Software\\Wine\\AppDefaults\\steamwebhelper.exe\\DllOverrides]`
+    /// that force Wine builtin `wined3d` (`"builtin"` or `"b"`), which breaks CEF 126 ANGLE D3D11
+    /// whenever hardware GPU acceleration (`GPUAccelWebViews=1`) is enabled.
+    public static func staleBuiltinSteamWebHelperOverrideKeys(in userReg: String) -> [String] {
+        let existing = WineRegistryEditor.readSectionValues(in: userReg, section: appDefaultsSection)
+        guard !existing.isEmpty else { return [] }
+        let targetStems = Set(overrideStems.map { $0.lowercased() })
+        var matched: [String] = []
+        for (rawKey, rawValue) in existing {
+            let normKey = WineLaunchEnvironment.normalizeDLLOverrideKey(rawKey)
+            guard targetStems.contains(normKey) else { continue }
+            let normVal = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normVal == "builtin" || normVal == "b" {
+                matched.append(rawKey)
+            }
+        }
+        return matched.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    /// Removes stale `"builtin"` / `"b"` entries for `d3d10core`/`d3d11`/`dxgi` under
+    /// `HKCU\Software\Wine\AppDefaults\steamwebhelper.exe\DllOverrides` so `steamwebhelper.exe`
+    /// inherits the prefix's FL11+ hardware D3D11 backend (AccelVK DXVK / D3DMetal) instead of
+    /// falling back to WineD3D GL 4.1 (`0x8876086A` crash loop + solid black CEF 126 window).
+    /// Preserves intentional `"native,builtin"` isolated DXVK entries and any unrelated keys.
+    /// Returns the list of removed value names (empty when nothing needed cleanup).
+    @discardableResult
+    public static func clearStaleBuiltinSteamWebHelperOverrides(
+        prefixPath: String,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> [String] {
+        let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
+        let userRegURL = root.appendingPathComponent("user.reg")
+
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let existingText = WineRegistryEditor.readRegistryFileIfExists(at: userRegURL)
+            let staleKeys = staleBuiltinSteamWebHelperOverrideKeys(in: existingText)
+            guard !staleKeys.isEmpty else {
+                return []
+            }
+
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                let plan = WineRegistryCommandPlan.clearSteamWebHelperAppDefaultOverridesPlan(stems: staleKeys)
+                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                if result.succeeded {
+                    return staleKeys
+                }
+                if WineRegistryCommandRunner.isPrefixOnline(root.path) {
+                    throw WineRegistryError.registryCommandFailedWhileOnline(
+                        prefixPath: root.path,
+                        exitCode: result.lastExitCode,
+                        stderr: result.stderr
+                    )
+                }
+            }
+
+            let removals = Set(staleKeys.map { "\"\(WineRegistryEditor.escapeRegString($0))\"" })
+            let changed = try WineRegistryEditor.updateRegistryFile(at: userRegURL, createIfMissing: false) { existing in
+                WineRegistryEditor.applySectionMutations(
+                    in: existing,
+                    section: appDefaultsSection,
+                    updates: [],
+                    removals: removals
+                )
+            }
+            return changed ? staleKeys : []
+        }
+    }
+
     /// Applies `AppDefaults\steamwebhelper.exe\DllOverrides` to `user.reg`, and when DXVK sources
     /// are available strips `"Wine builtin DLL"` and deploys isolated DLLs into `Steam/bin/cef/cef.win*64*`.
     @discardableResult
@@ -587,8 +661,11 @@ public enum SteamIsolationManager {
                         section: appDefaultsSection,
                         updates: overrideStems.map { ("\"\($0)\"", "\"native,builtin\"") }
                     )
-                } else if mode == .inProcessDisableGPU {
-                    // Without app-local DXVK, keep steamwebhelper.exe on builtin software rendering so it never hits GPU quirks.
+                } else if mode == .inProcessDisableGPU && disableGPUAccelWebViews {
+                    // Only force builtin wined3d for steamwebhelper.exe when GPUAccelWebViews is disabled
+                    // (WineD3D-only backend). Never force builtin when GPUAccelWebViews=1 on AccelVK/D3DMetal,
+                    // because WineD3D GL 4.1 fails ANGLE D3D11 CreateQuery (0x8876086A) and causes CEF 126
+                    // crash loops + solid black windows.
                     userText = WineRegistryEditor.applySectionMutations(
                         in: userText,
                         section: appDefaultsSection,

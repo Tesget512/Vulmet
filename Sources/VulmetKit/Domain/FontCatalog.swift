@@ -410,32 +410,40 @@ public enum FontCatalog {
 
     /// Strictly validates a static TrueType (`.ttf`) binary with exact SFNT magic `00 01 00 00`.
     /// Rejects CFF OpenType (`OTTO` / `.otf`), TTC collections (`ttcf`), and malformed headers.
-    public static func validateStaticTrueTypeFile(at url: URL) -> FontValidationResult {
-        let ext = url.pathExtension.lowercased()
+    /// When `expectedFilename` is provided (for example while validating a `.tmp` staged download),
+    /// checks the `.ttf` extension against `expectedFilename` while inspecting the SFNT magic bytes
+    /// of the file at `url`.
+    public static func validateStaticTrueTypeFile(
+        at url: URL,
+        expectedFilename: String? = nil
+    ) -> FontValidationResult {
+        let trimmedExpected = expectedFilename?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let displayName = trimmedExpected.isEmpty ? url.lastPathComponent : trimmedExpected
+        let ext = URL(fileURLWithPath: displayName).pathExtension.lowercased()
         guard ext == "ttf" else {
             return .invalid(reason: "Unsupported extension .\(ext); auto-downloaded Wine CJK fonts must be static .ttf")
         }
         guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return .invalid(reason: "Cannot open font file \(url.lastPathComponent)")
+            return .invalid(reason: "Cannot open font file \(displayName)")
         }
         defer { try? handle.close() }
         let attrs = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
         let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
         guard size >= 12 else {
-            return .invalid(reason: "Font file \(url.lastPathComponent) is too small (\(size) bytes)")
+            return .invalid(reason: "Font file \(displayName) is too small (\(size) bytes)")
         }
         let header = (try? handle.read(upToCount: 4)) ?? Data()
         let bytes = [UInt8](header)
         guard bytes.count == 4 else {
-            return .invalid(reason: "Font file \(url.lastPathComponent) header is truncated")
+            return .invalid(reason: "Font file \(displayName) header is truncated")
         }
         if bytes == [0x00, 0x01, 0x00, 0x00] {
             return .valid(format: "Static TrueType", sizeBytes: size)
         }
         if bytes == [0x4F, 0x54, 0x54, 0x4F] {
-            return .invalid(reason: "\(url.lastPathComponent) is OpenType CFF (OTTO); static TrueType (00 01 00 00) is required")
+            return .invalid(reason: "\(displayName) is OpenType CFF (OTTO); static TrueType (00 01 00 00) is required")
         }
-        return .invalid(reason: "\(url.lastPathComponent) magic bytes are not static TrueType (00 01 00 00)")
+        return .invalid(reason: "\(displayName) magic bytes are not static TrueType (00 01 00 00)")
     }
 
     public static func validateFontFile(at url: URL) -> FontValidationResult {

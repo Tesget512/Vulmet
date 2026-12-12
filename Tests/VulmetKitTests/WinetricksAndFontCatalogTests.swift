@@ -141,4 +141,45 @@ final class WinetricksAndFontCatalogTests: XCTestCase {
         XCTAssertNotNil(lavConflictHint)
         XCTAssertTrue(lavConflictHint?.contains("lavfilters") == true)
     }
+
+    func testValidateStaticTrueTypeFileSupportsStagedTmpWithExpectedFilename() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vulmet-font-tmp-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let validTmp = tmp.appendingPathComponent(".SourceHanSansCN-Regular.ttf.download-1234.tmp")
+        var ttfBytes = Data([0x00, 0x01, 0x00, 0x00])
+        ttfBytes.append(Data(repeating: 0x00, count: 64))
+        try ttfBytes.write(to: validTmp)
+
+        // Without expectedFilename, .tmp is rejected as unsupported extension.
+        XCTAssertFalse(FontCatalog.validateStaticTrueTypeFile(at: validTmp).isValid)
+        // With expectedFilename ending in .ttf, valid 00 01 00 00 SFNT payload passes.
+        XCTAssertTrue(
+            FontCatalog.validateStaticTrueTypeFile(
+                at: validTmp,
+                expectedFilename: "SourceHanSansCN-Regular.ttf"
+            ).isValid
+        )
+        // Non-.ttf expectedFilename is still rejected even with 00 01 00 00 bytes.
+        XCTAssertFalse(
+            FontCatalog.validateStaticTrueTypeFile(
+                at: validTmp,
+                expectedFilename: "SourceHanSansCN-Regular.otf"
+            ).isValid
+        )
+
+        // OpenType CFF (OTTO) payload inside a .tmp file is still rejected even with .ttf expectedFilename.
+        let otfTmp = tmp.appendingPathComponent(".Fake.ttf.download-5678.tmp")
+        var otfBytes = Data([0x4F, 0x54, 0x54, 0x4F])
+        otfBytes.append(Data(repeating: 0x00, count: 64))
+        try otfBytes.write(to: otfTmp)
+        XCTAssertFalse(
+            FontCatalog.validateStaticTrueTypeFile(
+                at: otfTmp,
+                expectedFilename: "Fake.ttf"
+            ).isValid
+        )
+    }
 }

@@ -13,6 +13,26 @@ enum URLSessionProxyMode: Equatable, Sendable {
     case explicit(SystemProxyConfiguration)
 }
 
+/// Wraps errors raised by a local `postDownloadValidator` so download retry logic
+/// distinguishes local file/format validation failures from network or proxy transport errors.
+struct DownloadPostValidationError: LocalizedError, Sendable {
+    let underlyingDescription: String
+
+    init(_ error: Error) {
+        self.underlyingDescription = error.localizedDescription
+    }
+
+    var errorDescription: String? { underlyingDescription }
+}
+
+func isLocalDownloadValidationError(_ error: Error) -> Bool {
+    if error is DownloadPostValidationError || error is DownloadChecksumError {
+        return true
+    }
+    let ns = error as NSError
+    return ns.domain == "VulmetFonts"
+}
+
 private func readAllPipeSafely(_ handle: FileHandle) -> Data {
     let fd = handle.fileDescriptor
     guard fd >= 0 else { return Data() }
@@ -288,7 +308,11 @@ final class EngineDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unche
             }
 
             if let postDownloadValidator {
-                try postDownloadValidator(stagedURL)
+                do {
+                    try postDownloadValidator(stagedURL)
+                } catch {
+                    throw DownloadPostValidationError(error)
+                }
             }
 
             try DownloadSourceResolver.atomicReplaceFile(at: destinationURL, with: stagedURL)
@@ -688,8 +712,8 @@ extension BackendService {
             let attempts: [(mode: URLSessionProxyMode, note: String?)]
             if candidate.isMirror {
                 let mirrorNote: String? = idx == 0
-                    ? "\(label) · 使用 GitHub 实时加速通道（\(candidate.label)）…"
-                    : "\(label) · 切换 GitHub 实时加速通道（\(candidate.label)）…"
+                    ? "\(label) · 正在从 \(candidate.label) 下载…"
+                    : "\(label) · 正在切换至 \(candidate.label)…"
                 if hasSystemProxy {
                     attempts = [
                         (.direct, mirrorNote),
@@ -715,11 +739,11 @@ extension BackendService {
                     attempts = [(.direct, nil)]
                 }
             } else {
-                let fallbackNote = "\(label) · 切换官方源（\(candidate.label)）…"
+                let fallbackNote = "\(label) · 正在切换至 \(candidate.label)…"
                 if hasSystemProxy {
                     attempts = [
                         (.system, fallbackNote),
-                        (.direct, "\(label) · 正在直连官方源（\(candidate.label)）…"),
+                        (.direct, "\(label) · 正在尝试直连 \(candidate.label)…"),
                     ]
                 } else {
                     attempts = [(.direct, fallbackNote)]
@@ -758,6 +782,22 @@ extension BackendService {
                         throw error
                     }
                     appendConsole("[download] attempt failed (\(candidate.label), \(attempt.mode)): \(error.localizedDescription)")
+                    if isLocalDownloadValidationError(error) {
+                        // Local SHA-256 or format validation failed after a completed HTTP download;
+                        // never misreport this as a proxy connection failure by retrying the same
+                        // URL via another proxy mode.
+                        if candidate.isMirror {
+                            let verifyNote = "\(label) · 文件校验未通过，正在切换下载源…"
+                            if customProgress == nil {
+                                downloadProgressStore.updateEngineProgress(statusText: verifyNote, force: true)
+                            }
+                            operations.update(id: operationID, phase: "下载 \(label)", detail: verifyNote)
+                            appendConsole("[download] \(verifyNote)")
+                            break
+                        } else {
+                            throw error
+                        }
+                    }
                 }
             }
         }
@@ -875,7 +915,7 @@ extension BackendService {
             let request = DownloadSourceResolver.makeNoCacheURLRequest(
                 url: url,
                 timeout: requestTimeout,
-                additionalHeaders: ["User-Agent": "Vulmet/0.2.0"]
+                additionalHeaders: ["User-Agent": "Vulmet/0.2.1"]
             )
             let task = session.downloadTask(with: request)
             currentTask = task

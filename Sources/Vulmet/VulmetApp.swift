@@ -594,6 +594,15 @@ private struct MainWindowView: View {
             await service.refreshAll(extraPrefixes: extra)
             LiveProcessSyncService.shared.startMonitoring(service: service, store: libraryStore)
             service.scheduleAutomaticUpdateCheckIfNeeded()
+            if ProcessInfo.processInfo.environment["VULMET_AUTOLAUNCH_STEAM"] == "1" {
+                if let steamItem = libraryStore.items.first(where: {
+                    !$0.isLegacyCrossOverItem && ($0.isSteamClient || SteamCompat.isSteamExecutable($0.exePath))
+                }) {
+                    service.launchLibraryItem(steamItem, store: libraryStore)
+                } else {
+                    _ = await service.launchManagedSteam()
+                }
+            }
         }
         .onChange(of: activeRoute) { oldRoute, newRoute in
             guard oldRoute != newRoute else { return }

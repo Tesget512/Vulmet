@@ -371,7 +371,10 @@ extension BackendService {
                 operationID: operationID,
                 expectedSha256: asset.sha256,
                 postDownloadValidator: { stagedURL in
-                    if case .invalid(let reason) = FontCatalog.validateStaticTrueTypeFile(at: stagedURL) {
+                    if case .invalid(let reason) = FontCatalog.validateStaticTrueTypeFile(
+                        at: stagedURL,
+                        expectedFilename: asset.filename
+                    ) {
                         throw NSError(
                             domain: "VulmetFonts",
                             code: 3,
@@ -427,7 +430,10 @@ extension BackendService {
                         userInfo: [NSLocalizedDescriptionKey: "压缩包中未找到 \(entry.entryName)"]
                     )
                 }
-                if case .invalid(let reason) = FontCatalog.validateStaticTrueTypeFile(at: extracted) {
+                if case .invalid(let reason) = FontCatalog.validateStaticTrueTypeFile(
+                    at: extracted,
+                    expectedFilename: entry.weight.filename
+                ) {
                     throw NSError(
                         domain: "VulmetFonts",
                         code: 3,

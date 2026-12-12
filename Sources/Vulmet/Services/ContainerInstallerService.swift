@@ -452,11 +452,19 @@ extension BackendService {
             }
 
             do {
+                let baselineWindowNumbers = InteractiveWindowActivator.snapshotOnScreenWindowNumbers()
                 try proc.run()
                 try? outPipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
                 if proc.isRunning {
                     self.installerProcess = proc
+                    if let prefixPath = launchEnv["WINEPREFIX"], !prefixPath.isEmpty {
+                        InteractiveWindowActivator.scheduleOneShotActivation(
+                            prefixPath: prefixPath,
+                            seedPID: proc.processIdentifier,
+                            baselineWindowNumbers: baselineWindowNumbers
+                        )
+                    }
                 }
             } catch {
                 _ = outCollector.closeAndSnapshot(outPipe.fileHandleForReading)

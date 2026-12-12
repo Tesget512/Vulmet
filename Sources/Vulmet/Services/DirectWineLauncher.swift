@@ -1,8 +1,104 @@
 import AppKit
+import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
 import VulmetKit
+
+/// Lightweight one-shot foreground activator for interactive Windows app/game/installer launches.
+/// Polls `CGWindowListCopyWindowInfo` at 250 ms intervals for up to 6 seconds matching visible
+/// normal-layer windows owned by the container's Wine PID set, activates the first matched process
+/// once via `NSRunningApplication.activate(options: [.activateAllWindows])`, and stops immediately.
+enum InteractiveWindowActivator {
+    static let defaultTimeoutSeconds: TimeInterval = 6.0
+    static let pollIntervalNanoseconds: UInt64 = 250_000_000
+    static let minWindowWidth: CGFloat = 80
+    static let minWindowHeight: CGFloat = 60
+
+    static func snapshotOnScreenWindowNumbers() -> Set<CGWindowID> {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var ids = Set<CGWindowID>()
+        for info in list {
+            if let num = info[kCGWindowNumber as String] as? NSNumber {
+                ids.insert(CGWindowID(num.uint32Value))
+            }
+        }
+        return ids
+    }
+
+    private static func findFirstVisibleNormalWindowPID(
+        matchingPIDs pids: Set<Int32>,
+        excludingWindowNumbers baseline: Set<CGWindowID>
+    ) -> Int32? {
+        guard !pids.isEmpty else { return nil }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in list {
+            guard let ownerNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+            let ownerPID = ownerNum.int32Value
+            guard ownerPID != selfPID, pids.contains(ownerPID) else { continue }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+            guard layer == 0 else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0.01 else { continue }
+            if let winNum = info[kCGWindowNumber as String] as? NSNumber,
+               baseline.contains(CGWindowID(winNum.uint32Value)) {
+                continue
+            }
+            guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+                continue
+            }
+            if rect.width >= minWindowWidth && rect.height >= minWindowHeight {
+                return ownerPID
+            }
+        }
+        return nil
+    }
+
+    static func scheduleOneShotActivation(
+        prefixPath: String,
+        seedPID: Int32? = nil,
+        baselineWindowNumbers: Set<CGWindowID> = [],
+        timeoutSeconds: TimeInterval = defaultTimeoutSeconds
+    ) {
+        let trimmedPrefix = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrefix.isEmpty || (seedPID ?? 0) > 0 else { return }
+        let maxAttempts = max(1, Int((timeoutSeconds / 0.25).rounded(.up)))
+        Task.detached(priority: .utility) {
+            for attempt in 0..<maxAttempts {
+                if Task.isCancelled { return }
+                var candidatePIDs = Set<Int32>()
+                if let seedPID, seedPID > 0 {
+                    candidatePIDs.insert(seedPID)
+                }
+                if !trimmedPrefix.isEmpty {
+                    for proc in ContainerProcessMonitor.runningProcesses(forPrefix: trimmedPrefix) {
+                        candidatePIDs.insert(proc.pid)
+                    }
+                }
+                if let matchedPID = findFirstVisibleNormalWindowPID(
+                    matchingPIDs: candidatePIDs,
+                    excludingWindowNumbers: baselineWindowNumbers
+                ) {
+                    await MainActor.run {
+                        _ = NSRunningApplication(processIdentifier: matchedPID)?.activate(options: [.activateAllWindows])
+                    }
+                    return
+                }
+                if attempt + 1 < maxAttempts {
+                    try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+                }
+            }
+        }
+    }
+}
 
 private final class NonBlockingPipeReader: @unchecked Sendable {
     private let pipe: Pipe
@@ -505,6 +601,7 @@ extension BackendService {
             var audioRepairNote: String? = nil
             var steamInhibitClearedNote: String? = nil
             var steamGPUAccelNote: String? = nil
+            var steamWebHelperOverrideNote: String? = nil
             var steamScaleNote: String? = nil
             var proxySyncNote: String? = nil
             var gpuMetadataNote: String? = nil
@@ -645,6 +742,18 @@ extension BackendService {
                 ) {
                     let flag = applied ? 0 : 1
                     steamGPUAccelNote = "[Vulmet Steam] Applied HKCU\\Software\\Valve\\Steam\\GPUAccelWebViews=\(flag) & GPUAccelWebViewsV3=\(flag)"
+                }
+                if SteamCompat.shouldClearBuiltinWebHelperOverrides(
+                    forBackend: backendKind,
+                    antiFlickerEnabled: steamAntiFlickerOn
+                ),
+                   let cleared = try? SteamIsolationManager.clearStaleBuiltinSteamWebHelperOverrides(
+                       prefixPath: item.winePrefix,
+                       wineBinaryPath: baseEngine.runner,
+                       wineserverPath: baseWineserverPath,
+                       frameworksDir: baseEngine.frameworksDir
+                   ), !cleared.isEmpty {
+                    steamWebHelperOverrideNote = "[Vulmet Steam] Cleared conflicting builtin AppDefaults\\steamwebhelper.exe\\DllOverrides (\(cleared.joined(separator: ", "))) so CEF uses \(backendKind.rawValue) D3D11"
                 }
             }
 
@@ -817,6 +926,7 @@ extension BackendService {
                 steamBackendPromotionNote ?? "",
                 steamInhibitClearedNote ?? "",
                 steamGPUAccelNote ?? "",
+                steamWebHelperOverrideNote ?? "",
                 steamScaleNote ?? "",
                 steamIPCHandoff ? "[Vulmet Steam] Steam already running in prefix; forwarding -applaunch \(steamGameAppID ?? "") via IPC" : "",
                 isElectronApp ? "[Vulmet Direct] Electron/Chromium mode: stdout -> /dev/null, stderr -> event-driven log file, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
@@ -1106,11 +1216,17 @@ extension BackendService {
             }
 
             do {
+                let baselineWindowNumbers = InteractiveWindowActivator.snapshotOnScreenWindowNumbers()
                 try proc.run()
                 try? outPipe?.fileHandleForWriting.close()
                 try? errPipe?.fileHandleForWriting.close()
                 try? electronErrWriteHandle?.close()
                 let pid = proc.processIdentifier
+                InteractiveWindowActivator.scheduleOneShotActivation(
+                    prefixPath: item.winePrefix,
+                    seedPID: pid,
+                    baselineWindowNumbers: baselineWindowNumbers
+                )
                 let executableName = URL(fileURLWithPath: exe).lastPathComponent
                 let targetPrefix = item.winePrefix.isEmpty ? nil : item.winePrefix
                 if !prefixHadRunningProcesses && !item.winePrefix.isEmpty {

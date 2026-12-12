@@ -9,11 +9,13 @@
 
 Vulmet 是面向 Intel `x86_64` Mac 的原生 SwiftUI Windows 游戏与软件启动器、容器与图形后端管理中心。它将开源 Wine 引擎、隔离容器以及多套 Direct3D/Vulkan 转译层整合进统一的 macOS 原生界面（Bundle ID：`org.vulmet.app`）。
 
+Vulmet 的默认主栈为 **WineCX Rebased** + **AccelVK (RADV)**（搭配内置 `vkd3d-proton` 与上游 `DXVK`）；`GPTK_For_x86` / `D3DMetal-x86` 已完全解耦为可选外部运行时，默认不强制依赖，可按需在运行时自动发现或通过 `--d3dmetal-dir` 打入整合包。
+
 > **实验性项目提示**：Vulmet 仍处于早期开发阶段，目前存在较多不成熟之处与潜在的兼容性、稳定性问题，不承诺广泛的开箱即用支持。
 
 ## 核心亮点
 
-- **多图形后端调度**：按应用或容器切换 `AccelVK (RADV)`、`D3DMetal-x86`（实验性）、`DXVK-macOS`、`DXMT` 与 `WineD3D`，支持自动回退并内置 `vkd3d-proton-v3.2-vulmet.2`。
+- **默认主栈（`WineCX Rebased` + `AccelVK (RADV)`）**：默认以 `WineCX Rebased` + `AccelVK (RADV)` + 内置 `vkd3d-proton-v3.2-vulmet.2` + 上游 `DXVK` 为核心主栈；`GPTK_For_x86` / `D3DMetal-x86` 解耦为可选外部运行时，并保留 `WineD3D`、`DXVK-macOS` 与 `DXMT` 按需切换。
 - **原生 macOS 体验**：纯 SwiftUI 界面，内置简体中文 / English 双语切换、访达「打开方式 -> Vulmet」（`.exe` / `.msi` / `.bat` / `.cmd`）、菜单栏快捷控制与可定制性能 HUD。
 - **Steam 与容器管理**：支持任意容器内的多盘符 Steam 游戏扫描、独立冷启动生命周期追踪、严格前缀隔离以及 macOS 系统代理同步。
 - **中文与桌面软件适配**：零冗余中文字体管线与 Visual Novel / Galgame 字体替换、静默运行库安装器，以及 Electron / Chromium 2D 软件兼容回退。
@@ -23,7 +25,7 @@ Vulmet 是面向 Intel `x86_64` Mac 的原生 SwiftUI Windows 游戏与软件启
 | 后端 | 支持 API | 底层链路 | 适用场景 | 核心特性 |
 |---|---|---|---|---|
 | **AccelVK (RADV)** | Direct3D 10/11/12、Vulkan 1.4 | `DX10/11/12 -> vkd3d-proton / DXVK -> Mesa RADV -> IOAccelerator` | 受支持的 AMD RDNA 显卡上的 3D 与 DX12 游戏 | 零 `Metal.framework` 的原生 Vulkan 1.4 驱动路径；内置 `vkd3d-proton-v3.2-vulmet.2`，提供 Tiled/Reserved Resources 兼容模拟（`emulate_tiled_resources`）与 `allow_fl_without_sparse`。 |
-| **D3DMetal-x86** | Direct3D 10/11/12、DXGI | `DX10/11/12 -> D3DMetal-x86 -> Metal 3` | 实验性（Experimental）：面向支持 Metal 3 的 Intel Mac | 实验性 Direct3D 至 Metal 3 转译路径，实际兼容性与表现取决于具体游戏与运行环境；支持运行时探测或通过 `--d3dmetal-dir` 打入整合包。 |
+| **D3DMetal-x86** *（可选外部运行时）* | Direct3D 10/11/12、DXGI | `DX10/11/12 -> D3DMetal-x86 -> Metal 3` | 可选 / 实验性：面向支持 Metal 3 的 Intel Mac | 已从 Vulmet 主体完全解耦（`GPTK_For_x86` / `D3DMetal-x86`），非默认主栈必需组件；支持按需运行时探测或通过 `--d3dmetal-dir` 打入整合包。 |
 | **DXVK (DXVK-macOS)** | Direct3D 10/11 | `DX10/11 -> DXVK-macOS -> MoltenVK -> Metal` | DirectX 10/11 游戏与 Steam 客户端界面隔离 | 自动关闭 MoltenVK Argument Buffers，改善 `steamwebhelper.exe` 商店与库界面的渲染稳定性。 |
 | **DXMT** | Direct3D 10/11 | `DX10/11 -> DXMT -> 原生 Metal` | Intel Mac 下的实验性 DX10/11 后端 | 跳过 MoltenVK，将 Direct3D 10/11 直接转译至原生 Metal。 |
 | **WineD3D** | Direct3D 9/10/11、OpenGL | Wine 内置 `WineD3D` | 2D 桌面软件、视觉小说、Electron / Chromium | 轻量兜底渲染；自动识别 Electron / Chromium 应用并在需要时回退至软件渲染参数。 |
@@ -68,7 +70,7 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-macos-x86_64 --install
 ```
 
-如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.2.0`。
+如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.2.1`。
 
 ### `scripts/build-app.sh` 主要参数
 

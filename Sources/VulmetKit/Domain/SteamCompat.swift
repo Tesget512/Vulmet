@@ -325,6 +325,18 @@ public enum SteamCompat {
         }
     }
 
+    /// Returns `true` when `steamwebhelper.exe` must NOT be forced onto Wine builtin
+    /// `wined3d` (`AppDefaults\steamwebhelper.exe\DllOverrides` = `"builtin"`).
+    /// On hardware D3D11 FL11+ backends (`GPUAccelWebViews=1`), forcing `steamwebhelper.exe`
+    /// to builtin `wined3d` GL 4.1 (`vs_4_1`/`ps_4_1`) causes ANGLE D3D11 `CreateQuery`
+    /// (`HRESULT 0x8876086A`) crash loops and CEF 126 solid black windows under `winemac.drv`.
+    public static func shouldClearBuiltinWebHelperOverrides(
+        forBackend backend: GraphicsBackendKind,
+        antiFlickerEnabled: Bool = true
+    ) -> Bool {
+        !shouldDisableGPUAccelWebViews(forBackend: backend, antiFlickerEnabled: antiFlickerEnabled)
+    }
+
     /// Resolves the effective graphics backend for `steam.exe`.
     /// WineD3D OpenGL (`backend == .wine`) fails ANGLE D3D11 `CreateQuery` (`HRESULT 0x8876086A`)
     /// and CEF 126 software compositing renders solid black under `winemac.drv`, so when `steam.exe`

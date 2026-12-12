@@ -310,4 +310,22 @@ final class NativeRuntimeAndDoctorTests: XCTestCase {
         let alive = Darwin.kill(childPID, 0) == 0
         XCTAssertFalse(alive, "Grandchild process \(childPID) must be terminated by process-group kill")
     }
+
+    func testDotnetDesktopPackagesDefaultToX64OnlyWhileVCRun2022KeepsDualArch() {
+        let dotnet6 = NativeRuntimeInstaller.dotnetDesktop6Package
+        XCTAssertEqual(dotnet6.artifacts.count, 1)
+        XCTAssertEqual(dotnet6.artifacts.first?.id, "dotnetdesktop6-x64")
+        XCTAssertTrue(dotnet6.artifacts.first?.cacheFilename.hasSuffix("win-x64.exe") == true)
+        XCTAssertFalse(dotnet6.artifacts.contains(where: { $0.cacheFilename.contains("win-x86") }))
+
+        let dotnet8 = NativeRuntimeInstaller.dotnetDesktop8Package
+        XCTAssertEqual(dotnet8.artifacts.count, 1)
+        XCTAssertEqual(dotnet8.artifacts.first?.id, "dotnetdesktop8-x64")
+        XCTAssertTrue(dotnet8.artifacts.first?.cacheFilename.hasSuffix("win-x64.exe") == true)
+        XCTAssertFalse(dotnet8.artifacts.contains(where: { $0.cacheFilename.contains("win-x86") }))
+
+        let vc2022 = NativeRuntimeInstaller.vcrun2022Package
+        XCTAssertEqual(vc2022.artifacts.count, 2)
+        XCTAssertEqual(Set(vc2022.artifacts.map(\.architecture)), Set(["x64", "x86"]))
+    }
 }

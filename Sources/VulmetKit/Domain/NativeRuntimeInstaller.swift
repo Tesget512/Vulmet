@@ -423,7 +423,7 @@ public enum NativeRuntimeInstaller {
 
     public static let dotnetDesktop6Package = NativeRuntimePackage(
         verb: "dotnetdesktop6",
-        displayName: ".NET 6 Desktop Runtime (x64 + x86)",
+        displayName: ".NET 6 Desktop Runtime (x64)",
         preferDirectFirst: true,
         acceptedExitCodes: [0, 3010, 1638],
         artifacts: [
@@ -439,25 +439,13 @@ public enum NativeRuntimeInstaller {
                 verifyRelativePaths: ["drive_c/Program Files/dotnet/dotnet.exe"],
                 sha256: "0d20debb26fc8b2bc84f25fbd9d4596a6364af8517ebf012e8b871127b798941"
             ),
-            NativeRuntimeArtifact(
-                id: "dotnetdesktop6-x86",
-                displayName: "windowsdesktop-runtime-6.0.36-win-x86.exe",
-                architecture: "dotnet6-x86",
-                downloadURL: URL(string: "https://download.visualstudio.microsoft.com/download/pr/cdc314df-4a4c-4709-868d-b974f336f77f/acd5ab7637e456c8a3aa667661324f6d/windowsdesktop-runtime-6.0.36-win-x86.exe")!,
-                cacheFilename: "windowsdesktop-runtime-6.0.36-win-x86.exe",
-                expectedSizeBytes: 51_500_000,
-                minValidBytes: 20_000_000,
-                silentArguments: ["/install", "/quiet", "/norestart"],
-                verifyRelativePaths: ["drive_c/Program Files (x86)/dotnet/dotnet.exe"],
-                sha256: "4e77bd970df0a06528ee88d33e4a8c9fb85beedbdd7219b017083acf0c3aa39e"
-            ),
         ],
         strategy: .exeInstaller(dllOverrides: [:])
     )
 
     public static let dotnetDesktop8Package = NativeRuntimePackage(
         verb: "dotnetdesktop8",
-        displayName: ".NET 8 Desktop Runtime (x64 + x86)",
+        displayName: ".NET 8 Desktop Runtime (x64)",
         preferDirectFirst: true,
         acceptedExitCodes: [0, 3010, 1638],
         artifacts: [
@@ -472,18 +460,6 @@ public enum NativeRuntimeInstaller {
                 silentArguments: ["/install", "/quiet", "/norestart"],
                 verifyRelativePaths: ["drive_c/Program Files/dotnet/dotnet.exe"],
                 sha256: "cb51b559f343cb56e23cad2e5af8c4d1701e221a0a2a4116193a2a9375568814"
-            ),
-            NativeRuntimeArtifact(
-                id: "dotnetdesktop8-x86",
-                displayName: "windowsdesktop-runtime-8.0.12-win-x86.exe",
-                architecture: "dotnet8-x86",
-                downloadURL: URL(string: "https://download.visualstudio.microsoft.com/download/pr/acf6e5d3-1e2f-4072-833c-fa84a10841c5/acd48342207247f404a5aaa58d1a1ea1/windowsdesktop-runtime-8.0.12-win-x86.exe")!,
-                cacheFilename: "windowsdesktop-runtime-8.0.12-win-x86.exe",
-                expectedSizeBytes: 52_000_000,
-                minValidBytes: 20_000_000,
-                silentArguments: ["/install", "/quiet", "/norestart"],
-                verifyRelativePaths: ["drive_c/Program Files (x86)/dotnet/dotnet.exe"],
-                sha256: "340e30c8611af3800b74f0560f0b6f3feab82ee5cfa3fc0d115b84b08bd5456d"
             ),
         ],
         strategy: .exeInstaller(dllOverrides: [:])

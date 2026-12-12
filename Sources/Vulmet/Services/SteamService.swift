@@ -473,6 +473,11 @@ extension BackendService {
             }
         }
         let installerArgs = SteamInstallPolicy.installerArguments(setupPath: setupURL.path)
+        let baselineWindowNumbers = InteractiveWindowActivator.snapshotOnScreenWindowNumbers()
+        InteractiveWindowActivator.scheduleOneShotActivation(
+            prefixPath: steamPrefixURL.path,
+            baselineWindowNumbers: baselineWindowNumbers
+        )
         let installRes = await runExecutableStreaming(
             path: engine.runner,
             arguments: installerArgs,
@@ -739,6 +744,11 @@ extension BackendService {
                 prefixPath: prefixURL.path,
                 disableGPUAccel: disableGPUAccel
             )
+            if !disableGPUAccel {
+                _ = try? SteamIsolationManager.clearStaleBuiltinSteamWebHelperOverrides(
+                    prefixPath: prefixURL.path
+                )
+            }
             let isolated = SteamIsolationManager.isDXVKIsolated(prefixPath: prefixURL.path)
             let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: prefixURL.path)
             return (root, isolated, clearedInhibit, liveDisplay)
@@ -879,7 +889,21 @@ extension BackendService {
             : gameItem.winePrefix
         let prefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL
         let config = loadSteamClientConfig()
-        let disableGPUAccel = gameItem.steamAntiFlicker && (config?.steamAntiFlicker ?? globalSteamAntiFlicker)
+        let resolution = backendResolution(for: gameItem)
+        let requestedSteamBackend = GraphicsBackendKind(rawValue: resolution.effective.rawValue) ?? .wine
+        let effectiveSteamBackend = SteamCompat.resolveEffectiveSteamBackend(
+            requested: requestedSteamBackend,
+            hasAMDRDNA: rdnaDetection.isAMDRDNA,
+            accelVKInstalled: installedLayerPath(for: .accelvk) != nil,
+            dxvkUpstreamInstalled: installedLayerPath(for: .dxvkUpstream) != nil,
+            d3dMetalAvailable: isD3DMetalAvailable,
+            dxvkInstalled: installedLayerPath(for: .dxvk) != nil,
+            dxmtInstalled: installedLayerPath(for: .dxmt) != nil
+        ).effective
+        let disableGPUAccel = SteamCompat.shouldDisableGPUAccelWebViews(
+            forBackend: effectiveSteamBackend,
+            antiFlickerEnabled: gameItem.steamAntiFlicker && (config?.steamAntiFlicker ?? globalSteamAntiFlicker)
+        )
 
         let prep = await Task.detached(priority: .userInitiated) { () -> (
             steamRoot: URL?,
@@ -902,6 +926,11 @@ extension BackendService {
                     prefixPath: prefixURL.path,
                     disableGPUAccel: disableGPUAccel
                 )
+                if !disableGPUAccel {
+                    _ = try? SteamIsolationManager.clearStaleBuiltinSteamWebHelperOverrides(
+                        prefixPath: prefixURL.path
+                    )
+                }
             }
             let isolated = SteamIsolationManager.isDXVKIsolated(prefixPath: prefixURL.path)
             let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: prefixURL.path)
@@ -936,7 +965,6 @@ extension BackendService {
             return false
         }
 
-        let resolution = backendResolution(for: gameItem)
         let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? gameItem.graphicsBackend
         let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
         let steamExe = SteamLibraryScanner.steamExecutableURL(in: steamRoot).path

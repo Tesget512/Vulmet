@@ -105,6 +105,7 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
     public static let macDriverKey = #"HKCU\Software\Wine\Mac Driver"#
     public static let dllOverridesKey = #"HKCU\Software\Wine\DllOverrides"#
     public static let valveSteamKey = #"HKCU\Software\Valve\Steam"#
+    public static let steamWebHelperAppDefaultsKey = #"HKCU\Software\Wine\AppDefaults\steamwebhelper.exe\DllOverrides"#
     public static let internetSettingsKey = #"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"#
     public static let internetSettingsConnectionsUserKey = #"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
     public static let winHttpConnectionsMachineKey = #"HKLM\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"#
@@ -228,6 +229,15 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
                     data: data
                 ),
             ],
+            flushWithWineserver: true
+        )
+    }
+
+    public static func clearSteamWebHelperAppDefaultOverridesPlan(stems: [String]) -> WineRegistryCommandPlan {
+        WineRegistryCommandPlan(
+            wineInvocations: stems.map { stem in
+                regDeleteArguments(key: steamWebHelperAppDefaultsKey, valueName: stem)
+            },
             flushWithWineserver: true
         )
     }

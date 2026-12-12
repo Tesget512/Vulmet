@@ -9,11 +9,13 @@ English | [简体中文](README.zh-CN.md)
 
 Vulmet is a native SwiftUI Windows game and application launcher, container manager, and graphics backend hub built for Intel `x86_64` Macs. It unifies open-source Wine engines, isolated prefixes, and multiple Direct3D/Vulkan translation layers behind a single macOS-native interface (`org.vulmet.app`).
 
+Vulmet's default primary runtime stack is **WineCX Rebased** + **AccelVK (RADV)** (paired with bundled `vkd3d-proton` and upstream `DXVK`). `GPTK_For_x86` / `D3DMetal-x86` is fully decoupled as an optional external runtime that can be discovered at runtime or bundled via `--d3dmetal-dir`.
+
 > **Experimental Software**: Vulmet is in early active development. Rough edges, incomplete workflows, and compatibility or stability issues are expected; broad out-of-the-box game or application support is not guaranteed.
 
 ## Highlights
 
-- **Multi-Backend Graphics Hub**: Switch per app or container across `AccelVK (RADV)`, `D3DMetal-x86` (Experimental), `DXVK-macOS`, `DXMT`, and `WineD3D`, with automatic backend fallback and bundled `vkd3d-proton-v3.2-vulmet.2`.
+- **Default Primary Stack (`WineCX Rebased` + `AccelVK (RADV)`)**: Ships out of the box with `WineCX Rebased` + `AccelVK (RADV)` + bundled `vkd3d-proton-v3.2-vulmet.2` + upstream `DXVK`, while `GPTK_For_x86` / `D3DMetal-x86` remains completely decoupled as an optional external runtime alongside `WineD3D`, `DXVK-macOS`, and `DXMT`.
 - **Native macOS UX**: Built in SwiftUI with bilingual (English / Simplified Chinese) UI, Finder "Open With -> Vulmet" support (`.exe`, `.msi`, `.bat`, `.cmd`), menu bar controls, and a configurable performance HUD.
 - **Steam & Prefix Management**: Multi-drive Steam library scanning, decoupled cold-start game lifecycle tracking, strict Wine prefix isolation, and macOS system proxy sync.
 - **CJK & Desktop Software Support**: Zero-duplication CJK font pipeline with Visual Novel / Galgame overrides, silent runtime installers, and Electron/Chromium compatibility fallbacks.
@@ -23,7 +25,7 @@ Vulmet is a native SwiftUI Windows game and application launcher, container mana
 | Backend | Supported APIs | Underlying Pipeline | Best Fit | Key Characteristics |
 |---|---|---|---|---|
 | **AccelVK (RADV)** | Direct3D 10/11/12, Vulkan 1.4 | `DX10/11/12 -> vkd3d-proton / DXVK -> Mesa RADV -> IOAccelerator` | 3D & DX12 titles on supported AMD RDNA GPUs | Zero `Metal.framework` Vulkan 1.4 driver; ships bundled `vkd3d-proton-v3.2-vulmet.2` with Tiled/Reserved Resources emulation (`emulate_tiled_resources`) and `allow_fl_without_sparse`. |
-| **D3DMetal-x86** | Direct3D 10/11/12, DXGI | `DX10/11/12 -> D3DMetal-x86 -> Metal 3` | Experimental: Metal 3-capable Intel Macs | Experimental Direct3D-to-Metal 3 path; actual compatibility and performance depend on the specific game and environment. Supports runtime discovery or all-in-one `.app` bundling via `--d3dmetal-dir`. |
+| **D3DMetal-x86** *(Optional External Runtime)* | Direct3D 10/11/12, DXGI | `DX10/11/12 -> D3DMetal-x86 -> Metal 3` | Optional / Experimental: Metal 3-capable Intel Macs | Decoupled from Vulmet core (`GPTK_For_x86` / `D3DMetal-x86`); not required for the default `WineCX Rebased` + `AccelVK (RADV)` stack. Supports optional runtime discovery or all-in-one `.app` bundling via `--d3dmetal-dir`. |
 | **DXVK (DXVK-macOS)** | Direct3D 10/11 | `DX10/11 -> DXVK-macOS -> MoltenVK -> Metal` | DirectX 10/11 titles & Steam web UI isolation | Automatically disables MoltenVK Argument Buffers to improve `steamwebhelper.exe` rendering stability. |
 | **DXMT** | Direct3D 10/11 | `DX10/11 -> DXMT -> Native Metal` | Experimental DX10/11 testing on Intel Macs | Translates Direct3D 10/11 directly to Metal without MoltenVK. |
 | **WineD3D** | Direct3D 9/10/11, OpenGL | Wine built-in `WineD3D` | 2D desktop apps, Visual Novels, Electron/Chromium | Lightweight fallback; automatically pairs with software-rendering fallback for Electron/Chromium apps when needed. |
@@ -68,7 +70,7 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-macos-x86_64 --install
 ```
 
-To set an explicit version tag for `.app` metadata and `.zip` output, prepend `RELEASE_VERSION=v0.2.0`.
+To set an explicit version tag for `.app` metadata and `.zip` output, prepend `RELEASE_VERSION=v0.2.1`.
 
 ### `scripts/build-app.sh` Options
 

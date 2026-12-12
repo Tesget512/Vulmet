@@ -305,4 +305,117 @@ final class SteamAntiFlickerRegistryTests: XCTestCase {
         XCTAssertTrue(fallbackResult)
         XCTAssertTrue(SteamIsolationManager.isGPUAccelWebViewsDisabled(prefixPath: prefix.path))
     }
+
+    func testPatchSteamWebHelperNeverWritesBuiltinAppDefaultsWhenGPUAccelEnabled() throws {
+        let fm = FileManager.default
+        let prefix = tempRoot.appendingPathComponent("SteamAccelVKFreshPfx", isDirectory: true)
+        let steamRoot = prefix.appendingPathComponent("drive_c/Program Files (x86)/Steam", isDirectory: true)
+        try fm.createDirectory(at: steamRoot, withIntermediateDirectories: true)
+        // Simulate freshly installed SteamSetup.exe before first-launch self-update (no bin/cef yet)
+        try Data("MZ".utf8).write(to: steamRoot.appendingPathComponent("steam.exe"))
+        // Pre-seed stale poisoned builtin entries to ensure patchSteamWebHelper actively strips them.
+        let userRegURL = prefix.appendingPathComponent("user.reg")
+        let poisoned = """
+        WINE REGISTRY Version 2
+
+        [Software\\\\Wine\\\\AppDefaults\\\\steamwebhelper.exe\\\\DllOverrides] 1700000000
+        "d3d10core"="builtin"
+        "d3d11"="builtin"
+        "dxgi"="builtin"
+        "custom_keep"="native"
+
+        """
+        try poisoned.write(to: userRegURL, atomically: true, encoding: .utf8)
+
+        let res = try SteamIsolationManager.patchSteamWebHelper(
+            prefixPath: prefix.path,
+            mode: .inProcessDisableGPU,
+            resumeUpdates: true,
+            dxvkSources: nil,
+            disableGPUAccelWebViews: false
+        )
+        XCTAssertFalse(res.dxvkIsolated)
+        XCTAssertFalse(res.gpuAccelWebViewsDisabled)
+
+        let updated = try String(contentsOf: userRegURL, encoding: .utf8)
+        XCTAssertEqual(SteamIsolationManager.staleBuiltinSteamWebHelperOverrideKeys(in: updated), [])
+        let appOverrides = WineRegistryEditor.readSectionValues(
+            in: updated,
+            section: SteamIsolationManager.appDefaultsSection
+        )
+        XCTAssertNil(appOverrides["d3d11"])
+        XCTAssertNil(appOverrides["d3d10core"])
+        XCTAssertNil(appOverrides["dxgi"])
+        XCTAssertEqual(appOverrides["custom_keep"], "native")
+        XCTAssertFalse(SteamIsolationManager.parseGPUAccelWebViewsDisabled(userReg: updated))
+    }
+
+    func testClearStaleBuiltinSteamWebHelperOverridesOfflineAndOnlinePreservesNativeBuiltin() throws {
+        let prefix = tempRoot.appendingPathComponent("SteamHealPfx", isDirectory: true)
+        try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
+        let userRegURL = prefix.appendingPathComponent("user.reg")
+        let poisoned = """
+        WINE REGISTRY Version 2
+
+        [Software\\\\Wine\\\\AppDefaults\\\\steamwebhelper.exe\\\\DllOverrides] 1700000000
+        "d3d10core"="builtin"
+        "d3d11"="b"
+        "dxgi"="native,builtin"
+        "winmm"="native"
+
+        """
+        try poisoned.write(to: userRegURL, atomically: true, encoding: .utf8)
+
+        let detected = SteamIsolationManager.staleBuiltinSteamWebHelperOverrideKeys(in: poisoned)
+        XCTAssertEqual(detected, ["d3d10core", "d3d11"])
+
+        // 1. Online path via mock wine reg delete
+        let binDir = tempRoot.appendingPathComponent("mock-bin-heal", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let logFile = tempRoot.appendingPathComponent("heal-reg.log")
+        let mockWine = binDir.appendingPathComponent("wine")
+        let mockWS = binDir.appendingPathComponent("wineserver")
+        try "#!/bin/sh\nprintf 'WINE|%s\\n' \"$*\" >> \"\(logFile.path)\"\nexit 0\n"
+            .write(to: mockWine, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\nprintf 'WINESERVER|%s\\n' \"$*\" >> \"\(logFile.path)\"\nexit 0\n"
+            .write(to: mockWS, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockWine.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockWS.path)
+
+        let clearedOnline = try SteamIsolationManager.clearStaleBuiltinSteamWebHelperOverrides(
+            prefixPath: prefix.path,
+            wineBinaryPath: mockWine.path,
+            wineserverPath: mockWS.path
+        )
+        XCTAssertEqual(clearedOnline, ["d3d10core", "d3d11"])
+        let cmdLines = try String(contentsOf: logFile, encoding: .utf8)
+            .components(separatedBy: .newlines)
+            .filter { !$0.isEmpty }
+        XCTAssertEqual(cmdLines, [
+            #"WINE|reg delete HKCU\Software\Wine\AppDefaults\steamwebhelper.exe\DllOverrides /v d3d10core /f"#,
+            #"WINE|reg delete HKCU\Software\Wine\AppDefaults\steamwebhelper.exe\DllOverrides /v d3d11 /f"#,
+            "WINESERVER|-w",
+        ])
+
+        // 2. Offline user.reg text cleanup strips builtin/b while preserving native,builtin and winmm
+        let clearedOffline = try SteamIsolationManager.clearStaleBuiltinSteamWebHelperOverrides(
+            prefixPath: prefix.path
+        )
+        XCTAssertEqual(clearedOffline, ["d3d10core", "d3d11"])
+        let afterText = try String(contentsOf: userRegURL, encoding: .utf8)
+        let remaining = WineRegistryEditor.readSectionValues(
+            in: afterText,
+            section: SteamIsolationManager.appDefaultsSection
+        )
+        XCTAssertNil(remaining["d3d10core"])
+        XCTAssertNil(remaining["d3d11"])
+        XCTAssertEqual(remaining["dxgi"], "native,builtin")
+        XCTAssertEqual(remaining["winmm"], "native")
+
+        // 3. Idempotent second pass is a no-op
+        let secondPass = try SteamIsolationManager.clearStaleBuiltinSteamWebHelperOverrides(
+            prefixPath: prefix.path
+        )
+        XCTAssertEqual(secondPass, [])
+    }
 }
