@@ -1149,10 +1149,10 @@ extension BackendService {
         let trimmedVerb = verb.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedVerb.isEmpty else { return }
 
-        let itemPrefix = (item?.runnerMode == .customWine && item?.winePrefix.isEmpty == false)
+        let itemPrefix = (item?.isLegacyCrossOverItem == false && item?.winePrefix.isEmpty == false)
             ? item?.winePrefix
             : nil
-        let lastPrefix = (lastLaunchedItem?.runnerMode == .customWine && lastLaunchedItem?.winePrefix.isEmpty == false)
+        let lastPrefix = (lastLaunchedItem?.isLegacyCrossOverItem == false && lastLaunchedItem?.winePrefix.isEmpty == false)
             ? lastLaunchedItem?.winePrefix
             : nil
         let targetPrefix = itemPrefix

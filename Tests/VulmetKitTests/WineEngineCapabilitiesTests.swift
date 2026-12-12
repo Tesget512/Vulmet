@@ -29,7 +29,7 @@ final class WineEngineCapabilitiesTests: XCTestCase {
         )
     }
 
-    func testChannelClassificationCoversAllSevenChannels() {
+    func testChannelClassificationCoversAllSixStandaloneChannels() {
         XCTAssertEqual(
             WineEngineCapabilities.classifyChannel(
                 name: "WineCX 26.3",
@@ -73,14 +73,6 @@ final class WineEngineCapabilitiesTests: XCTestCase {
                 prerelease: true
             ),
             .wine12RC
-        )
-        XCTAssertEqual(
-            WineEngineCapabilities.classifyChannel(
-                name: "CrossOver 26.3",
-                version: "26.3",
-                wineRoot: "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
-            ),
-            .crossoverReadOnly
         )
         XCTAssertEqual(
             WineEngineCapabilities.classifyChannel(

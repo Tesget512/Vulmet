@@ -18,7 +18,6 @@ extension BackendService {
     func applyCJKFonts(
         prefixPath: String?,
         wineRoot: String?,
-        crossoverBottle: String?,
         mode: String = "noto",
         smooth: String? = nil,
         dpi: Int? = nil,
@@ -26,8 +25,8 @@ extension BackendService {
         progressRange: ClosedRange<Double> = 0.0...1.0
     ) async -> Bool {
         lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
+            lastError = "A Wine container is required."
             return false
         }
         let normalized = (try? WineFontManager.normalizeFontMode(mode)) ?? mode.lowercased()
@@ -223,14 +222,8 @@ extension BackendService {
 
         operations.update(id: operationID, phase: "生成原生别名字库、修正比例度量与注册表…", progress: mapProgress(0.85))
         let effectiveWineRoot = wineRoot ?? preferredWineRoot
-        let resolvedBottleName = crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let wineserverPath: String?
-        if let bottle = resolvedBottleName, !bottle.isEmpty {
-            let cxRoot = bottlesResponse?.bottles.first(where: { $0.bottle == bottle })?.cxRoot
-                ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
-            wineserverPath = URL(fileURLWithPath: cxRoot, isDirectory: true)
-                .appendingPathComponent("bin/wineserver").path
-        } else if !effectiveWineRoot.isEmpty {
+        if !effectiveWineRoot.isEmpty {
             wineserverPath = URL(fileURLWithPath: effectiveWineRoot, isDirectory: true)
                 .appendingPathComponent("bin/wineserver").path
         } else {
@@ -242,9 +235,6 @@ extension BackendService {
                 if let ws = wineserverPath, FileManager.default.isExecutableFile(atPath: ws) {
                     var wsEnv = ProcessInfo.processInfo.environment
                     wsEnv["WINEPREFIX"] = targetRoot
-                    if let bottle = resolvedBottleName, !bottle.isEmpty {
-                        wsEnv["CX_BOTTLE"] = bottle
-                    }
                     _ = Self.runProcessWithTimeoutSync(
                         executable: ws,
                         arguments: ["-w"],
@@ -401,13 +391,12 @@ extension BackendService {
     func applyFontSmooth(
         prefixPath: String?,
         wineRoot: String?,
-        crossoverBottle: String?,
         mode: String
     ) async -> Bool {
         _ = wineRoot
         lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
+            lastError = "A Wine container is required."
             return false
         }
         let operationID = operations.start(
@@ -479,14 +468,13 @@ extension BackendService {
     func importWindowsFontsDirectory(
         prefixPath: String?,
         wineRoot: String?,
-        crossoverBottle: String?,
         directoryURL: URL,
         smooth: String? = nil
     ) async -> Bool {
         _ = wineRoot
         lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
+            lastError = "A Wine container is required."
             return false
         }
         let operationID = operations.start(
@@ -523,8 +511,8 @@ extension BackendService {
         }
     }
 
-    func refreshPrefixFonts(prefixPath: String?, crossoverBottle: String? = nil) async {
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
+    func refreshPrefixFonts(prefixPath: String?) async {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
             selectedPrefixFonts = []
             return
         }
@@ -534,7 +522,7 @@ extension BackendService {
         selectedPrefixFonts = fonts.map(Self.mapManagedFontItem)
     }
 
-    func addCustomFonts(prefixPath: String?, crossoverBottle: String? = nil, urls: [URL]) async -> Bool {
+    func addCustomFonts(prefixPath: String?, urls: [URL]) async -> Bool {
         guard !urls.isEmpty else { return false }
         lastError = nil
         let (validURLs, invalidReasons) = await Task.detached(priority: .userInitiated) { () -> ([URL], [String]) in
@@ -558,8 +546,8 @@ extension BackendService {
         if !invalidReasons.isEmpty {
             appendConsole("[fonts] skipped invalid font(s): \(invalidReasons.joined(separator: "; "))")
         }
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
+            lastError = "A Wine container is required."
             return false
         }
         let operationID = operations.start(
@@ -591,10 +579,10 @@ extension BackendService {
         }
     }
 
-    func removeCustomFont(prefixPath: String?, crossoverBottle: String? = nil, filename: String) async -> Bool {
+    func removeCustomFont(prefixPath: String?, filename: String) async -> Bool {
         lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
+            lastError = "A Wine container is required."
             return false
         }
         let operationID = operations.start(

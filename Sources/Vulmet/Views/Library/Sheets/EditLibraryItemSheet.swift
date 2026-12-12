@@ -167,24 +167,20 @@ struct EditLibraryItemSheet: View {
 
                 if selectedTab == .runner {
                     Section(l10n.t("运行器与容器", "Runner & Container")) {
-                        if canRebindContainer {
-                            Picker(l10n.t("运行模式", "Mode"), selection: $draft.runnerMode) {
-                                ForEach(LaunchTargetMode.allCases) { m in Text(m.title(l10n)).tag(m) }
-                            }
-                            .pickerStyle(.segmented)
-                        } else {
-                            LabeledContent(l10n.t("运行模式", "Mode")) {
-                                Text(draft.runnerMode.title(l10n))
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
+                        if let legacyBottle = draft.legacyCrossOverBottleName {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                Text(l10n.t(
+                                    "此条目原指向已停用的旧版 CrossOver 容器「\(legacyBottle)」。请在下方选择一个独立 Wine 容器并保存以完成迁移。",
+                                    "This item previously targeted a retired CrossOver bottle ('\(legacyBottle)'). Choose a standalone Wine container below and save to migrate."
+                                ))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                             }
                         }
 
-                        if draft.runnerMode == .crossoverBottle {
-                            Picker(l10n.t("CrossOver 容器", "Bottle"), selection: $draft.selectedBottle) {
-                                ForEach(service.bottlesResponse?.bottles ?? []) { b in Text(b.bottle).tag(b.bottle) }
-                            }
-                        } else {
                             Picker(l10n.t("Wine 引擎", "Wine Engine"), selection: $draft.wineRoot) {
                                 Text(l10n.t(
                                     "跟随所属容器（\(containerEffectiveEngineLabel)）",
@@ -202,6 +198,9 @@ struct EditLibraryItemSheet: View {
 
                             if canRebindContainer {
                                 Picker(l10n.t("Wine 容器", "Container"), selection: $draft.winePrefix) {
+                                if draft.winePrefix.isEmpty {
+                                    Text(l10n.t("请选择目标 Wine 容器…", "Select a Wine Container…")).tag("")
+                                }
                                     ForEach(service.prefixes) { p in Text(p.name).tag(p.path) }
                                     if !draft.winePrefix.isEmpty && !service.prefixes.contains(where: { $0.path == draft.winePrefix }) {
                                         Text(draft.winePrefix).tag(draft.winePrefix)
@@ -231,13 +230,11 @@ struct EditLibraryItemSheet: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                     .accessibilityIdentifier("edit-item-container-locked-note")
                             }
-                        }
                     }
 
                     Section(l10n.t("图形后端与区域设置", "Graphics & Locale")) {
                         GraphicsBackendPickerView(
                             selection: $draft.graphicsBackend,
-                            runnerMode: draft.runnerMode,
                             service: service,
                             onNavigateToLayers: { dismiss() }
                         )
@@ -632,10 +629,11 @@ struct EditLibraryItemSheet: View {
                     draft.workingDir = draft.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
                     // Defense-in-depth: strictly preserve container binding for container-bound / Steam items.
                     if !canRebindContainer && !originalWinePrefix.isEmpty {
-                        draft.runnerMode = .customWine
                         draft.winePrefix = originalWinePrefix
+                        draft.legacyCrossOverBottleName = nil
                         draft.containerID = ContainerID.wine(originalWinePrefix).rawValue
-                    } else if draft.runnerMode == .customWine && !draft.winePrefix.isEmpty {
+                    } else if !draft.winePrefix.isEmpty {
+                        draft.legacyCrossOverBottleName = nil
                         draft.containerID = ContainerID.wine(draft.winePrefix).rawValue
                     }
                     if isManagedSteamClient {
@@ -664,7 +662,7 @@ struct EditLibraryItemSheet: View {
     }
 
     private var canRebindContainer: Bool {
-        if draft.runnerMode == .crossoverBottle && originalWinePrefix.isEmpty {
+        if draft.isLegacyCrossOverItem && originalWinePrefix.isEmpty {
             return true
         }
         let effectivePrefix = originalWinePrefix.isEmpty ? draft.winePrefix : originalWinePrefix
@@ -846,10 +844,7 @@ struct EditLibraryItemSheet: View {
         if draft.exePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return l10n.t("可执行文件路径不能为空。", "Executable path cannot be empty.")
         }
-        if draft.runnerMode == .crossoverBottle && draft.selectedBottle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return l10n.t("请选择目标 CrossOver 容器。", "Please select a CrossOver bottle.")
-        }
-        if draft.runnerMode == .customWine && draft.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if draft.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return l10n.t("请选择目标 Wine 容器目录。", "Please select a target Wine prefix.")
         }
         return nil

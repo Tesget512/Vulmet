@@ -36,7 +36,6 @@ func promptAndExportAppShortcut(for item: LibraryItem, service: BackendService, 
 
 struct GraphicsBackendPickerView: View {
     @Binding var selection: GraphicsBackend
-    let runnerMode: LaunchTargetMode
     @ObservedObject var service: BackendService
     let onNavigateToLayers: () -> Void
 
@@ -44,7 +43,7 @@ struct GraphicsBackendPickerView: View {
 
     private var resolution: BackendResolution {
         BackendCompatibility.resolve(
-            containerKind: runnerMode == .crossoverBottle ? .crossover : .wine,
+            containerKind: .wine,
             requested: selection.rawValue,
             installedLayers: service.installedLayerKinds,
             d3dMetalAvailable: service.isD3DMetalAvailable
@@ -79,20 +78,7 @@ struct GraphicsBackendPickerView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 
-            if runnerMode == .crossoverBottle {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(l10n.t(
-                        "CrossOver 容器保留瓶子自身后端；Vulmet 的 D3DMetal/DXVK/DXMT 覆盖仅适用于独立 Wine 容器。",
-                        "CrossOver bottles keep their own backend; Vulmet D3DMetal/DXVK/DXMT overlays apply only to standalone Wine containers."
-                    ))
-                    .font(.caption2)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(6)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.12)))
-            } else if let warning = resolution.warning {
+            if let warning = resolution.warning {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
@@ -127,7 +113,6 @@ struct GraphicsBackendPickerView: View {
             normalizeSelection()
         }
         .onAppear { normalizeSelection() }
-        .onChange(of: runnerMode) { _, _ in normalizeSelection() }
         .onChange(of: service.installedLayerKinds) { _, _ in normalizeSelection() }
     }
 

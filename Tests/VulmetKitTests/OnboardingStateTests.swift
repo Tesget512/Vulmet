@@ -80,46 +80,6 @@ final class OnboardingStateTests: XCTestCase {
         )
     }
 
-    func testReadOnlyCrossOverAloneStillRequiresStandaloneEngineStep() throws {
-        let tmp = try makeTempDir("crossover-only")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-
-        let cxWineRoot = tmp.appendingPathComponent("CrossOver.app/Contents/SharedSupport/CrossOver", isDirectory: true)
-        let cxRunner = cxWineRoot.appendingPathComponent("bin/wine")
-        try makeExecutableBinary(at: cxRunner)
-
-        let cxCandidate = OnboardingEngineCandidate(
-            name: "CrossOver 26.3",
-            wineRoot: cxWineRoot.path,
-            runner: cxRunner.path,
-            flavor: .crossoverReadOnly,
-            isReadOnly: true,
-            isDefault: true
-        )
-
-        let state = OnboardingState.deriveForColdStart(
-            loading: false,
-            engines: [cxCandidate],
-            containerCount: 0,
-            hasCachedSnapshot: false,
-            libraryItemCount: 0,
-            hasLocalContainersOnDisk: false
-        )
-        XCTAssertEqual(state, .needsEngine)
-
-        let preflight = WineEngineReadiness.validateForWinebootInit(
-            selectedEngine: cxCandidate,
-            availableEngines: [cxCandidate]
-        )
-        XCTAssertFalse(preflight.isReady)
-        if case let .incompatibleEngine(reasonZH, reasonEN) = preflight {
-            XCTAssertTrue(reasonZH.contains("CrossOver"))
-            XCTAssertTrue(reasonEN.contains("CrossOver"))
-        } else {
-            XCTFail("Expected incompatibleEngine for read-only CrossOver bundle, got \(preflight)")
-        }
-    }
-
     func testPrepareDefaultContainerWithoutUsableEngineNeverRunsWineboot() throws {
         let tmp = try makeTempDir("missing-engine")
         defer { try? FileManager.default.removeItem(at: tmp) }

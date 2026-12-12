@@ -3,8 +3,13 @@ import Foundation
 public enum WineEngineFlavor: String, Codable, CaseIterable, Equatable, Sendable {
     case winecx
     case gcenx
-    case crossoverReadOnly = "crossover-readonly"
     case custom
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        self = WineEngineFlavor(rawValue: raw) ?? .custom
+    }
 }
 
 public enum WineEngineChannel: String, Codable, CaseIterable, Equatable, Sendable {
@@ -13,8 +18,13 @@ public enum WineEngineChannel: String, Codable, CaseIterable, Equatable, Sendabl
     case gcenxDevel = "gcenx-devel"
     case gcenxStaging = "gcenx-staging"
     case wine12RC = "wine12-rc"
-    case crossoverReadOnly = "crossover-readonly"
     case custom
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        self = WineEngineChannel(rawValue: raw) ?? .custom
+    }
 }
 
 public enum GcenxReleaseChannelFilter: String, CaseIterable, Identifiable, Equatable, Sendable {
@@ -189,13 +199,6 @@ public struct WineEngineCapabilities: Codable, Equatable, Sendable {
             return parsed
         }
 
-        if WineEngineCatalog.isCrossOverBundlePath(wineRoot)
-            || WineEngineCatalog.isCrossOverBundlePath(appPath)
-            || explicitFlavor?.lowercased() == WineEngineFlavor.crossoverReadOnly.rawValue
-            || explicitFlavor?.lowercased() == "crossover" {
-            return .crossoverReadOnly
-        }
-
         let haystack = [name, version, tagName ?? "", wineRoot ?? "", appPath ?? "", explicitFlavor ?? ""]
             .joined(separator: " ")
             .lowercased()
@@ -322,7 +325,7 @@ public struct WineEngineCapabilities: Codable, Equatable, Sendable {
         let hasI386Unix = fm.fileExists(atPath: rootURL.appendingPathComponent("lib/wine/i386-unix").path)
             || fm.fileExists(atPath: rootURL.appendingPathComponent("lib64/wine/i386-unix").path)
 
-        let isCXFamily = channel == .winecx || channel == .winecxPatched || channel == .crossoverReadOnly
+        let isCXFamily = channel == .winecx || channel == .winecxPatched
 
         let ntdllHasMsync = unixDirs.contains { dir in
             binaryContainsASCII(dir.appendingPathComponent("ntdll.so").path, needles: ["WINEMSYNC", "msync_init"])
@@ -400,7 +403,7 @@ public struct WineEngineCapabilities: Codable, Equatable, Sendable {
             explicitFlavor: explicitFlavor,
             prerelease: prerelease
         )
-        let isCXFamily = channel == .winecx || channel == .winecxPatched || channel == .crossoverReadOnly
+        let isCXFamily = channel == .winecx || channel == .winecxPatched
         let majorMinor = parseMajorMinor(from: parsedVer)
         let isRC = prerelease || channel == .wine12RC || isRCString(combined)
         let supportsWoW64 = isCXFamily || (majorMinor?.major ?? 0) >= 9
@@ -521,43 +524,6 @@ public struct WineEngineCapabilities: Codable, Equatable, Sendable {
     }
 }
 
-public struct DetectedCrossOverEngine: Equatable, Sendable {
-    public let name: String
-    public let appPath: String
-    public let wineRoot: String
-    public let runner: String
-    public let version: String
-    public let hasWineserver: Bool
-    public let hasUnixLibs: Bool
-    public let isReadOnly: Bool
-    public let source: String
-    public let flavor: WineEngineFlavor
-
-    public init(
-        name: String,
-        appPath: String,
-        wineRoot: String,
-        runner: String,
-        version: String,
-        hasWineserver: Bool,
-        hasUnixLibs: Bool,
-        isReadOnly: Bool = true,
-        source: String = WineEngineCatalog.crossOverReadOnlySource,
-        flavor: WineEngineFlavor = .crossoverReadOnly
-    ) {
-        self.name = name
-        self.appPath = appPath
-        self.wineRoot = wineRoot
-        self.runner = runner
-        self.version = version
-        self.hasWineserver = hasWineserver
-        self.hasUnixLibs = hasUnixLibs
-        self.isReadOnly = isReadOnly
-        self.source = source
-        self.flavor = flavor
-    }
-}
-
 public struct CuratedWineEngineRelease: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let flavor: WineEngineFlavor
@@ -615,8 +581,6 @@ public struct CuratedWineEngineRelease: Codable, Identifiable, Equatable, Sendab
 }
 
 public enum WineEngineCatalog {
-    public static let defaultCrossOverAppPath = "/Applications/CrossOver.app"
-    public static let crossOverReadOnlySource = "crossover-readonly"
     public static let gcenxRepository = "Gcenx/macOS_Wine_builds"
     public static let wineCXRebasedRepository = "dappermint/winecx-gptk"
 
@@ -661,65 +625,7 @@ public enum WineEngineCatalog {
         return lowered.contains("crossover.app/contents/sharedsupport/crossover")
     }
 
-    /// Detects a local read-only CrossOver.app Wine engine without modifying the app bundle.
-    public static func detectReadOnlyCrossOverEngine(
-        atAppPath appPath: String = defaultCrossOverAppPath
-    ) -> DetectedCrossOverEngine? {
-        let trimmed = appPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        let fm = FileManager.default
-        let appURL = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: appURL.path, isDirectory: &isDir), isDir.boolValue else {
-            return nil
-        }
-
-        let wineRootURL = appURL.appendingPathComponent("Contents/SharedSupport/CrossOver", isDirectory: true).standardizedFileURL
-        var runnerPath: String?
-        for candidate in ["bin/wine", "bin/wine64", "bin/wineloader"] {
-            let full = wineRootURL.appendingPathComponent(candidate).path
-            if fm.isExecutableFile(atPath: full) {
-                runnerPath = full
-                break
-            }
-        }
-        guard let runner = runnerPath else { return nil }
-
-        let hasWineserver = fm.isExecutableFile(atPath: wineRootURL.appendingPathComponent("bin/wineserver").path)
-        let hasUnixLibs = fm.fileExists(atPath: wineRootURL.appendingPathComponent("lib/wine/x86_64-unix").path)
-            || fm.fileExists(atPath: wineRootURL.appendingPathComponent("lib64/wine/x86_64-unix").path)
-
-        var version: String?
-        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
-        if let data = try? Data(contentsOf: plistURL),
-           let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
-            let shortVer = (dict["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let bundleVer = (dict["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let shortVer, !shortVer.isEmpty {
-                version = shortVer
-            } else if let bundleVer, !bundleVer.isEmpty {
-                version = bundleVer
-            }
-        }
-
-        let resolvedVersion = version ?? "Local"
-        let displayName = version.map { "CrossOver \($0)" } ?? "CrossOver"
-        return DetectedCrossOverEngine(
-            name: displayName,
-            appPath: appURL.path,
-            wineRoot: wineRootURL.path,
-            runner: runner,
-            version: resolvedVersion,
-            hasWineserver: hasWineserver,
-            hasUnixLibs: hasUnixLibs,
-            isReadOnly: true,
-            source: crossOverReadOnlySource,
-            flavor: .crossoverReadOnly
-        )
-    }
-
-    /// Read-only engines (including local CrossOver.app) must always run AccelVK through an isolated CoW copy.
+    /// Read-only engines must always run AccelVK through an isolated CoW copy.
     public static func requiresIsolatedAccelVKRuntime(wineRoot: String, isReadOnly: Bool = false) -> Bool {
         isReadOnly || isCrossOverBundlePath(wineRoot)
     }
@@ -730,7 +636,7 @@ public enum WineEngineCatalog {
             return false
         }
         let normalizedSource = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if normalizedSource == crossOverReadOnlySource || normalizedSource == "crossover" || normalizedSource == "applications" {
+        if normalizedSource == "crossover-readonly" || normalizedSource == "crossover" || normalizedSource == "applications" {
             return false
         }
         let stdRoot = URL(fileURLWithPath: wineRoot).standardizedFileURL.path
@@ -752,12 +658,9 @@ public enum WineEngineCatalog {
             if let parsed = WineEngineFlavor(rawValue: raw) {
                 return parsed
             }
-            if raw == "crossover" || raw == "crossover_readonly" || raw == "crossoverreadonly" {
-                return .crossoverReadOnly
+            if raw == "crossover" || raw == "crossover_readonly" || raw == "crossoverreadonly" || raw == "crossover-readonly" {
+                return .custom
             }
-        }
-        if isCrossOverBundlePath(wineRoot) || isCrossOverBundlePath(appPath) {
-            return .crossoverReadOnly
         }
         let haystack = [name, wineRoot, appPath ?? ""].joined(separator: " ").lowercased()
         if haystack.contains("winecx")
@@ -803,9 +706,6 @@ public enum WineEngineCatalog {
         }
         if let gcenx = engines.first(where: { $0.flavor == .gcenx }) {
             return gcenx.wineRoot
-        }
-        if let crossover = engines.first(where: { $0.flavor == .crossoverReadOnly }) {
-            return crossover.wineRoot
         }
         return engines.first?.wineRoot
     }

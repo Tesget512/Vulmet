@@ -42,8 +42,7 @@ public enum DefaultEngineConfigStore {
     public static func writeDefaultWineRoot(
         _ wineRoot: String?,
         supportDir: URL,
-        validateExecutable: Bool = true,
-        allowReadOnlyCrossOver: Bool = false
+        validateExecutable: Bool = true
     ) throws -> String? {
         let fm = FileManager.default
         try fm.createDirectory(at: supportDir, withIntermediateDirectories: true)
@@ -56,7 +55,7 @@ public enum DefaultEngineConfigStore {
         } else {
             let stdURL = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
             let stdPath = stdURL.path
-            if !allowReadOnlyCrossOver && WineEngineCatalog.isCrossOverBundlePath(stdPath) {
+            if WineEngineCatalog.isCrossOverBundlePath(stdPath) {
                 throw DefaultEngineConfigError.protectedCrossOverBundle
             }
             if validateExecutable && !hasValidWineBinary(in: stdURL) {
@@ -121,6 +120,10 @@ public enum DefaultEngineConfigStore {
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        return URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL.path
+        let stdPath = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL.path
+        guard !WineEngineCatalog.isCrossOverBundlePath(stdPath) else {
+            return nil
+        }
+        return stdPath
     }
 }

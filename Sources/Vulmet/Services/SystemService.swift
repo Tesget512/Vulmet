@@ -392,8 +392,7 @@ extension BackendService {
             do {
                 let saved = try DefaultEngineConfigStore.writeDefaultWineRoot(
                     targetRoot,
-                    supportDir: supportDir,
-                    allowReadOnlyCrossOver: true
+                    supportDir: supportDir
                 )
                 return .success(saved)
             } catch {
@@ -404,7 +403,7 @@ extension BackendService {
         case .success(let saved):
             defaultWineEngineRoot = saved ?? targetRoot
             appendConsole("[engine] default Wine engine set to \(engine.name) (\(defaultWineEngineRoot ?? targetRoot))")
-            await refreshBottles()
+            await refreshEngines()
             await refreshDoctor()
             return true
         case .failure(let err):
@@ -422,8 +421,7 @@ extension BackendService {
                 name: prefix.name,
                 followGlobalEngine: prefix.followGlobalEngine,
                 wineRoot: prefix.wineRoot,
-                lastBootedWineRoot: prefix.lastBootedWineRoot,
-                isCrossOver: Self.isCrossOverBottlePath(prefix.path)
+                lastBootedWineRoot: prefix.lastBootedWineRoot
             )
         }
         let itemRecords = store.items.map { item in
@@ -431,8 +429,7 @@ extension BackendService {
                 id: item.id,
                 title: item.title,
                 wineRoot: item.wineRoot,
-                winePrefix: item.winePrefix,
-                isCrossOver: item.runnerMode == .crossoverBottle
+                winePrefix: item.winePrefix
             )
         }
         return EngineMigrationPlanner.plan(containers: containerRecords, items: itemRecords)
@@ -500,8 +497,8 @@ extension BackendService {
             source: engine.source,
             wineRoot: engine.wineRoot,
             isReadOnly: engine.isReadOnly
-        ) && !engine.isReadOnlyCrossOver else {
-            lastError = "只读引擎（如本地 CrossOver.app 或系统应用包）受保护，禁止移除。"
+        ) else {
+            lastError = "只读引擎（如系统应用包）受保护，禁止移除。"
             appendConsole("[engine] blocked removal of read-only engine: \(engine.name) (\(engine.wineRoot))")
             return false
         }
@@ -556,7 +553,7 @@ extension BackendService {
             }
             appendConsole("[engine] removed managed Wine engine \(engine.name) (\(targetDir.path))")
             completeOperationWithAutoDismiss(id: operationID)
-            await refreshBottles()
+            await refreshEngines()
             await refreshDoctor()
             return true
         case .failure(let err):
@@ -799,7 +796,7 @@ extension BackendService {
             detail: release.name,
             autoDismissDelay: 2.0
         )
-        await refreshBottles()
+        await refreshEngines()
         await refreshDoctor()
         return true
     }
@@ -981,7 +978,7 @@ extension BackendService {
             detail: asset.name,
             autoDismissDelay: 2.0
         )
-        await refreshBottles()
+        await refreshEngines()
         await refreshDoctor()
         return true
     }
@@ -1356,7 +1353,7 @@ extension BackendService {
         activeDownloadOperationID = nil
         downloadPhase = ""
         downloadStatusText = ""
-        await refreshBottles()
+        await refreshEngines()
         await refreshDoctor()
         completeOperationWithAutoDismiss(id: operationID)
         return true

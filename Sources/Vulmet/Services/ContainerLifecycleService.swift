@@ -24,40 +24,22 @@ final class LatestLineState: @unchecked Sendable {
 
 @MainActor
 extension BackendService {
-    func refreshBottles() async {
+    func refreshEngines() async {
         let supportDir = vulmetSupportDir
         let runtimePath = resolvedRuntimePath
-        let (native, existingPaths) = await Task.detached(priority: .utility) { () -> (BottlesResponse, Set<String>) in
+        let native = await Task.detached(priority: .utility) { () -> WineEnginesResponse in
             let engines = Self.scanWineEnginesNative(supportDir: supportDir)
-            let (cxInfo, bottlesDir, bottles) = Self.scanCrossOverInfoNative()
-            let fm = FileManager.default
-            let existing = Set(bottles.filter { fm.fileExists(atPath: $0.bottlePath) }.map(\.bottlePath))
             let rtOK = !runtimePath.isEmpty
             let rt = RuntimeSummary(ok: rtOK, runtimeDir: rtOK ? runtimePath : nil, error: nil, missing: nil, badArch: nil)
-            let response = BottlesResponse(
+            return WineEnginesResponse(
                 toolVersion: "Vulmet Native",
                 airconvVersion: 137,
-                bottlesDir: bottlesDir,
-                crossover: cxInfo,
                 wineEngines: engines,
-                runtime: rt,
-                bottles: bottles
+                runtime: rt
             )
-            return (response, existing)
         }.value
-        bottlesResponse = native
-        setExistingBottlePaths(existingPaths)
-        bottlesState = .ready(native)
-        if selectedBottleName.isEmpty || !native.bottles.contains(where: { $0.bottle == selectedBottleName }) {
-            if let first = native.bottles.first { selectBottle(first) }
-        } else if let current = native.bottles.first(where: { $0.bottle == selectedBottleName }) {
-            editedOptions = current.options
-        }
-    }
-
-    func selectBottle(_ info: BottleInfo) {
-        selectedBottleName = info.bottle
-        editedOptions = info.options
+        enginesResponse = native
+        enginesState = .ready(native)
     }
 
     func refreshPrefixes(extraPrefixes: [String] = []) async {
@@ -104,7 +86,7 @@ extension BackendService {
             phase: "停止容器后台进程…",
             cancellable: false
         )
-        await launchPrefixTool(prefixPath: oldPath, wineRoot: nil, crossoverBottle: nil, tool: "kill")
+        await launchPrefixTool(prefixPath: oldPath, wineRoot: nil, tool: "kill")
 
         let registryURL = externalPrefixesRegistryURL
         let result: Result<String, Error> = await Task.detached(priority: .userInitiated) {
@@ -207,7 +189,7 @@ extension BackendService {
             phase: "正在停止容器并打包 .tar.gz…",
             cancellable: false
         )
-        await launchPrefixTool(prefixPath: prefixPath, wineRoot: nil, crossoverBottle: nil, tool: "kill")
+        await launchPrefixTool(prefixPath: prefixPath, wineRoot: nil, tool: "kill")
 
         let result: Result<PrefixArchiveExportResult, Error> = await Task.detached(priority: .userInitiated) {
             do {
@@ -532,7 +514,6 @@ extension BackendService {
             _ = await applyCJKFonts(
                 prefixPath: targetPath,
                 wineRoot: engine.wineRoot,
-                crossoverBottle: nil,
                 mode: fontMode,
                 smooth: fontSmooth,
                 dpi: effectiveDPI,
@@ -625,10 +606,9 @@ extension BackendService {
     nonisolated static func resolveRegistryEngineConfigSync(
         engine: WineEngineInfo?,
         targetRoot: String,
-        isCrossOver: Bool,
         supportDir: URL
     ) -> WineRegistryEngineConfig? {
-        guard !isCrossOver, !isCrossOverBottlePath(targetRoot), let engine else {
+        guard !isCrossOverBottlePath(targetRoot), let engine else {
             return nil
         }
         let sysReg = URL(fileURLWithPath: targetRoot, isDirectory: true)
@@ -735,7 +715,7 @@ extension BackendService {
             return false
         }
 
-        await launchPrefixTool(prefixPath: resolvedTarget.path, wineRoot: nil, crossoverBottle: nil, tool: "kill")
+        await launchPrefixTool(prefixPath: resolvedTarget.path, wineRoot: nil, tool: "kill")
 
         let trashResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
             let bgFM = FileManager.default
@@ -875,7 +855,7 @@ extension BackendService {
         lastError = nil
 
         if usableStandaloneWineEngines.isEmpty {
-            await refreshBottles()
+            await refreshEngines()
         }
 
         switch defaultContainerPreparationAction(autoDownloadEngineIfMissing: autoDownloadEngineIfMissing) {
@@ -908,7 +888,7 @@ extension BackendService {
                 finishOperation(id: op.id, phase: "安装完成", autoDismissDelay: 1.5)
             }
             if usableStandaloneWineEngines.isEmpty {
-                await refreshBottles()
+                await refreshEngines()
             }
             let postDownloadCheck = validateStandaloneEngineForWinebootInit(requestedRoot: "")
             guard let readyEngine = postDownloadCheck.engine else {

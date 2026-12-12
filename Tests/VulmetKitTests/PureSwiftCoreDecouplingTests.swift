@@ -385,7 +385,6 @@ final class PureSwiftCoreDecouplingTests: XCTestCase {
             arguments: ["-windowed"],
             preLaunchCommand: "",
             virtualDesktopResolution: nil,
-            crossoverBottle: nil,
             environment: selectedEnv
         ))
 
@@ -402,7 +401,6 @@ final class PureSwiftCoreDecouplingTests: XCTestCase {
             wineRoot: "/Users/test/Engines/winecx/engine",
             runtimePath: nil,
             cliPath: "",
-            crossoverBottle: nil,
             frameworksDir: "/Users/test/RuntimeCache/WineNoMVK-1234"
         ).script
         XCTAssertFalse(termScript.contains("gptk-x86"))

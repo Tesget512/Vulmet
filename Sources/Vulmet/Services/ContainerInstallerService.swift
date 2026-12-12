@@ -7,10 +7,10 @@ import VulmetKit
 
 @MainActor
 extension BackendService {
-    func linkGreenFolder(prefixPath: String?, crossoverBottle: String?, sourceURL: URL, customName: String? = nil) async -> LinkFolderResponse? {
+    func linkGreenFolder(prefixPath: String?, sourceURL: URL, customName: String? = nil) async -> LinkFolderResponse? {
         lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "No target prefix or CrossOver bottle selected."
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
+            lastError = "No target Wine container selected."
             return nil
         }
         let result: Result<NativeLinkFolderResult, Error> = await Task.detached(priority: .userInitiated) {
@@ -55,8 +55,8 @@ extension BackendService {
         )
     }
 
-    func scanShortcuts(prefixPath: String?, crossoverBottle: String?) async -> [DiscoveredShortcut] {
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
+    func scanShortcuts(prefixPath: String?) async -> [DiscoveredShortcut] {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
             return []
         }
         let native = await Task.detached(priority: .userInitiated) {
@@ -75,39 +75,19 @@ extension BackendService {
 
 
     func inspectUninstallPlan(for item: LibraryItem) -> SoftwareUninstallPlan {
-        if item.runnerMode == .crossoverBottle {
-            let bottleRoot = resolveContainerRoot(prefixPath: nil, crossoverBottle: item.selectedBottle) ?? ""
-            return SoftwareUninstallGuard.inspect(
-                executablePath: item.exePath,
-                prefixPath: bottleRoot,
-                isCrossOverBottle: true,
-                crossoverBottleName: item.selectedBottle
-            )
-        }
         return SoftwareUninstallGuard.inspect(
             executablePath: item.exePath,
-            prefixPath: item.winePrefix,
-            isCrossOverBottle: false,
-            crossoverBottleName: ""
+            prefixPath: item.winePrefix
         )
     }
 
     func launchContainerUninstaller(for item: LibraryItem) async {
-        if item.runnerMode == .crossoverBottle {
-            await launchPrefixTool(
-                prefixPath: nil,
-                wineRoot: nil,
-                crossoverBottle: item.selectedBottle,
-                tool: "uninstaller"
-            )
-        } else {
-            await launchPrefixTool(
-                prefixPath: item.winePrefix,
-                wineRoot: item.wineRoot.isEmpty ? nil : item.wineRoot,
-                crossoverBottle: nil,
-                tool: "uninstaller"
-            )
-        }
+        guard !item.winePrefix.isEmpty else { return }
+        await launchPrefixTool(
+            prefixPath: item.winePrefix,
+            wineRoot: item.wineRoot.isEmpty ? nil : item.wineRoot,
+            tool: "uninstaller"
+        )
     }
 
     func uninstallGreenSymlinkItem(
@@ -209,8 +189,6 @@ extension BackendService {
 
     func runInstallerApp(
         installerURL: URL,
-        mode: LaunchTargetMode,
-        selectedBottle: String,
         wineRoot: String,
         prefixPath: String,
         backend: GraphicsBackend,
@@ -239,8 +217,6 @@ extension BackendService {
 
         guard let ctx = await prepareInstallerLaunchContext(
             installerURL: installerURL,
-            mode: mode,
-            selectedBottle: selectedBottle,
             wineRoot: wineRoot,
             prefixPath: prefixPath,
             autoInit: autoInit,
@@ -297,8 +273,6 @@ extension BackendService {
 
     private func prepareInstallerLaunchContext(
         installerURL: URL,
-        mode: LaunchTargetMode,
-        selectedBottle: String,
         wineRoot: String,
         prefixPath: String,
         autoInit: Bool,
@@ -312,37 +286,7 @@ extension BackendService {
         let launchEnv: [String: String]
         let wineserverPath: String?
 
-        switch mode {
-        case .crossoverBottle:
-            let bottleInfo = bottlesResponse?.bottles.first(where: { $0.bottle == selectedBottle })
-            guard let bottleRoot = bottleInfo?.bottlePath ?? resolveContainerRoot(prefixPath: nil, crossoverBottle: selectedBottle) else {
-                lastError = "CrossOver container not found: \(selectedBottle)"
-                operations.fail(id: operationID, error: lastError ?? "Container not found.")
-                return nil
-            }
-            let cxRoot = bottleInfo?.cxRoot ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
-            let cxWine = URL(fileURLWithPath: cxRoot).appendingPathComponent("bin/wine").path
-            guard FileManager.default.isExecutableFile(atPath: cxWine) else {
-                lastError = "CrossOver Wine executable not found: \(cxWine)"
-                operations.fail(id: operationID, error: lastError ?? "Wine not found.")
-                return nil
-            }
-            targetRoot = bottleRoot
-            executablePath = cxWine
-            launchArgs += ["--bottle", selectedBottle]
-            var env = ProcessInfo.processInfo.environment
-            env["WINEPREFIX"] = bottleRoot
-            env["CX_BOTTLE"] = selectedBottle
-            if !locale.isEmpty {
-                env["LC_ALL"] = locale
-                env["LANG"] = locale
-            }
-            launchEnv = env
-            let ws = URL(fileURLWithPath: cxRoot).appendingPathComponent("bin/wineserver").path
-            wineserverPath = FileManager.default.isExecutableFile(atPath: ws) ? ws : nil
-
-        case .customWine:
-            let trimmedPrefix = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrefix = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedPrefix.isEmpty else {
                 lastError = "目标 Wine 容器路径为空。"
                 operations.fail(id: operationID, error: lastError ?? "Invalid prefix.")
@@ -436,7 +380,6 @@ extension BackendService {
             launchEnv = resolvedEnv
             let ws = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
             wineserverPath = FileManager.default.isExecutableFile(atPath: ws) ? ws : nil
-        }
 
         let driveC = URL(fileURLWithPath: targetRoot, isDirectory: true).appendingPathComponent("drive_c", isDirectory: true)
         let installerArg = WindowsAppDiscovery.hostToWindowsPath(installerURL, driveC: driveC) ?? installerURL.path
@@ -593,7 +536,7 @@ extension BackendService {
         return response
     }
 
-    func cancelActiveInstaller(killPrefix: Bool, prefixPath: String? = nil, wineRoot: String? = nil, crossoverBottle: String? = nil) async {
+    func cancelActiveInstaller(killPrefix: Bool, prefixPath: String? = nil, wineRoot: String? = nil) async {
         installerCancelledByUser = true
         if let proc = installerProcess, proc.isRunning {
             proc.terminate()
@@ -613,7 +556,7 @@ extension BackendService {
             : "\n[Vulmet] Stopped waiting on installer process.\n"
         )
         if killPrefix {
-            await launchPrefixTool(prefixPath: prefixPath, wineRoot: wineRoot, crossoverBottle: crossoverBottle, tool: "kill")
+            await launchPrefixTool(prefixPath: prefixPath, wineRoot: wineRoot, tool: "kill")
         }
     }
 
@@ -635,18 +578,16 @@ extension BackendService {
         }
     }
 
-    func killStuckRedistributables(prefixPath: String?, wineRoot: String?, crossoverBottle: String?) async -> Bool {
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
+    func killStuckRedistributables(prefixPath: String?, wineRoot: String?) async -> Bool {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
             return false
         }
-        let trimmedBottle = crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let isCrossOver = !trimmedBottle.isEmpty
-        let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
+        let engine = resolveWineEngine(forRoot: wineRoot ?? "")
         let supportDir = vulmetSupportDir
 
         appendLiveLog("\n[Vulmet] Checking for stuck redistributable processes in \(targetRoot)...\n")
         let summary = await Task.detached(priority: .userInitiated) { () -> String in
-            let marker = isCrossOver ? "CX_BOTTLE=\(trimmedBottle)" : "WINEPREFIX=\(targetRoot)"
+            let marker = "WINEPREFIX=\(targetRoot)"
             let redistTokens = ["vc_redist", "vcredist", "dxsetup", "dxwebsetup", "msiexec", "ndp4", "dotnetfx"]
             let selfPID = getpid()
             let parentPID = getppid()
@@ -679,7 +620,7 @@ extension BackendService {
             }
 
             var taskkillNote = ""
-            if !isCrossOver, let engine {
+            if let engine {
                 let env = Self.prepareMoltenVKFreeWineEnvironmentSync(
                     engine: engine,
                     prefixPath: targetRoot,
@@ -708,8 +649,8 @@ extension BackendService {
         return true
     }
 
-    func scanInstallNow(prefixPath: String?, crossoverBottle: String?) async -> InstallAppResponse? {
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
+    func scanInstallNow(prefixPath: String?) async -> InstallAppResponse? {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
             return nil
         }
         let hasMatchingSnap = lastInstallSnapshotRoot == targetRoot

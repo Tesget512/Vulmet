@@ -55,7 +55,6 @@ struct WineFontsCard: View {
                             _ = await service.applyCJKFonts(
                                 prefixPath: prefix.path,
                                 wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
-                                crossoverBottle: nil,
                                 mode: "noto",
                                 smooth: nil,
                                 dpi: nil
@@ -193,7 +192,6 @@ struct WineFontsCard: View {
                         _ = await service.applyCJKFonts(
                             prefixPath: prefix.path,
                             wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
-                            crossoverBottle: nil,
                             mode: selectedFontMode.rawValue,
                             smooth: selectedFontSmooth.rawValue,
                             dpi: selectedDPI
@@ -222,7 +220,6 @@ struct WineFontsCard: View {
                         _ = await service.applyCJKFonts(
                             prefixPath: prefix.path,
                             wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
-                            crossoverBottle: nil,
                             mode: "reset",
                             smooth: selectedFontSmooth.rawValue
                         )

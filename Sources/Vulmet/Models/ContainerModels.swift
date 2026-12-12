@@ -1,10 +1,10 @@
 import Foundation
 import VulmetKit
 
-// MARK: - CrossOver Bottle & Wine Engine Models
+// MARK: - Wine Launch Options & Wine Engine Models
 
-/// Per-bottle graphics, sync, and diagnostic toggles persisted in `cxbottle.conf`.
-struct BottleOptions: Codable, Equatable {
+/// Per-item graphics, sync, and diagnostic toggles persisted in `library.json`.
+struct WineLaunchOptions: Codable, Equatable {
     var hud: Bool = false
     var extendedHud: Bool = LibraryItemDefaultOptions.standard.extendedHUD
     var metalfx: Bool = false
@@ -67,42 +67,6 @@ struct BottleOptions: Codable, Equatable {
     }
 }
 
-struct BottleInfo: Codable, Identifiable, Equatable {
-    let bottle: String
-    let bottlePath: String
-    let installed: Bool
-    let cxRoot: String?
-    let cxGraphicsBackend: String?
-    let backupPresent: Bool
-    let checksumOk: Bool?
-    let mismatches: [String]
-    let nativeVcruntimeDllsPresent: Bool?
-    let options: BottleOptions
-    let env: [String: String]
-
-    var id: String { bottlePath }
-
-    enum CodingKeys: String, CodingKey {
-        case bottle
-        case bottlePath = "bottle_path"
-        case installed
-        case cxRoot = "cx_root"
-        case cxGraphicsBackend = "cx_graphics_backend"
-        case backupPresent = "backup_present"
-        case checksumOk = "checksum_ok"
-        case mismatches
-        case nativeVcruntimeDllsPresent = "native_vcruntime_dlls_present"
-        case options
-        case env
-    }
-}
-
-struct CrossOverInfo: Codable, Equatable {
-    let installed: Bool
-    let path: String?
-    let version: String?
-}
-
 struct RuntimeSummary: Codable, Equatable {
     let ok: Bool
     let runtimeDir: String?
@@ -161,12 +125,6 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         )
     }
 
-    var isReadOnlyCrossOver: Bool {
-        engineFlavor == .crossoverReadOnly
-            || source == WineEngineCatalog.crossOverReadOnlySource
-            || WineEngineCatalog.isCrossOverBundlePath(wineRoot)
-    }
-
     var canDelete: Bool {
         WineEngineCatalog.canDeleteEngine(source: source, wineRoot: wineRoot, isReadOnly: isReadOnly)
     }
@@ -182,8 +140,6 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
             return "WineCX"
         case .gcenx:
             return "Gcenx"
-        case .crossoverReadOnly:
-            return l10n.t("CrossOver · 只读复用", "CrossOver · Read-Only")
         case .custom:
             return l10n.t("导入", "Imported")
         }
@@ -200,7 +156,6 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
                 tag = l10n.t("WineCX 推荐", "WineCX Recommended")
             }
         case .gcenx: tag = "Gcenx"
-        case .crossoverReadOnly: tag = l10n.t("CrossOver 只读复用", "CrossOver Read-Only")
         case .custom: tag = l10n.t("自定义", "Custom")
         }
         let defaultMark = isDefault ? l10n.t(" · 默认", " · Default") : ""
@@ -294,59 +249,49 @@ struct WineEngineInfo: Codable, Identifiable, Equatable {
         sha256 = try c.decodeIfPresent(String.self, forKey: .sha256)
         engineId = try c.decodeIfPresent(String.self, forKey: .engineId)
         isReadOnly = try c.decodeIfPresent(Bool.self, forKey: .isReadOnly)
-            ?? (inferred == .crossoverReadOnly
-                || source == WineEngineCatalog.crossOverReadOnlySource
-                || WineEngineCatalog.isCrossOverBundlePath(wineRoot))
+            ?? WineEngineCatalog.isCrossOverBundlePath(wineRoot)
         capabilities = try c.decodeIfPresent(WineEngineCapabilities.self, forKey: .capabilities)
     }
 }
 
-struct BottlesResponse: Codable {
+/// Standalone Wine engines & runtime discovery snapshot.
+/// Tolerantly ignores legacy `bottles`, `bottles_dir`, and `crossover` keys when upgrading from older snapshots.
+struct WineEnginesResponse: Codable, Equatable {
     let toolVersion: String
     let airconvVersion: Int
-    let bottlesDir: String
-    let crossover: CrossOverInfo
     let wineEngines: [WineEngineInfo]
     let runtime: RuntimeSummary
-    let bottles: [BottleInfo]
 
     init(
         toolVersion: String,
         airconvVersion: Int,
-        bottlesDir: String,
-        crossover: CrossOverInfo,
         wineEngines: [WineEngineInfo],
-        runtime: RuntimeSummary,
-        bottles: [BottleInfo]
+        runtime: RuntimeSummary
     ) {
         self.toolVersion = toolVersion
         self.airconvVersion = airconvVersion
-        self.bottlesDir = bottlesDir
-        self.crossover = crossover
         self.wineEngines = wineEngines
         self.runtime = runtime
-        self.bottles = bottles
     }
 
     enum CodingKeys: String, CodingKey {
         case toolVersion = "tool_version"
         case airconvVersion = "airconv_version"
-        case bottlesDir = "bottles_dir"
-        case crossover
         case wineEngines = "wine_engines"
         case runtime
-        case bottles
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        toolVersion = try c.decode(String.self, forKey: .toolVersion)
-        airconvVersion = try c.decode(Int.self, forKey: .airconvVersion)
-        bottlesDir = try c.decode(String.self, forKey: .bottlesDir)
-        crossover = try c.decode(CrossOverInfo.self, forKey: .crossover)
-        wineEngines = try c.decodeIfPresent([WineEngineInfo].self, forKey: .wineEngines) ?? []
-        runtime = try c.decode(RuntimeSummary.self, forKey: .runtime)
-        bottles = try c.decode([BottleInfo].self, forKey: .bottles)
+        toolVersion = try c.decodeIfPresent(String.self, forKey: .toolVersion) ?? ""
+        airconvVersion = try c.decodeIfPresent(Int.self, forKey: .airconvVersion) ?? 0
+        let rawEngines = try c.decodeIfPresent([WineEngineInfo].self, forKey: .wineEngines) ?? []
+        wineEngines = rawEngines.filter {
+            !WineEngineCatalog.isCrossOverBundlePath($0.wineRoot)
+                && !WineEngineCatalog.isCrossOverBundlePath($0.appPath)
+        }
+        runtime = try c.decodeIfPresent(RuntimeSummary.self, forKey: .runtime)
+            ?? RuntimeSummary(ok: false, runtimeDir: nil, error: nil, missing: nil, badArch: nil)
     }
 }
 

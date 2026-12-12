@@ -104,7 +104,7 @@ final class LiveProcessSyncService {
         let storeItems = boundStore?.items ?? []
 
         var candidateItems: [LibraryItem] = storeItems.filter {
-            $0.runnerMode == .customWine && !$0.winePrefix.isEmpty
+            !$0.isLegacyCrossOverItem && !$0.winePrefix.isEmpty
         }
         if let virtualSteam = service.steamProductItem,
            !virtualSteam.winePrefix.isEmpty,
@@ -112,7 +112,7 @@ final class LiveProcessSyncService {
             candidateItems.append(virtualSteam)
         }
         for tracked in handoffSessions.values where !candidateItems.contains(where: { $0.id == tracked.item.id }) {
-            if tracked.item.runnerMode == .customWine && !tracked.item.winePrefix.isEmpty {
+            if !tracked.item.isLegacyCrossOverItem && !tracked.item.winePrefix.isEmpty {
                 candidateItems.append(tracked.item)
             }
         }

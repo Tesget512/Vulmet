@@ -347,7 +347,6 @@ extension BackendService {
                 let fontsOK = await applyCJKFonts(
                     prefixPath: steamPrefixURL.path,
                     wineRoot: engine.wineRoot,
-                    crossoverBottle: nil,
                     mode: "noto",
                     smooth: nil,
                     dpi: targetDPI,
@@ -586,7 +585,7 @@ extension BackendService {
     ) async {
         let normalizedPrefix = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
         let alreadyInLibrary = store.items.contains { item in
-            guard item.runnerMode == .customWine, !item.isSteamGame else { return false }
+            guard !item.isLegacyCrossOverItem, !item.isSteamGame else { return false }
             let itemPrefix = ContainerProcessMonitor.normalizePrefixPath(item.winePrefix)
             guard itemPrefix == normalizedPrefix else { return false }
             return item.isManagedSteamClient || SteamCompat.isSteamExecutable(item.exePath)
@@ -635,7 +634,6 @@ extension BackendService {
             workingDir: windowsWorkDir,
             arguments: "",
             iconPath: extractedIcon,
-            runnerMode: .customWine,
             wineRoot: "",
             winePrefix: prefixPath,
             graphicsBackend: recommendedDefaultBackend(isElectron: false),
@@ -836,7 +834,6 @@ extension BackendService {
             exePath: steamExe,
             workingDir: steamRoot.path,
             arguments: Self.joinShellArgs(scaled.args),
-            runnerMode: .customWine,
             wineRoot: configuredWineRoot,
             winePrefix: prefixURL.path,
             graphicsBackend: effectiveBackend,
@@ -1028,7 +1025,7 @@ extension BackendService {
     func discoverSteamContainers(libraryItems: [LibraryItem] = []) async -> [DiscoveredSteamContainer] {
         let knownPrefixes = prefixes.map { (path: $0.path, name: $0.name) }
         let itemHints: [(prefixPath: String, exePath: String, workingDir: String)] = libraryItems.compactMap { item in
-            guard item.runnerMode == .customWine, !item.winePrefix.isEmpty else { return nil }
+            guard !item.isLegacyCrossOverItem, !item.winePrefix.isEmpty else { return nil }
             guard item.isSteamClient || item.isSteamGame else { return nil }
             return (item.winePrefix, item.exePath, item.workingDir)
         }
@@ -1169,7 +1166,6 @@ extension BackendService {
                 exePath: steamExe,
                 workingDir: steamRoot.path,
                 arguments: "-silent -applaunch \(game.appid)",
-                runnerMode: .customWine,
                 wineRoot: "",
                 winePrefix: normPrefix,
                 graphicsBackend: defaultBackend,

@@ -38,6 +38,12 @@ final class LibraryStore: ObservableObject {
             decoder.dateDecodingStrategy = .iso8601
             var decoded = try decoder.decode([LibraryItem].self, from: data)
             var dirty = false
+            if let rawText = String(data: data, encoding: .utf8),
+               rawText.contains("\"runnerMode\"")
+                || rawText.contains("\"selectedBottle\"")
+                || rawText.contains("CrossOver.app") {
+                dirty = true
+            }
             // Backfill identity fields for older entries and strip stray NUL bytes from imported shortcuts
             // so process launch argv and container filtering stay deterministic.
             for idx in decoded.indices {
@@ -45,8 +51,16 @@ final class LibraryStore: ObservableObject {
                     decoded[idx].productID = decoded[idx].resolvedProductID
                     dirty = true
                 }
-                if decoded[idx].containerID.isEmpty {
+                if decoded[idx].containerID.isEmpty && !decoded[idx].isLegacyCrossOverItem {
                     decoded[idx].containerID = decoded[idx].resolvedContainerID.rawValue
+                    dirty = true
+                }
+                if LegacyCrossOverMigration.isProtectedCrossOverPath(decoded[idx].wineRoot) {
+                    decoded[idx].wineRoot = ""
+                    dirty = true
+                }
+                if LegacyCrossOverMigration.isProtectedCrossOverPath(decoded[idx].winePrefix) {
+                    decoded[idx].winePrefix = ""
                     dirty = true
                 }
                 if decoded[idx].arguments.contains("\0") {
@@ -169,7 +183,7 @@ final class LibraryStore: ObservableObject {
     func items(forPrefixPath prefixPath: String) -> [LibraryItem] {
         let target = normalizedPath(prefixPath)
         return items.filter {
-            $0.runnerMode == .customWine && !$0.winePrefix.isEmpty && normalizedPath($0.winePrefix) == target
+            !$0.isLegacyCrossOverItem && !$0.winePrefix.isEmpty && normalizedPath($0.winePrefix) == target
         }
     }
 
@@ -314,7 +328,7 @@ final class LibraryStore: ObservableObject {
         guard oldStd != newStd else { return 0 }
         var updatedCount = 0
         for idx in items.indices {
-            guard items[idx].runnerMode == .customWine,
+            guard !items[idx].isLegacyCrossOverItem,
                   !items[idx].winePrefix.isEmpty,
                   normalizedPath(items[idx].winePrefix) == oldStd else {
                 continue
@@ -364,7 +378,15 @@ final class LibraryStore: ObservableObject {
         if item.productID.isEmpty {
             item.productID = item.resolvedProductID
         }
-        if item.containerID.isEmpty {
+        if LegacyCrossOverMigration.isProtectedCrossOverPath(item.wineRoot) {
+            item.wineRoot = ""
+        }
+        if !item.winePrefix.isEmpty && !LegacyCrossOverMigration.isProtectedCrossOverPath(item.winePrefix) {
+            item.legacyCrossOverBottleName = nil
+            if item.containerID.isEmpty || item.containerID.lowercased().hasPrefix("crossover:") {
+                item.containerID = ContainerID.wine(item.winePrefix).rawValue
+            }
+        } else if item.containerID.isEmpty && !item.isLegacyCrossOverItem {
             item.containerID = item.resolvedContainerID.rawValue
         }
     }

@@ -39,17 +39,6 @@ public enum BackendCompatibility {
     ) -> BackendResolution {
         let requested = GraphicsBackendKind(rawValue: rawRequested) ?? .d3dmetal
 
-        if containerKind == .crossover {
-            return BackendResolution(
-                requested: requested,
-                effective: .wine,
-                allowed: [.wine],
-                warning: requested == .wine
-                    ? nil
-                    : "CrossOver containers keep their bottle backend."
-            )
-        }
-
         var allowed: [GraphicsBackendKind] = []
         if installedLayers.contains(GraphicsBackendKind.accelvk.rawValue) {
             allowed.append(.accelvk)

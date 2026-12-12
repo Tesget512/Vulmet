@@ -28,9 +28,6 @@ struct ContainersView: View {
             if requested.rawValue.hasPrefix("wine:") {
                 return .wine(String(requested.rawValue.dropFirst("wine:".count)))
             }
-            if requested.rawValue.hasPrefix("crossover:") {
-                return .crossover(String(requested.rawValue.dropFirst("crossover:".count)))
-            }
         }
         if !service.selectedPrefixPath.isEmpty,
            service.prefixes.contains(where: { $0.path == service.selectedPrefixPath }) {
@@ -39,20 +36,12 @@ struct ContainersView: View {
         if let prefix = service.prefixes.first {
             return .wine(prefix.path)
         }
-        if let bottle = service.bottlesResponse?.bottles.first {
-            return .crossover(bottle.bottle)
-        }
         return nil
     }
 
     private var selectedPrefix: PrefixSummary? {
         guard case let .wine(path) = selection else { return nil }
         return service.prefixes.first(where: { $0.path == path })
-    }
-
-    private var selectedBottle: BottleInfo? {
-        guard case let .crossover(name) = selection else { return nil }
-        return service.bottlesResponse?.bottles.first(where: { $0.bottle == name })
     }
 
     private var activeWinePrefixPath: String? {
@@ -90,16 +79,10 @@ struct ContainersView: View {
         .onChange(of: service.prefixes.map(\.path)) { _, _ in
             ensureSelection()
         }
-        .onChange(of: service.bottlesResponse?.bottles.map(\.bottle)) { _, _ in
-            ensureSelection()
-        }
         .onChange(of: service.selectedPrefixPath) { oldPath, path in
             guard oldPath != path,
                   !path.isEmpty,
                   service.prefixes.contains(where: { $0.path == path }) else {
-                return
-            }
-            if oldPath.isEmpty, case .crossover = selection {
                 return
             }
             let target = ContainerSelection.wine(path)
@@ -151,8 +134,8 @@ struct ContainersView: View {
     private var headerBar: some View {
         HStack(spacing: 10) {
             Text(l10n.t(
-                "Wine 容器 \(service.prefixes.count) · CrossOver \(service.bottlesResponse?.bottles.count ?? 0)",
-                "Wine \(service.prefixes.count) · CrossOver \(service.bottlesResponse?.bottles.count ?? 0)"
+                "\(service.prefixes.count) 个 Wine 容器",
+                "\(service.prefixes.count) Wine container(s)"
             ))
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -270,35 +253,6 @@ struct ContainersView: View {
                     }
                 }
             }
-
-            Section(l10n.t("CrossOver 容器", "CrossOver Containers")) {
-                let bottles = service.bottlesResponse?.bottles ?? []
-                if bottles.isEmpty {
-                    Text(l10n.t("未检测到 CrossOver 容器", "No CrossOver bottles"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(bottles) { bottle in
-                        HStack(spacing: 9) {
-                            Image(systemName: bottle.installed ? "checkmark.seal.fill" : "shippingbox")
-                                .foregroundStyle(bottle.installed ? Color.green : Color.secondary)
-                                .frame(width: 18)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(bottle.bottle)
-                                    .font(.subheadline.weight(.medium))
-                                    .lineLimit(1)
-                                Text(bottle.installed ? "D3DMetal-x86" : l10n.t("原生容器", "Stock Bottle"))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.vertical, 2)
-                        .tag(ContainerSelection.crossover(bottle.bottle))
-                    }
-                }
-            }
         }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
@@ -315,19 +269,13 @@ struct ContainersView: View {
                 onRequestRename: { showRenamePrefix = true },
                 onRequestDelete: { showDeletePrefix = true }
             )
-        } else if let bottle = selectedBottle {
-            CrossOverContainerDetailView(
-                service: service,
-                store: store,
-                bottle: bottle
-            )
         } else {
             ContentUnavailableView(
                 l10n.t("选择一个容器", "Select a Container"),
                 systemImage: "shippingbox",
                 description: Text(l10n.t(
-                    "从左侧选择 Wine 容器或 CrossOver 容器。",
-                    "Choose a Wine or CrossOver container from the sidebar."
+                    "从左侧选择一个 Wine 容器，或点击右上角新建容器。",
+                    "Choose a Wine container from the sidebar or create a new one."
                 ))
             )
         }
@@ -343,8 +291,6 @@ struct ContainersView: View {
             nextSelection = .wine(service.selectedPrefixPath)
         } else if let prefix = service.prefixes.first {
             nextSelection = .wine(prefix.path)
-        } else if let bottle = service.bottlesResponse?.bottles.first {
-            nextSelection = .crossover(bottle.bottle)
         } else {
             nextSelection = nil
         }
@@ -357,8 +303,6 @@ struct ContainersView: View {
         switch candidate {
         case let .wine(path):
             return service.prefixes.contains(where: { $0.path == path })
-        case let .crossover(name):
-            return service.bottlesResponse?.bottles.contains(where: { $0.bottle == name }) ?? false
         case nil:
             return false
         }
@@ -370,8 +314,6 @@ struct ContainersView: View {
         let target: ContainerSelection?
         if requested.rawValue.hasPrefix("wine:") {
             target = .wine(String(requested.rawValue.dropFirst("wine:".count)))
-        } else if requested.rawValue.hasPrefix("crossover:") {
-            target = .crossover(String(requested.rawValue.dropFirst("crossover:".count)))
         } else {
             target = nil
         }
@@ -385,11 +327,6 @@ struct ContainersView: View {
         case let .wine(path):
             if service.selectedPrefixPath != path {
                 service.selectedPrefixPath = path
-            }
-        case let .crossover(name):
-            if let bottle = service.bottlesResponse?.bottles.first(where: { $0.bottle == name }),
-               service.selectedBottleName != bottle.bottle {
-                service.selectBottle(bottle)
             }
         case nil:
             break

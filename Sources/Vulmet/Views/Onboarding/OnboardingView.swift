@@ -164,21 +164,6 @@ struct OnboardingView: View {
                 )
             ) {
                 VStack(alignment: .leading, spacing: 12) {
-                    if service.hasReadOnlyCrossOverOnly {
-                        HStack(alignment: .top, spacing: 6) {
-                            Image(systemName: "info.circle.fill")
-                                .foregroundStyle(.secondary)
-                                .padding(.top, 1)
-                            Text(l10n.t(
-                                "已检测到本机 CrossOver.app（只读商业版），其内置启动器仅限 CrossOver Bottle 使用，独立容器需先安装开源 Wine 引擎。",
-                                "Detected local CrossOver.app (read-only). Its launcher only runs CrossOver bottles, so an open-source Wine engine is needed for standalone containers."
-                            ))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-
                     engineSelectorSection
 
                     HStack(spacing: 10) {

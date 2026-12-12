@@ -25,10 +25,8 @@ final class BackendService: ObservableObject {
     nonisolated static let steamClientItemID = UUID(uuidString: "57E4A100-0000-4000-8000-000000000001")!
     private static let globalSteamAntiFlickerDefaultsKey = VulmetDefaults.Keys.globalSteamAntiFlicker
 
-    @Published var bottlesResponse: BottlesResponse?
-    @Published var bottlesState: ResourceState<BottlesResponse> = .loading
-    @Published var selectedBottleName: String = ""
-    @Published var editedOptions: BottleOptions = BottleOptions()
+    @Published var enginesResponse: WineEnginesResponse?
+    @Published var enginesState: ResourceState<WineEnginesResponse> = .loading
 
     @Published var doctorResponse: DoctorResponse?
     @Published var doctorState: ResourceState<DoctorResponse> = .loading
@@ -133,7 +131,6 @@ final class BackendService: ObservableObject {
     @Published var containerTemplateCount: Int = 0
     @Published private(set) var hasActiveOperation: Bool = false
     @Published private(set) var hasLocalContainersOnDisk: Bool = false
-    @Published private(set) var existingBottlePaths: Set<String> = []
     @Published private(set) var itemHealthIssues: [UUID: LibraryItemIssue] = [:]
     var itemHealthCheckedKeys: [UUID: String] = [:]
     var itemHealthPendingIDs: Set<UUID> = []
@@ -256,7 +253,7 @@ final class BackendService: ObservableObject {
     }
 
     var detectedWineEngines: [WineEngineInfo] {
-        if let engines = bottlesResponse?.wineEngines, !engines.isEmpty {
+        if let engines = enginesResponse?.wineEngines, !engines.isEmpty {
             return engines
         }
         return doctorResponse?.wineEngines ?? []
@@ -281,10 +278,6 @@ final class BackendService: ObservableObject {
         detectedWineEngines.filter {
             WineEngineReadiness.isUsableForStandaloneContainerInit(Self.onboardingCandidate(for: $0))
         }
-    }
-
-    var hasReadOnlyCrossOverOnly: Bool {
-        usableStandaloneWineEngines.isEmpty && detectedWineEngines.contains(where: \.isReadOnlyCrossOver)
     }
 
     var preferredStandaloneWineEngine: WineEngineInfo? {
@@ -356,11 +349,11 @@ final class BackendService: ObservableObject {
     }
 
     var coreResourceLoading: Bool {
-        bottlesState.isLoading || prefixesState.isLoading || steamState.isLoading
+        enginesState.isLoading || prefixesState.isLoading || steamState.isLoading
     }
 
     var coreResourceFailure: String? {
-        bottlesState.error ?? prefixesState.error ?? steamState.error
+        enginesState.error ?? prefixesState.error ?? steamState.error
     }
 
     var onboardingState: OnboardingState {
@@ -419,12 +412,6 @@ final class BackendService: ObservableObject {
     func setHasLocalContainersOnDisk(_ value: Bool) {
         if hasLocalContainersOnDisk != value {
             hasLocalContainersOnDisk = value
-        }
-    }
-
-    func setExistingBottlePaths(_ paths: Set<String>) {
-        if existingBottlePaths != paths {
-            existingBottlePaths = paths
         }
     }
 
@@ -489,7 +476,7 @@ final class BackendService: ObservableObject {
     }
 
     var containerRecords: [ContainerRecord] {
-        let wines = prefixes.map {
+        prefixes.map {
             ContainerRecord(
                 id: .wine($0.path),
                 name: $0.name,
@@ -504,17 +491,6 @@ final class BackendService: ObservableObject {
                 )
             )
         }
-        let bottles = (bottlesResponse?.bottles ?? []).map {
-            ContainerRecord(
-                id: .crossover($0.bottle),
-                name: $0.bottle,
-                path: $0.bottlePath,
-                kind: .crossover,
-                ready: existingBottlePaths.contains($0.bottlePath),
-                backend: .wine
-            )
-        }
-        return wines + bottles
     }
 
     var steamProductItem: LibraryItem? {
@@ -533,7 +509,6 @@ final class BackendService: ObservableObject {
             workingDir: root,
             arguments: "",
             iconPath: "",
-            runnerMode: .customWine,
             wineRoot: "",
             winePrefix: managedSteamPrefixURL.path,
             graphicsBackend: recommendedDefaultBackend(isElectron: false),
@@ -547,7 +522,7 @@ final class BackendService: ObservableObject {
 
     func backendResolution(for item: LibraryItem) -> BackendResolution {
         BackendCompatibility.resolve(
-            containerKind: item.runnerMode == .crossoverBottle ? .crossover : .wine,
+            containerKind: .wine,
             requested: item.graphicsBackend.rawValue,
             installedLayers: installedLayerKinds,
             d3dMetalAvailable: isD3DMetalAvailable
@@ -608,7 +583,8 @@ final class BackendService: ObservableObject {
             legacyKey: VulmetDefaults.Keys.legacyManagedSteamPrefixPath
         )?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           !saved.isEmpty {
+           !saved.isEmpty,
+           !LegacyCrossOverMigration.isProtectedCrossOverPath(saved) {
             return URL(fileURLWithPath: saved, isDirectory: true).standardizedFileURL
         }
         return defaultPrefixesRoot.appendingPathComponent("Steam", isDirectory: true)
@@ -737,7 +713,7 @@ final class BackendService: ObservableObject {
     // MARK: - Startup Snapshot (Stale-While-Revalidate) & Concurrent Refresh
 
     struct VulmetStartupSnapshot: Codable {
-        let bottlesResponse: BottlesResponse?
+        let enginesResponse: WineEnginesResponse?
         let prefixesDir: String
         let prefixes: [PrefixSummary]
         let layersDir: String
@@ -745,6 +721,67 @@ final class BackendService: ObservableObject {
         let doctorResponse: DoctorResponse?
         let cacheResponse: CacheStatusResponse?
         let steamStatus: SteamStatus?
+
+        enum CodingKeys: String, CodingKey {
+            case enginesResponse
+            case bottlesResponse
+            case prefixesDir
+            case prefixes
+            case layersDir
+            case graphicsLayers
+            case doctorResponse
+            case cacheResponse
+            case steamStatus
+        }
+
+        init(
+            enginesResponse: WineEnginesResponse?,
+            prefixesDir: String,
+            prefixes: [PrefixSummary],
+            layersDir: String,
+            graphicsLayers: [GraphicsLayerStatus],
+            doctorResponse: DoctorResponse?,
+            cacheResponse: CacheStatusResponse?,
+            steamStatus: SteamStatus?
+        ) {
+            self.enginesResponse = enginesResponse
+            self.prefixesDir = prefixesDir
+            self.prefixes = prefixes
+            self.layersDir = layersDir
+            self.graphicsLayers = graphicsLayers
+            self.doctorResponse = doctorResponse
+            self.cacheResponse = cacheResponse
+            self.steamStatus = steamStatus
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            if let modern = try c.decodeIfPresent(WineEnginesResponse.self, forKey: .enginesResponse) {
+                enginesResponse = modern
+            } else {
+                // Tolerate legacy `ui-snapshot-v1.json` payloads that stored `bottlesResponse`
+                enginesResponse = try c.decodeIfPresent(WineEnginesResponse.self, forKey: .bottlesResponse)
+            }
+            prefixesDir = try c.decodeIfPresent(String.self, forKey: .prefixesDir) ?? ""
+            prefixes = try c.decodeIfPresent([PrefixSummary].self, forKey: .prefixes) ?? []
+            layersDir = try c.decodeIfPresent(String.self, forKey: .layersDir) ?? ""
+            graphicsLayers = try c.decodeIfPresent([GraphicsLayerStatus].self, forKey: .graphicsLayers) ?? []
+            doctorResponse = try c.decodeIfPresent(DoctorResponse.self, forKey: .doctorResponse)
+            cacheResponse = try c.decodeIfPresent(CacheStatusResponse.self, forKey: .cacheResponse)
+            steamStatus = try c.decodeIfPresent(SteamStatus.self, forKey: .steamStatus)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encodeIfPresent(enginesResponse, forKey: .enginesResponse)
+            try c.encode(prefixesDir, forKey: .prefixesDir)
+            try c.encode(prefixes, forKey: .prefixes)
+            try c.encode(layersDir, forKey: .layersDir)
+            try c.encode(graphicsLayers, forKey: .graphicsLayers)
+            try c.encodeIfPresent(doctorResponse, forKey: .doctorResponse)
+            try c.encodeIfPresent(cacheResponse, forKey: .cacheResponse)
+            try c.encodeIfPresent(steamStatus, forKey: .steamStatus)
+        }
     }
 
     var startupSnapshotURL: URL {
@@ -756,14 +793,9 @@ final class BackendService: ObservableObject {
             return
         }
         hasCachedStartupSnapshot = true
-        if let bottles = snap.bottlesResponse {
-            bottlesResponse = bottles
-            bottlesState = .ready(bottles)
-            existingBottlePaths = Set(bottles.bottles.map(\.bottlePath))
-            if selectedBottleName.isEmpty, let first = bottles.bottles.first {
-                selectedBottleName = first.bottle
-                editedOptions = first.options
-            }
+        if let engines = snap.enginesResponse {
+            enginesResponse = engines
+            enginesState = .ready(engines)
         }
         if !snap.prefixesDir.isEmpty {
             prefixesDir = snap.prefixesDir
@@ -799,7 +831,7 @@ final class BackendService: ObservableObject {
 
     func saveStartupSnapshot() {
         let snapshot = VulmetStartupSnapshot(
-            bottlesResponse: bottlesResponse,
+            enginesResponse: enginesResponse,
             prefixesDir: prefixesDir,
             prefixes: prefixes,
             layersDir: layersDir,
@@ -827,7 +859,7 @@ final class BackendService: ObservableObject {
             SteamCompat.inspectHostsFile()
         }.value
 
-        if bottlesResponse == nil { bottlesState = .loading }
+        if enginesResponse == nil { enginesState = .loading }
         if !prefixesState.isReady { prefixesState = .loading }
         if !layersState.isReady { layersState = .loading }
         if doctorResponse == nil { doctorState = .loading }
@@ -836,7 +868,7 @@ final class BackendService: ObservableObject {
 
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.refreshLayers() }
-            group.addTask { await self.refreshBottles() }
+            group.addTask { await self.refreshEngines() }
             group.addTask { await self.refreshPrefixes(extraPrefixes: extraPrefixes) }
             group.addTask { await self.refreshDoctor() }
             group.addTask { await self.refreshCache() }

@@ -45,7 +45,7 @@ struct EngineSettingsView: View {
                 Spacer(minLength: 0)
                 Button {
                     Task {
-                        await service.refreshBottles()
+                        await service.refreshEngines()
                         await service.refreshDoctor()
                         if !rebasedStore.releases.isEmpty {
                             await rebasedStore.fetchReleases(using: service)
@@ -244,8 +244,8 @@ struct EngineSettingsView: View {
             if let target = pendingDefaultEngine {
                 let plan = pendingDefaultPlan ?? service.buildEngineMigrationPlan(store: store)
                 Text(l10n.t(
-                    "检测到 \(plan.containersToFollowGlobal.count) 个托管容器与 \(plan.itemsToInheritContainer.count) 个已安装程序仍绑定历史引擎路径。切为「跟随默认引擎」后，后续切换默认引擎时将自动无缝跟随并保留全部容器数据；不会改动 CrossOver 只读条目。",
-                    "Detected \(plan.containersToFollowGlobal.count) managed container(s) and \(plan.itemsToInheritContainer.count) app(s) with explicit engine paths. Switching them to Follow Default keeps all prefix data intact and skips read-only CrossOver entries."
+                    "检测到 \(plan.containersToFollowGlobal.count) 个托管容器与 \(plan.itemsToInheritContainer.count) 个已安装程序仍绑定历史引擎路径。切为「跟随默认引擎」后，后续切换默认引擎时将自动无缝跟随并保留全部容器数据。",
+                    "Detected \(plan.containersToFollowGlobal.count) managed container(s) and \(plan.itemsToInheritContainer.count) app(s) with explicit engine paths. Switching them to Follow Default keeps all prefix data intact."
                 ))
                 .accessibilityLabel(target.name)
             }
@@ -273,8 +273,8 @@ struct EngineSettingsView: View {
             let plan = unifyPlan ?? service.buildEngineMigrationPlan(store: store)
             if plan.hasPendingChanges {
                 Text(l10n.t(
-                    "将把 \(plan.containersToFollowGlobal.count) 个托管容器设为「跟随全局默认」、并将 \(plan.itemsToInheritContainer.count) 个已安装程序设为「跟随所属容器」。不会修改任何 C 盘文件、存档或 CrossOver 只读条目。",
-                    "Will set \(plan.containersToFollowGlobal.count) managed container(s) to Follow Global Default and \(plan.itemsToInheritContainer.count) app(s) to Follow Container. C: drive files, saves, and CrossOver entries remain untouched."
+                    "将把 \(plan.containersToFollowGlobal.count) 个托管容器设为「跟随全局默认」、并将 \(plan.itemsToInheritContainer.count) 个已安装程序设为「跟随所属容器」。不会修改任何 C 盘文件或存档。",
+                    "Will set \(plan.containersToFollowGlobal.count) managed container(s) to Follow Global Default and \(plan.itemsToInheritContainer.count) app(s) to Follow Container. C: drive files and saves remain untouched."
                 ))
             } else {
                 Text(l10n.t(
@@ -309,21 +309,6 @@ struct EngineSettingsView: View {
                     BadgeChip(text: engine.flavorBadge(l10n), tint: flavorTint(flavor))
                     if engine.isDefault || isPreferred {
                         BadgeChip(text: l10n.t("默认", "Default"), tint: .accentColor)
-                    }
-                }
-
-                if engine.isReadOnlyCrossOver {
-                    HStack(spacing: 4) {
-                        Image(systemName: "lock.shield")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                        Text(l10n.t(
-                            "只读复用 · 零修改本体 · AccelVK 启动时自动通过 CoW 隔离副本运行",
-                            "Read-Only Reuse · Untouched App Bundle · Runs AccelVK via isolated CoW copy at launch"
-                        ))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
@@ -816,7 +801,6 @@ struct EngineSettingsView: View {
         switch flavor {
         case .winecx: return "checkmark.seal.fill"
         case .gcenx: return "shippingbox.fill"
-        case .crossoverReadOnly: return "lock.shield.fill"
         case .custom: return "wrench.and.screwdriver.fill"
         }
     }
@@ -825,7 +809,6 @@ struct EngineSettingsView: View {
         switch flavor {
         case .winecx: return .green
         case .gcenx: return .blue
-        case .crossoverReadOnly: return .orange
         case .custom: return .secondary
         }
     }

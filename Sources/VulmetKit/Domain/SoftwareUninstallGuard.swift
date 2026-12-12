@@ -12,7 +12,6 @@ public enum SoftwareUninstallKind: Equatable, Sendable {
         canTrashDirectory: Bool,
         refusalReason: String?
     )
-    case crossoverManaged(bottleName: String)
     case externalOrUnsupported(reason: String)
 }
 
@@ -165,20 +164,10 @@ public enum SoftwareUninstallGuard {
 
     public static func inspect(
         executablePath: String,
-        prefixPath: String,
-        isCrossOverBottle: Bool = false,
-        crossoverBottleName: String = ""
+        prefixPath: String
     ) -> SoftwareUninstallPlan {
         let trimmedExe = executablePath.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedPrefix = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if isCrossOverBottle {
-            return SoftwareUninstallPlan(
-                kind: .crossoverManaged(bottleName: crossoverBottleName),
-                prefixPath: trimmedPrefix,
-                executablePath: trimmedExe
-            )
-        }
 
         guard !trimmedPrefix.isEmpty else {
             return SoftwareUninstallPlan(

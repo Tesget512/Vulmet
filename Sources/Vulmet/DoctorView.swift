@@ -350,14 +350,6 @@ struct DoctorView: View {
                 Text(doc.hardware.host.osVersionString)
                     .font(.caption)
             }
-            LabeledContent("CrossOver") {
-                Text(doc.crossover.installed
-                     ? "\(doc.crossover.path ?? "") (v\(doc.crossover.version ?? "?"), \(l10n.t("本体未修改", "untouched")))"
-                     : l10n.t("未检测到", "Not detected"))
-                    .font(.caption)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
             LabeledContent(l10n.t("独立 Wine 引擎", "Standalone Wine")) {
                 Text(doc.wineEngines.isEmpty
                      ? l10n.t("未检测到", "None detected")

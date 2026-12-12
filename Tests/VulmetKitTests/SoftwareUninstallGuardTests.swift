@@ -265,13 +265,4 @@ final class SoftwareUninstallGuardTests: XCTestCase {
         XCTAssertNotNil(reason2)
     }
 
-    func testCrossOverBottleReturnsCrossOverManaged() {
-        let plan = SoftwareUninstallGuard.inspect(
-            executablePath: "/Users/test/Library/Application Support/CrossOver/Bottles/Demo/drive_c/app.exe",
-            prefixPath: "/Users/test/Library/Application Support/CrossOver/Bottles/Demo",
-            isCrossOverBottle: true,
-            crossoverBottleName: "Demo"
-        )
-        XCTAssertEqual(plan.kind, .crossoverManaged(bottleName: "Demo"))
-    }
 }

@@ -89,37 +89,34 @@ final class ContainerEnginePolicyTests: XCTestCase {
         ))
     }
 
-    func testEngineMigrationPlannerNormalizesManagedContainersAndItemsWhileSkippingCrossOver() {
+    func testEngineMigrationPlannerNormalizesManagedContainersAndSkipsProtectedCrossOverPaths() {
         let steamPrefix = "/Users/tester/Library/Application Support/Port86/Prefixes/Steam"
         let dailyPrefix = "/Users/tester/Library/Application Support/Port86/Prefixes/DailyApps"
         let cxBottle = "/Users/tester/Library/Application Support/CrossOver/Bottles/Win11"
 
         let containers: [EngineMigrationPlanner.ContainerRecord] = [
-            .init(path: steamPrefix, name: "Steam", followGlobalEngine: false, wineRoot: engineA, lastBootedWineRoot: engineA, isCrossOver: false),
-            .init(path: dailyPrefix, name: "DailyApps", followGlobalEngine: true, wineRoot: nil, lastBootedWineRoot: engineA, isCrossOver: false),
-            .init(path: cxBottle, name: "Win11", followGlobalEngine: false, wineRoot: "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/CrossOver-Hosted Application", isCrossOver: true),
+            .init(path: steamPrefix, name: "Steam", followGlobalEngine: false, wineRoot: engineA, lastBootedWineRoot: engineA),
+            .init(path: dailyPrefix, name: "DailyApps", followGlobalEngine: true, wineRoot: nil, lastBootedWineRoot: engineA),
+            .init(path: cxBottle, name: "Win11", followGlobalEngine: false, wineRoot: "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"),
         ]
 
         let itemHardcoded = EngineMigrationPlanner.ItemRecord(
             id: UUID(),
             title: "Natsunosakari",
             wineRoot: engineA,
-            winePrefix: steamPrefix,
-            isCrossOver: false
+            winePrefix: steamPrefix
         )
         let itemAlreadyInheriting = EngineMigrationPlanner.ItemRecord(
             id: UUID(),
             title: "AlreadyFollowing",
             wineRoot: "",
-            winePrefix: steamPrefix,
-            isCrossOver: false
+            winePrefix: steamPrefix
         )
         let itemCrossOver = EngineMigrationPlanner.ItemRecord(
             id: UUID(),
             title: "CrossOverApp",
             wineRoot: engineA,
-            winePrefix: cxBottle,
-            isCrossOver: true
+            winePrefix: cxBottle
         )
 
         let plan = EngineMigrationPlanner.plan(

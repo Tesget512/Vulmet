@@ -250,7 +250,6 @@ struct IncomingFileActionSheet: View {
                     }
                     GraphicsBackendPickerView(
                         selection: $backend,
-                        runnerMode: .customWine,
                         service: service,
                         onNavigateToLayers: { dismiss() }
                     )
@@ -279,7 +278,6 @@ struct IncomingFileActionSheet: View {
                     }
                     GraphicsBackendPickerView(
                         selection: $backend,
-                        runnerMode: .customWine,
                         service: service,
                         onNavigateToLayers: { dismiss() }
                     )
@@ -383,7 +381,6 @@ struct IncomingFileActionSheet: View {
                 exePath: filePath,
                 workingDir: WineCommandInvocation.defaultWorkingDirectory(forPath: filePath),
                 arguments: arguments.trimmingCharacters(in: .whitespacesAndNewlines),
-                runnerMode: .customWine,
                 wineRoot: "",
                 winePrefix: selectedPrefixPath,
                 graphicsBackend: backend,
@@ -416,7 +413,6 @@ struct IncomingFileActionSheet: View {
                 category: category,
                 exePath: filePath,
                 workingDir: WineCommandInvocation.defaultWorkingDirectory(forPath: filePath),
-                runnerMode: .customWine,
                 wineRoot: "",
                 winePrefix: selectedPrefixPath,
                 graphicsBackend: backend,

@@ -372,7 +372,7 @@ struct WineLinkedAppsSection: View {
 
     private var linkedItems: [LibraryItem] {
         store.items.filter {
-            $0.runnerMode == .customWine && $0.winePrefix == prefixPath
+            !$0.isLegacyCrossOverItem && $0.winePrefix == prefixPath
         }
     }
 

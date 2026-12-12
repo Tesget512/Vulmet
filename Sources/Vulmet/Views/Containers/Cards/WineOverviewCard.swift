@@ -49,8 +49,7 @@ struct WineOverviewCard: View {
                 id: item.id,
                 title: item.title,
                 wineRoot: item.wineRoot,
-                winePrefix: item.winePrefix,
-                isCrossOver: item.runnerMode == .crossoverBottle
+                winePrefix: item.winePrefix
             )
         }
         return EngineMigrationPlanner.hardcodedItems(inContainerPath: prefix.path, items: records).count

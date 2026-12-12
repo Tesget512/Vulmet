@@ -329,7 +329,7 @@ struct VulmetApp: App {
 
                 Button(l10n.t("刷新全部", "Refresh All")) {
                     let extra = Array(Set(libraryStore.items.compactMap {
-                        $0.runnerMode == .customWine && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
+                        !$0.isLegacyCrossOverItem && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
                     }))
                     Task { await service.refreshAll(extraPrefixes: extra) }
                 }
@@ -438,7 +438,7 @@ private struct MainWindowView: View {
 
                             Button {
                                 let extra = Array(Set(libraryStore.items.compactMap {
-                                    $0.runnerMode == .customWine && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
+                                    !$0.isLegacyCrossOverItem && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
                                 }))
                                 Task { await service.refreshAll(extraPrefixes: extra) }
                             } label: {
@@ -513,7 +513,7 @@ private struct MainWindowView: View {
             }
             service.presentNextIncomingURLIfIdle()
             let extra = Array(Set(libraryStore.items.compactMap {
-                $0.runnerMode == .customWine && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
+                !$0.isLegacyCrossOverItem && !$0.winePrefix.isEmpty ? $0.winePrefix : nil
             }))
             await service.refreshAll(extraPrefixes: extra)
             LiveProcessSyncService.shared.startMonitoring(service: service, store: libraryStore)
@@ -653,7 +653,7 @@ private struct MainWindowView: View {
             let hasSteamCard = libraryStore.items.contains { item in
                 item.isManagedSteamClient
                     || (!item.isSteamGame
-                        && item.runnerMode == .customWine
+                        && !item.isLegacyCrossOverItem
                         && SteamCompat.isSteamExecutable(item.exePath)
                         && ContainerProcessMonitor.normalizePrefixPath(item.winePrefix) == steamPrefix)
             }

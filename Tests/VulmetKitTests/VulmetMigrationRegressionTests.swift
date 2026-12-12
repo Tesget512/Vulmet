@@ -278,31 +278,258 @@ final class VulmetMigrationRegressionTests: XCTestCase {
         XCTAssertFalse(afterReapply.contains("Port86MSYH"))
     }
 
-    // MARK: - CrossOver Legacy Restore, Steam Manifest, SaveBackup Root & LogNoiseFilter
+    // MARK: - Wave 2: Legacy CrossOver Persistence Migration & Open-Source WineCX Regression
 
-    func testCrossOverRestoresLegacyPort86AndGptkBackups() throws {
-        let tmp = try makeTempDir("cx-legacy")
-        let fm = FileManager.default
-        for legacyBackupName in CrossOverBottleManager.legacyBackupFilenames {
-            let bottle = tmp.appendingPathComponent("Bottle-\(legacyBackupName)", isDirectory: true)
-            try fm.createDirectory(at: bottle, withIntermediateDirectories: true)
-            try "[EnvironmentVariables]\n\"CX_GRAPHICS_BACKEND\" = \"dxvk\"\n".write(
-                to: bottle.appendingPathComponent("cxbottle.conf"),
-                atomically: true,
-                encoding: .utf8
-            )
-            try "[EnvironmentVariables]\n\"CX_GRAPHICS_BACKEND\" = \"d3dmetal\"\n".write(
-                to: bottle.appendingPathComponent(legacyBackupName),
-                atomically: true,
-                encoding: .utf8
-            )
-            let inspected = try XCTUnwrap(CrossOverBottleManager.inspectBottle(at: bottle))
-            XCTAssertTrue(inspected.backupPresent, "Should detect legacy backup \(legacyBackupName)")
-            _ = try CrossOverBottleManager.restoreBottle(at: bottle)
-            let restored = try String(contentsOf: bottle.appendingPathComponent("cxbottle.conf"), encoding: .utf8)
-            XCTAssertTrue(restored.contains("\"d3dmetal\""))
+    func testLegacyLibraryJSONWithCrossOverBottleAndCrossOverWineRootMigratesWithoutDataLoss() throws {
+        // Simulate an existing library.json containing both a legacy commercial CrossOver Bottle item
+        // and a normal standalone Wine item whose wineRoot erroneously pointed at CrossOver.app.
+        let legacyJSON = """
+        [
+          {
+            "title": "Legacy Bottle Game",
+            "exePath": "C:\\\\Games\\\\OldGame.exe",
+            "runnerMode": "CrossOver Bottle",
+            "selectedBottle": "SteamBottle",
+            "containerID": "crossover:SteamBottle",
+            "winePrefix": "",
+            "wineRoot": "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
+          },
+          {
+            "title": "Standalone Wine Game",
+            "exePath": "C:\\\\Games\\\\GoodGame.exe",
+            "runnerMode": "Custom Wine + Prefix",
+            "selectedBottle": "",
+            "containerID": "wine:/tmp/Prefixes/Games",
+            "winePrefix": "/tmp/Prefixes/Games",
+            "wineRoot": "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
+          }
+        ]
+        """
+
+        struct ProbeLibraryItem: Decodable {
+            let title: String
+            let exePath: String
+            let runnerMode: String?
+            let selectedBottle: String?
+            let legacyCrossOverBottleName: String?
+            let containerID: String
+            let winePrefix: String
+            let wineRoot: String
         }
+
+        let decoded = try JSONDecoder().decode([ProbeLibraryItem].self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.count, 2)
+
+        let migratedLegacy = LegacyCrossOverMigration.migrateLibraryItemFields(
+            rawRunnerMode: decoded[0].runnerMode,
+            selectedBottle: decoded[0].selectedBottle,
+            persistedLegacyBottleName: decoded[0].legacyCrossOverBottleName,
+            containerID: decoded[0].containerID,
+            winePrefix: decoded[0].winePrefix,
+            wineRoot: decoded[0].wineRoot
+        )
+        XCTAssertEqual(migratedLegacy.legacyCrossOverBottleName, "SteamBottle")
+        XCTAssertEqual(migratedLegacy.sanitizedWineRoot, "")
+        XCTAssertEqual(migratedLegacy.sanitizedContainerID, "")
+        XCTAssertTrue(migratedLegacy.didSanitize)
+
+        let migratedStandalone = LegacyCrossOverMigration.migrateLibraryItemFields(
+            rawRunnerMode: decoded[1].runnerMode,
+            selectedBottle: decoded[1].selectedBottle,
+            persistedLegacyBottleName: decoded[1].legacyCrossOverBottleName,
+            containerID: decoded[1].containerID,
+            winePrefix: decoded[1].winePrefix,
+            wineRoot: decoded[1].wineRoot
+        )
+        XCTAssertNil(migratedStandalone.legacyCrossOverBottleName)
+        XCTAssertEqual(migratedStandalone.sanitizedWineRoot, "")
+        XCTAssertEqual(migratedStandalone.sanitizedContainerID, "wine:/tmp/Prefixes/Games")
+        XCTAssertTrue(migratedStandalone.didSanitize)
     }
+
+    func testLegacyDefaultEnginePrefixMetadataAndExternalRegistryIgnoreCrossOverPaths() throws {
+        let tmp = try makeTempDir("cx-persistence-clean")
+        let supportDir = tmp.appendingPathComponent("Support", isDirectory: true)
+        try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+
+        // 1. Legacy default-engine.json / config.json pointing to CrossOver.app must return nil on read.
+        let legacyDefaultJSON = """
+        {
+          "wine_root": "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver",
+          "updated_at": 1700000000
+        }
+        """
+        try Data(legacyDefaultJSON.utf8).write(to: DefaultEngineConfigStore.legacyURL(supportDir: supportDir))
+        try Data(legacyDefaultJSON.utf8).write(to: DefaultEngineConfigStore.configURL(supportDir: supportDir))
+        XCTAssertNil(DefaultEngineConfigStore.readDefaultWineRoot(supportDir: supportDir))
+
+        // Writing CrossOver.app as default must always throw.
+        XCTAssertThrowsError(try DefaultEngineConfigStore.writeDefaultWineRoot(
+            "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver",
+            supportDir: supportDir,
+            validateExecutable: false
+        ))
+
+        // 2. Container .vulmet-prefix.json pinned to CrossOver.app must fall back to followGlobalEngine
+        //    while preserving lastBootedWineRoot so wineboot -u refreshes with the new standalone engine.
+        let slot = ContainerEngineSlotConfig.parse(metadata: [
+            "follow_global_engine": false,
+            "wine_root": "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver",
+        ])
+        XCTAssertTrue(slot.followGlobalEngine)
+        XCTAssertNil(slot.pinnedWineRoot)
+        XCTAssertTrue(ContainerEnginePolicy.needsWinebootUpdate(
+            lastBootedWineRoot: slot.lastBootedWineRoot,
+            effectiveWineRoot: "/Users/test/Engines/winecx-26.3-r35/engine"
+        ))
+        let resolved = ContainerEnginePolicy.resolveEffectiveWineRoot(
+            itemWineRoot: "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver",
+            containerWineRoot: "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver",
+            containerFollowsGlobal: false,
+            globalDefaultWineRoot: "/Users/test/Engines/winecx-26.3-r35/engine"
+        )
+        XCTAssertEqual(resolved.wineRoot, "/Users/test/Engines/winecx-26.3-r35/engine")
+        XCTAssertEqual(resolved.source, .globalDefault)
+
+        // 3. ExternalPrefixRegistry.load filters out polluted CrossOver bottle paths while keeping valid ones.
+        let regURL = tmp.appendingPathComponent("external-prefixes.json")
+        let rawRegistry = [
+            "/Users/test/Library/Application Support/CrossOver/Bottles/Win11",
+            "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver",
+            "/Users/test/Games/MyStandalonePrefix",
+        ]
+        try ExternalPrefixRegistry.save(rawRegistry, to: regURL)
+        let loaded = ExternalPrefixRegistry.load(from: regURL)
+        XCTAssertEqual(loaded, ["/Users/test/Games/MyStandalonePrefix"])
+    }
+
+    func testLegacyStartupSnapshotWithExtraBottlesAndCrossOverChannelDecodesCleanly() throws {
+        let tmp = try makeTempDir("legacy-snapshot")
+        let snapURL = tmp.appendingPathComponent("ui-snapshot-v1.json")
+
+        struct ProbeEngine: Codable, Equatable {
+            let name: String
+            let wineRoot: String
+            let flavor: WineEngineFlavor
+            let capabilities: WineEngineCapabilities?
+        }
+        struct ProbeSnapshotPayload: Codable, Equatable {
+            let engines: [ProbeEngine]
+            let prefixesDir: String
+        }
+
+        let legacySnapshotJSON = """
+        {
+          "schemaVersion": 1,
+          "savedAt": "2026-12-12T00:00:00Z",
+          "payload": {
+            "bottles": [{ "bottle": "Steam", "bottle_path": "/Users/test/Library/Application Support/CrossOver/Bottles/Steam" }],
+            "crossover": { "installed": true, "path": "/Applications/CrossOver.app", "version": "26.3" },
+            "prefixesDir": "/Users/test/Library/Application Support/Vulmet/Prefixes",
+            "engines": [
+              {
+                "name": "CrossOver 26.3",
+                "wineRoot": "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver",
+                "flavor": "crossover-readonly",
+                "capabilities": {
+                  "parsedVersion": "26.3",
+                  "channel": "crossover-readonly",
+                  "supportsMsync": true,
+                  "supportsD3DMetalABI": true,
+                  "supportsNewWoW64": true,
+                  "hasGStreamer": true,
+                  "supportsVulkanPortability": true,
+                  "isPrereleaseRC": false
+                }
+              },
+              {
+                "name": "WineCX 26.3 (CrossOver-FOSS)",
+                "wineRoot": "/Users/test/Library/Application Support/Vulmet/Engines/winecx-26.3-r35/engine",
+                "flavor": "winecx",
+                "capabilities": {
+                  "parsedVersion": "11.0-cx26.3-r35",
+                  "channel": "winecx",
+                  "supportsMsync": true,
+                  "supportsD3DMetalABI": true,
+                  "supportsNewWoW64": true,
+                  "hasGStreamer": true,
+                  "supportsVulkanPortability": true,
+                  "isPrereleaseRC": false
+                }
+              }
+            ]
+          }
+        }
+        """
+        try Data(legacySnapshotJSON.utf8).write(to: snapURL)
+
+        let loaded = StartupSnapshotStore.load(ProbeSnapshotPayload.self, from: snapURL, maxAge: 0)
+        let unwrapped = try XCTUnwrap(loaded)
+        XCTAssertEqual(unwrapped.prefixesDir, "/Users/test/Library/Application Support/Vulmet/Prefixes")
+        XCTAssertEqual(unwrapped.engines.count, 2)
+        XCTAssertEqual(unwrapped.engines[0].flavor, .custom)
+        XCTAssertEqual(unwrapped.engines[0].capabilities?.channel, .custom)
+        XCTAssertEqual(unwrapped.engines[1].flavor, .winecx)
+        XCTAssertEqual(unwrapped.engines[1].capabilities?.channel, .winecx)
+
+        let filtered = unwrapped.engines.filter { !WineEngineCatalog.isCrossOverBundlePath($0.wineRoot) }
+        XCTAssertEqual(filtered.map(\.name), ["WineCX 26.3 (CrossOver-FOSS)"])
+    }
+
+    func testOpenSourceWineCXAssetsMoltenvkcxAndUsersCrossOverRemainIntact() throws {
+        // 1. Open-source WineCX / WineCX Rebased catalog & classification
+        XCTAssertEqual(WineEngineCatalog.recommendedWineCX.flavor, .winecx)
+        XCTAssertEqual(WineEngineCatalog.wineCXRebasedRepository, "dappermint/winecx-gptk")
+        XCTAssertEqual(
+            WineEngineCapabilities.classifyChannel(
+                name: "WineCX Rebased 11.4",
+                version: "11.4",
+                wineRoot: "/Users/test/Engines/winecx-rebased/engine"
+            ),
+            .winecxPatched
+        )
+        XCTAssertEqual(
+            WineEngineCatalog.classifyFlavor(
+                explicit: nil,
+                name: "WineCX 26.3 (CrossOver-FOSS)",
+                wineRoot: "/Users/test/Engines/winecx-26.3-r35/engine",
+                appPath: nil
+            ),
+            .winecx
+        )
+
+        // 2. Open-source WineCX `moltenvkcx` stripping in MoltenVK-free shadow Frameworks
+        let tmp = try makeTempDir("winecx-moltenvkcx")
+        let fm = FileManager.default
+        let srcFW = tmp.appendingPathComponent("Frameworks", isDirectory: true)
+        try fm.createDirectory(at: srcFW.appendingPathComponent("moltenvkcx", isDirectory: true), withIntermediateDirectories: true)
+        try Data("mvk".utf8).write(to: srcFW.appendingPathComponent("moltenvkcx/libMoltenVK.dylib"))
+        try Data("ft".utf8).write(to: srcFW.appendingPathComponent("libfreetype.6.dylib"))
+        let shadowFW = try IsolatedAccelVKRuntimeBuilder.prepareMoltenVKFreeFrameworks(
+            sourceFrameworksDir: srcFW.path,
+            cacheBaseDir: tmp.appendingPathComponent("Cache", isDirectory: true)
+        )
+        XCTAssertFalse(fm.fileExists(atPath: URL(fileURLWithPath: shadowFW).appendingPathComponent("moltenvkcx").path))
+        XCTAssertTrue(fm.fileExists(atPath: URL(fileURLWithPath: shadowFW).appendingPathComponent("libfreetype.6.dylib").path))
+
+        // 3. Open-source WineCX default Windows username `drive_c/users/crossover`
+        let prefix = tmp.appendingPathComponent("Prefix", isDirectory: true)
+        let appExe = prefix.appendingPathComponent("drive_c/users/crossover/AppData/Local/DemoApp/Demo.exe")
+        try fm.createDirectory(at: appExe.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("MZ".utf8).write(to: appExe)
+        let plan = SoftwareUninstallGuard.inspect(executablePath: appExe.path, prefixPath: prefix.path)
+        guard case let .containerInstalled(appDir, canTrash, _) = plan.kind else {
+            XCTFail("Expected .containerInstalled for WineCX users/crossover app, got \(plan.kind)")
+            return
+        }
+        XCTAssertEqual(appDir?.lastPathComponent, "DemoApp")
+        XCTAssertTrue(canTrash)
+
+        // 4. Open-source WineCX `menubuilder:cx_wineshelllink` log noise filter
+        XCTAssertTrue(LogNoiseFilter.shouldSuppress(line: "0048:err:menubuilder:cx_wineshelllink failed"))
+    }
+
+    // MARK: - Steam Manifest, SaveBackup Root & LogNoiseFilter
 
     func testSteamIsolationManifestReadsLegacyPort86AndSaveBackupUsesVulmetSupportDir() throws {
         XCTAssertEqual(SteamIsolationManager.manifestRelativePath, "drive_c/Vulmet/steam-dxvk.json")

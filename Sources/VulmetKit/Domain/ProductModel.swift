@@ -60,10 +60,6 @@ public struct ContainerID: RawRepresentable, Codable, Hashable, Identifiable, Se
     public static func wine(_ path: String) -> ContainerID {
         ContainerID(rawValue: "wine:\(path)")
     }
-
-    public static func crossover(_ bottle: String) -> ContainerID {
-        ContainerID(rawValue: "crossover:\(bottle)")
-    }
 }
 
 public enum GraphicsBackendKind: String, Codable, CaseIterable, Sendable {
@@ -77,7 +73,6 @@ public enum GraphicsBackendKind: String, Codable, CaseIterable, Sendable {
 public struct ContainerRecord: Identifiable, Equatable, Sendable {
     public enum Kind: String, Sendable {
         case wine
-        case crossover
     }
 
     public let id: ContainerID

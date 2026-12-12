@@ -26,25 +26,6 @@ final class TerminalLaunchScriptTests: XCTestCase {
         XCTAssertTrue(script.contains("exec '/Applications/Wine Stable.app/Contents/Resources/wine/bin/wine' cmd"))
     }
 
-    func testCrossOverScriptScopesTheInteractiveShellToBottle() {
-        let script = TerminalLaunchScript(
-            containerName: "Steam",
-            prefixPath: "/Users/test/Library/Application Support/CrossOver/Bottles/Steam",
-            wineRoot: "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver",
-            runtimePath: nil,
-            cliPath: "/legacy/ignored/gptk-x86",
-            crossoverBottle: "Steam"
-        ).script
-
-        XCTAssertTrue(script.contains("export CX_BOTTLE='Steam'"))
-        XCTAssertTrue(script.contains("export WINEPREFIX='/Users/test/Library/Application Support/CrossOver/Bottles/Steam'"))
-        XCTAssertTrue(script.contains("export PATH='/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin':\"$PATH\""))
-        XCTAssertFalse(script.contains("GPTK_X86_RUNTIME_DIR"))
-        XCTAssertFalse(script.contains("python3"))
-        XCTAssertFalse(script.contains("gptk-x86"))
-        XCTAssertTrue(script.contains("exec '/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine' --bottle 'Steam' cmd"))
-    }
-
     func testShellQuotingEscapesSingleQuotes() {
         XCTAssertEqual(
             TerminalLaunchScript.shellQuote("/tmp/O'Reilly"),

@@ -86,30 +86,16 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
 }
 
 
-enum LaunchTargetMode: String, Codable, CaseIterable, Identifiable {
-    case crossoverBottle = "CrossOver Bottle"
-    case customWine = "Custom Wine + Prefix"
-    var id: String { rawValue }
-
-    @MainActor
-    func title(_ l10n: L10n) -> String {
-        switch self {
-        case .crossoverBottle: return l10n.t("CrossOver 容器 (隔离覆盖)", "CrossOver Bottle (Overlay)")
-        case .customWine: return l10n.t("独立 Wine + 容器", "Standalone Wine + Prefix")
-        }
-    }
-}
-
 enum LibraryItemIssue: Equatable {
     case missingPrefix
-    case missingBottle
+    case legacyCrossOverUnsupported(bottleName: String)
     case missingExecutable
 
     @MainActor
     func badgeText(_ l10n: L10n) -> String {
         switch self {
         case .missingPrefix: return l10n.t("容器已缺失", "Prefix Missing")
-        case .missingBottle: return l10n.t("瓶已缺失", "Bottle Missing")
+        case .legacyCrossOverUnsupported: return l10n.t("需重绑容器", "Needs Wine Container")
         case .missingExecutable: return l10n.t(".exe 已失效", ".exe Missing")
         }
     }
@@ -127,8 +113,9 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var workingDir: String = ""
     var arguments: String = ""
     var iconPath: String = ""
-    var runnerMode: LaunchTargetMode = .customWine
-    var selectedBottle: String = ""
+    /// Populated only for entries migrated from older versions that targeted a commercial CrossOver Bottle.
+    /// Cleared once the user rebinds the item to a standalone Wine container.
+    var legacyCrossOverBottleName: String? = nil
     var wineRoot: String = ""
     var winePrefix: String = ""
     var graphicsBackend: GraphicsBackend = .d3dmetal
@@ -143,7 +130,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var gamepadMode: GamepadInputMode? = nil
     var sdlGameControllerConfig: String = ""
     var customEnv: [String: String] = [:]
-    var options: BottleOptions = BottleOptions()
+    var options: WineLaunchOptions = WineLaunchOptions()
     var noCache: Bool = false
     var profile: Bool = false
     var dxvkHud: String = ""
@@ -162,7 +149,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, title, category, exePath, workingDir, arguments, iconPath
         case provider, productID, productKind, containerID
-        case runnerMode, selectedBottle, wineRoot, winePrefix, graphicsBackend
+        case runnerMode, selectedBottle, legacyCrossOverBottleName
+        case wineRoot, winePrefix, graphicsBackend
         case chromiumCompatMode, hudOverride, steamAntiFlicker, steamUIScaleOverride
         case locale, useChineseLocale, dllOverrides, virtualDesktopEnabled, virtualDesktopResolution
         case gamepadMode, sdlGameControllerConfig
@@ -184,8 +172,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         workingDir: String = "",
         arguments: String = "",
         iconPath: String = "",
-        runnerMode: LaunchTargetMode = .customWine,
-        selectedBottle: String = "",
+        legacyCrossOverBottleName: String? = nil,
         wineRoot: String = "",
         winePrefix: String = "",
         graphicsBackend: GraphicsBackend = .d3dmetal,
@@ -200,7 +187,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         gamepadMode: GamepadInputMode? = nil,
         sdlGameControllerConfig: String = "",
         customEnv: [String: String] = [:],
-        options: BottleOptions = BottleOptions(),
+        options: WineLaunchOptions = WineLaunchOptions(),
         noCache: Bool = false,
         profile: Bool = false,
         dxvkHud: String = "",
@@ -227,8 +214,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         self.workingDir = workingDir
         self.arguments = arguments
         self.iconPath = iconPath
-        self.runnerMode = runnerMode
-        self.selectedBottle = selectedBottle
+        self.legacyCrossOverBottleName = legacyCrossOverBottleName
         self.wineRoot = wineRoot
         self.winePrefix = winePrefix
         self.graphicsBackend = graphicsBackend
@@ -267,16 +253,29 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         provider = try c.decodeIfPresent(ProductProvider.self, forKey: .provider) ?? .manual
         productID = try c.decodeIfPresent(String.self, forKey: .productID) ?? ""
         productKind = try c.decodeIfPresent(ProductKind.self, forKey: .productKind) ?? .game
-        containerID = try c.decodeIfPresent(String.self, forKey: .containerID) ?? ""
+        let rawContainerID = try c.decodeIfPresent(String.self, forKey: .containerID) ?? ""
         category = try c.decodeIfPresent(AppCategory.self, forKey: .category) ?? .game
         exePath = try c.decode(String.self, forKey: .exePath)
         workingDir = try c.decodeIfPresent(String.self, forKey: .workingDir) ?? ""
         arguments = try c.decodeIfPresent(String.self, forKey: .arguments) ?? ""
         iconPath = try c.decodeIfPresent(String.self, forKey: .iconPath) ?? ""
-        runnerMode = try c.decodeIfPresent(LaunchTargetMode.self, forKey: .runnerMode) ?? .customWine
-        selectedBottle = try c.decodeIfPresent(String.self, forKey: .selectedBottle) ?? ""
-        wineRoot = try c.decodeIfPresent(String.self, forKey: .wineRoot) ?? ""
-        winePrefix = try c.decodeIfPresent(String.self, forKey: .winePrefix) ?? ""
+        let rawRunnerMode = try c.decodeIfPresent(String.self, forKey: .runnerMode)
+        let rawSelectedBottle = try c.decodeIfPresent(String.self, forKey: .selectedBottle)
+        let rawLegacyBottle = try c.decodeIfPresent(String.self, forKey: .legacyCrossOverBottleName)
+        let rawWineRoot = try c.decodeIfPresent(String.self, forKey: .wineRoot) ?? ""
+        let rawWinePrefix = try c.decodeIfPresent(String.self, forKey: .winePrefix) ?? ""
+        let migrated = LegacyCrossOverMigration.migrateLibraryItemFields(
+            rawRunnerMode: rawRunnerMode,
+            selectedBottle: rawSelectedBottle,
+            persistedLegacyBottleName: rawLegacyBottle,
+            containerID: rawContainerID,
+            winePrefix: rawWinePrefix,
+            wineRoot: rawWineRoot
+        )
+        legacyCrossOverBottleName = migrated.legacyCrossOverBottleName
+        wineRoot = migrated.sanitizedWineRoot
+        winePrefix = LegacyCrossOverMigration.isProtectedCrossOverPath(rawWinePrefix) ? "" : rawWinePrefix
+        containerID = migrated.sanitizedContainerID
         graphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .d3dmetal
         chromiumCompatMode = try c.decodeIfPresent(ChromiumCompatMode.self, forKey: .chromiumCompatMode) ?? .off
         hudOverride = try c.decodeIfPresent(HUDOverride.self, forKey: .hudOverride) ?? .inherit
@@ -294,7 +293,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         gamepadMode = try c.decodeIfPresent(GamepadInputMode.self, forKey: .gamepadMode)
         sdlGameControllerConfig = try c.decodeIfPresent(String.self, forKey: .sdlGameControllerConfig) ?? ""
         customEnv = try c.decodeIfPresent([String: String].self, forKey: .customEnv) ?? [:]
-        options = try c.decodeIfPresent(BottleOptions.self, forKey: .options) ?? BottleOptions()
+        options = try c.decodeIfPresent(WineLaunchOptions.self, forKey: .options) ?? WineLaunchOptions()
         noCache = try c.decodeIfPresent(Bool.self, forKey: .noCache) ?? false
         profile = try c.decodeIfPresent(Bool.self, forKey: .profile) ?? false
         dxvkHud = try c.decodeIfPresent(String.self, forKey: .dxvkHud) ?? ""
@@ -324,8 +323,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         try c.encode(workingDir, forKey: .workingDir)
         try c.encode(arguments, forKey: .arguments)
         try c.encode(iconPath, forKey: .iconPath)
-        try c.encode(runnerMode, forKey: .runnerMode)
-        try c.encode(selectedBottle, forKey: .selectedBottle)
+        try c.encodeIfPresent(legacyCrossOverBottleName, forKey: .legacyCrossOverBottleName)
         try c.encode(wineRoot, forKey: .wineRoot)
         try c.encode(winePrefix, forKey: .winePrefix)
         try c.encode(graphicsBackend, forKey: .graphicsBackend)
@@ -370,12 +368,13 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         ) ?? ""
     }
 
+    var isLegacyCrossOverItem: Bool {
+        legacyCrossOverBottleName != nil
+    }
+
     var resolvedContainerID: ContainerID {
         if !containerID.isEmpty {
             return ContainerID(rawValue: containerID)
-        }
-        if runnerMode == .crossoverBottle {
-            return .crossover(selectedBottle)
         }
         return .wine(winePrefix)
     }

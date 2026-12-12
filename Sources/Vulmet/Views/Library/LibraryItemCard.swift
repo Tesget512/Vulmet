@@ -485,13 +485,11 @@ struct LibraryItemCard: View {
     }
 
     private var containerLabel: String {
-        switch item.runnerMode {
-        case .crossoverBottle:
-            return item.selectedBottle.isEmpty ? "CrossOver" : item.selectedBottle
-        case .customWine:
-            let name = URL(fileURLWithPath: item.winePrefix).lastPathComponent
-            return name.isEmpty ? l10n.t("未选择容器", "No Container") : name
+        if let legacyBottle = item.legacyCrossOverBottleName {
+            return l10n.t("需重绑（\(legacyBottle)）", "Rebind (\(legacyBottle))")
         }
+        let name = URL(fileURLWithPath: item.winePrefix).lastPathComponent
+        return name.isEmpty ? l10n.t("未选择容器", "No Container") : name
     }
 
     private func relativeLastRun(_ date: Date) -> String {
@@ -724,12 +722,10 @@ struct LibraryItemListRow: View {
     }
 
     private var containerLabel: String {
-        switch item.runnerMode {
-        case .crossoverBottle:
-            return item.selectedBottle.isEmpty ? "CrossOver" : item.selectedBottle
-        case .customWine:
-            let name = URL(fileURLWithPath: item.winePrefix).lastPathComponent
-            return name.isEmpty ? l10n.t("未选择容器", "No Container") : name
+        if let legacyBottle = item.legacyCrossOverBottleName {
+            return l10n.t("需重绑（\(legacyBottle)）", "Rebind (\(legacyBottle))")
         }
+        let name = URL(fileURLWithPath: item.winePrefix).lastPathComponent
+        return name.isEmpty ? l10n.t("未选择容器", "No Container") : name
     }
 }

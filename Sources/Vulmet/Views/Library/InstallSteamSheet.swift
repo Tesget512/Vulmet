@@ -27,18 +27,6 @@ struct InstallSteamSheet: View {
     @State private var applyPanCJKFonts = true
     @State private var selectedExistingPrefixPath = ""
 
-    private var hasCrossOverSteamBottle: Bool {
-        if service.bottlesResponse?.bottles.contains(where: {
-            $0.bottle.caseInsensitiveCompare("Steam") == .orderedSame
-        }) == true {
-            return true
-        }
-        let defaultCXSteam = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/CrossOver/Bottles/Steam")
-            .path
-        return FileManager.default.fileExists(atPath: defaultCXSteam)
-    }
-
     private var canSubmit: Bool {
         switch mode {
         case .newContainer:
@@ -120,21 +108,6 @@ struct InstallSteamSheet: View {
                     }
                 }
 
-                if hasCrossOverSteamBottle {
-                    Section {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "info.circle.fill")
-                                .foregroundStyle(.blue)
-                            Text(l10n.t(
-                                "已检测到 CrossOver Steam 容器（Vulmet 不会修改它），如需独立运行请在上方选择或新建 Wine 容器。",
-                                "An existing CrossOver Steam bottle was detected (Vulmet will not modify it). Choose or create a Wine container above to run Steam independently."
-                            ))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
@@ -183,7 +156,7 @@ struct InstallSteamSheet: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
-        .frame(width: 520, height: hasCrossOverSteamBottle ? 500 : 440)
+        .frame(width: 520, height: 440)
         .onAppear {
             let existingPaths = service.prefixes.map(\.path)
             mode = SteamInstallPolicy.defaultDestinationMode(existingPrefixPaths: existingPaths)

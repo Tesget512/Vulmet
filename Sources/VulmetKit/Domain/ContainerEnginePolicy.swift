@@ -70,6 +70,8 @@ public struct ContainerEngineSlotConfig: Equatable, Sendable {
     /// that only persisted `wine_root`.
     public static func parse(metadata: [String: Any]) -> ContainerEngineSlotConfig {
         let rawWineRoot = ContainerEnginePolicy.normalizeWineRoot(metadata[ContainerEnginePolicy.wineRootKey] as? String)
+        let isLegacyCrossOverRoot = !rawWineRoot.isEmpty && WineEngineCatalog.isCrossOverBundlePath(rawWineRoot)
+        let effectiveRawWineRoot = isLegacyCrossOverRoot ? "" : rawWineRoot
         let explicitFollow: Bool?
         if let boolVal = metadata[ContainerEnginePolicy.followGlobalEngineKey] as? Bool {
             explicitFollow = boolVal
@@ -80,8 +82,9 @@ public struct ContainerEngineSlotConfig: Equatable, Sendable {
         }
 
         // Legacy containers with only a non-empty `wine_root` are treated as pinned until migrated.
-        let followGlobal = explicitFollow ?? rawWineRoot.isEmpty
-        let pinnedRoot: String? = rawWineRoot.isEmpty ? nil : rawWineRoot
+        // Any historical `CrossOver.app` path falls back to following the global standalone engine.
+        let followGlobal = isLegacyCrossOverRoot ? true : (explicitFollow ?? effectiveRawWineRoot.isEmpty)
+        let pinnedRoot: String? = effectiveRawWineRoot.isEmpty ? nil : effectiveRawWineRoot
 
         let rawLastBooted = ContainerEnginePolicy.normalizeWineRoot(
             metadata[ContainerEnginePolicy.lastBootedWineRootKey] as? String
@@ -128,22 +131,23 @@ public enum ContainerEnginePolicy {
         globalDefaultWineRoot: String?
     ) -> EngineResolution {
         let itemRoot = normalizeWineRoot(itemWineRoot)
-        if !itemRoot.isEmpty {
+        if !itemRoot.isEmpty && !WineEngineCatalog.isCrossOverBundlePath(itemRoot) {
             return EngineResolution(wineRoot: itemRoot, source: .itemOverride)
         }
 
         let containerRoot = normalizeWineRoot(containerWineRoot)
-        if !containerFollowsGlobal && !containerRoot.isEmpty {
-            return EngineResolution(wineRoot: containerRoot, source: .containerPinned)
+        let validContainerRoot = WineEngineCatalog.isCrossOverBundlePath(containerRoot) ? "" : containerRoot
+        if !containerFollowsGlobal && !validContainerRoot.isEmpty {
+            return EngineResolution(wineRoot: validContainerRoot, source: .containerPinned)
         }
 
         let globalRoot = normalizeWineRoot(globalDefaultWineRoot)
-        if !globalRoot.isEmpty {
+        if !globalRoot.isEmpty && !WineEngineCatalog.isCrossOverBundlePath(globalRoot) {
             return EngineResolution(wineRoot: globalRoot, source: .globalDefault)
         }
 
-        if !containerRoot.isEmpty {
-            return EngineResolution(wineRoot: containerRoot, source: .containerPinned)
+        if !validContainerRoot.isEmpty {
+            return EngineResolution(wineRoot: validContainerRoot, source: .containerPinned)
         }
 
         return EngineResolution(wineRoot: "", source: .globalDefault)
@@ -189,7 +193,7 @@ public enum ContainerEnginePolicy {
 }
 
 /// Plans one-click migration of legacy hardcoded container and library item `wineRoot` entries
-/// to the three-tier inheritance model while skipping read-only CrossOver bottles and items.
+/// to the three-tier inheritance model while refusing protected commercial CrossOver paths.
 public enum EngineMigrationPlanner {
     public struct ContainerRecord: Equatable, Sendable {
         public let path: String
@@ -197,22 +201,19 @@ public enum EngineMigrationPlanner {
         public let followGlobalEngine: Bool
         public let wineRoot: String?
         public let lastBootedWineRoot: String?
-        public let isCrossOver: Bool
 
         public init(
             path: String,
             name: String,
             followGlobalEngine: Bool,
             wineRoot: String?,
-            lastBootedWineRoot: String? = nil,
-            isCrossOver: Bool = false
+            lastBootedWineRoot: String? = nil
         ) {
             self.path = path
             self.name = name
             self.followGlobalEngine = followGlobalEngine
             self.wineRoot = wineRoot
             self.lastBootedWineRoot = lastBootedWineRoot
-            self.isCrossOver = isCrossOver
         }
     }
 
@@ -221,20 +222,17 @@ public enum EngineMigrationPlanner {
         public let title: String
         public let wineRoot: String
         public let winePrefix: String
-        public let isCrossOver: Bool
 
         public init(
             id: UUID,
             title: String,
             wineRoot: String,
-            winePrefix: String,
-            isCrossOver: Bool = false
+            winePrefix: String
         ) {
             self.id = id
             self.title = title
             self.wineRoot = wineRoot
             self.winePrefix = winePrefix
-            self.isCrossOver = isCrossOver
         }
     }
 
@@ -263,7 +261,7 @@ public enum EngineMigrationPlanner {
         containers: [ContainerRecord],
         items: [ItemRecord]
     ) -> MigrationPlan {
-        let managedContainers = containers.filter { !$0.isCrossOver && !isCrossOverPath($0.path) }
+        let managedContainers = containers.filter { !isCrossOverPath($0.path) }
         let managedPrefixPaths = Set(managedContainers.map { normalizePath($0.path) })
 
         let containersToMigrate = managedContainers.filter { container in
@@ -271,7 +269,6 @@ public enum EngineMigrationPlanner {
         }
 
         let itemsToMigrate = items.filter { item in
-            guard !item.isCrossOver else { return false }
             let trimmedPrefix = item.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedPrefix.isEmpty, !isCrossOverPath(trimmedPrefix) else { return false }
             let normPrefix = normalizePath(trimmedPrefix)
@@ -296,7 +293,6 @@ public enum EngineMigrationPlanner {
         let targetPrefix = normalizePath(prefixPath)
         guard !targetPrefix.isEmpty, !isCrossOverPath(targetPrefix) else { return [] }
         return items.filter { item in
-            guard !item.isCrossOver else { return false }
             let itemPrefix = normalizePath(item.winePrefix)
             guard itemPrefix == targetPrefix else { return false }
             return !ContainerEnginePolicy.normalizeWineRoot(item.wineRoot).isEmpty

@@ -117,6 +117,10 @@ public enum ExternalPrefixRegistry {
         var out: [String] = []
         for raw in decoded {
             let norm = normalizePath(raw)
+            if norm.contains("/Applications/CrossOver.app")
+                || norm.contains("/Library/Application Support/CrossOver/Bottles") {
+                continue
+            }
             guard !norm.isEmpty, seen.insert(norm).inserted else { continue }
             out.append(norm)
         }

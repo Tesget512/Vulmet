@@ -13,8 +13,6 @@ struct ImportFolderSheet: View {
 
     @State private var folderPath: String = ""
     @State private var appTitle: String = ""
-    @State private var mode: LaunchTargetMode = .customWine
-    @State private var selectedBottle: String = ""
     @State private var selectedPrefixPath: String = ""
     @State private var createNewPrefix: Bool = false
     @State private var newPrefixName: String = "DefaultApps"
@@ -33,7 +31,7 @@ struct ImportFolderSheet: View {
     @State private var selectedCandidateID: String = ""
 
     private var missingStandaloneWine: Bool {
-        mode == .customWine && service.detectedWineEngines.isEmpty
+        service.detectedWineEngines.isEmpty
     }
 
     var body: some View {
@@ -70,11 +68,11 @@ struct ImportFolderSheet: View {
                             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(l10n.t("尚未安装独立 Wine 引擎", "No Standalone Wine Engine Installed")).font(.subheadline.bold())
-                                Text(l10n.t("需先下载 Gcenx Wine 引擎（或切换至 CrossOver），才可将文件夹软链进容器。", "Install Gcenx Wine first or switch to CrossOver Bottle mode."))
+                                Text(l10n.t("需先安装开源 Wine 引擎（推荐 WineCX），才可将文件夹软链进独立容器。", "Install an open-source Wine engine (WineCX recommended) before linking folders into a container."))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button(l10n.t("前往下载 Wine", "Get Gcenx Wine")) {
+                            Button(l10n.t("前往下载 Wine", "Get Wine Engine")) {
                                 dismiss()
                                 service.navigateToEngines()
                             }
@@ -128,43 +126,29 @@ struct ImportFolderSheet: View {
 
                     GroupBox(l10n.t("2. 目标容器、区域与启动配置", "2. Target Container, Locale & Runtime")) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Picker("", selection: $mode) {
-                                ForEach(LaunchTargetMode.allCases) { m in Text(m.title(l10n)).tag(m) }
+                            Picker(l10n.t("Wine 引擎：", "Wine Engine:"), selection: $wineRoot) {
+                                ForEach(service.detectedWineEngines) { eng in
+                                    Text(eng.pickerLabel(l10n)).tag(eng.wineRoot)
+                                }
                             }
-                            .labelsHidden()
-                            .pickerStyle(.segmented)
-
-                            if mode == .crossoverBottle {
-                                Picker(l10n.t("CrossOver 容器：", "Bottle:"), selection: $selectedBottle) {
-                                    ForEach(service.bottlesResponse?.bottles ?? []) { b in
-                                        Text(b.bottle).tag(b.bottle)
+                            Toggle(l10n.t("新建独立容器：自动配置开源中/日文 TrueType 字库（霞鹜新晰黑）+ 平滑", "Create New Prefix: Open-Source Chinese/Japanese TrueType Fonts (LXGW Neo XiHei Plus) + Smoothing"), isOn: $createNewPrefix)
+                                .font(.caption)
+                            Text(l10n.t("韩文需导入自定义字体或运行 winetricks cjkfonts。", "Korean requires importing custom fonts or running winetricks cjkfonts."))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            if createNewPrefix {
+                                HStack(spacing: 8) {
+                                    TextField("DefaultApps", text: $newPrefixName).textFieldStyle(.roundedBorder)
+                                    Picker(l10n.t("运行库预设：", "Preset:"), selection: $preset) {
+                                        Text(l10n.t("仅中/日文字库（秒建）", "Chinese/Japanese Fonts Only")).tag("none")
+                                        Text(l10n.t("日常软件预设", "App Preset")).tag("app")
+                                        Text(l10n.t("3D 游戏预设", "Game Preset")).tag("game")
                                     }
+                                    .frame(width: 220)
                                 }
                             } else {
-                                Picker(l10n.t("Wine 引擎：", "Wine Engine:"), selection: $wineRoot) {
-                                    ForEach(service.detectedWineEngines) { eng in
-                                        Text(eng.pickerLabel(l10n)).tag(eng.wineRoot)
-                                    }
-                                }
-                                Toggle(l10n.t("新建独立容器：自动配置开源中/日文 TrueType 字库（霞鹜新晰黑）+ 平滑", "Create New Prefix: Open-Source Chinese/Japanese TrueType Fonts (LXGW Neo XiHei Plus) + Smoothing"), isOn: $createNewPrefix)
-                                    .font(.caption)
-                                Text(l10n.t("韩文需导入自定义字体或运行 winetricks cjkfonts。", "Korean requires importing custom fonts or running winetricks cjkfonts."))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                if createNewPrefix {
-                                    HStack(spacing: 8) {
-                                        TextField("DefaultApps", text: $newPrefixName).textFieldStyle(.roundedBorder)
-                                        Picker(l10n.t("运行库预设：", "Preset:"), selection: $preset) {
-                                            Text(l10n.t("仅中/日文字库（秒建）", "Chinese/Japanese Fonts Only")).tag("none")
-                                            Text(l10n.t("日常软件预设", "App Preset")).tag("app")
-                                            Text(l10n.t("3D 游戏预设", "Game Preset")).tag("game")
-                                        }
-                                        .frame(width: 220)
-                                    }
-                                } else {
-                                    Picker(l10n.t("目标容器：", "Prefix:"), selection: $selectedPrefixPath) {
-                                        ForEach(service.prefixes) { p in Text(p.name).tag(p.path) }
-                                    }
+                                Picker(l10n.t("目标容器：", "Prefix:"), selection: $selectedPrefixPath) {
+                                    ForEach(service.prefixes) { p in Text(p.name).tag(p.path) }
                                 }
                             }
 
@@ -182,7 +166,6 @@ struct ImportFolderSheet: View {
                                 Text(l10n.t("图形渲染：", "Graphics:")).font(.caption).frame(width: 78, alignment: .leading).padding(.top, 4)
                                 GraphicsBackendPickerView(
                                     selection: $backend,
-                                    runnerMode: mode,
                                     service: service,
                                     onNavigateToLayers: { dismiss() }
                                 )
@@ -307,7 +290,6 @@ struct ImportFolderSheet: View {
                 appTitle = initialFolder.lastPathComponent
                 refreshElectronDetection(folderURL: initialFolder, exePath: nil)
             }
-            if selectedBottle.isEmpty { selectedBottle = service.bottlesResponse?.bottles.first?.bottle ?? "" }
             if wineRoot.isEmpty { wineRoot = service.preferredWineRoot }
             if let firstPrefix = service.prefixes.first {
                 selectedPrefixPath = firstPrefix.path
@@ -323,7 +305,6 @@ struct ImportFolderSheet: View {
 
     private var canLink: Bool {
         guard !folderPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        if mode == .crossoverBottle { return !selectedBottle.isEmpty }
         return !effectivePrefixPath.isEmpty && !service.detectedWineEngines.isEmpty
     }
 
@@ -345,7 +326,7 @@ struct ImportFolderSheet: View {
         isScanning = true
         defer { isScanning = false }
         var prefixTarget = effectivePrefixPath
-        if mode == .customWine && createNewPrefix && !FileManager.default.fileExists(atPath: prefixTarget + "/system.reg") {
+        if createNewPrefix && !FileManager.default.fileExists(atPath: prefixTarget + "/system.reg") {
             guard let created = await service.createPrefix(
                 name: newPrefixName,
                 wineRoot: wineRoot,
@@ -362,8 +343,7 @@ struct ImportFolderSheet: View {
             createNewPrefix = false
         }
         let res = await service.linkGreenFolder(
-            prefixPath: mode == .customWine ? prefixTarget : nil,
-            crossoverBottle: mode == .crossoverBottle ? selectedBottle : nil,
+            prefixPath: prefixTarget,
             sourceURL: URL(fileURLWithPath: folderPath),
             customName: appTitle
         )
@@ -371,7 +351,7 @@ struct ImportFolderSheet: View {
             inlineError = service.lastError ?? l10n.t("映射文件夹或扫描可执行文件失败。", "Failed to link folder and scan executables.")
             return
         }
-        scannedPrefixPath = (mode == .customWine) ? prefixTarget : ""
+        scannedPrefixPath = prefixTarget
         scanResult = res
         if let rec = res.recommended {
             selectedCandidateID = rec.id
@@ -413,10 +393,8 @@ struct ImportFolderSheet: View {
             exePath: cand.windowsPath ?? cand.path,
             workingDir: cand.windowsWorkdir ?? URL(fileURLWithPath: cand.path).deletingLastPathComponent().path,
             iconPath: gotIcon ? iconOut : "",
-            runnerMode: mode,
-            selectedBottle: selectedBottle,
             wineRoot: "",
-            winePrefix: mode == .customWine ? targetPrefix : "",
+            winePrefix: targetPrefix,
             graphicsBackend: backend,
             chromiumCompatMode: chromiumCompatMode,
             locale: localeCode,

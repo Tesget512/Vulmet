@@ -6,7 +6,6 @@ public struct TerminalLaunchScript: Equatable, Sendable {
     public let wineRoot: String
     public let runtimePath: String?
     public let cliPath: String
-    public let crossoverBottle: String?
     public let frameworksDir: String?
 
     public init(
@@ -15,7 +14,6 @@ public struct TerminalLaunchScript: Equatable, Sendable {
         wineRoot: String,
         runtimePath: String?,
         cliPath: String = "",
-        crossoverBottle: String? = nil,
         frameworksDir: String? = nil
     ) {
         self.containerName = containerName
@@ -23,7 +21,6 @@ public struct TerminalLaunchScript: Equatable, Sendable {
         self.wineRoot = wineRoot
         self.runtimePath = runtimePath
         self.cliPath = cliPath
-        self.crossoverBottle = crossoverBottle
         self.frameworksDir = frameworksDir
     }
 
@@ -55,14 +52,6 @@ public struct TerminalLaunchScript: Equatable, Sendable {
             "export DYLD_FALLBACK_LIBRARY_PATH=\(Self.shellQuote(dyldExpr)):\"${DYLD_FALLBACK_LIBRARY_PATH:-}\"",
         ]
 
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            let bottleParent = URL(fileURLWithPath: prefixPath)
-                .deletingLastPathComponent()
-                .path
-            exports.append("export CX_BOTTLE=\(Self.shellQuote(crossoverBottle))")
-            exports.append("export CX_BOTTLE_PATH=\(Self.shellQuote(bottleParent))")
-        }
-
         if let runtimePath, !runtimePath.isEmpty {
             // D3DMetal-x86 DLLs and winemetal.so load via WINEDLLPATH and do not read GPTK_X86_RUNTIME_DIR.
             exports.append("export VULMET_RUNTIME_DIR=\(Self.shellQuote(runtimePath))")
@@ -71,19 +60,13 @@ public struct TerminalLaunchScript: Equatable, Sendable {
             )
         }
 
-        let invocation: String
-        if let crossoverBottle, !crossoverBottle.isEmpty {
-            let cxWine = root.appendingPathComponent("bin/wine").path
-            invocation = "\(Self.shellQuote(cxWine)) --bottle \(Self.shellQuote(crossoverBottle)) cmd"
-        } else {
-            let builtinOverrides = WineLaunchEnvironment.wineModeDefaultOverrides
-                .map { "\($0.dll)=\($0.mode)" }
-                .joined(separator: ";")
-            exports.append("export WINEDLLOVERRIDES=\(Self.shellQuote(builtinOverrides))")
-            exports.append("export WINEDEBUG='-vulkan'")
-            let directWine = root.appendingPathComponent("bin/wine").path
-            invocation = "\(Self.shellQuote(directWine)) cmd"
-        }
+        let builtinOverrides = WineLaunchEnvironment.wineModeDefaultOverrides
+            .map { "\($0.dll)=\($0.mode)" }
+            .joined(separator: ";")
+        exports.append("export WINEDLLOVERRIDES=\(Self.shellQuote(builtinOverrides))")
+        exports.append("export WINEDEBUG='-vulkan'")
+        let directWine = root.appendingPathComponent("bin/wine").path
+        let invocation = "\(Self.shellQuote(directWine)) cmd"
 
         return """
         #!/bin/zsh

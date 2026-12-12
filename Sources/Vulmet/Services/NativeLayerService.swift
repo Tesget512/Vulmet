@@ -662,8 +662,7 @@ extension BackendService {
         let vkd3dVer = graphicsLayers.first(where: { $0.kind == ManagedLayerKind.vkd3dProton.rawValue })?.version
         let dxvkVer = graphicsLayers.first(where: { $0.kind == ManagedLayerKind.dxvkUpstream.rawValue })?.version
         let prefixWineRoot = prefixes.first(where: { $0.path == prefixPath })?.wineRoot
-        let isCrossOver = Self.isCrossOverBottlePath(prefixPath)
-        let engine = isCrossOver ? nil : resolveWineEngine(forRoot: prefixWineRoot ?? "")
+        let engine = resolveWineEngine(forRoot: prefixWineRoot ?? "")
         let supportDir = vulmetSupportDir
         let bundleResURL = Bundle.main.resourceURL
 
@@ -685,7 +684,6 @@ extension BackendService {
                 let engineConfig = Self.resolveRegistryEngineConfigSync(
                     engine: engine,
                     targetRoot: prefixPath,
-                    isCrossOver: isCrossOver,
                     supportDir: supportDir
                 )
                 let count = try Self.deployAccelVKDLLsSync(

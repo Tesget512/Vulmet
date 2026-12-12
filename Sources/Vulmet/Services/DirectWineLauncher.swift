@@ -1162,7 +1162,6 @@ extension BackendService {
                     category: .game,
                     exePath: steamExe,
                     workingDir: URL(fileURLWithPath: steamExe).deletingLastPathComponent().path,
-                    runnerMode: .customWine,
                     wineRoot: "",
                     winePrefix: targetPrefix,
                     graphicsBackend: recommendedDefaultBackend(isElectron: false),

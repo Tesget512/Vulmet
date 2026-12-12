@@ -200,7 +200,6 @@ struct WineContainerDetailView: View {
             _ = await service.applyRetinaMode(
                 prefixPath: targetPath,
                 wineRoot: targetWineRoot,
-                crossoverBottle: nil,
                 enabled: enabled
             )
             if retinaPendingPrefixPath == targetPath {
@@ -217,7 +216,6 @@ struct WineContainerDetailView: View {
             await service.launchPrefixTool(
                 prefixPath: prefix.path,
                 wineRoot: targetWineRoot,
-                crossoverBottle: nil,
                 tool: tool
             )
         }
@@ -261,7 +259,6 @@ struct WineContainerDetailView: View {
             _ = await service.importWindowsFontsDirectory(
                 prefixPath: targetPath,
                 wineRoot: targetWineRoot,
-                crossoverBottle: nil,
                 directoryURL: url,
                 smooth: smooth
             )
@@ -285,7 +282,6 @@ struct WineContainerDetailView: View {
         Task {
             _ = await service.addCustomFonts(
                 prefixPath: targetPath,
-                crossoverBottle: nil,
                 urls: urls
             )
         }

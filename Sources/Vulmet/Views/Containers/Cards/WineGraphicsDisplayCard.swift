@@ -88,7 +88,6 @@ struct WineGraphicsDisplayCard: View {
                             _ = await service.applyWinver(
                                 prefixPath: prefix.path,
                                 wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
-                                crossoverBottle: nil,
                                 version: selectedWinver.rawValue
                             )
                         }
@@ -115,7 +114,6 @@ struct WineGraphicsDisplayCard: View {
                             _ = await service.applyDPI(
                                 prefixPath: prefix.path,
                                 wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
-                                crossoverBottle: nil,
                                 dpi: selectedDPI
                             )
                         }

@@ -188,7 +188,7 @@ struct PEDependencySheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 6)
-            if let verb = rec.verb, item.runnerMode == .customWine, !item.winePrefix.isEmpty {
+            if let verb = rec.verb, !item.isLegacyCrossOverItem, !item.winePrefix.isEmpty {
                 Button {
                     installVerb(verb)
                 } label: {

@@ -2,19 +2,17 @@ import AppKit
 import Foundation
 import VulmetKit
 
-// MARK: - Container Configuration, Tools & CrossOver Overlay Service
+// MARK: - Container Configuration & Tools Service
 
 @MainActor
 extension BackendService {
-    func applyDPI(prefixPath: String?, wineRoot: String?, crossoverBottle: String?, dpi: Int) async -> Bool {
+    func applyDPI(prefixPath: String?, wineRoot: String?, dpi: Int) async -> Bool {
         lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
+            lastError = "A Wine container is required."
             return false
         }
-        let isCrossOver = !(crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            || Self.isCrossOverBottlePath(targetRoot)
-        let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
+        let engine = resolveWineEngine(forRoot: wineRoot ?? "")
         let supportDir = vulmetSupportDir
         let operationID = operations.start(
             kind: .containerConfig,
@@ -28,7 +26,6 @@ extension BackendService {
                 let engineConfig = Self.resolveRegistryEngineConfigSync(
                     engine: engine,
                     targetRoot: targetRoot,
-                    isCrossOver: isCrossOver,
                     supportDir: supportDir
                 )
                 try WineRegistryEditor.applyDPI(
@@ -71,7 +68,7 @@ extension BackendService {
         mode: GamepadInputMode
     ) async -> Bool {
         lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: nil) else {
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
             lastError = "A Wine container is required."
             return false
         }
@@ -89,7 +86,6 @@ extension BackendService {
                 let engineConfig = Self.resolveRegistryEngineConfigSync(
                     engine: engine,
                     targetRoot: targetRoot,
-                    isCrossOver: false,
                     supportDir: supportDir
                 )
                 try WineRegistryEditor.applyGamepadMode(
@@ -116,10 +112,10 @@ extension BackendService {
         }
     }
 
-    func applyRetinaMode(prefixPath: String?, wineRoot: String?, crossoverBottle: String?, enabled: Bool) async -> Bool {
+    func applyRetinaMode(prefixPath: String?, wineRoot: String?, enabled: Bool) async -> Bool {
         lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
+            lastError = "A Wine container is required."
             return false
         }
         let currentDPI: Int
@@ -134,9 +130,7 @@ extension BackendService {
             }.value
         }
         let targetDPI = ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: enabled, currentDPI: currentDPI)
-        let isCrossOver = !(crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            || Self.isCrossOverBottlePath(targetRoot)
-        let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
+        let engine = resolveWineEngine(forRoot: wineRoot ?? "")
         let supportDir = vulmetSupportDir
         let operationID = operations.start(
             kind: .containerConfig,
@@ -150,7 +144,6 @@ extension BackendService {
                 let engineConfig = Self.resolveRegistryEngineConfigSync(
                     engine: engine,
                     targetRoot: targetRoot,
-                    isCrossOver: isCrossOver,
                     supportDir: supportDir
                 )
                 try WineRegistryEditor.applyRetinaMode(
@@ -182,17 +175,14 @@ extension BackendService {
     func applyWinver(
         prefixPath: String?,
         wineRoot: String?,
-        crossoverBottle: String?,
         version: String
     ) async -> Bool {
         lastError = nil
-        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath, crossoverBottle: crossoverBottle) else {
-            lastError = "A Wine container or CrossOver bottle is required."
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
+            lastError = "A Wine container is required."
             return false
         }
-        let isCrossOver = !(crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            || Self.isCrossOverBottlePath(targetRoot)
-        let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
+        let engine = resolveWineEngine(forRoot: wineRoot ?? "")
         let supportDir = vulmetSupportDir
         let operationID = operations.start(
             kind: .containerConfig,
@@ -206,7 +196,6 @@ extension BackendService {
                 let engineConfig = Self.resolveRegistryEngineConfigSync(
                     engine: engine,
                     targetRoot: targetRoot,
-                    isCrossOver: isCrossOver,
                     supportDir: supportDir
                 )
                 let spec = try WineRegistryEditor.applyWinver(
@@ -284,15 +273,13 @@ extension BackendService {
         lastError = nil
         let trimmed = specifications.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
-        let isCrossOver = Self.isCrossOverBottlePath(prefixPath)
-        let engine = isCrossOver ? nil : resolveWineEngine(forRoot: wineRoot ?? "")
+        let engine = resolveWineEngine(forRoot: wineRoot ?? "")
         let supportDir = vulmetSupportDir
         let result: Result<[String: String], Error> = await Task.detached(priority: .userInitiated) {
             do {
                 let engineConfig = Self.resolveRegistryEngineConfigSync(
                     engine: engine,
                     targetRoot: prefixPath,
-                    isCrossOver: isCrossOver,
                     supportDir: supportDir
                 )
                 let applied = try WineRegistryEditor.applyDLLOverrides(
@@ -319,27 +306,8 @@ extension BackendService {
     }
 
 
-    func launchPrefixTool(prefixPath: String?, wineRoot: String?, crossoverBottle: String?, tool: String) async {
-        let trimmedBottle = crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let isCrossOver = !trimmedBottle.isEmpty
-
+    func launchPrefixTool(prefixPath: String?, wineRoot: String?, tool: String) async {
         if tool == "kill" {
-            if isCrossOver {
-                let bottleInfo = bottlesResponse?.bottles.first(where: { $0.bottle == trimmedBottle })
-                guard let bottleRoot = bottleInfo?.bottlePath ?? resolveContainerRoot(prefixPath: nil, crossoverBottle: trimmedBottle) else {
-                    return
-                }
-                let cxRoot = bottleInfo?.cxRoot ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
-                let wsBin = URL(fileURLWithPath: cxRoot).appendingPathComponent("bin/wineserver").path
-                guard FileManager.default.isExecutableFile(atPath: wsBin) else { return }
-                var env = ProcessInfo.processInfo.environment
-                env["WINEPREFIX"] = bottleRoot
-                env["CX_BOTTLE"] = trimmedBottle
-                _ = await Task.detached(priority: .userInitiated) {
-                    Self.runProcessSync(executable: wsBin, arguments: ["-k"], environment: env, currentDirectory: nil)
-                }.value
-                return
-            }
             if let prefixPath, !prefixPath.isEmpty {
                 _ = await stopPrefixNative(prefixPath: prefixPath, wineRoot: wineRoot)
             }
@@ -347,41 +315,22 @@ extension BackendService {
         }
 
         if tool == "terminal" {
-            let resolvedPrefix: String
-            let resolvedWineRoot: String
-            let resolvedBottle: String?
-            let resolvedCleanFW: String?
-
-            if isCrossOver {
-                guard let bottle = bottlesResponse?.bottles.first(
-                    where: { $0.bottle == trimmedBottle }
-                ) else {
-                    lastError = "CrossOver container not found: \(trimmedBottle)"
-                    return
-                }
-                resolvedPrefix = bottle.bottlePath
-                resolvedWineRoot = bottle.cxRoot
-                    ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
-                resolvedBottle = trimmedBottle
-                resolvedCleanFW = nil
-            } else if let prefixPath, !prefixPath.isEmpty {
-                resolvedPrefix = prefixPath
-                let requestedRoot = wineRoot
-                    ?? prefixes.first(where: { $0.path == prefixPath })?.wineRoot
-                    ?? preferredWineEngine?.wineRoot
-                    ?? ""
-                let engine = resolveWineEngine(forRoot: requestedRoot)
-                resolvedWineRoot = engine?.wineRoot ?? requestedRoot
-                resolvedBottle = nil
-                let supportDir = vulmetSupportDir
-                resolvedCleanFW = Self.resolveMoltenVKFreeFrameworksDirSync(
-                    sourceFrameworksDir: engine?.frameworksDir,
-                    supportDir: supportDir
-                )
-            } else {
-                lastError = "A Wine container or CrossOver bottle is required."
+            guard let prefixPath, !prefixPath.isEmpty else {
+                lastError = "A Wine container is required."
                 return
             }
+            let resolvedPrefix = prefixPath
+            let requestedRoot = wineRoot
+                ?? prefixes.first(where: { $0.path == prefixPath })?.wineRoot
+                ?? preferredWineEngine?.wineRoot
+                ?? ""
+            let engine = resolveWineEngine(forRoot: requestedRoot)
+            let resolvedWineRoot = engine?.wineRoot ?? requestedRoot
+            let supportDir = vulmetSupportDir
+            let resolvedCleanFW = Self.resolveMoltenVKFreeFrameworksDirSync(
+                sourceFrameworksDir: engine?.frameworksDir,
+                supportDir: supportDir
+            )
 
             guard !resolvedWineRoot.isEmpty else {
                 lastError = "No Wine engine is available for this container."
@@ -391,9 +340,8 @@ extension BackendService {
                 containerName: URL(fileURLWithPath: resolvedPrefix).lastPathComponent,
                 prefixPath: resolvedPrefix,
                 wineRoot: resolvedWineRoot,
-                runtimePath: resolvedBottle == nil ? resolvedRuntimePath : nil,
+                runtimePath: resolvedRuntimePath,
                 cliPath: "",
-                crossoverBottle: resolvedBottle,
                 frameworksDir: resolvedCleanFW
             )
             do {
@@ -401,35 +349,6 @@ extension BackendService {
             } catch {
                 lastError = "Could not open Terminal.app: \(error.localizedDescription)"
             }
-            return
-        }
-
-        if isCrossOver {
-            let bottleInfo = bottlesResponse?.bottles.first(where: { $0.bottle == trimmedBottle })
-            guard let bottleRoot = bottleInfo?.bottlePath ?? resolveContainerRoot(prefixPath: nil, crossoverBottle: trimmedBottle) else {
-                lastError = "CrossOver container not found: \(trimmedBottle)"
-                return
-            }
-            let cxRoot = bottleInfo?.cxRoot ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
-            let cxWine = URL(fileURLWithPath: cxRoot).appendingPathComponent("bin/wine").path
-            guard FileManager.default.isExecutableFile(atPath: cxWine) else {
-                lastError = "CrossOver Wine executable not found: \(cxWine)"
-                return
-            }
-            var env = ProcessInfo.processInfo.environment
-            env["WINEPREFIX"] = bottleRoot
-            env["CX_BOTTLE"] = trimmedBottle
-            appendConsole("[prefix tool] \(cxWine) --bottle \(trimmedBottle) \(tool)")
-            let res = await Task.detached(priority: .userInitiated) {
-                Self.runProcessSync(
-                    executable: cxWine,
-                    arguments: ["--bottle", trimmedBottle, tool],
-                    environment: env,
-                    currentDirectory: bottleRoot
-                )
-            }.value
-            if !res.stdout.isEmpty { appendConsole(res.stdout) }
-            if !res.stderr.isEmpty { appendConsole(res.stderr) }
             return
         }
 
@@ -459,98 +378,6 @@ extension BackendService {
         }.value
         if !res.stdout.isEmpty { appendConsole(res.stdout) }
         if !res.stderr.isEmpty { appendConsole(res.stderr) }
-    }
-
-
-    func applyPatch(bottleName: String, options: BottleOptions) async {
-        lastError = nil
-        guard let bottlePath = resolveContainerRoot(prefixPath: nil, crossoverBottle: bottleName) else {
-            lastError = "未找到 CrossOver 容器：\(bottleName)"
-            return
-        }
-        let operationID = operations.start(
-            kind: .graphicsLayer,
-            title: "部署 D3DMetal-x86",
-            phase: "生成隔离覆盖层并更新 cxbottle.conf…",
-            detail: bottleName,
-            cancellable: false
-        )
-        let runtimeURL: URL? = resolvedRuntimePath.isEmpty ? nil : URL(fileURLWithPath: resolvedRuntimePath, isDirectory: true)
-        let supportDir = vulmetSupportDir
-        let envOpts = CrossOverBottleEnvOptions(
-            hud: options.hud,
-            extendedHud: options.extendedHud,
-            metalfx: options.metalfx,
-            metalfxSpatial: options.metalfxSpatial,
-            metalfxSpatialFactor: options.metalfxSpatialFactor,
-            msync: options.msync,
-            esync: options.esync,
-            dxrEnabled: options.dxrEnabled,
-            gpuErrors: options.gpuErrors,
-            debugMetal: options.debugMetal,
-            nativeVcruntime: options.nativeVcruntime,
-            cacheDir: options.cacheDir,
-            logDir: options.logDir
-        )
-        let result: Result<CrossOverBottleInspection, Error> = await Task.detached(priority: .userInitiated) {
-            do {
-                let inspected = try CrossOverBottleManager.applyOverlayAndOptions(
-                    bottleURL: URL(fileURLWithPath: bottlePath, isDirectory: true),
-                    options: envOpts,
-                    runtimeDir: runtimeURL,
-                    supportDir: supportDir
-                )
-                return .success(inspected)
-            } catch {
-                return .failure(error)
-            }
-        }.value
-        switch result {
-        case .success(let inspected):
-            let msg = "[crossover] Updated bottle '\(inspected.bottleName)' (installed=\(inspected.installed), cxRoot=\(inspected.cxRoot ?? "stock"))"
-            appendConsole(msg)
-            operations.appendLog(id: operationID, text: msg)
-            completeOperationWithAutoDismiss(id: operationID)
-        case .failure(let err):
-            lastError = err.localizedDescription
-            operations.fail(id: operationID, error: err.localizedDescription)
-        }
-        await refreshBottles()
-    }
-
-    func restoreBottle(bottleName: String) async {
-        lastError = nil
-        guard let bottlePath = resolveContainerRoot(prefixPath: nil, crossoverBottle: bottleName) else {
-            lastError = "未找到 CrossOver 容器：\(bottleName)"
-            return
-        }
-        let operationID = operations.start(
-            kind: .graphicsLayer,
-            title: "恢复 CrossOver 容器",
-            phase: "还原 cxbottle.conf 并清理隔离覆盖层…",
-            detail: bottleName,
-            cancellable: false
-        )
-        let result: Result<(restoredConf: String, removedOverlay: String?), Error> = await Task.detached(priority: .userInitiated) {
-            do {
-                return .success(try CrossOverBottleManager.restoreBottle(
-                    at: URL(fileURLWithPath: bottlePath, isDirectory: true)
-                ))
-            } catch {
-                return .failure(error)
-            }
-        }.value
-        switch result {
-        case .success(let restored):
-            let msg = "[crossover] Restored \(restored.restoredConf)" + (restored.removedOverlay.map { " (removed overlay \($0))" } ?? "")
-            appendConsole(msg)
-            operations.appendLog(id: operationID, text: msg)
-            completeOperationWithAutoDismiss(id: operationID)
-        case .failure(let err):
-            lastError = err.localizedDescription
-            operations.fail(id: operationID, error: err.localizedDescription)
-        }
-        await refreshBottles()
     }
 
     /// Checks whether a container's effective engine changed since `last_booted_wine_root`.
@@ -736,8 +563,7 @@ extension BackendService {
                 id: item.id,
                 title: item.title,
                 wineRoot: item.wineRoot,
-                winePrefix: item.winePrefix,
-                isCrossOver: item.runnerMode == .crossoverBottle
+                winePrefix: item.winePrefix
             )
         }
         let targets = Set(EngineMigrationPlanner.hardcodedItems(inContainerPath: prefixPath, items: records).map(\.id))

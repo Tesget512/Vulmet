@@ -180,171 +180,12 @@ extension BackendService {
         let resolution = backendResolution(for: item)
         let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? item.graphicsBackend
 
-        if item.runnerMode == .customWine {
-            launchDirectWineItem(item, store: store, effectiveBackend: effectiveBackend)
+        if let legacyBottle = item.legacyCrossOverBottleName {
+            lastError = "「\(item.title)」来自已停用的旧版 CrossOver 容器（\(legacyBottle)）。请编辑该项目并重新绑定到一个独立 Wine 容器，或从库中移除。"
             return
         }
 
-        launchCrossOverItem(item, store: store)
-    }
-
-    func launchCrossOverItem(_ item: LibraryItem, store: LibraryStore) {
-        let exe = item.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !exe.isEmpty else {
-            lastError = "Executable path is empty."
-            return
-        }
-        let bottleName = item.selectedBottle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !bottleName.isEmpty else {
-            lastError = "No CrossOver bottle selected."
-            return
-        }
-        let bottleInfo = bottlesResponse?.bottles.first(where: { $0.bottle == bottleName })
-        let bottlePath = bottleInfo?.bottlePath ?? resolveContainerRoot(prefixPath: nil, crossoverBottle: bottleName)
-        let cxRoot = bottleInfo?.cxRoot
-        let effectiveHUD = hudManager.effectiveMode(for: item.hudOverride) != .off
-        let isSteamExe = SteamCompat.isSteamExecutable(exe)
-        let isElectronApp = !isSteamExe && ChromiumCompatibility.isElectronOrChromiumApp(
-            exePath: exe,
-            mode: item.chromiumCompatMode,
-            prefixPath: bottlePath
-        )
-        let backendKind = GraphicsBackendKind(rawValue: item.graphicsBackend.rawValue) ?? .d3dmetal
-
-        var effectiveArgs = ChromiumCompatibility.mergeLaunchArguments(
-            mode: item.chromiumCompatMode,
-            existingArgs: splitShellArgs(item.arguments),
-            isElectronOrChromium: isElectronApp,
-            backend: backendKind
-        )
-        effectiveArgs = SteamCompat.mergeSteamLaunchArguments(
-            exePath: exe,
-            existingArgs: effectiveArgs,
-            antiFlickerEnabled: globalSteamAntiFlicker && item.steamAntiFlicker,
-            retinaEnabled: false,
-            prefixDPI: 96
-        )
-
-        lastError = nil
-        detectedMissingVerbs = []
-        detectedLocaleEmulatorHint = false
-
-        let itemID = item.id
-        let preCmd = item.preLaunchCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawCwd = item.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        let virtualDesktop = item.virtualDesktopEnabled ? item.virtualDesktopResolution : nil
-        let itemLocale = item.locale
-        let itemCustomEnv = item.customEnv
-        let itemDLLOverrides = item.dllOverrides
-        let finalArgs = effectiveArgs
-
-        sessionLogStore.startSession(
-            id: itemID,
-            title: item.title,
-            initialLog: "[Vulmet CrossOver] Preparing \(bottleName)...\n",
-            insertAtFront: true
-        )
-        lastLaunchedItem = item
-        store.markLaunched(id: itemID)
-        hudManager.sessionStarted(id: itemID, override: item.hudOverride)
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let prepared = await Task.detached(priority: .userInitiated) { () -> (command: CrossOverLaunchCommand, isExec: Bool, workDir: String?, proxyDiscovery: AppLocalProxyDiscoveryResult) in
-                let hostEnv = Self.buildHostEnvironmentSync()
-                let systemProxy = Self.resolveSystemProxySync()
-                let resolvedPrefix = bottlePath ?? ""
-                let resolvedWorkDir = WineLaunchEnvironment.resolveLaunchWorkingDirectory(
-                    workingDir: rawCwd.isEmpty ? nil : rawCwd,
-                    exePath: exe,
-                    prefixPath: resolvedPrefix
-                )
-                let proxyDiscovery = WineLaunchEnvironment.detectAppLocalProxyDetails(
-                    exePath: exe,
-                    prefixPath: resolvedPrefix,
-                    workingDir: resolvedWorkDir
-                )
-                var effectiveCustomEnv = itemCustomEnv
-                if let resolvedWorkDir, effectiveCustomEnv["PWD"] == nil {
-                    effectiveCustomEnv["PWD"] = resolvedWorkDir
-                }
-                let mergedOverrides = WineLaunchEnvironment.mergeDLLOverrides(
-                    defaults: [],
-                    userMap: itemDLLOverrides,
-                    existingEnvValue: itemCustomEnv["WINEDLLOVERRIDES"],
-                    autoProxyOverrides: proxyDiscovery.overrides
-                )
-                if !mergedOverrides.isEmpty {
-                    effectiveCustomEnv["WINEDLLOVERRIDES"] = mergedOverrides
-                }
-                let cmd = CrossOverBottleManager.buildLaunchCommand(
-                    bottleName: bottleName,
-                    bottlePath: bottlePath,
-                    cxRoot: cxRoot,
-                    exePath: exe,
-                    arguments: finalArgs,
-                    virtualDesktopResolution: virtualDesktop,
-                    locale: itemLocale,
-                    hudEnabled: effectiveHUD,
-                    customEnv: effectiveCustomEnv,
-                    baseEnv: hostEnv,
-                    systemProxy: systemProxy
-                )
-                let fm = FileManager.default
-                let isExec = fm.isExecutableFile(atPath: cmd.executable)
-                return (cmd, isExec, resolvedWorkDir, proxyDiscovery)
-            }.value
-
-            guard prepared.isExec else {
-                self.lastError = "未找到 CrossOver Wine 可执行文件：\(prepared.command.executable)"
-                self.sessionLogStore.finishSession(id: itemID, exitCode: 127)
-                self.hudManager.sessionEnded(id: itemID)
-                return
-            }
-
-            let command = prepared.command
-            let workDir = prepared.workDir
-            let header = "[Vulmet CrossOver] \(command.executable) \(command.arguments.joined(separator: " "))\n"
-            self.appendSessionLog(itemID: itemID, text: header)
-            if !prepared.proxyDiscovery.overrides.isEmpty {
-                let pairs = prepared.proxyDiscovery.overrides.keys.sorted().map { "\($0)=\(prepared.proxyDiscovery.overrides[$0] ?? "n,b")" }
-                let hintSuffix = prepared.proxyDiscovery.modHints.isEmpty
-                    ? ""
-                    : " (mod loaders: \(prepared.proxyDiscovery.modHints.joined(separator: ", ")))"
-                self.appendSessionLog(
-                    itemID: itemID,
-                    text: "[Vulmet CrossOver] App-local proxy DLL overrides: \(pairs.joined(separator: ";"))\(hintSuffix)\n"
-                )
-            }
-            self.appendLiveLog("\n=== [\(item.title)] ===\n\(header)")
-
-            if preCmd.isEmpty {
-                self.spawnWineProcess(
-                    itemID: itemID,
-                    command: command,
-                    workingDirectory: workDir,
-                    prefixPath: bottlePath,
-                    executableName: URL(fileURLWithPath: exe).lastPathComponent
-                )
-            } else {
-                self.appendSessionLog(itemID: itemID, text: "[pre-launch] \(preCmd)\n")
-                let preRes = await runPreLaunchCommand(preCmd, env: command.environment, itemID: itemID)
-                if preRes.exitCode != 0 {
-                    self.appendSessionLog(itemID: itemID, text: "\n[pre-launch exited with code \(preRes.exitCode)]\n")
-                    self.sessionLogStore.finishSession(id: itemID, exitCode: preRes.exitCode)
-                    self.lastError = "Pre-launch command failed (exit \(preRes.exitCode))."
-                    return
-                }
-                guard self.sessionLogStore.isItemRunning(itemID) else { return }
-                self.spawnWineProcess(
-                    itemID: itemID,
-                    command: command,
-                    workingDirectory: workDir,
-                    prefixPath: bottlePath,
-                    executableName: URL(fileURLWithPath: exe).lastPathComponent
-                )
-            }
-        }
+        launchDirectWineItem(item, store: store, effectiveBackend: effectiveBackend)
     }
 
     func runPreLaunchCommand(_ command: String, env: [String: String], itemID: UUID) async -> ProcessResult {
@@ -398,95 +239,6 @@ extension BackendService {
         }
     }
 
-    func spawnWineProcess(
-        itemID: UUID,
-        command: CrossOverLaunchCommand,
-        workingDirectory: String?,
-        prefixPath: String? = nil,
-        executableName: String = ""
-    ) {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: command.executable)
-        proc.arguments = command.arguments
-        proc.environment = command.environment
-        if let workingDirectory, !workingDirectory.isEmpty {
-            proc.currentDirectoryURL = URL(fileURLWithPath: workingDirectory)
-        }
-        proc.standardInput = FileHandle.nullDevice
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-        let lineState = StreamingLineState()
-
-        let forwardChunk: @Sendable (Data) -> Void = { [weak self] data in
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            let lines = lineState.append(text)
-            guard !lines.isEmpty else { return }
-            let visible = lines.filter { !LogNoiseFilter.shouldSuppress(line: $0) }
-            guard !visible.isEmpty else { return }
-            DispatchQueue.main.async {
-                self?.appendVisibleSessionLines(itemID: itemID, lines: visible)
-            }
-        }
-
-        outPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; return }
-            forwardChunk(data)
-        }
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; return }
-            forwardChunk(data)
-        }
-
-        proc.terminationHandler = { [weak self] terminated in
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            errPipe.fileHandleForReading.readabilityHandler = nil
-            let remaining = lineState.finish().filter { !LogNoiseFilter.shouldSuppress(line: $0) }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if !remaining.isEmpty {
-                    self.appendVisibleSessionLines(itemID: itemID, lines: remaining)
-                }
-                self.flushSessionLogDecoder(itemID: itemID)
-                self.appendSessionLog(itemID: itemID, text: "\n[process exited with code \(terminated.terminationStatus)]\n")
-                if terminated.terminationStatus != 0, let sessionLog = self.sessionLogStore.appSessions[itemID]?.log {
-                    let detected = MissingRuntimeDetector.detectOnAbnormalExit(
-                        log: sessionLog,
-                        exitCode: terminated.terminationStatus
-                    )
-                    self.mergeDetectedMissingRuntimes(detected)
-                }
-                self.sessionLogStore.finishSession(id: itemID, exitCode: terminated.terminationStatus)
-                self.sessionProcesses.removeValue(forKey: itemID)
-                self.hudManager.sessionEnded(id: itemID)
-            }
-        }
-
-        do {
-            try proc.run()
-            sessionProcesses[itemID] = proc
-            let resolvedPrefix = (prefixPath?.isEmpty == false) ? prefixPath : nil
-            hudManager.updateSessionTarget(
-                id: itemID,
-                pid: proc.processIdentifier,
-                prefixPath: resolvedPrefix,
-                executableName: executableName
-            )
-        } catch {
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            errPipe.fileHandleForReading.readabilityHandler = nil
-            sessionLogStore.finishSession(id: itemID, exitCode: 127)
-            sessionProcesses.removeValue(forKey: itemID)
-            lastError = error.localizedDescription
-            appendSessionLog(itemID: itemID, text: "Launch error: \(error.localizedDescription)\n")
-            hudManager.sessionEnded(id: itemID)
-        }
-    }
-
     func forceStopLibraryItem(_ item: LibraryItem?, killWineserver: Bool = false) async {
         let targetID = item?.id
         if let targetID {
@@ -494,7 +246,7 @@ extension BackendService {
             sessionLogStore.clearLiveRunningItemID(targetID)
         }
         let isSteamClientItem: Bool = {
-            guard let item, item.runnerMode == .customWine else { return false }
+            guard let item, !item.isLegacyCrossOverItem else { return false }
             return item.isManagedSteamClient || (!item.isSteamGame && SteamCompat.isSteamExecutable(item.exePath))
         }()
         if isSteamClientItem, let item, !item.winePrefix.isEmpty {
@@ -506,7 +258,7 @@ extension BackendService {
                 hudManager.sessionEnded(id: targetID)
             }
             if killWineserver {
-                await launchPrefixTool(prefixPath: item.winePrefix, wineRoot: resolvedRoot, crossoverBottle: nil, tool: "kill")
+                await launchPrefixTool(prefixPath: item.winePrefix, wineRoot: resolvedRoot, tool: "kill")
             }
             await LiveProcessSyncService.shared.reconcileNow()
             return
@@ -544,7 +296,7 @@ extension BackendService {
             sessionProcesses.removeAll()
         }
 
-        if let item, item.runnerMode == .customWine, !item.winePrefix.isEmpty, !isSteamClientItem {
+        if let item, !item.isLegacyCrossOverItem, !item.winePrefix.isEmpty, !isSteamClientItem {
             let normPrefix = ContainerProcessMonitor.normalizePrefixPath(item.winePrefix)
             var installDirName: String? = nil
             if item.isSteamGame,
@@ -587,12 +339,9 @@ extension BackendService {
         }
 
         if killWineserver, let item {
-            switch item.runnerMode {
-            case .crossoverBottle:
-                await launchPrefixTool(prefixPath: nil, wineRoot: nil, crossoverBottle: item.selectedBottle, tool: "kill")
-            case .customWine:
+            if !item.winePrefix.isEmpty {
                 let resolvedRoot = resolveEffectiveEngine(for: item).resolution.wineRoot
-                await launchPrefixTool(prefixPath: item.winePrefix, wineRoot: resolvedRoot, crossoverBottle: nil, tool: "kill")
+                await launchPrefixTool(prefixPath: item.winePrefix, wineRoot: resolvedRoot, tool: "kill")
             }
         }
         await LiveProcessSyncService.shared.reconcileNow()
@@ -604,6 +353,13 @@ extension BackendService {
     }
 
     func exportAppShortcut(for item: LibraryItem, destinationAppURL: URL) async -> Result<URL, Error> {
+        if let legacyBottle = item.legacyCrossOverBottleName {
+            return .failure(NSError(
+                domain: "VulmetExport",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "「\(item.title)」来自已停用的旧版 CrossOver 容器（\(legacyBottle)），请先重新绑定独立 Wine 容器。"]
+            ))
+        }
         let exe = item.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !exe.isEmpty else {
             return .failure(NSError(domain: "VulmetExport", code: 1, userInfo: [NSLocalizedDescriptionKey: "Executable path is empty."]))
@@ -622,7 +378,7 @@ extension BackendService {
         let splitArgs = splitShellArgs(item.arguments)
         let prefixSummary = prefixes.first(where: { $0.path == item.winePrefix })
         let isSteamExe = SteamCompat.isSteamExecutable(exe)
-        let shortcutPrefixPath = item.runnerMode == .customWine ? item.winePrefix : nil
+        let shortcutPrefixPath: String? = item.winePrefix.isEmpty ? nil : item.winePrefix
         let isElectronForShortcut = !isSteamExe && ChromiumCompatibility.isElectronOrChromiumApp(
             exePath: exe,
             mode: item.chromiumCompatMode,
@@ -643,14 +399,7 @@ extension BackendService {
         let supportDir = vulmetSupportDir
         let accelVKDir = installedLayerPath(for: .accelvk)
         let d3dMetalRT = resolvedRuntimePath
-        let baseEngine = item.runnerMode == .customWine ? resolveEffectiveEngine(for: item).engine : nil
-        let bottleName = item.selectedBottle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let bottleInfo = item.runnerMode == .crossoverBottle
-            ? bottlesResponse?.bottles.first(where: { $0.bottle == bottleName })
-            : nil
-        let resolvedBottlePath = item.runnerMode == .crossoverBottle
-            ? (bottleInfo?.bottlePath ?? resolveContainerRoot(prefixPath: nil, crossoverBottle: bottleName))
-            : nil
+        let baseEngine = resolveEffectiveEngine(for: item).engine
 
         if FileManager.default.fileExists(atPath: targetURL.path) {
             _ = await runExecutableDirect(
@@ -664,15 +413,12 @@ extension BackendService {
                 let fm = FileManager.default
                 let rawCwd = item.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
 
-                let shortcutInput: DesktopAppShortcutInput
-                switch item.runnerMode {
-                case .customWine:
-                    guard !item.winePrefix.isEmpty else {
+                guard !item.winePrefix.isEmpty else {
                         throw NSError(domain: "VulmetExport", code: 2, userInfo: [NSLocalizedDescriptionKey: "Wine container path is empty."])
                     }
-                    guard let baseEngine else {
-                        throw NSError(domain: "VulmetExport", code: 3, userInfo: [NSLocalizedDescriptionKey: "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"])
-                    }
+                guard let baseEngine else {
+                    throw NSError(domain: "VulmetExport", code: 3, userInfo: [NSLocalizedDescriptionKey: "未找到可用的 Wine 引擎，请先在「设置 → Wine 引擎」安装或导入 Wine。"])
+                }
 
                     let workDir = WineLaunchEnvironment.resolveLaunchWorkingDirectory(
                         workingDir: rawCwd.isEmpty ? nil : rawCwd,
@@ -739,7 +485,7 @@ extension BackendService {
                         from: fullEnv,
                         userEnvKeys: Set(item.customEnv.keys)
                     )
-                    shortcutInput = DesktopAppShortcutInput(
+                    let shortcutInput = DesktopAppShortcutInput(
                         title: item.title,
                         wineBinary: launchWineBin,
                         exePath: exe,
@@ -747,64 +493,8 @@ extension BackendService {
                         arguments: mergedArgs,
                         preLaunchCommand: item.preLaunchCommand,
                         virtualDesktopResolution: item.virtualDesktopEnabled ? item.virtualDesktopResolution : nil,
-                        crossoverBottle: nil,
                         environment: exportedEnv
                     )
-
-                case .crossoverBottle:
-                    guard !bottleName.isEmpty else {
-                        throw NSError(domain: "VulmetExport", code: 4, userInfo: [NSLocalizedDescriptionKey: "CrossOver bottle name is empty."])
-                    }
-                    let bottlePath = resolvedBottlePath
-                        ?? fm.homeDirectoryForCurrentUser
-                            .appendingPathComponent("Library/Application Support/CrossOver/Bottles/\(bottleName)", isDirectory: true).path
-                    let workDir = WineLaunchEnvironment.resolveLaunchWorkingDirectory(
-                        workingDir: rawCwd.isEmpty ? nil : rawCwd,
-                        exePath: exe,
-                        prefixPath: bottlePath
-                    )
-                    let proxyDiscovery = WineLaunchEnvironment.detectAppLocalProxyDetails(
-                        exePath: exe,
-                        prefixPath: bottlePath,
-                        workingDir: workDir
-                    )
-                    let cxRoot = bottleInfo?.cxRoot ?? "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver"
-                    let cxWine = URL(fileURLWithPath: cxRoot).appendingPathComponent("bin/wine").path
-                    var env: [String: String] = [
-                        "CX_BOTTLE": bottleName,
-                        "WINEPREFIX": bottlePath,
-                    ]
-                    if !item.locale.isEmpty {
-                        env["LC_ALL"] = item.locale
-                        env["LANG"] = item.locale
-                    }
-                    if effectiveHUD {
-                        env["MTL_HUD_ENABLED"] = "1"
-                    }
-                    for (k, v) in item.customEnv where k != "WINEDLLOVERRIDES" && DesktopAppShortcutBuilder.isValidEnvironmentVariableKey(k) {
-                        env[k] = v
-                    }
-                    let mergedOverrides = WineLaunchEnvironment.mergeDLLOverrides(
-                        defaults: [],
-                        userMap: item.dllOverrides,
-                        existingEnvValue: item.customEnv["WINEDLLOVERRIDES"],
-                        autoProxyOverrides: proxyDiscovery.overrides
-                    )
-                    if !mergedOverrides.isEmpty {
-                        env["WINEDLLOVERRIDES"] = mergedOverrides
-                    }
-                    shortcutInput = DesktopAppShortcutInput(
-                        title: item.title,
-                        wineBinary: cxWine,
-                        exePath: exe,
-                        workingDir: workDir,
-                        arguments: mergedArgs,
-                        preLaunchCommand: item.preLaunchCommand,
-                        virtualDesktopResolution: item.virtualDesktopEnabled ? item.virtualDesktopResolution : nil,
-                        crossoverBottle: bottleName,
-                        environment: env
-                    )
-                }
 
                 if fm.fileExists(atPath: targetURL.path) {
                     try fm.removeItem(at: targetURL)
@@ -902,22 +592,13 @@ extension BackendService {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: host)])
             return
         }
-        if item.runnerMode == .customWine && !item.winePrefix.isEmpty {
+        if !item.winePrefix.isEmpty {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.winePrefix)])
-        } else if item.runnerMode == .crossoverBottle,
-                  let bottle = bottlesResponse?.bottles.first(where: { $0.bottle == item.selectedBottle }) {
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: bottle.bottlePath)])
         }
     }
 
     func containerDriveCURL(for item: LibraryItem) -> URL? {
-        let rootPath: String
-        switch item.runnerMode {
-        case .customWine:
-            rootPath = item.winePrefix
-        case .crossoverBottle:
-            rootPath = bottlesResponse?.bottles.first(where: { $0.bottle == item.selectedBottle })?.bottlePath ?? ""
-        }
+        let rootPath = item.winePrefix
         guard !rootPath.isEmpty else { return nil }
         return URL(fileURLWithPath: rootPath).appendingPathComponent("drive_c", isDirectory: true)
     }
@@ -998,13 +679,7 @@ extension BackendService {
             return trimmed
         }
         if trimmed.count >= 2 && trimmed[trimmed.index(after: trimmed.startIndex)] == ":" && trimmed.uppercased().hasPrefix("C") {
-            let rootPath: String
-            switch item.runnerMode {
-            case .customWine:
-                rootPath = item.winePrefix
-            case .crossoverBottle:
-                rootPath = bottlesResponse?.bottles.first(where: { $0.bottle == item.selectedBottle })?.bottlePath ?? ""
-            }
+            let rootPath = item.winePrefix
             guard !rootPath.isEmpty else { return nil }
             let rel = String(trimmed.dropFirst(2))
                 .replacingOccurrences(of: "\\", with: "/")
@@ -1016,26 +691,18 @@ extension BackendService {
     }
 
     private func itemHealthCacheKey(for item: LibraryItem) -> String {
-        let bottlePath = bottlesResponse?.bottles.first(where: { $0.bottle == item.selectedBottle })?.bottlePath ?? ""
-        let hasBottles = bottlesResponse != nil ? "1" : "0"
-        return "\(item.runnerMode.rawValue)|\(item.winePrefix)|\(item.selectedBottle)|\(bottlePath)|\(hasBottles)|\(item.exePath)"
+        return "\(item.legacyCrossOverBottleName ?? "")|\(item.winePrefix)|\(item.exePath)"
     }
 
     nonisolated static func computeItemHealthIssueSync(
-        item: LibraryItem,
-        bottlePathsByName: [String: String]?
+        item: LibraryItem
     ) -> LibraryItemIssue? {
         let fm = FileManager.default
-        switch item.runnerMode {
-        case .customWine:
-            if item.winePrefix.isEmpty || !fm.fileExists(atPath: item.winePrefix) {
-                return .missingPrefix
-            }
-        case .crossoverBottle:
-            if let bottlePathsByName,
-               bottlePathsByName[item.selectedBottle] == nil {
-                return .missingBottle
-            }
+        if let legacyBottle = item.legacyCrossOverBottleName {
+            return .legacyCrossOverUnsupported(bottleName: legacyBottle)
+        }
+        if item.winePrefix.isEmpty || !fm.fileExists(atPath: item.winePrefix) {
+            return .missingPrefix
         }
         let trimmed = item.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .missingExecutable }
@@ -1043,13 +710,7 @@ extension BackendService {
             return nil
         }
         if trimmed.count >= 2 && trimmed[trimmed.index(after: trimmed.startIndex)] == ":" && trimmed.uppercased().hasPrefix("C") {
-            let rootPath: String
-            switch item.runnerMode {
-            case .customWine:
-                rootPath = item.winePrefix
-            case .crossoverBottle:
-                rootPath = bottlePathsByName?[item.selectedBottle] ?? ""
-            }
+            let rootPath = item.winePrefix
             guard !rootPath.isEmpty else { return .missingExecutable }
             let rel = String(trimmed.dropFirst(2))
                 .replacingOccurrences(of: "\\", with: "/")
@@ -1061,14 +722,11 @@ extension BackendService {
     }
 
     func refreshItemHealth(items: [LibraryItem]) async {
-        let bottleMap: [String: String]? = bottlesResponse.map { resp in
-            Dictionary(uniqueKeysWithValues: resp.bottles.map { ($0.bottle, $0.bottlePath) })
-        }
         let keys = Dictionary(uniqueKeysWithValues: items.map { ($0.id, itemHealthCacheKey(for: $0)) })
         let evaluated = await Task.detached(priority: .utility) { () -> [UUID: LibraryItemIssue] in
             var map: [UUID: LibraryItemIssue] = [:]
             for item in items {
-                if let issue = Self.computeItemHealthIssueSync(item: item, bottlePathsByName: bottleMap) {
+                if let issue = Self.computeItemHealthIssueSync(item: item) {
                     map[item.id] = issue
                 }
             }
@@ -1087,12 +745,9 @@ extension BackendService {
                     return
                 }
                 self.itemHealthPendingIDs.insert(item.id)
-                let bottleMap: [String: String]? = self.bottlesResponse.map { resp in
-                    Dictionary(uniqueKeysWithValues: resp.bottles.map { ($0.bottle, $0.bottlePath) })
-                }
                 Task { @MainActor [weak self] in
                     let issue = await Task.detached(priority: .utility) {
-                        Self.computeItemHealthIssueSync(item: item, bottlePathsByName: bottleMap)
+                        Self.computeItemHealthIssueSync(item: item)
                     }.value
                     guard let self else { return }
                     self.itemHealthPendingIDs.remove(item.id)
@@ -1111,13 +766,7 @@ extension BackendService {
             return trimmed
         }
         if trimmed.count >= 2 && trimmed[trimmed.index(after: trimmed.startIndex)] == ":" && trimmed.uppercased().hasPrefix("C") {
-            let rootPath: String
-            switch item.runnerMode {
-            case .customWine:
-                rootPath = item.winePrefix
-            case .crossoverBottle:
-                rootPath = bottlesResponse?.bottles.first(where: { $0.bottle == item.selectedBottle })?.bottlePath ?? ""
-            }
+            let rootPath = item.winePrefix
             if !rootPath.isEmpty {
                 let rel = String(trimmed.dropFirst(2))
                     .replacingOccurrences(of: "\\", with: "/")
@@ -1137,12 +786,7 @@ extension BackendService {
     }
 
     func containerRootPath(for item: LibraryItem) -> String {
-        switch item.runnerMode {
-        case .customWine:
-            return item.winePrefix
-        case .crossoverBottle:
-            return bottlesResponse?.bottles.first(where: { $0.bottle == item.selectedBottle })?.bottlePath ?? ""
-        }
+        item.winePrefix
     }
 
     func saveDirectories(for item: LibraryItem) -> [ContainerSaveDirectory] {

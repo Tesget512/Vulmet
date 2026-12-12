@@ -13,8 +13,6 @@ struct InstallExecutableSheet: View {
     var preferredPrefixPath: String? = nil
 
     @State private var exeURLString: String = ""
-    @State private var mode: LaunchTargetMode = .customWine
-    @State private var selectedBottle: String = ""
     @State private var selectedPrefixPath: String = ""
     @State private var createNewPrefix: Bool = false
     @State private var newPrefixName: String = "DefaultApps"
@@ -33,7 +31,7 @@ struct InstallExecutableSheet: View {
     @State private var directMode: Bool = false
 
     private var missingStandaloneWine: Bool {
-        mode == .customWine && service.detectedWineEngines.isEmpty
+        service.detectedWineEngines.isEmpty
     }
 
     var body: some View {
@@ -69,9 +67,6 @@ struct InstallExecutableSheet: View {
                 customTitle = initialURL.deletingPathExtension().lastPathComponent
                 inferSelection(for: initialURL)
             }
-            if selectedBottle.isEmpty {
-                selectedBottle = service.bottlesResponse?.bottles.first?.bottle ?? ""
-            }
             if wineRoot.isEmpty {
                 wineRoot = service.preferredWineRoot
             }
@@ -84,9 +79,6 @@ struct InstallExecutableSheet: View {
                 createNewPrefix = false
             } else {
                 createNewPrefix = true
-            }
-            if mode == .customWine && service.prefixes.isEmpty && service.detectedWineEngines.isEmpty && !(service.bottlesResponse?.bottles.isEmpty ?? true) {
-                mode = .crossoverBottle
             }
         }
     }
@@ -115,12 +107,12 @@ struct InstallExecutableSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(l10n.t("未检测到独立 Wine 引擎", "No Standalone Wine Engine Installed"))
                     .font(.subheadline.bold())
-                Text(l10n.t("请先下载安装 Gcenx Wine，或切换至 CrossOver 容器。", "Download Gcenx Wine first or switch to CrossOver Bottle mode."))
+                Text(l10n.t("请先在「设置 → Wine 引擎」下载安装开源 Wine 引擎（推荐 WineCX）。", "Download an open-source Wine engine (WineCX recommended) in Settings -> Wine Engines first."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button(l10n.t("前往下载 Wine", "Get Gcenx Wine")) {
+            Button(l10n.t("前往下载 Wine", "Get Wine Engine")) {
                 dismiss()
                 service.navigateToEngines()
             }
@@ -170,65 +162,49 @@ struct InstallExecutableSheet: View {
     private var containerSection: some View {
         GroupBox(l10n.t("2. 选择目标容器与 Wine 引擎", "2. Target Container & Wine Engine")) {
             VStack(alignment: .leading, spacing: 10) {
-                Picker("", selection: $mode) {
-                    ForEach(LaunchTargetMode.allCases) { m in
-                        Text(m.title(l10n)).tag(m)
+                Picker(l10n.t("Wine 引擎：", "Wine Engine:"), selection: $wineRoot) {
+                    ForEach(service.detectedWineEngines) { eng in
+                        Text(eng.pickerLabel(l10n)).tag(eng.wineRoot)
                     }
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
 
-                if mode == .crossoverBottle {
-                    Picker(l10n.t("CrossOver 容器：", "Bottle:"), selection: $selectedBottle) {
-                        ForEach(service.bottlesResponse?.bottles ?? []) { b in
-                            Text("\(b.bottle) (\(b.installed ? "D3DMetal-x86" : l10n.t("原生", "Stock")))").tag(b.bottle)
+                Toggle(l10n.t("新建独立容器", "Create New Prefix"), isOn: $createNewPrefix)
+                    .font(.caption)
+
+                if createNewPrefix {
+                    HStack(spacing: 8) {
+                        Text(l10n.t("容器名称：", "Prefix Name:"))
+                            .font(.caption)
+                            .frame(width: 82, alignment: .leading)
+                        TextField("DefaultApps", text: $newPrefixName)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    HStack(spacing: 12) {
+                        Toggle(l10n.t("霞鹜新晰黑（中/日文）+ 平滑", "LXGW Neo XiHei (CN/JP) + Smoothing"), isOn: $cjkFonts)
+                            .font(.caption)
+                        Picker("DPI:", selection: $dpi) {
+                            Text("96 (100%)").tag(96)
+                            Text("120 (125%)").tag(120)
+                            Text("144 (150%)").tag(144)
+                            Text("192 (200%)").tag(192)
                         }
+                        .frame(width: 170)
+                    }
+                    Text(l10n.t("开源中/日文 TrueType 字库；首次使用自动下载并缓存。", "Open-source Chinese/Japanese TrueType font; downloaded and cached on first use."))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(l10n.t("韩文需导入自定义字体或运行 winetricks cjkfonts。", "Korean requires importing custom fonts or running winetricks cjkfonts."))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Picker(l10n.t("运行库预设：", "Preset:"), selection: $preset) {
+                        Text(l10n.t("不安装附加运行库（纯净离线秒建）", "No Additional Runtimes (Clean Offline)")).tag("none")
+                        Text(l10n.t("日常软件预设 (vcrun2022+d3dcompiler_47)", "Daily App Preset (vcrun2022+d3dcompiler_47)")).tag("app")
+                        Text(l10n.t("3D 游戏预设 (vcrun2022+d3dcompiler_47/43+d3dx9+xinput)", "3D Game Preset")).tag("game")
                     }
                 } else {
-                    Picker(l10n.t("Wine 引擎：", "Wine Engine:"), selection: $wineRoot) {
-                        ForEach(service.detectedWineEngines) { eng in
-                            Text(eng.pickerLabel(l10n)).tag(eng.wineRoot)
-                        }
-                    }
-
-                    Toggle(l10n.t("新建独立容器", "Create New Prefix"), isOn: $createNewPrefix)
-                        .font(.caption)
-
-                    if createNewPrefix {
-                        HStack(spacing: 8) {
-                            Text(l10n.t("容器名称：", "Prefix Name:"))
-                                .font(.caption)
-                                .frame(width: 82, alignment: .leading)
-                            TextField("DefaultApps", text: $newPrefixName)
-                                .textFieldStyle(.roundedBorder)
-                        }
-                        HStack(spacing: 12) {
-                            Toggle(l10n.t("霞鹜新晰黑（中/日文）+ 平滑", "LXGW Neo XiHei (CN/JP) + Smoothing"), isOn: $cjkFonts)
-                                .font(.caption)
-                            Picker("DPI:", selection: $dpi) {
-                                Text("96 (100%)").tag(96)
-                                Text("120 (125%)").tag(120)
-                                Text("144 (150%)").tag(144)
-                                Text("192 (200%)").tag(192)
-                            }
-                            .frame(width: 170)
-                        }
-                        Text(l10n.t("开源中/日文 TrueType 字库；首次使用自动下载并缓存。", "Open-source Chinese/Japanese TrueType font; downloaded and cached on first use."))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Text(l10n.t("韩文需导入自定义字体或运行 winetricks cjkfonts。", "Korean requires importing custom fonts or running winetricks cjkfonts."))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Picker(l10n.t("运行库预设：", "Preset:"), selection: $preset) {
-                            Text(l10n.t("不安装附加运行库（纯净离线秒建）", "No Additional Runtimes (Clean Offline)")).tag("none")
-                            Text(l10n.t("日常软件预设 (vcrun2022+d3dcompiler_47)", "Daily App Preset (vcrun2022+d3dcompiler_47)")).tag("app")
-                            Text(l10n.t("3D 游戏预设 (vcrun2022+d3dcompiler_47/43+d3dx9+xinput)", "3D Game Preset")).tag("game")
-                        }
-                    } else {
-                        Picker(l10n.t("已有容器：", "Existing Prefix:"), selection: $selectedPrefixPath) {
-                            ForEach(service.prefixes) { p in
-                                Text("\(p.name) (\(p.cjkFontsPresent ? l10n.t("已配字体", "Fonts configured") : l10n.t("未配字体", "No fonts")))").tag(p.path)
-                            }
+                    Picker(l10n.t("已有容器：", "Existing Prefix:"), selection: $selectedPrefixPath) {
+                        ForEach(service.prefixes) { p in
+                            Text("\(p.name) (\(p.cjkFontsPresent ? l10n.t("已配字体", "Fonts configured") : l10n.t("未配字体", "No fonts")))").tag(p.path)
                         }
                     }
                 }
@@ -260,7 +236,6 @@ struct InstallExecutableSheet: View {
                     Text(l10n.t("图形渲染：", "Graphics:")).font(.caption).frame(width: 82, alignment: .leading).padding(.top, 4)
                     GraphicsBackendPickerView(
                         selection: $backend,
-                        runnerMode: mode,
                         service: service,
                         onNavigateToLayers: { dismiss() }
                     )
@@ -420,9 +395,8 @@ struct InstallExecutableSheet: View {
                     Button {
                         Task {
                             _ = await service.killStuckRedistributables(
-                                prefixPath: mode == .customWine ? effectivePrefixPath : nil,
-                                wineRoot: wineRoot,
-                                crossoverBottle: mode == .crossoverBottle ? selectedBottle : nil
+                                prefixPath: effectivePrefixPath,
+                                wineRoot: wineRoot
                             )
                         }
                     } label: {
@@ -435,9 +409,8 @@ struct InstallExecutableSheet: View {
                         Task {
                             await service.cancelActiveInstaller(
                                 killPrefix: true,
-                                prefixPath: mode == .customWine ? effectivePrefixPath : nil,
-                                wineRoot: wineRoot,
-                                crossoverBottle: mode == .crossoverBottle ? selectedBottle : nil
+                                prefixPath: effectivePrefixPath,
+                                wineRoot: wineRoot
                             )
                         }
                     } label: {
@@ -486,8 +459,7 @@ struct InstallExecutableSheet: View {
     private func completeAndScanNow() async {
         service.finishActiveInstaller()
         if let res = await service.scanInstallNow(
-            prefixPath: mode == .customWine ? effectivePrefixPath : nil,
-            crossoverBottle: mode == .crossoverBottle ? selectedBottle : nil
+            prefixPath: effectivePrefixPath
         ) {
             installResponse = res
             selectedShortcutIDs = (!res.isFallback || res.discoveredApps.count <= 3)
@@ -502,7 +474,7 @@ struct InstallExecutableSheet: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [UTType(filenameExtension: "exe") ?? .data]
-        if mode == .customWine, !effectivePrefixPath.isEmpty {
+        if !effectivePrefixPath.isEmpty {
             let dc = URL(fileURLWithPath: effectivePrefixPath).appendingPathComponent("drive_c", isDirectory: true)
             if FileManager.default.fileExists(atPath: dc.path) {
                 panel.directoryURL = dc
@@ -522,10 +494,8 @@ struct InstallExecutableSheet: View {
             exePath: exeURL.path,
             workingDir: exeURL.deletingLastPathComponent().path,
             iconPath: gotIcon ? iconOut : "",
-            runnerMode: mode,
-            selectedBottle: selectedBottle,
             wineRoot: "",
-            winePrefix: mode == .customWine ? effectivePrefixPath : "",
+            winePrefix: effectivePrefixPath,
             graphicsBackend: resolvedBackend,
             chromiumCompatMode: detection.recommendedMode,
             locale: localeCode
@@ -545,18 +515,13 @@ struct InstallExecutableSheet: View {
 
     private var canExecute: Bool {
         guard !exeURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        switch mode {
-        case .crossoverBottle: return !selectedBottle.isEmpty
-        case .customWine: return !effectivePrefixPath.isEmpty && !service.detectedWineEngines.isEmpty
-        }
+        return !effectivePrefixPath.isEmpty && !service.detectedWineEngines.isEmpty
     }
 
     private func runInstallerFlow() async {
         let url = URL(fileURLWithPath: exeURLString)
         let res = await service.runInstallerApp(
             installerURL: url,
-            mode: mode,
-            selectedBottle: selectedBottle,
             wineRoot: wineRoot,
             prefixPath: effectivePrefixPath,
             backend: backend,
@@ -576,7 +541,7 @@ struct InstallExecutableSheet: View {
 
     private func addDirectExecutable() async {
         var targetPrefix = effectivePrefixPath
-        if mode == .customWine && createNewPrefix {
+        if createNewPrefix {
             guard let created = await service.createPrefix(
                 name: newPrefixName,
                 wineRoot: wineRoot,
@@ -606,8 +571,6 @@ struct InstallExecutableSheet: View {
             exePath: exeURL.path,
             workingDir: exeURL.deletingLastPathComponent().path,
             iconPath: gotIcon ? iconOut : "",
-            runnerMode: mode,
-            selectedBottle: selectedBottle,
             wineRoot: "",
             winePrefix: targetPrefix,
             graphicsBackend: backend,
@@ -623,7 +586,7 @@ struct InstallExecutableSheet: View {
             let itemID = UUID()
             var iconPath = ""
             var detectedCompat: ChromiumCompatMode = .off
-            var resolvedBackend: GraphicsBackend = backend
+            let resolvedBackend: GraphicsBackend = backend
             if let hostExe = sc.targetHostPath, !hostExe.isEmpty {
                 let iconOut = store.iconDestinationPath(for: itemID)
                 if await service.extractIcon(exeHostPath: hostExe, outPngPath: iconOut) {
@@ -642,10 +605,8 @@ struct InstallExecutableSheet: View {
                 workingDir: sc.workingDir,
                 arguments: sc.arguments,
                 iconPath: iconPath,
-                runnerMode: mode,
-                selectedBottle: selectedBottle,
                 wineRoot: "",
-                winePrefix: mode == .customWine ? resp.root : "",
+                winePrefix: resp.root,
                 graphicsBackend: resolvedBackend,
                 chromiumCompatMode: detectedCompat,
                 locale: localeCode

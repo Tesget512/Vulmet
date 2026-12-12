@@ -238,7 +238,6 @@ struct RunCommandSheet: View {
         GroupBox(l10n.t("4. 图形后端", "4. Graphics Backend")) {
             GraphicsBackendPickerView(
                 selection: $backend,
-                runnerMode: .customWine,
                 service: service,
                 onNavigateToLayers: { dismiss() }
             )
@@ -452,7 +451,6 @@ struct RunCommandSheet: View {
             exePath: targetExe,
             workingDir: resolvedCwd,
             arguments: arguments.trimmingCharacters(in: .whitespacesAndNewlines),
-            runnerMode: .customWine,
             wineRoot: "",
             winePrefix: selectedPrefixPath,
             graphicsBackend: backend,

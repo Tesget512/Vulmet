@@ -11,14 +11,10 @@ final class ProductModelTests: XCTestCase {
         )
     }
 
-    func testContainerIdentifiersSeparateWineAndBottles() {
+    func testContainerIdentifiersUseWineNamespace() {
         XCTAssertEqual(
             ContainerID.wine("/tmp/Prefix").rawValue,
             "wine:/tmp/Prefix"
-        )
-        XCTAssertEqual(
-            ContainerID.crossover("Steam").rawValue,
-            "crossover:Steam"
         )
     }
 

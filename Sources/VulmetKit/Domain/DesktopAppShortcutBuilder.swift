@@ -8,7 +8,6 @@ public struct DesktopAppShortcutInput: Equatable, Sendable {
     public let arguments: [String]
     public let preLaunchCommand: String
     public let virtualDesktopResolution: String?
-    public let crossoverBottle: String?
     public let environment: [String: String]
 
     public init(
@@ -19,7 +18,6 @@ public struct DesktopAppShortcutInput: Equatable, Sendable {
         arguments: [String] = [],
         preLaunchCommand: String = "",
         virtualDesktopResolution: String? = nil,
-        crossoverBottle: String? = nil,
         environment: [String: String] = [:]
     ) {
         self.title = title
@@ -29,7 +27,6 @@ public struct DesktopAppShortcutInput: Equatable, Sendable {
         self.arguments = arguments
         self.preLaunchCommand = preLaunchCommand
         self.virtualDesktopResolution = virtualDesktopResolution
-        self.crossoverBottle = crossoverBottle
         self.environment = environment
     }
 }
@@ -63,8 +60,6 @@ public enum DesktopAppShortcutBuilder {
         "LC_ALL",
         "LANG",
         "WINEDEBUG",
-        "CX_BOTTLE",
-        "CX_BOTTLE_PATH",
         "NO_PROXY",
         "no_proxy",
     ]
@@ -205,9 +200,6 @@ public enum DesktopAppShortcutBuilder {
         }
 
         var wineArgs: [String] = []
-        if let bottle = input.crossoverBottle?.trimmingCharacters(in: .whitespacesAndNewlines), !bottle.isEmpty {
-            wineArgs += ["--bottle", bottle]
-        }
         if let vres = input.virtualDesktopResolution?.trimmingCharacters(in: .whitespacesAndNewlines), !vres.isEmpty {
             wineArgs += ["explorer", "/desktop=Vulmet,\(vres)"]
         }

@@ -113,7 +113,7 @@ struct LibraryView: View {
                 }
                 guard !existing.isSteamGame,
                       SteamCompat.isSteamExecutable(existing.exePath),
-                      existing.runnerMode == .customWine else {
+                      !existing.isLegacyCrossOverItem else {
                     return false
                 }
                 return ContainerProcessMonitor.normalizePrefixPath(existing.winePrefix) == steamPrefix
@@ -142,14 +142,8 @@ struct LibraryView: View {
         for item in allProducts {
             let cid = item.resolvedContainerID.rawValue
             guard !cid.isEmpty, seen.insert(cid).inserted else { continue }
-            let label: String
-            switch item.runnerMode {
-            case .crossoverBottle:
-                label = item.selectedBottle.isEmpty ? "CrossOver" : "CrossOver · \(item.selectedBottle)"
-            case .customWine:
-                let name = URL(fileURLWithPath: item.winePrefix).lastPathComponent
-                label = name.isEmpty ? cid : name
-            }
+            let name = URL(fileURLWithPath: item.winePrefix).lastPathComponent
+            let label = name.isEmpty ? cid : name
             options.append(ContainerFilterOption(id: cid, label: label))
         }
         return options
@@ -170,7 +164,6 @@ struct LibraryView: View {
             return item.title.lowercased().contains(q)
                 || item.exePath.lowercased().contains(q)
                 || item.winePrefix.lowercased().contains(q)
-                || item.selectedBottle.lowercased().contains(q)
         }
         return LibrarySorter.sort(matching, by: sortOrder)
     }
@@ -184,10 +177,9 @@ struct LibraryView: View {
     }
 
     private var itemHealthRefreshKey: String {
-        let itemSig = store.items.map { "\($0.id.uuidString):\($0.exePath):\($0.winePrefix):\($0.selectedBottle)" }.joined(separator: ";")
+        let itemSig = store.items.map { "\($0.id.uuidString):\($0.exePath):\($0.winePrefix):\($0.legacyCrossOverBottleName ?? "")" }.joined(separator: ";")
         let prefixCount = service.prefixes.count
-        let bottleCount = service.bottlesResponse?.bottles.count ?? -1
-        return "\(prefixCount)|\(bottleCount)|\(itemSig)"
+        return "\(prefixCount)|\(itemSig)"
     }
 
     var body: some View {
@@ -482,7 +474,7 @@ struct LibraryView: View {
                 .foregroundStyle(.red)
             Text(l10n.t(
                 "检测到 \(count) 个失效库条目（目标容器或 .exe 可执行文件已缺失），建议重新定位或一键清理。",
-                "\(count) broken library item(s) detected (missing prefix, bottle, or .exe)."
+                "\(count) broken library item(s) detected (missing prefix or .exe)."
             ))
             .font(.caption)
             Spacer()
@@ -979,8 +971,6 @@ private struct UninstallSoftwareSheet: View {
             BadgeChip(text: l10n.t("绿色软链", "Portable Symlink"), tint: .blue)
         case .containerInstalled:
             BadgeChip(text: l10n.t("容器内安装", "Container Installed"), tint: .teal)
-        case .crossoverManaged:
-            BadgeChip(text: "CrossOver", tint: .orange)
         case .externalOrUnsupported:
             BadgeChip(text: l10n.t("外部路径", "External Path"), tint: .secondary)
         }
@@ -1007,11 +997,6 @@ private struct UninstallSoftwareSheet: View {
                 if !canTrashDirectory, let reason = refusalReason {
                     safetyNote(reason)
                 }
-            case let .crossoverManaged(bottleName):
-                safetyNote(l10n.t(
-                    "该项目属于 CrossOver 容器「\(bottleName.isEmpty ? "CrossOver" : bottleName)」，Vulmet 不会直接删除 CrossOver 容器内的文件。",
-                    "This item belongs to CrossOver bottle '\(bottleName.isEmpty ? "CrossOver" : bottleName)'. Direct file deletion is disabled to avoid modifying CrossOver bottles."
-                ))
             case let .externalOrUnsupported(reason):
                 safetyNote(reason)
             }
@@ -1124,7 +1109,7 @@ private struct UninstallSoftwareSheet: View {
                         .disabled(isWorking || !canTrashDirectory)
                     }
 
-                case .crossoverManaged, .externalOrUnsupported:
+                case .externalOrUnsupported:
                     HStack(spacing: 8) {
                         Button(l10n.t("取消", "Cancel")) {
                             dismiss()

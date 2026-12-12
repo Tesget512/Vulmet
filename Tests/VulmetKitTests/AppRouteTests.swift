@@ -18,12 +18,12 @@ final class AppRouteTests: XCTestCase {
         XCTAssertEqual(LibraryViewMode.allCases, [.grid, .list])
     }
 
-    func testContainerSelectionSeparatesPrefixAndBottleNamespaces() {
+    func testContainerSelectionUsesWinePathIdentifiers() {
         XCTAssertEqual(ContainerSelection.wine("/tmp/A").id, "wine:/tmp/A")
-        XCTAssertEqual(ContainerSelection.crossover("A").id, "crossover:A")
+        XCTAssertEqual(ContainerSelection.wine("/tmp/B").id, "wine:/tmp/B")
         XCTAssertNotEqual(
-            ContainerSelection.wine("A").id,
-            ContainerSelection.crossover("A").id
+            ContainerSelection.wine("/tmp/A").id,
+            ContainerSelection.wine("/tmp/B").id
         )
     }
 }

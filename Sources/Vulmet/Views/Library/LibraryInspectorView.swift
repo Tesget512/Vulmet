@@ -132,6 +132,14 @@ struct LibraryInspectorView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
+                } else if case .legacyCrossOverUnsupported = issue {
+                    Button {
+                        onEdit(item)
+                    } label: {
+                        Label(l10n.t("迁移至 Wine 容器…", "Migrate to Wine Container…"), systemImage: "arrow.triangle.2.circlepath")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
                 } else if issue != nil {
                     Button {
                         onEdit(item)
@@ -267,7 +275,7 @@ struct LibraryInspectorView: View {
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
 
-            if item.runnerMode == .customWine,
+            if !item.isLegacyCrossOverItem,
                let resolvedEngine = service.resolveEffectiveEngine(for: item).engine {
                 let adaptation = WineEngineCapabilities.adaptLaunchConfiguration(
                     capabilities: resolvedEngine.resolvedCapabilities,
@@ -575,18 +583,16 @@ struct LibraryInspectorView: View {
     }
 
     private func containerName(for item: LibraryItem) -> String {
-        switch item.runnerMode {
-        case .crossoverBottle:
-            return item.selectedBottle.isEmpty ? "CrossOver" : "CrossOver · \(item.selectedBottle)"
-        case .customWine:
-            let name = URL(fileURLWithPath: item.winePrefix).lastPathComponent
-            return name.isEmpty ? l10n.t("未选择容器", "No Container") : name
+        if let legacyBottle = item.legacyCrossOverBottleName {
+            return l10n.t("旧 CrossOver（\(legacyBottle) · 需重绑）", "Legacy CrossOver (\(legacyBottle) · Rebind)")
         }
+        let name = URL(fileURLWithPath: item.winePrefix).lastPathComponent
+        return name.isEmpty ? l10n.t("未选择容器", "No Container") : name
     }
 
     private func engineLabel(for item: LibraryItem) -> String {
-        if item.runnerMode == .crossoverBottle {
-            return "CrossOver"
+        if item.isLegacyCrossOverItem {
+            return l10n.t("待重绑 Wine 容器", "Needs Wine Container")
         }
         let resolved = service.resolveEffectiveEngine(for: item)
         let engineName: String

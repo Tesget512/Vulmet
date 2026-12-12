@@ -162,7 +162,7 @@ struct BatchScanSheet: View {
 
     private func scanExistingShortcuts() async {
         isScanning = true
-        shortcuts = await service.scanShortcuts(prefixPath: selectedPrefixPath, crossoverBottle: nil)
+        shortcuts = await service.scanShortcuts(prefixPath: selectedPrefixPath)
         selectedIDs = Set(shortcuts.map(\.id))
         isScanning = false
     }
@@ -170,7 +170,7 @@ struct BatchScanSheet: View {
     private func commitBatchImport() async {
         if tab == .steamCommonFolder {
             for hit in folderHits where selectedIDs.contains(hit.folderURL.path) {
-                guard let linked = await service.linkGreenFolder(prefixPath: selectedPrefixPath, crossoverBottle: nil, sourceURL: hit.folderURL),
+                guard let linked = await service.linkGreenFolder(prefixPath: selectedPrefixPath, sourceURL: hit.folderURL),
                       let rec = linked.recommended else { continue }
                 let id = UUID()
                 let iconOut = store.iconDestinationPath(for: id)
@@ -184,7 +184,6 @@ struct BatchScanSheet: View {
                     exePath: rec.windowsPath ?? rec.path,
                     workingDir: rec.windowsWorkdir ?? "",
                     iconPath: okIcon ? iconOut : "",
-                    runnerMode: .customWine,
                     wineRoot: "",
                     winePrefix: selectedPrefixPath,
                     graphicsBackend: resolvedBackend,
@@ -212,7 +211,6 @@ struct BatchScanSheet: View {
                     workingDir: sc.workingDir,
                     arguments: sc.arguments,
                     iconPath: iconPath,
-                    runnerMode: .customWine,
                     wineRoot: "",
                     winePrefix: selectedPrefixPath,
                     graphicsBackend: .wineNative,

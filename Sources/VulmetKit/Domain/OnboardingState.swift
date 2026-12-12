@@ -318,21 +318,6 @@ public enum WineEngineReadiness {
         "未检测到可用 Wine 引擎，无法执行容器初始化（wineboot）。请先下载推荐引擎或手动导入本地 Wine 目录。"
     public static let missingEngineReasonEN =
         "No usable standalone Wine engine was detected to initialize a container (wineboot). Download the recommended engine or import a local Wine directory first."
-    public static let crossOverWrapperReasonZH =
-        "检测到本机 CrossOver 商业版只读包，其内置启动脚本仅用于 CrossOver Bottle，无法直接执行独立容器初始化（wineboot）。请先下载推荐开源 WineCX 引擎，或手动导入本地 Wine 目录。"
-    public static let crossOverWrapperReasonEN =
-        "Only a read-only CrossOver.app bundle was detected; its bottle launcher cannot initialize standalone Wine containers (wineboot). Download the recommended WineCX engine or import a local Wine directory first."
-
-    public static func isCrossOverNonStandalone(_ candidate: OnboardingEngineCandidate) -> Bool {
-        if candidate.flavor == .crossoverReadOnly {
-            return true
-        }
-        if WineEngineCatalog.isCrossOverBundlePath(candidate.wineRoot)
-            || WineEngineCatalog.isCrossOverBundlePath(candidate.runner) {
-            return true
-        }
-        return false
-    }
 
     public static func isUsableForStandaloneContainerInit(
         _ candidate: OnboardingEngineCandidate,
@@ -340,7 +325,10 @@ public enum WineEngineReadiness {
     ) -> Bool {
         let runner = candidate.runner.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !runner.isEmpty else { return false }
-        guard !isCrossOverNonStandalone(candidate) else { return false }
+        guard !WineEngineCatalog.isCrossOverBundlePath(candidate.wineRoot),
+              !WineEngineCatalog.isCrossOverBundlePath(candidate.runner) else {
+            return false
+        }
         return fileManager.isExecutableFile(atPath: runner)
     }
 
@@ -372,10 +360,11 @@ public enum WineEngineReadiness {
         fileManager: FileManager = .default
     ) -> ContainerInitPreflightResult {
         if let engine = selectedEngine {
-            if isCrossOverNonStandalone(engine) {
-                return .incompatibleEngine(
-                    reasonZH: crossOverWrapperReasonZH,
-                    reasonEN: crossOverWrapperReasonEN
+            if WineEngineCatalog.isCrossOverBundlePath(engine.wineRoot)
+                || WineEngineCatalog.isCrossOverBundlePath(engine.runner) {
+                return .missingEngine(
+                    reasonZH: missingEngineReasonZH,
+                    reasonEN: missingEngineReasonEN
                 )
             }
             let runner = engine.runner.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -387,13 +376,6 @@ public enum WineEngineReadiness {
                 )
             }
             return .ready(engine: engine)
-        }
-
-        if availableEngines.contains(where: isCrossOverNonStandalone) {
-            return .incompatibleEngine(
-                reasonZH: crossOverWrapperReasonZH,
-                reasonEN: crossOverWrapperReasonEN
-            )
         }
 
         return .missingEngine(

@@ -286,7 +286,7 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             detail: displayTitle,
             autoDismissDelay: 2.0
         )
-        await backend.refreshBottles()
+        await backend.refreshEngines()
         await backend.refreshDoctor()
         return true
     }

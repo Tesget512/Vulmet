@@ -91,10 +91,7 @@ extension BackendService {
                 wineRoot: stdRoot,
                 appPath: appPath
             )
-            let resolvedReadOnly = isReadOnly
-                || flavor == .crossoverReadOnly
-                || source == WineEngineCatalog.crossOverReadOnlySource
-                || WineEngineCatalog.isCrossOverBundlePath(stdRoot)
+            let resolvedReadOnly = isReadOnly || WineEngineCatalog.isCrossOverBundlePath(stdRoot)
             let isDef = savedDefault == stdRoot
             let caps = WineEngineCapabilities.detect(
                 name: name,
@@ -260,36 +257,12 @@ extension BackendService {
             }
         }
 
-        // 3. Local read-only CrossOver.app engine (untouched app bundle; AccelVK uses CoW isolation)
-        let crossOverCandidates = [
-            WineEngineCatalog.defaultCrossOverAppPath,
-            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/CrossOver.app").path,
-        ]
-        for cxAppPath in crossOverCandidates {
-            if let detected = WineEngineCatalog.detectReadOnlyCrossOverEngine(atAppPath: cxAppPath) {
-                registerEngine(
-                    name: detected.name,
-                    appPath: detected.appPath,
-                    wineRoot: URL(fileURLWithPath: detected.wineRoot, isDirectory: true),
-                    version: detected.version,
-                    source: detected.source,
-                    explicitFlavor: detected.flavor.rawValue,
-                    frameworksDir: nil,
-                    license: "Commercial (Read-Only)",
-                    sha256: nil,
-                    engineId: "crossover-readonly-\(detected.version)",
-                    isReadOnly: true
-                )
-            }
-        }
-
-        // 4. Deterministic peer ordering: WineCX -> Gcenx -> Read-Only CrossOver -> Imported/Custom
+        // 3. Deterministic peer ordering: WineCX -> Gcenx -> Imported/Custom
         func flavorRank(_ flavor: WineEngineFlavor) -> Int {
             switch flavor {
             case .winecx: return 0
             case .gcenx: return 1
-            case .crossoverReadOnly: return 2
-            case .custom: return 3
+            case .custom: return 2
             }
         }
         results.sort { lhs, rhs in
@@ -299,7 +272,7 @@ extension BackendService {
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
 
-        // 5. Ensure preferred default is marked if none explicitly matches saved default
+        // 4. Ensure preferred default is marked if none explicitly matches saved default
         if !results.isEmpty && !results.contains(where: \.isDefault) {
             let tuples = results.map { (wineRoot: $0.wineRoot, flavor: $0.engineFlavor, isDefault: $0.isDefault) }
             if let chosen = WineEngineCatalog.selectPreferredWineRoot(engines: tuples, savedDefault: savedDefault) {
@@ -328,61 +301,6 @@ extension BackendService {
         }
 
         return results
-    }
-
-    nonisolated static func scanCrossOverInfoNative() -> (CrossOverInfo, String, [BottleInfo]) {
-        let fm = FileManager.default
-        let cxApp = "/Applications/CrossOver.app"
-        let cxInstalled = fm.fileExists(atPath: cxApp)
-        var cxVersion: String? = nil
-        if cxInstalled {
-            let plist = URL(fileURLWithPath: cxApp).appendingPathComponent("Contents/Info.plist")
-            if let data = try? Data(contentsOf: plist),
-               let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
-                cxVersion = dict["CFBundleShortVersionString"] as? String
-            }
-        }
-        let cxInfo = CrossOverInfo(installed: cxInstalled, path: cxInstalled ? cxApp : nil, version: cxVersion)
-        let bottlesDir = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/CrossOver/Bottles", isDirectory: true)
-        var bottles: [BottleInfo] = []
-        if let entries = try? fm.contentsOfDirectory(
-            at: bottlesDir,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                guard let inspected = CrossOverBottleManager.inspectBottle(at: entry) else { continue }
-                var opts = BottleOptions()
-                opts.hud = inspected.options.hud
-                opts.extendedHud = inspected.options.extendedHud
-                opts.metalfx = inspected.options.metalfx
-                opts.metalfxSpatial = inspected.options.metalfxSpatial
-                opts.metalfxSpatialFactor = inspected.options.metalfxSpatialFactor
-                opts.msync = inspected.options.msync
-                opts.esync = inspected.options.esync
-                opts.dxrEnabled = inspected.options.dxrEnabled
-                opts.gpuErrors = inspected.options.gpuErrors
-                opts.debugMetal = inspected.options.debugMetal
-                opts.nativeVcruntime = inspected.options.nativeVcruntime
-                opts.cacheDir = inspected.options.cacheDir
-                opts.logDir = inspected.options.logDir
-                bottles.append(BottleInfo(
-                    bottle: inspected.bottleName,
-                    bottlePath: inspected.bottlePath,
-                    installed: inspected.installed,
-                    cxRoot: inspected.cxRoot,
-                    cxGraphicsBackend: inspected.cxGraphicsBackend,
-                    backupPresent: inspected.backupPresent,
-                    checksumOk: inspected.checksumOK,
-                    mismatches: inspected.mismatches,
-                    nativeVcruntimeDllsPresent: inspected.nativeVcruntimeDllsPresent,
-                    options: opts,
-                    env: inspected.env
-                ))
-            }
-        }
-        return (cxInfo, bottlesDir.path, bottles)
     }
 
     nonisolated static func scanPrefixesNative(
@@ -582,7 +500,6 @@ extension BackendService {
         engines: [WineEngineInfo]
     ) -> DoctorResponse {
         let probe = HardwareProbe.probeSystem()
-        let (cxInfo, _, _) = scanCrossOverInfoNative()
         let cache = scanShaderCacheNative(supportDir: supportDir)
 
         let gpus: [GPUInfo] = probe.gpus.map { g in
@@ -696,7 +613,6 @@ extension BackendService {
             airconvVersion: 137,
             hardware: hardware,
             runtime: runtime,
-            crossover: cxInfo,
             wineEngines: engines,
             hostTools: hostTools,
             graphicsLayers: layers,
@@ -1012,19 +928,7 @@ extension BackendService {
         return fwDir
     }
 
-    func resolveContainerRoot(prefixPath: String?, crossoverBottle: String?) -> String? {
-        if let crossoverBottle, !crossoverBottle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let bottleName = crossoverBottle.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let match = bottlesResponse?.bottles.first(where: { $0.bottle == bottleName }) {
-                return match.bottlePath
-            }
-            let fallback = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/CrossOver/Bottles/\(bottleName)", isDirectory: true)
-            if FileManager.default.fileExists(atPath: fallback.path) {
-                return fallback.path
-            }
-            return nil
-        }
+    func resolveContainerRoot(prefixPath: String?) -> String? {
         if let prefixPath {
             let trimmed = prefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
@@ -1152,6 +1056,9 @@ extension BackendService {
         let trimmed = requestedRoot.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty && trimmed != "auto" {
             let std = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+            if WineEngineCatalog.isCrossOverBundlePath(std) {
+                return nil
+            }
             if let exact = detectedWineEngines.first(where: { $0.wineRoot == std }) {
                 return exact
             }
@@ -1161,7 +1068,6 @@ extension BackendService {
                 let full = URL(fileURLWithPath: std).appendingPathComponent(bin).path
                 if fm.isExecutableFile(atPath: full) {
                     let parentFW = URL(fileURLWithPath: std).deletingLastPathComponent().appendingPathComponent("frameworks").path
-                    let isCrossOver = WineEngineCatalog.isCrossOverBundlePath(std)
                     let inferredFlavor = WineEngineCatalog.classifyFlavor(
                         explicit: nil,
                         name: URL(fileURLWithPath: std).lastPathComponent,
@@ -1170,26 +1076,26 @@ extension BackendService {
                     )
                     let fwPath = fm.fileExists(atPath: parentFW) ? parentFW : nil
                     let caps = WineEngineCapabilities.detect(
-                        name: isCrossOver ? "CrossOver" : URL(fileURLWithPath: std).lastPathComponent,
-                        version: isCrossOver ? "Local" : "custom",
+                        name: URL(fileURLWithPath: std).lastPathComponent,
+                        version: "custom",
                         wineRoot: std,
                         frameworksDir: fwPath,
                         explicitFlavor: inferredFlavor.rawValue
                     )
                     return WineEngineInfo(
-                        name: isCrossOver ? "CrossOver" : URL(fileURLWithPath: std).lastPathComponent,
+                        name: URL(fileURLWithPath: std).lastPathComponent,
                         appPath: nil,
                         wineRoot: std,
                         runner: full,
-                        version: isCrossOver ? "Local" : "custom",
+                        version: "custom",
                         hasWineserver: fm.isExecutableFile(atPath: URL(fileURLWithPath: std).appendingPathComponent("bin/wineserver").path),
                         hasUnixLibs: true,
-                        source: isCrossOver ? WineEngineCatalog.crossOverReadOnlySource : "custom",
+                        source: "custom",
                         flavor: inferredFlavor.rawValue,
                         recommended: inferredFlavor == .winecx,
                         isDefault: false,
                         frameworksDir: fwPath,
-                        isReadOnly: isCrossOver || std.hasPrefix("/Applications/"),
+                        isReadOnly: std.hasPrefix("/Applications/"),
                         capabilities: caps
                     )
                 }

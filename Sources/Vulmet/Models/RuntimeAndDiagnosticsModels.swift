@@ -195,7 +195,6 @@ struct DoctorResponse: Codable {
     let airconvVersion: Int
     let hardware: HardwareInfo
     let runtime: RuntimeSummary
-    let crossover: CrossOverInfo
     let wineEngines: [WineEngineInfo]
     let hostTools: DoctorHostTools?
     let graphicsLayers: [GraphicsLayerStatus]
@@ -206,7 +205,6 @@ struct DoctorResponse: Codable {
         case airconvVersion = "airconv_version"
         case hardware
         case runtime
-        case crossover
         case wineEngines = "wine_engines"
         case hostTools = "host_tools"
         case graphicsLayers = "graphics_layers"
@@ -218,7 +216,6 @@ struct DoctorResponse: Codable {
         airconvVersion: Int,
         hardware: HardwareInfo,
         runtime: RuntimeSummary,
-        crossover: CrossOverInfo,
         wineEngines: [WineEngineInfo],
         hostTools: DoctorHostTools?,
         graphicsLayers: [GraphicsLayerStatus],
@@ -228,7 +225,6 @@ struct DoctorResponse: Codable {
         self.airconvVersion = airconvVersion
         self.hardware = hardware
         self.runtime = runtime
-        self.crossover = crossover
         self.wineEngines = wineEngines
         self.hostTools = hostTools
         self.graphicsLayers = graphicsLayers
@@ -241,8 +237,11 @@ struct DoctorResponse: Codable {
         airconvVersion = try c.decode(Int.self, forKey: .airconvVersion)
         hardware = try c.decode(HardwareInfo.self, forKey: .hardware)
         runtime = try c.decode(RuntimeSummary.self, forKey: .runtime)
-        crossover = try c.decode(CrossOverInfo.self, forKey: .crossover)
-        wineEngines = try c.decodeIfPresent([WineEngineInfo].self, forKey: .wineEngines) ?? []
+        let rawEngines = try c.decodeIfPresent([WineEngineInfo].self, forKey: .wineEngines) ?? []
+        wineEngines = rawEngines.filter {
+            !WineEngineCatalog.isCrossOverBundlePath($0.wineRoot)
+                && !WineEngineCatalog.isCrossOverBundlePath($0.appPath)
+        }
         hostTools = try c.decodeIfPresent(DoctorHostTools.self, forKey: .hostTools)
         graphicsLayers = try c.decodeIfPresent([GraphicsLayerStatus].self, forKey: .graphicsLayers) ?? []
         shaderCache = try c.decode(DoctorShaderCacheSummary.self, forKey: .shaderCache)
