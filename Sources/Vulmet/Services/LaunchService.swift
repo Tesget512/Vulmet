@@ -202,36 +202,50 @@ extension BackendService {
             proc.standardError = errPipe
 
             let state = StreamCaptureState()
-            outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-                let data = handle.availableData
-                if data.isEmpty { handle.readabilityHandler = nil; return }
-                state.appendOut(data)
-                if let text = String(data: data, encoding: .utf8) {
-                    DispatchQueue.main.async { self?.appendSessionLog(itemID: itemID, text: text) }
+            let readGroup = DispatchGroup()
+            let outCollector = BoundedPipeStreamCollector(group: readGroup) { [weak self] text in
+                DispatchQueue.main.async { self?.appendSessionLog(itemID: itemID, text: text) }
+            }
+            let errCollector = BoundedPipeStreamCollector(group: readGroup) { [weak self] text in
+                DispatchQueue.main.async { self?.appendSessionLog(itemID: itemID, text: text) }
+            }
+            outCollector.attach(to: outPipe.fileHandleForReading)
+            errCollector.attach(to: errPipe.fileHandleForReading)
+
+            proc.terminationHandler = { [weak self] terminated in
+                let exitCode = terminated.terminationStatus
+                DispatchQueue.global(qos: .userInitiated).async {
+                    // Bounded post-exit drain so detached children inheriting stdout/stderr FDs
+                    // never deadlock terminationHandler or leak the CheckedContinuation.
+                    _ = readGroup.wait(timeout: .now() + 2.0)
+                    let outData = outCollector.closeAndSnapshot(outPipe.fileHandleForReading)
+                    let errData = errCollector.closeAndSnapshot(errPipe.fileHandleForReading)
+                    let outStr = String(decoding: outData, as: UTF8.self)
+                    let errStr = String(decoding: errData, as: UTF8.self)
+
+                    DispatchQueue.main.async {
+                        if self?.sessionProcesses[itemID] === terminated {
+                            self?.sessionProcesses.removeValue(forKey: itemID)
+                        }
+                        if state.claimResume() {
+                            cont.resume(returning: ProcessResult(exitCode: exitCode, stdout: outStr, stderr: errStr))
+                        }
+                    }
                 }
             }
-            errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-                let data = handle.availableData
-                if data.isEmpty { handle.readabilityHandler = nil; return }
-                state.appendErr(data)
-                if let text = String(data: data, encoding: .utf8) {
-                    DispatchQueue.main.async { self?.appendSessionLog(itemID: itemID, text: text) }
-                }
-            }
-            proc.terminationHandler = { terminated in
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                let remOut = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let remErr = errPipe.fileHandleForReading.readDataToEndOfFile()
-                let res = state.finish(remOut: remOut, remErr: remErr)
-                if res.shouldResume {
-                    cont.resume(returning: ProcessResult(exitCode: terminated.terminationStatus, stdout: res.outStr, stderr: res.errStr))
-                }
-            }
+
             do {
                 try proc.run()
-                self.sessionProcesses[itemID] = proc
+                try? outPipe.fileHandleForWriting.close()
+                try? errPipe.fileHandleForWriting.close()
+                if proc.isRunning {
+                    self.sessionProcesses[itemID] = proc
+                }
             } catch {
+                _ = outCollector.closeAndSnapshot(outPipe.fileHandleForReading)
+                try? outPipe.fileHandleForWriting.close()
+                _ = errCollector.closeAndSnapshot(errPipe.fileHandleForReading)
+                try? errPipe.fileHandleForWriting.close()
                 if state.claimResume() {
                     cont.resume(returning: ProcessResult(exitCode: 127, stdout: "", stderr: error.localizedDescription))
                 }

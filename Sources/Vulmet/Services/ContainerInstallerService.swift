@@ -419,49 +419,50 @@ extension BackendService {
             proc.standardError = errPipe
 
             let capture = StreamCaptureState()
-
-            outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
-                let d = h.availableData
-                if d.isEmpty { h.readabilityHandler = nil; return }
-                capture.appendOut(d)
-                if let t = String(data: d, encoding: .utf8) {
-                    DispatchQueue.main.async { self?.appendLiveLog(t) }
-                }
+            let readGroup = DispatchGroup()
+            let outCollector = BoundedPipeStreamCollector(group: readGroup) { [weak self] text in
+                DispatchQueue.main.async { self?.appendLiveLog(text) }
             }
-            errPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
-                let d = h.availableData
-                if d.isEmpty { h.readabilityHandler = nil; return }
-                capture.appendErr(d)
-                if let t = String(data: d, encoding: .utf8) {
-                    DispatchQueue.main.async { self?.appendLiveLog(t) }
-                }
+            let errCollector = BoundedPipeStreamCollector(group: readGroup) { [weak self] text in
+                DispatchQueue.main.async { self?.appendLiveLog(text) }
             }
+            outCollector.attach(to: outPipe.fileHandleForReading)
+            errCollector.attach(to: errPipe.fileHandleForReading)
 
             proc.terminationHandler = { [weak self] terminated in
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
-                let remOut = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let remErr = errPipe.fileHandleForReading.readDataToEndOfFile()
-                let done = capture.finish(remOut: remOut, remErr: remErr)
+                let exitCode = terminated.terminationStatus
+                DispatchQueue.global(qos: .userInitiated).async {
+                    // Bounded post-exit drain so installer bootstrappers spawning background
+                    // children or wineserver that inherit stdout/stderr FDs never hang continuation.
+                    _ = readGroup.wait(timeout: .now() + 2.0)
+                    let outData = outCollector.closeAndSnapshot(outPipe.fileHandleForReading)
+                    let errData = errCollector.closeAndSnapshot(errPipe.fileHandleForReading)
+                    let outStr = String(decoding: outData, as: UTF8.self)
+                    let errStr = String(decoding: errData, as: UTF8.self)
 
-                DispatchQueue.main.async {
-                    if self?.installerProcess === terminated {
-                        self?.installerProcess = nil
-                    }
-                    if let t = String(data: remOut, encoding: .utf8), !t.isEmpty { self?.appendLiveLog(t) }
-                    if let t = String(data: remErr, encoding: .utf8), !t.isEmpty { self?.appendLiveLog(t) }
-                    if done.shouldResume {
-                        continuation.resume(returning: ProcessResult(exitCode: terminated.terminationStatus, stdout: done.outStr, stderr: done.errStr))
+                    DispatchQueue.main.async {
+                        if self?.installerProcess === terminated {
+                            self?.installerProcess = nil
+                        }
+                        if capture.claimResume() {
+                            continuation.resume(returning: ProcessResult(exitCode: exitCode, stdout: outStr, stderr: errStr))
+                        }
                     }
                 }
             }
 
             do {
                 try proc.run()
-                self.installerProcess = proc
+                try? outPipe.fileHandleForWriting.close()
+                try? errPipe.fileHandleForWriting.close()
+                if proc.isRunning {
+                    self.installerProcess = proc
+                }
             } catch {
-                outPipe.fileHandleForReading.readabilityHandler = nil
-                errPipe.fileHandleForReading.readabilityHandler = nil
+                _ = outCollector.closeAndSnapshot(outPipe.fileHandleForReading)
+                try? outPipe.fileHandleForWriting.close()
+                _ = errCollector.closeAndSnapshot(errPipe.fileHandleForReading)
+                try? errPipe.fileHandleForWriting.close()
                 if capture.claimResume() {
                     continuation.resume(returning: ProcessResult(exitCode: 1, stdout: "", stderr: error.localizedDescription))
                 }

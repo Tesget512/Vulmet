@@ -276,10 +276,12 @@ extension BackendService {
                         installedVKD3DVersion: effectiveVKD3DVer,
                         installedDXVKVersion: dxvkVer,
                         vkd3dDir: effectiveVKD3DDir,
-                        dxvkDir: dxvkUpstreamDir
+                        dxvkDir: dxvkUpstreamDir,
+                        requireManifest: true,
+                        verifyRegistryOverrides: true
                     )
                     if syncCheck.needsRedeploy, (effectiveVKD3DDir != nil || dxvkUpstreamDir != nil) {
-                        _ = try? Self.deployAccelVKDLLsSync(
+                        _ = try Self.deployAccelVKDLLsSync(
                             prefixPath: targetPrefix,
                             vkd3dDir: effectiveVKD3DDir,
                             dxvkDir: dxvkUpstreamDir,
@@ -299,6 +301,25 @@ extension BackendService {
                     launchWineRoot = isolated.wineRoot
                     launchFWDir = isolated.frameworksDir
                     launchWineBin = isolated.wineBinary
+                } else if AccelVKPrefixDeployment.hasActiveDeployment(at: targetPrefix) {
+                    if WineRegistryCommandRunner.isPrefixOnline(targetPrefix) {
+                        if backendKind == .d3dmetal {
+                            throw NSError(
+                                domain: "VulmetProbe",
+                                code: 2,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey: "目标容器存在活跃 AccelVK 进程，请先停止后再运行 D3DMetal-x86 探针。"
+                                ]
+                            )
+                        }
+                    } else {
+                        _ = try Self.restoreAccelVKPrefixSync(
+                            prefixPath: targetPrefix,
+                            wineBinaryPath: baseEngine.runner,
+                            wineserverPath: baseWineserverPath,
+                            frameworksDir: baseEngine.frameworksDir
+                        )
+                    }
                 }
 
                 let mesaCache = ShaderCacheManager.defaultMesaCacheRoot()
@@ -615,8 +636,9 @@ extension BackendService {
         }
 
         let hasFrameworks = release.frameworksUrl != nil && release.frameworksSha256 != nil
+        let engineSha: String
         do {
-            try await downloadArchiveWithFallback(
+            engineSha = try await downloadArchiveWithFallback(
                 url: engineURL,
                 to: tmpEngine,
                 expectedHint: Int64(release.archiveSize),
@@ -625,7 +647,8 @@ extension BackendService {
                 progressSpan: hasFrameworks ? 0.68 : 0.85,
                 label: release.name,
                 operationID: operationID,
-                expectedSha256: release.archiveSha256
+                expectedSha256: release.archiveSha256,
+                requireSha256: true
             )
         } catch {
             return failInstall("WineCX 下载失败：\(error.localizedDescription)")
@@ -634,18 +657,6 @@ extension BackendService {
         downloadPhase = "verifying"
         downloadStatusText = "正在校验 WineCX SHA-256…"
         operations.update(id: operationID, phase: "校验 SHA-256", detail: release.id, progress: hasFrameworks ? 0.70 : 0.88)
-        let engineSha: String
-        do {
-            engineSha = try await Task.detached(priority: .userInitiated) {
-                try DownloadSourceResolver.verifyFileSHA256(
-                    at: tmpEngine,
-                    expectedHex: release.archiveSha256,
-                    removeOnMismatch: true
-                )
-            }.value
-        } catch {
-            return failInstall("WineCX SHA-256 校验失败：\(error.localizedDescription)")
-        }
 
         var verifiedFrameworksSha: String? = nil
         if hasFrameworks,
@@ -654,7 +665,7 @@ extension BackendService {
            let expectedFwSha = release.frameworksSha256 {
             downloadPhase = "downloading"
             do {
-                try await downloadArchiveWithFallback(
+                let gotFwSha = try await downloadArchiveWithFallback(
                     url: fwURL,
                     to: tmpFrameworks,
                     expectedHint: Int64(release.frameworksSize),
@@ -663,26 +674,16 @@ extension BackendService {
                     progressSpan: 0.18,
                     label: "WineCX 运行库 Frameworks",
                     operationID: operationID,
-                    expectedSha256: expectedFwSha
+                    expectedSha256: expectedFwSha,
+                    requireSha256: true
                 )
+                verifiedFrameworksSha = gotFwSha
             } catch {
                 return failInstall("WineCX Frameworks 下载失败：\(error.localizedDescription)")
             }
             downloadPhase = "verifying"
             downloadStatusText = "正在校验 Frameworks SHA-256…"
             operations.update(id: operationID, phase: "校验 SHA-256", detail: "Frameworks", progress: 0.90)
-            do {
-                let gotFwSha = try await Task.detached(priority: .userInitiated) {
-                    try DownloadSourceResolver.verifyFileSHA256(
-                        at: tmpFrameworks,
-                        expectedHex: expectedFwSha,
-                        removeOnMismatch: true
-                    )
-                }.value
-                verifiedFrameworksSha = gotFwSha
-            } catch {
-                return failInstall("Frameworks SHA-256 校验失败：\(error.localizedDescription)")
-            }
         }
 
         downloadPhase = "extracting"
@@ -852,15 +853,19 @@ extension BackendService {
         if let expectedSha256, !expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             resolvedExpectedSha = expectedSha256
         } else if let sidecarURL = URL(string: asset.browserDownloadUrl + ".sha256"),
-                  let sidecarData = try? await fetchDataWithProxyFallback(url: sidecarURL, preferredProxy: preferredProxy),
+                  let sidecarData = try? await fetchDataWithProxyFallback(
+                      url: sidecarURL,
+                      preferredProxy: preferredProxy,
+                      allowThirdPartyMirrors: false
+                  ),
                   let sidecarText = String(data: sidecarData, encoding: .utf8) {
-            resolvedExpectedSha = WineCXRebasedCatalog.parseSha256SidecarText(sidecarText)
+            resolvedExpectedSha = LayerCatalog.parseSha256(from: sidecarText, expectedFilename: asset.name)
         } else {
             resolvedExpectedSha = nil
         }
 
         do {
-            try await downloadArchiveWithFallback(
+            _ = try await downloadArchiveWithFallback(
                 url: url,
                 to: tmpArchive,
                 expectedHint: Int64(asset.size),
@@ -877,20 +882,7 @@ extension BackendService {
 
         downloadPhase = "verifying"
         operations.update(id: operationID, phase: "校验 SHA-256", detail: asset.name, progress: 0.87)
-
-        if let resolvedExpectedSha {
-            do {
-                _ = try await Task.detached(priority: .userInitiated) {
-                    try DownloadSourceResolver.verifyFileSHA256(
-                        at: tmpArchive,
-                        expectedHex: resolvedExpectedSha,
-                        removeOnMismatch: true
-                    )
-                }.value
-            } catch {
-                return failGcenx("Gcenx Wine SHA-256 校验失败：\(error.localizedDescription)")
-            }
-        } else {
+        if resolvedExpectedSha == nil {
             do {
                 _ = try await Task.detached(priority: .userInitiated) {
                     try DownloadSourceResolver.computeFileSHA256(at: tmpArchive)

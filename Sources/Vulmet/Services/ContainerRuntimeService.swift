@@ -272,7 +272,10 @@ extension BackendService {
         operations.update(id: operationID, phase: "自动获取内建 Winetricks 托管脚本…", progress: progressStart)
         do {
             let preferredProxy = await resolvePreferredProxyAsync()
-            try await downloadFileWithProxyFallback(
+            // Winetricks is an executable host shell script without a pinned upstream SHA-256:
+            // `expectedSha256: nil` enforces official HTTPS origin only (never third-party mirrors),
+            // and `postDownloadValidator` verifies the staged script before atomic promotion.
+            _ = try await downloadFileWithProxyFallback(
                 url: WinetricksRunner.upstreamDownloadURL,
                 to: managedURL,
                 expectedHint: 1_200_000,
@@ -280,30 +283,25 @@ extension BackendService {
                 progressBase: progressStart,
                 progressSpan: 0.04,
                 label: "winetricks",
-                operationID: operationID
-            )
-            let validated: Result<Bool, Error> = await Task.detached(priority: .userInitiated) {
-                do {
-                    let data = try Data(contentsOf: managedURL)
+                operationID: operationID,
+                expectedSha256: nil,
+                postDownloadValidator: { stagedURL in
+                    let data = try Data(contentsOf: stagedURL)
                     guard WinetricksRunner.isValidWinetricksScript(data) else {
-                        try? FileManager.default.removeItem(at: managedURL)
-                        return .success(false)
+                        throw NSError(
+                            domain: "VulmetWinetricks",
+                            code: 1,
+                            userInfo: [
+                                NSLocalizedDescriptionKey: "下载的 Winetricks 脚本校验失败，请检查网络连接或代理设置。"
+                            ]
+                        )
                     }
-                    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: managedURL.path)
-                    return .success(true)
-                } catch {
-                    return .failure(error)
                 }
+            )
+            try await Task.detached(priority: .userInitiated) {
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: managedURL.path)
             }.value
-            switch validated {
-            case .success(true):
-                return managedURL.path
-            case .success(false):
-                lastError = "下载的 Winetricks 脚本校验失败，请检查网络连接或代理设置。"
-                return nil
-            case .failure(let err):
-                throw err
-            }
+            return managedURL.path
         } catch {
             if cancelledOperationIDs.contains(operationID) {
                 lastError = nil
@@ -701,8 +699,12 @@ extension BackendService {
             }
             return moved
         }.value
-        defer {
-            Task.detached(priority: .utility) {
+
+        func restoreBackedUpStubs() async {
+            guard !backedUpStubs.isEmpty || FileManager.default.fileExists(atPath: backupTempDir.path) else {
+                return
+            }
+            await Task.detached(priority: .userInitiated) {
                 let fm = FileManager.default
                 for pair in backedUpStubs {
                     if !fm.fileExists(atPath: pair.original.path), fm.fileExists(atPath: pair.backup.path) {
@@ -710,91 +712,102 @@ extension BackendService {
                     }
                 }
                 try? fm.removeItem(at: backupTempDir)
-            }
+            }.value
         }
 
-        let count = max(1, pkg.artifacts.count)
-        for (aIdx, artifact) in pkg.artifacts.enumerated() {
-            guard let cachedURL = downloadedByID[artifact.id] else { continue }
-            if cancelledOperationIDs.contains(operationID) {
-                return false
-            }
-            let stepProgress = installBase + (Double(aIdx) / Double(count)) * installSpan
-
-            let execStartedAt = Date()
-            let latestLineBox = LatestLineState()
-            operations.update(
-                id: operationID,
-                phase: "运行库 \(stepIndex)/\(stepTotal) · 安装 \(artifact.displayName)",
-                detail: "正在静默安装 \(artifact.displayName)（已耗时 00:00）",
-                progress: stepProgress
-            )
-            operations.appendLog(
-                id: operationID,
-                text: "[Vulmet] Installing \(artifact.displayName) \(artifact.silentArguments.joined(separator: " "))"
-            )
-
-            let heartbeatTask = Task { @MainActor [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    guard !Task.isCancelled, let self else { break }
-                    let elapsed = NativeRuntimeInstaller.formatElapsed(Date().timeIntervalSince(execStartedAt))
-                    let latest = latestLineBox.latest()
-                    let detail = latest.isEmpty
-                        ? "正在静默安装 \(artifact.displayName)（已耗时 \(elapsed)）"
-                        : "正在静默安装 \(artifact.displayName)（已耗时 \(elapsed)）· \(latest)"
-                    self.operations.update(id: operationID, detail: detail)
+        func runInstallArtifacts() async -> Bool {
+            let count = max(1, pkg.artifacts.count)
+            for (aIdx, artifact) in pkg.artifacts.enumerated() {
+                guard let cachedURL = downloadedByID[artifact.id] else { continue }
+                if cancelledOperationIDs.contains(operationID) {
+                    return false
                 }
-            }
+                let stepProgress = installBase + (Double(aIdx) / Double(count)) * installSpan
 
-            let res = await runExecutableStreaming(
-                path: engine.runner,
-                arguments: [cachedURL.path] + artifact.silentArguments,
-                environment: wineEnv,
-                currentDirectory: prefixPath,
-                operationID: operationID,
-                onLine: { line in
-                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty && !LogNoiseFilter.shouldSuppress(line: trimmed) {
-                        latestLineBox.set(String(trimmed.prefix(140)))
+                let execStartedAt = Date()
+                let latestLineBox = LatestLineState()
+                operations.update(
+                    id: operationID,
+                    phase: "运行库 \(stepIndex)/\(stepTotal) · 安装 \(artifact.displayName)",
+                    detail: "正在静默安装 \(artifact.displayName)（已耗时 00:00）",
+                    progress: stepProgress
+                )
+                operations.appendLog(
+                    id: operationID,
+                    text: "[Vulmet] Installing \(artifact.displayName) \(artifact.silentArguments.joined(separator: " "))"
+                )
+
+                let heartbeatTask = Task { @MainActor [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        guard !Task.isCancelled, let self else { break }
+                        let elapsed = NativeRuntimeInstaller.formatElapsed(Date().timeIntervalSince(execStartedAt))
+                        let latest = latestLineBox.latest()
+                        let detail = latest.isEmpty
+                            ? "正在静默安装 \(artifact.displayName)（已耗时 \(elapsed)）"
+                            : "正在静默安装 \(artifact.displayName)（已耗时 \(elapsed)）· \(latest)"
+                        self.operations.update(id: operationID, detail: detail)
                     }
                 }
-            )
-            heartbeatTask.cancel()
 
-            if cancelledOperationIDs.contains(operationID) {
-                _ = await stopPrefixNative(prefixPath: prefixPath, wineRoot: engine.wineRoot)
-                return false
-            }
+                let res = await runExecutableStreaming(
+                    path: engine.runner,
+                    arguments: [cachedURL.path] + artifact.silentArguments,
+                    environment: wineEnv,
+                    currentDirectory: prefixPath,
+                    operationID: operationID,
+                    onLine: { line in
+                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty && !LogNoiseFilter.shouldSuppress(line: trimmed) {
+                            latestLineBox.set(String(trimmed.prefix(140)))
+                        }
+                    }
+                )
+                heartbeatTask.cancel()
 
-            let verifyPaths = artifact.verifyRelativePaths
-            let missingForArtifact = await Task.detached(priority: .utility) { () -> [String] in
-                let bgFM = FileManager.default
-                if bgFM.isExecutableFile(atPath: wineserver) {
-                    _ = Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: wineEnv, currentDirectory: nil)
+                if cancelledOperationIDs.contains(operationID) {
+                    _ = await stopPrefixNative(prefixPath: prefixPath, wineRoot: engine.wineRoot)
+                    return false
                 }
-                return verifyPaths.filter {
-                    !bgFM.fileExists(atPath: URL(fileURLWithPath: prefixPath).appendingPathComponent($0).path)
+
+                let verifyPaths = artifact.verifyRelativePaths
+                let missingForArtifact = await Task.detached(priority: .utility) { () -> [String] in
+                    let bgFM = FileManager.default
+                    if bgFM.isExecutableFile(atPath: wineserver) {
+                        _ = Self.runProcessSync(executable: wineserver, arguments: ["-w"], environment: wineEnv, currentDirectory: nil)
+                    }
+                    return verifyPaths.filter {
+                        !bgFM.fileExists(atPath: URL(fileURLWithPath: prefixPath).appendingPathComponent($0).path)
+                    }
+                }.value
+                let exitAcceptable = pkg.acceptedExitCodes.contains(res.exitCode)
+                if !exitAcceptable && !missingForArtifact.isEmpty {
+                    let errSummary = LogNoiseFilter.errorSummary(res.stderr)
+                    let outSummary = LogNoiseFilter.errorSummary(res.stdout)
+                    let detail = !errSummary.isEmpty ? errSummary : (!outSummary.isEmpty ? outSummary : "退出码 \(res.exitCode)")
+                    lastError = "安装 \(artifact.displayName) 失败：\(detail)"
+                    operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
+                    return false
                 }
-            }.value
-            let exitAcceptable = pkg.acceptedExitCodes.contains(res.exitCode)
-            if !exitAcceptable && !missingForArtifact.isEmpty {
-                let errSummary = LogNoiseFilter.errorSummary(res.stderr)
-                let outSummary = LogNoiseFilter.errorSummary(res.stdout)
-                let detail = !errSummary.isEmpty ? errSummary : (!outSummary.isEmpty ? outSummary : "退出码 \(res.exitCode)")
-                lastError = "安装 \(artifact.displayName) 失败：\(detail)"
-                operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
-                return false
+                if !missingForArtifact.isEmpty {
+                    lastError = "安装 \(artifact.displayName) 后缺少关键 DLL：\(missingForArtifact.joined(separator: ", "))"
+                    operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
+                    return false
+                }
+                operations.appendLog(
+                    id: operationID,
+                    text: "[Vulmet] Verified \(artifact.displayName) (exit \(res.exitCode)): \(artifact.verifyRelativePaths.joined(separator: ", "))"
+                )
             }
-            if !missingForArtifact.isEmpty {
-                lastError = "安装 \(artifact.displayName) 后缺少关键 DLL：\(missingForArtifact.joined(separator: ", "))"
-                operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
-                return false
-            }
-            operations.appendLog(
-                id: operationID,
-                text: "[Vulmet] Verified \(artifact.displayName) (exit \(res.exitCode)): \(artifact.verifyRelativePaths.joined(separator: ", "))"
-            )
+            return true
+        }
+
+        let installedOK = await runInstallArtifacts()
+        // Restore any unreplaced Wine builtin stubs synchronously/awaited before returning
+        // so subsequent verification or app launch never races with a detached cleanup task.
+        await restoreBackedUpStubs()
+        guard installedOK else {
+            return false
         }
 
         await applyNativeDLLOverrides(
@@ -956,7 +969,7 @@ extension BackendService {
         let cabextractPath = hostCheck.cabextractPath
         let wineRunner = engine.runner
 
-        let deployResult: Result<[String], Error> = await Task.detached(priority: .userInitiated) {
+        let deployResult: Result<[NativeRuntimeInstaller.XACTRegistrationCommand], Error> = await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             let prefixRoot = URL(fileURLWithPath: prefixPath, isDirectory: true)
             let sys32Dir = prefixRoot.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
@@ -1023,15 +1036,10 @@ extension BackendService {
                 do {
                     _ = try extractArch(cabPatterns: cabPatternsX86, destDir: syswow64Dir, tag: "x86")
                     _ = try extractArch(cabPatterns: cabPatternsX64, destDir: sys32Dir, tag: "x64")
-                    var xactNames: [String] = []
-                    if registerXACT {
-                        let files = (try? fm.contentsOfDirectory(at: syswow64Dir, includingPropertiesForKeys: nil)) ?? []
-                        xactNames = files
-                            .map(\.lastPathComponent)
-                            .filter { $0.lowercased().hasPrefix("xactengine") && $0.lowercased().hasSuffix(".dll") }
-                            .sorted()
-                    }
-                    return .success(xactNames)
+                    let xactCommands = registerXACT
+                        ? NativeRuntimeInstaller.xactRegistrationCommands(prefixPath: prefixPath)
+                        : []
+                    return .success(xactCommands)
                 } catch {
                     return .failure(error)
                 }
@@ -1080,10 +1088,10 @@ extension BackendService {
             }
         }.value
 
-        let xactDLLsToRegister: [String]
+        let xactCommandsToRegister: [NativeRuntimeInstaller.XACTRegistrationCommand]
         switch deployResult {
-        case .success(let names):
-            xactDLLsToRegister = names
+        case .success(let commands):
+            xactCommandsToRegister = commands
         case .failure(let error):
             lastError = "部署 \(pkg.verb) 失败：\(error.localizedDescription)"
             operations.appendLog(id: operationID, text: "[Vulmet] \(lastError ?? "")")
@@ -1098,13 +1106,16 @@ extension BackendService {
             operationID: operationID
         )
 
-        if registerXACT && !xactDLLsToRegister.isEmpty {
-            operations.appendLog(id: operationID, text: "[Vulmet] Registering \(xactDLLsToRegister.count) xactengine DLL(s) via regsvr32 /s")
+        if registerXACT && !xactCommandsToRegister.isEmpty {
+            operations.appendLog(
+                id: operationID,
+                text: "[Vulmet] Registering \(xactCommandsToRegister.count) XACT/XAudio2 DLL(s) via arch-matched regsvr32 /s"
+            )
             await Task.detached(priority: .utility) {
-                for dll in xactDLLsToRegister {
+                for cmd in xactCommandsToRegister {
                     _ = Self.runProcessSync(
                         executable: wineRunner,
-                        arguments: ["regsvr32", "/s", dll],
+                        arguments: cmd.wineArguments,
                         environment: wineEnv,
                         currentDirectory: prefixPath
                     )

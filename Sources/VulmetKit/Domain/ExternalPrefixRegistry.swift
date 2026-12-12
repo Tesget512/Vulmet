@@ -69,8 +69,7 @@ public enum ExternalPrefixRegistry {
         let validated = try WineRegistryEditor.validatePrefixRoot(trimmed)
         let resolved = validated.resolvingSymlinksInPath()
 
-        if resolved.path.contains("/Applications/CrossOver.app")
-            || resolved.path.contains("/Library/Application Support/CrossOver/Bottles") {
+        if LegacyCrossOverMigration.isProtectedCrossOverPath(resolved.path) {
             throw ExternalPrefixError.protectedPath(resolved.path)
         }
 
@@ -117,8 +116,7 @@ public enum ExternalPrefixRegistry {
         var out: [String] = []
         for raw in decoded {
             let norm = normalizePath(raw)
-            if norm.contains("/Applications/CrossOver.app")
-                || norm.contains("/Library/Application Support/CrossOver/Bottles") {
+            if LegacyCrossOverMigration.isProtectedCrossOverPath(norm) {
                 continue
             }
             guard !norm.isEmpty, seen.insert(norm).inserted else { continue }
@@ -186,8 +184,7 @@ public enum ExternalPrefixRegistry {
         fileManager: FileManager = .default
     ) throws -> String {
         let src = try WineRegistryEditor.validatePrefixRoot(sourcePath).resolvingSymlinksInPath()
-        if src.path.contains("/Applications/CrossOver.app")
-            || src.path.contains("/Library/Application Support/CrossOver/Bottles") {
+        if LegacyCrossOverMigration.isProtectedCrossOverPath(src.path) {
             throw ExternalPrefixError.protectedPath(src.path)
         }
         var isDir: ObjCBool = false

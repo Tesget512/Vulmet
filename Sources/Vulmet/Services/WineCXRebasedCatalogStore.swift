@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import VulmetKit
 
@@ -112,16 +113,27 @@ final class WineCXRebasedCatalogStore: ObservableObject {
         }
 
         var expectedSha256 = release.expectedSha256
+        let hasPublishedSha256 = (expectedSha256 != nil || asset.sha256AssetUrl != nil)
         if expectedSha256 == nil, let sidecarUrl = asset.sha256AssetUrl {
-            expectedSha256 = await fetchSha256Sidecar(
-                url: sidecarUrl,
-                preferredProxy: preferredProxy,
-                backend: backend
+            do {
+                expectedSha256 = try await fetchSha256Sidecar(
+                    url: sidecarUrl,
+                    expectedFilename: asset.name,
+                    preferredProxy: preferredProxy,
+                    backend: backend
+                )
+            } catch {
+                return failInstall("\(displayTitle) SHA-256 校验文件获取或解析失败，已中止安装：\(error.localizedDescription)")
+            }
+        } else if !hasPublishedSha256 {
+            backend.appendConsole(
+                "[engine] release \(release.tagName) has no published SHA-256 sidecar; enforcing official GitHub HTTPS download without third-party mirrors"
             )
         }
 
+        let computedSha256: String
         do {
-            try await backend.downloadArchiveWithFallback(
+            computedSha256 = try await backend.downloadArchiveWithFallback(
                 url: archiveURL,
                 to: tmpArchive,
                 expectedHint: Int64(asset.size),
@@ -130,7 +142,8 @@ final class WineCXRebasedCatalogStore: ObservableObject {
                 progressSpan: 0.84,
                 label: displayTitle,
                 operationID: operationID,
-                expectedSha256: expectedSha256
+                expectedSha256: expectedSha256,
+                requireSha256: hasPublishedSha256
             )
         } catch {
             return failInstall("\(displayTitle) 下载失败：\(error.localizedDescription)")
@@ -140,15 +153,6 @@ final class WineCXRebasedCatalogStore: ObservableObject {
         backend.downloadProgress = 0.86
         backend.downloadStatusText = "正在校验 SHA-256…"
         backend.operations.update(id: operationID, phase: "校验 SHA-256", detail: asset.name, progress: 0.86)
-
-        let computedSha256: String
-        do {
-            computedSha256 = try await Task.detached(priority: .userInitiated) {
-                try BackendService.computeFileSHA256(at: tmpArchive)
-            }.value
-        } catch {
-            return failInstall("无法计算归档 SHA-256：\(error.localizedDescription)")
-        }
 
         if let expectedSha256, computedSha256.lowercased() != expectedSha256.lowercased() {
             await Task.detached(priority: .utility) {
@@ -250,9 +254,15 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             do {
                 let fm = FileManager.default
                 if fm.fileExists(atPath: destDir.path) {
-                    try fm.removeItem(at: destDir)
+                    _ = try fm.replaceItemAt(
+                        destDir,
+                        withItemAt: stagingDir,
+                        backupItemName: nil,
+                        options: [.usingNewMetadataOnly]
+                    )
+                } else {
+                    try fm.moveItem(at: stagingDir, to: destDir)
                 }
-                try fm.moveItem(at: stagingDir, to: destDir)
                 return .success(())
             } catch {
                 return .failure(error)
@@ -293,49 +303,158 @@ final class WineCXRebasedCatalogStore: ObservableObject {
 
     private func fetchSha256Sidecar(
         url: String,
+        expectedFilename: String,
         preferredProxy: (url: String, host: String, port: Int)?,
         backend: BackendService
-    ) async -> String? {
+    ) async throws -> String {
         guard let sidecarURL = URL(string: url),
-              let data = try? await backend.fetchDataWithProxyFallback(url: sidecarURL, preferredProxy: preferredProxy),
-              let text = String(data: data, encoding: .utf8) else {
-            return nil
+              sidecarURL.scheme?.lowercased() == "https" else {
+            throw DownloadChecksumError.sidecarFetchFailed(url: url, reason: "无效的 HTTPS 校验文件地址")
         }
-        return WineCXRebasedCatalog.parseSha256SidecarText(text)
+
+        // Fetch the SHA-256 sidecar exclusively from the official upstream HTTPS origin
+        // (never via third-party proxy mirrors) so a compromised mirror cannot forge both files.
+        let systemProxy = await backend.resolveSystemProxyAsync()
+        let hasSystemProxy = systemProxy.isEnabled || preferredProxy != nil
+        let modes: [URLSessionProxyMode] = hasSystemProxy ? [.system, .direct] : [.direct]
+
+        var fetchedData: Data?
+        var lastError: Error?
+        for mode in modes {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 15
+            cfg.timeoutIntervalForResource = 30
+            cfg.httpAdditionalHeaders = ["User-Agent": "Vulmet/1.0"]
+            switch mode {
+            case .system:
+                break
+            case .direct:
+                cfg.connectionProxyDictionary = [:]
+            case .explicit(let config):
+                cfg.connectionProxyDictionary = config.urlSessionProxyDictionary() ?? [:]
+            }
+            let session = URLSession(configuration: cfg)
+            defer { session.invalidateAndCancel() }
+            do {
+                let (data, response) = try await session.data(from: sidecarURL)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw NSError(
+                        domain: "VulmetHTTP",
+                        code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
+                    )
+                }
+                fetchedData = data
+                break
+            } catch {
+                lastError = error
+            }
+        }
+
+        guard let data = fetchedData else {
+            throw DownloadChecksumError.sidecarFetchFailed(
+                url: url,
+                reason: lastError?.localizedDescription ?? "请求失败"
+            )
+        }
+        guard let text = String(data: data, encoding: .utf8),
+              let parsed = LayerCatalog.parseSha256(from: text, expectedFilename: expectedFilename) else {
+            throw DownloadChecksumError.sidecarParseFailed(url: url, filename: expectedFilename)
+        }
+        return parsed
+    }
+
+    private nonisolated static func drainPipeSafely(_ handle: FileHandle) -> Data {
+        let fd = handle.fileDescriptor
+        guard fd >= 0 else { return Data() }
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n > 0 {
+                result.append(contentsOf: buffer[0..<n])
+            } else if n == 0 {
+                break
+            } else {
+                if errno == EINTR { continue }
+                break
+            }
+        }
+        return result
     }
 
     private nonisolated static func probeWineVersionClean(binaryURL: URL) async -> String? {
         await Task.detached(priority: .utility) {
-            let proc = Process()
-            proc.executableURL = binaryURL
-            proc.arguments = ["--version"]
-            proc.environment = [
-                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-                "HOME": NSHomeDirectory(),
-                "LC_ALL": "C",
-            ]
-            proc.standardInput = FileHandle.nullDevice
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            proc.standardOutput = outPipe
-            proc.standardError = errPipe
-            do {
-                try proc.run()
-            } catch {
-                try? outPipe.fileHandleForReading.close()
-                try? errPipe.fileHandleForReading.close()
-                return nil
+            Self.probeWineVersionCleanSync(binaryURL: binaryURL)
+        }.value
+    }
+
+    private nonisolated static func probeWineVersionCleanSync(binaryURL: URL) -> String? {
+        final class DataBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = Data()
+            func set(_ data: Data) {
+                lock.lock()
+                value = data
+                lock.unlock()
             }
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            _ = errPipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
+            func get() -> Data {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let proc = Process()
+        proc.executableURL = binaryURL
+        proc.arguments = ["--version"]
+        proc.environment = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": NSHomeDirectory(),
+            "LC_ALL": "C",
+        ]
+        proc.standardInput = FileHandle.nullDevice
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+        } catch {
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForWriting.close()
+            return nil
+        }
+        // Close parent-side write ends so EOF is delivered as soon as the child exits.
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+        defer {
             try? outPipe.fileHandleForReading.close()
             try? errPipe.fileHandleForReading.close()
-            guard proc.terminationStatus == 0,
-                  let text = String(data: outData, encoding: .utf8) else {
-                return nil
-            }
-            return WineCXRebasedCatalog.parseVersionOutput(text)
-        }.value
+        }
+
+        // Drain stdout and stderr concurrently before waitUntilExit() to prevent 64 KB pipe buffer deadlock.
+        let outBox = DataBox()
+        let ioGroup = DispatchGroup()
+        ioGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outBox.set(Self.drainPipeSafely(outPipe.fileHandleForReading))
+            ioGroup.leave()
+        }
+        ioGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            _ = Self.drainPipeSafely(errPipe.fileHandleForReading)
+            ioGroup.leave()
+        }
+        ioGroup.wait()
+        proc.waitUntilExit()
+        let outData = outBox.get()
+        guard proc.terminationStatus == 0,
+              let text = String(data: outData, encoding: .utf8) else {
+            return nil
+        }
+        return WineCXRebasedCatalog.parseVersionOutput(text)
     }
 }

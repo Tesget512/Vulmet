@@ -127,26 +127,56 @@ public enum LayerCatalog {
         from text: String,
         expectedFilename: String? = nil
     ) -> String? {
-        let targetBase = expectedFilename.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() }
-        var firstHex: String? = nil
+        let trimmedExpected = expectedFilename?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetBase: String? = (trimmedExpected?.isEmpty == false)
+            ? URL(fileURLWithPath: trimmedExpected!.replacingOccurrences(of: "\\", with: "/")).lastPathComponent.lowercased()
+            : nil
+
+        struct ParsedLine {
+            let hex: String
+            let filenameBase: String?
+        }
+
+        var validLines: [ParsedLine] = []
         for rawLine in text.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty || line.hasPrefix("#") { continue }
-            let parts = line.split(whereSeparator: { $0.isWhitespace })
-            guard let candidate = parts.first else { continue }
-            let hex = String(candidate).lowercased()
+            let firstTokenEnd = line.firstIndex(where: { $0.isWhitespace }) ?? line.endIndex
+            let hex = String(line[..<firstTokenEnd]).lowercased()
             guard hex.count == 64, hex.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }) else {
                 continue
             }
-            if firstHex == nil { firstHex = hex }
-            if let targetBase, parts.count >= 2 {
-                let rawFile = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "*"))
-                let fileBase = URL(fileURLWithPath: rawFile).lastPathComponent.lowercased()
-                if fileBase == targetBase {
+
+            let remainder = line[firstTokenEnd...].trimmingCharacters(in: .whitespaces)
+            let filenameBase: String?
+            if remainder.isEmpty {
+                filenameBase = nil
+            } else {
+                var rawFile = remainder
+                if rawFile.hasPrefix("*") {
+                    rawFile.removeFirst()
+                }
+                let normalized = rawFile.replacingOccurrences(of: "\\", with: "/")
+                let base = URL(fileURLWithPath: normalized).lastPathComponent.lowercased()
+                filenameBase = base.isEmpty ? nil : base
+            }
+
+            if let targetBase, let filenameBase {
+                if filenameBase == targetBase {
                     return hex
                 }
             }
+            validLines.append(ParsedLine(hex: hex, filenameBase: filenameBase))
         }
-        return firstHex
+
+        if targetBase != nil {
+            // Only accept a bare hash (no filename column at all) when the file contains
+            // a single unambiguous 64-hex hash line. Never fall back to another file's hash.
+            if validLines.count == 1, validLines[0].filenameBase == nil {
+                return validLines[0].hex
+            }
+            return nil
+        }
+        return validLines.first?.hex
     }
 }

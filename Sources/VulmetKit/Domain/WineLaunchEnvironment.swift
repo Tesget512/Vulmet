@@ -211,6 +211,7 @@ public enum WineLaunchEnvironment {
         ("d3d10_1", "b"),
         ("d3d10core", "b"),
         ("d3d9", "b"),
+        ("d3d8", "b"),
         ("winevulkan", ""),
     ]
 
@@ -244,6 +245,8 @@ public enum WineLaunchEnvironment {
         ("d3d10", "n"),
         ("d3d10_1", "n"),
         ("d3d10core", "n"),
+        ("d3d9", "b"),
+        ("d3d8", "b"),
     ]
 
     /// Detects `<accelVKDir>/drirc.d/00-radv-defaults.conf` inside an AccelVK package and returns the
@@ -796,7 +799,7 @@ public enum WineLaunchEnvironment {
             for raw in existingEnvValue.split(separator: ";") {
                 let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
-                let parts = trimmed.split(separator: "=", maxSplits: 1)
+                let parts = trimmed.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
                 let names = parts[0].split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 let mode = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : "n"
                 for name in names where !name.isEmpty {
@@ -1055,10 +1058,10 @@ public enum WineLaunchEnvironment {
             }
         case .dxvk:
             defaultOverrides = [
-                ("dxgi", "n"),
-                ("d3d11", "n"),
-                ("d3d10core", "n"),
-                ("d3d9", "n"),
+                ("dxgi", "n,b"),
+                ("d3d11", "n,b"),
+                ("d3d10core", "n,b"),
+                ("d3d9", "n,b"),
             ]
             env["MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS"] = input.dxvkDisableMetalArgBuffers ? "0" : "1"
             let hud = input.dxvkHud.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1066,9 +1069,9 @@ public enum WineLaunchEnvironment {
             if input.dxvkFrameRate > 0 { env["DXVK_FRAME_RATE"] = "\(input.dxvkFrameRate)" }
         case .dxmt:
             defaultOverrides = [
-                ("dxgi", "n"),
-                ("d3d11", "n"),
-                ("d3d10core", "n"),
+                ("dxgi", "n,b"),
+                ("d3d11", "n,b"),
+                ("d3d10core", "n,b"),
             ]
             if input.dxmtHud {
                 env["DXMT_HUD"] = "1"

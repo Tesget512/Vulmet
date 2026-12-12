@@ -339,6 +339,18 @@ public enum SteamCompat {
         dxvkInstalled: Bool,
         dxmtInstalled: Bool
     ) -> (effective: GraphicsBackendKind, promotionReason: String?) {
+        _ = dxvkInstalled
+        _ = dxmtInstalled
+        if requested == .dxvk || requested == .dxmt {
+            let fallbackReason = "Legacy \(requested.rawValue.uppercased()) backend has no isolated WINEDLLPATH loader on x86_64 macOS Wine"
+            if hasAMDRDNA && accelVKInstalled && dxvkUpstreamInstalled {
+                return (.accelvk, fallbackReason)
+            }
+            if d3dMetalAvailable {
+                return (.d3dmetal, fallbackReason)
+            }
+            return (.wine, fallbackReason)
+        }
         guard requested == .wine else {
             return (requested, nil)
         }
@@ -348,12 +360,6 @@ public enum SteamCompat {
         }
         if d3dMetalAvailable {
             return (.d3dmetal, reason)
-        }
-        if dxmtInstalled {
-            return (.dxmt, reason)
-        }
-        if dxvkInstalled {
-            return (.dxvk, reason)
         }
         return (.wine, nil)
     }

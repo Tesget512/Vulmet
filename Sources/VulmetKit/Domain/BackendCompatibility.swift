@@ -47,12 +47,9 @@ public enum BackendCompatibility {
             allowed.append(.d3dmetal)
         }
         allowed.append(.wine)
-        if installedLayers.contains(GraphicsBackendKind.dxvk.rawValue) {
-            allowed.append(.dxvk)
-        }
-        if installedLayers.contains(GraphicsBackendKind.dxmt.rawValue) {
-            allowed.append(.dxmt)
-        }
+        // Legacy `.dxvk` (DXVK-macOS) and `.dxmt` are excluded from active selection because
+        // pure-PE DLLs cannot be isolated via WINEDLLPATH on x86_64 macOS Wine; saved entries
+        // decode tolerantly and fall back automatically to an active backend below.
         if allowed.contains(requested) {
             return BackendResolution(
                 requested: requested,
@@ -69,11 +66,17 @@ public enum BackendCompatibility {
         } else {
             fallback = .wine
         }
+        let warning: String
+        if requested == .dxvk || requested == .dxmt {
+            warning = "Legacy \(requested.rawValue.uppercased()) backend is retired for direct Wine launches; falling back to \(fallback.rawValue)."
+        } else {
+            warning = "The selected translation layer is not installed for this Wine container."
+        }
         return BackendResolution(
             requested: requested,
             effective: fallback,
             allowed: allowed,
-            warning: "The selected translation layer is not installed for this Wine container."
+            warning: warning
         )
     }
 }

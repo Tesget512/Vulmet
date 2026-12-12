@@ -17,6 +17,9 @@ public enum DownloadChecksumError: LocalizedError, Equatable {
     case unreadableFile(String)
     case invalidExpectedHash(String)
     case mismatch(expected: String, actual: String, filename: String)
+    case missingRequiredHash(filename: String)
+    case sidecarFetchFailed(url: String, reason: String)
+    case sidecarParseFailed(url: String, filename: String)
 
     public var errorDescription: String? {
         switch self {
@@ -26,6 +29,12 @@ public enum DownloadChecksumError: LocalizedError, Equatable {
             return "无效的期望 SHA-256 校验值：\(hash)"
         case let .mismatch(expected, actual, filename):
             return "\(filename) SHA-256 校验失败（期望 \(expected.prefix(16))…，实际 \(actual.prefix(16))…），已自动丢弃该文件。"
+        case .missingRequiredHash(let filename):
+            return "\(filename) 缺少必需的 SHA-256 校验摘要，已拒绝无校验下载。"
+        case let .sidecarFetchFailed(url, reason):
+            return "无法从官方源拉取 SHA-256 校验文件（\(url)）：\(reason)"
+        case let .sidecarParseFailed(url, filename):
+            return "无法从 SHA-256 校验文件（\(url)）中解析 \(filename) 的有效摘要。"
         }
     }
 }
@@ -55,9 +64,13 @@ public enum DownloadSourceResolver {
     ///   while keeping the official GitHub origin as a guaranteed fallback.
     ///   When `false` (e.g. user has an active system proxy), the official origin is tried first with
     ///   fast fallback to CDN mirrors.
+    /// - Parameter allowThirdPartyMirrors: When `false`, untrusted third-party proxy mirrors
+    ///   (`gh-proxy.com`, `cdn.jsdelivr.net`, etc.) are excluded and only official upstream HTTPS
+    ///   endpoints are returned. Callers downloading without a trusted SHA-256 MUST pass `false`.
     public static func candidateURLs(
         for url: URL,
-        preferMirrorsFirst: Bool = true
+        preferMirrorsFirst: Bool = true,
+        allowThirdPartyMirrors: Bool = true
     ) -> [DownloadSourceCandidate] {
         var candidates: [DownloadSourceCandidate] = [
             DownloadSourceCandidate(url: url, isMirror: false, label: url.host ?? "official")
@@ -81,7 +94,7 @@ public enum DownloadSourceResolver {
         }
 
         // GitHub Release archives, assets, sidecars, and raw files -> proactive CDN acceleration + official fallback
-        if isMirrorableGitHubURL(url) {
+        if allowThirdPartyMirrors && isMirrorableGitHubURL(url) {
             var mirrorCandidates: [DownloadSourceCandidate] = []
             for prefix in githubMirrorPrefixes {
                 let mirrorString = prefix + url.absoluteString
@@ -107,6 +120,51 @@ public enum DownloadSourceResolver {
         }
 
         return candidates
+    }
+
+    /// Integrity-aware candidate resolver: third-party proxy mirrors are ONLY permitted when a valid
+    /// 64-hex `expectedSha256` digest is provided. Without a trusted SHA-256, only official upstream
+    /// HTTPS endpoints are returned.
+    public static func candidateURLs(
+        for url: URL,
+        expectedSha256: String?,
+        preferMirrorsFirst: Bool = true
+    ) -> [DownloadSourceCandidate] {
+        candidateURLs(
+            for: url,
+            preferMirrorsFirst: preferMirrorsFirst,
+            allowThirdPartyMirrors: isValidSHA256Hex(expectedSha256)
+        )
+    }
+
+    /// Returns `true` iff `hex` trims to an exact 64-character hexadecimal SHA-256 digest.
+    public static func isValidSHA256Hex(_ hex: String?) -> Bool {
+        guard let trimmed = hex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              trimmed.count == 64 else {
+            return false
+        }
+        return trimmed.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
+
+    /// Normalizes and validates an optional expected SHA-256 string before download.
+    /// - Throws: `DownloadChecksumError.missingRequiredHash` when `required` is `true` and no hash is given,
+    ///   or `DownloadChecksumError.invalidExpectedHash` when a non-empty hash is malformed.
+    public static func validateExpectedSHA256(
+        _ expectedSha256: String?,
+        filename: String,
+        required: Bool
+    ) throws -> String? {
+        let trimmed = expectedSha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if trimmed.isEmpty {
+            if required {
+                throw DownloadChecksumError.missingRequiredHash(filename: filename)
+            }
+            return nil
+        }
+        guard isValidSHA256Hex(trimmed) else {
+            throw DownloadChecksumError.invalidExpectedHash(expectedSha256 ?? trimmed)
+        }
+        return trimmed
     }
 
     /// Converts a GitHub raw file URL (`raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>` or
@@ -164,6 +222,33 @@ public enum DownloadSourceResolver {
                 || path.contains("/raw/")
         }
         return false
+    }
+
+    /// Atomically replaces `destinationURL` with `stagedURL` on the same volume without deleting an
+    /// existing valid destination file before replacement succeeds.
+    public static func atomicReplaceFile(at destinationURL: URL, with stagedURL: URL) throws {
+        let fm = FileManager.default
+        let parentDir = destinationURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: destinationURL.path) {
+            _ = try fm.replaceItemAt(
+                destinationURL,
+                withItemAt: stagedURL,
+                backupItemName: nil,
+                options: [.usingNewMetadataOnly]
+            )
+        } else {
+            do {
+                try fm.moveItem(at: stagedURL, to: destinationURL)
+            } catch CocoaError.fileWriteFileExists {
+                _ = try fm.replaceItemAt(
+                    destinationURL,
+                    withItemAt: stagedURL,
+                    backupItemName: nil,
+                    options: [.usingNewMetadataOnly]
+                )
+            }
+        }
     }
 
     public static func computeFileSHA256(at fileURL: URL) throws -> String {

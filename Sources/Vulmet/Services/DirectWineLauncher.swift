@@ -275,6 +275,7 @@ extension BackendService {
         let hasD3DMetal = isD3DMetalAvailable
         let hasDXVKMacOS = installedLayerPath(for: .dxvk) != nil
         let hasDXMT = installedLayerPath(for: .dxmt) != nil
+        let installedLayerKindSet = installedLayerKinds
         let steamBackendDecision: (effective: GraphicsBackendKind, promotionReason: String?) = isSteamLaunch
             ? SteamCompat.resolveEffectiveSteamBackend(
                 requested: requestedBackendKind,
@@ -286,7 +287,21 @@ extension BackendService {
                 dxmtInstalled: hasDXMT
             )
             : (requestedBackendKind, nil)
-        let backendKind = steamBackendDecision.effective
+        let backendKind: GraphicsBackendKind
+        let legacyBackendFallbackNote: String?
+        if !isSteamLaunch && (steamBackendDecision.effective == .dxvk || steamBackendDecision.effective == .dxmt) {
+            let resolved = BackendCompatibility.resolve(
+                containerKind: .wine,
+                requested: steamBackendDecision.effective.rawValue,
+                installedLayers: installedLayerKindSet,
+                d3dMetalAvailable: hasD3DMetal
+            )
+            backendKind = resolved.effective
+            legacyBackendFallbackNote = "[Vulmet Graphics] Fallback from retired legacy backend \(steamBackendDecision.effective.rawValue) -> \(backendKind.rawValue)"
+        } else {
+            backendKind = steamBackendDecision.effective
+            legacyBackendFallbackNote = nil
+        }
         let steamBackendPromotionNote: String? = steamBackendDecision.promotionReason.map { reason in
             "[Vulmet Steam] Auto-promoted Steam CEF runtime backend: \(requestedBackendKind.rawValue) -> \(backendKind.rawValue) (\(reason))"
         }
@@ -334,6 +349,10 @@ extension BackendService {
                 }
             }
 
+            let existingPrefixProcsBeforeLaunch = ContainerProcessMonitor.runningProcesses(forPrefix: item.winePrefix)
+            let prefixHadRunningProcesses = !existingPrefixProcsBeforeLaunch.isEmpty
+            var accelVKRestoreNote: String? = nil
+
             if backendKind == .accelvk, let accelDir = accelVKDir {
                 var effectiveVKD3DDir = vkd3dDir
                 var effectiveVKD3DVer = vkd3dVer
@@ -364,28 +383,46 @@ extension BackendService {
                     installedVKD3DVersion: effectiveVKD3DVer,
                     installedDXVKVersion: dxvkVer,
                     vkd3dDir: effectiveVKD3DDir,
-                    dxvkDir: dxvkUpstreamDir
+                    dxvkDir: dxvkUpstreamDir,
+                    requireManifest: true,
+                    verifyRegistryOverrides: true
                 )
                 if syncCheck.needsRedeploy,
                    (effectiveVKD3DDir != nil || dxvkUpstreamDir != nil) {
-                    _ = try? Self.deployAccelVKDLLsSync(
-                        prefixPath: item.winePrefix,
-                        vkd3dDir: effectiveVKD3DDir,
-                        dxvkDir: dxvkUpstreamDir,
-                        accelvkVersion: accelVer,
-                        vkd3dVersion: effectiveVKD3DVer,
-                        dxvkVersion: dxvkVer,
-                        wineBinaryPath: baseEngine.runner,
-                        wineserverPath: baseWineserverPath,
-                        frameworksDir: baseEngine.frameworksDir
-                    )
                     let reason = syncCheck.reason ?? "sync"
                     let syncedVKD3DVer = effectiveVKD3DVer
-                    Task { @MainActor [weak self] in
-                        self?.appendSessionLog(
-                            itemID: itemID,
-                            text: "[Vulmet AccelVK] Auto-synced prefix DLLs (\(reason)): vkd3d=\(syncedVKD3DVer ?? "-") dxvk=\(dxvkVer ?? "-") accelvk=\(accelVer ?? "-")\n"
+                    do {
+                        let copiedCount = try Self.deployAccelVKDLLsSync(
+                            prefixPath: item.winePrefix,
+                            vkd3dDir: effectiveVKD3DDir,
+                            dxvkDir: dxvkUpstreamDir,
+                            accelvkVersion: accelVer,
+                            vkd3dVersion: effectiveVKD3DVer,
+                            dxvkVersion: dxvkVer,
+                            wineBinaryPath: baseEngine.runner,
+                            wineserverPath: baseWineserverPath,
+                            frameworksDir: baseEngine.frameworksDir
                         )
+                        Task { @MainActor [weak self] in
+                            self?.appendSessionLog(
+                                itemID: itemID,
+                                text: "[Vulmet AccelVK] Auto-synced prefix DLLs (\(reason), \(copiedCount) files): vkd3d=\(syncedVKD3DVer ?? "-") dxvk=\(dxvkVer ?? "-") accelvk=\(accelVer ?? "-")\n"
+                            )
+                        }
+                    } catch {
+                        let errMsg = "AccelVK DLL 同步失败（\(reason)）：\(error.localizedDescription)"
+                        await MainActor.run {
+                            self.appendSessionLog(itemID: itemID, text: "[Vulmet AccelVK] ERROR: \(errMsg)\n")
+                            self.lastError = errMsg
+                            if var s = self.appSessions[itemID] {
+                                s.isRunning = false
+                                s.exitCode = 1
+                                s.endedAt = Date()
+                                self.appSessions[itemID] = s
+                            }
+                            self.hudManager.sessionEnded(id: itemID)
+                        }
+                        return
                     }
                 }
                 do {
@@ -411,6 +448,54 @@ extension BackendService {
                     }
                     return
                 }
+            } else if AccelVKPrefixDeployment.hasActiveDeployment(at: item.winePrefix) {
+                if prefixHadRunningProcesses {
+                    if backendKind == .d3dmetal {
+                        let errMsg = "目标容器内仍有正在运行的 AccelVK 进程，无法在运行中还原系统 DLL；请先停止该容器内运行中的应用后再切换至 D3DMetal-x86，或使用独立容器。"
+                        await MainActor.run {
+                            self.appendSessionLog(itemID: itemID, text: "[Vulmet AccelVK] ERROR: \(errMsg)\n")
+                            self.lastError = errMsg
+                            if var s = self.appSessions[itemID] {
+                                s.isRunning = false
+                                s.exitCode = 1
+                                s.endedAt = Date()
+                                self.appSessions[itemID] = s
+                            }
+                            self.hudManager.sessionEnded(id: itemID)
+                        }
+                        return
+                    }
+                    accelVKRestoreNote = "[Vulmet AccelVK] Warning: deferred prefix DLL restore while container has active process(es); relying on explicit \(backendKind.rawValue) builtin overrides."
+                } else {
+                    do {
+                        let restored = try Self.restoreAccelVKPrefixSync(
+                            prefixPath: item.winePrefix,
+                            wineBinaryPath: baseEngine.runner,
+                            wineserverPath: baseWineserverPath,
+                            frameworksDir: baseEngine.frameworksDir
+                        )
+                        if restored.didChange {
+                            accelVKRestoreNote = "[Vulmet AccelVK] Restored prefix DLLs before \(backendKind.rawValue) launch (restored=\(restored.restoredFromBackupCount), removed=\(restored.removedDeployedCount), clearedOverrides=\(restored.removedOverrides.count))"
+                        }
+                    } catch {
+                        let errMsg = "切换至 \(backendKind.rawValue) 前还原 AccelVK DLL 失败：\(error.localizedDescription)"
+                        if backendKind == .d3dmetal {
+                            await MainActor.run {
+                                self.appendSessionLog(itemID: itemID, text: "[Vulmet AccelVK] ERROR: \(errMsg)\n")
+                                self.lastError = errMsg
+                                if var s = self.appSessions[itemID] {
+                                    s.isRunning = false
+                                    s.exitCode = 1
+                                    s.endedAt = Date()
+                                    self.appSessions[itemID] = s
+                                }
+                                self.hudManager.sessionEnded(id: itemID)
+                            }
+                            return
+                        }
+                        accelVKRestoreNote = "[Vulmet AccelVK] Warning: \(errMsg)"
+                    }
+                }
             }
 
             let mesaCache = ShaderCacheManager.defaultMesaCacheRoot()
@@ -429,8 +514,6 @@ extension BackendService {
             var prefixRetina = fallbackRetina
             var prefixDPI = fallbackDPI
             let isSteamExe = SteamCompat.isSteamExecutable(exe)
-            let existingPrefixProcsBeforeLaunch = ContainerProcessMonitor.runningProcesses(forPrefix: item.winePrefix)
-            let prefixHadRunningProcesses = !existingPrefixProcsBeforeLaunch.isEmpty
             let baselineNonSteamPIDs: Set<Int32>
             let steamGameInstallDirName: String?
             if let steamGameAppID {
@@ -721,6 +804,8 @@ extension BackendService {
                 autoProxyNote,
             ]
             summaryParts.append(contentsOf: [
+                legacyBackendFallbackNote ?? "",
+                accelVKRestoreNote ?? "",
                 displaySyncNote ?? "",
                 proxySyncNote ?? "",
                 gpuMetadataNote ?? "",
@@ -762,6 +847,26 @@ extension BackendService {
                 proc.currentDirectoryURL = URL(fileURLWithPath: workDir)
             }
             proc.standardInput = FileHandle.nullDevice
+
+            // Guards against instant-exit races where `terminationHandler` fires before
+            // `await MainActor.run` stores `proc` in `sessionProcesses` / `detachedSteamHostProcesses`.
+            final class ProcessLifecycleRaceGuard: @unchecked Sendable {
+                private let lock = NSLock()
+                private var terminated = false
+
+                func markTerminated() {
+                    lock.lock()
+                    terminated = true
+                    lock.unlock()
+                }
+
+                var hasTerminated: Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return terminated
+                }
+            }
+            let processRaceGuard = ProcessLifecycleRaceGuard()
 
             // Never attach an anonymous Pipe to stdout OR stderr for Electron/Chromium:
             // anonymous Unix pipes stall libuv / Chromium startup under Wine. Use /dev/null
@@ -834,6 +939,7 @@ extension BackendService {
 
             proc.terminationHandler = { [weak self] p in
                 let code = p.terminationStatus
+                processRaceGuard.markTerminated()
                 drainQueue.async {
                     let remOut = outReader?.drainAndCloseOnQueue() ?? Data()
                     let remErr = errReader?.drainAndCloseOnQueue() ?? errFileTailer?.drainAndStopOnQueue() ?? Data()
@@ -863,7 +969,9 @@ extension BackendService {
                         }
                         self.flushSessionLogDecoder(itemID: itemID)
                         self.appendSessionLog(itemID: itemID, text: "\n[Process exited with code \(code)]\n")
-                        self.sessionProcesses.removeValue(forKey: itemID)
+                        if self.sessionProcesses[itemID] === p {
+                            self.sessionProcesses.removeValue(forKey: itemID)
+                        }
                         self.detachedSteamHostProcesses.removeValue(forKey: ObjectIdentifier(p))
 
                         if steamGameAppID != nil {
@@ -1043,7 +1151,9 @@ extension BackendService {
                 }
                 await MainActor.run {
                     if let steamGameAppID {
-                        self.detachedSteamHostProcesses[ObjectIdentifier(proc)] = proc
+                        if !processRaceGuard.hasTerminated && proc.isRunning {
+                            self.detachedSteamHostProcesses[ObjectIdentifier(proc)] = proc
+                        }
                         // Do NOT store the Steam host process in `sessionProcesses[itemID]`;
                         // otherwise clicking Stop on a game card launched from cold-start Steam
                         // would terminate Steam.exe. Track only real game processes via
@@ -1063,6 +1173,7 @@ extension BackendService {
                             installDirName: steamGameInstallDirName,
                             baselineNonSteamPIDs: baselineNonSteamPIDs,
                             startupTimeoutSeconds: steamIPCHandoff ? 60.0 : 120.0,
+                            knownExecutablePath: exe,
                             onLog: { [weak self] msg in
                                 self?.appendSessionLog(itemID: itemID, text: msg)
                             },
@@ -1095,7 +1206,9 @@ extension BackendService {
                             }
                         )
                     } else {
-                        self.sessionProcesses[itemID] = proc
+                        if !processRaceGuard.hasTerminated && proc.isRunning {
+                            self.sessionProcesses[itemID] = proc
+                        }
                         self.hudManager.updateSessionTarget(
                             id: itemID,
                             pid: pid,

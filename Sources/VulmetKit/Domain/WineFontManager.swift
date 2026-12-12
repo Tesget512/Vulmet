@@ -143,6 +143,7 @@ public enum WineFontError: LocalizedError, Equatable {
     case invalidFontFilename(String)
     case directoryNotFound(String)
     case noValidFontsFound(String)
+    case activeWineserverRequiresEngine(String)
 
     public var errorDescription: String? {
         switch self {
@@ -156,7 +157,73 @@ public enum WineFontError: LocalizedError, Equatable {
             return "Font source directory does not exist: \(path)"
         case .noValidFontsFound(let path):
             return "No valid .ttf/.otf/.ttc font files found in: \(path)"
+        case .activeWineserverRequiresEngine(let path):
+            return "Container \(path) has an active wineserver; a valid Wine engine is required to apply font registry changes safely."
         }
+    }
+}
+
+/// Structured batch of font registry mutations that can be applied either offline to
+/// `system.reg` / `user.reg` or online through `wine reg import` via `WineRegistryCommandRunner`.
+public struct FontRegistryMutationBatch: Equatable, Sendable {
+    public struct RegistryEntry: Equatable, Sendable {
+        public let name: String
+        public let value: String
+
+        public init(name: String, value: String) {
+            self.name = name
+            self.value = value
+        }
+    }
+
+    public struct MultiSZEntry: Equatable, Sendable {
+        public let name: String
+        public let values: [String]
+
+        public init(name: String, values: [String]) {
+            self.name = name
+            self.values = values
+        }
+    }
+
+    public var fontsUpdates: [RegistryEntry]
+    public var fontsRemovals: [String]
+    public var substitutesUpdates: [RegistryEntry]
+    public var substitutesRemovals: [String]
+    public var systemLinkUpdates: [MultiSZEntry]
+    public var systemLinkRemovals: [String]
+    public var deleteWineReplacementsSection: Bool
+    public var wineReplacementsUpdates: [RegistryEntry]
+
+    public init(
+        fontsUpdates: [RegistryEntry] = [],
+        fontsRemovals: [String] = [],
+        substitutesUpdates: [RegistryEntry] = [],
+        substitutesRemovals: [String] = [],
+        systemLinkUpdates: [MultiSZEntry] = [],
+        systemLinkRemovals: [String] = [],
+        deleteWineReplacementsSection: Bool = false,
+        wineReplacementsUpdates: [RegistryEntry] = []
+    ) {
+        self.fontsUpdates = fontsUpdates
+        self.fontsRemovals = fontsRemovals
+        self.substitutesUpdates = substitutesUpdates
+        self.substitutesRemovals = substitutesRemovals
+        self.systemLinkUpdates = systemLinkUpdates
+        self.systemLinkRemovals = systemLinkRemovals
+        self.deleteWineReplacementsSection = deleteWineReplacementsSection
+        self.wineReplacementsUpdates = wineReplacementsUpdates
+    }
+
+    public var isEmpty: Bool {
+        fontsUpdates.isEmpty
+            && fontsRemovals.isEmpty
+            && substitutesUpdates.isEmpty
+            && substitutesRemovals.isEmpty
+            && systemLinkUpdates.isEmpty
+            && systemLinkRemovals.isEmpty
+            && !deleteWineReplacementsSection
+            && wineReplacementsUpdates.isEmpty
     }
 }
 
@@ -258,6 +325,12 @@ public enum WineFontManager {
         ("Marlett (TrueType)", "marlett.ttf"),
         ("Symbol (TrueType)", "symbol.ttf"),
     ]
+
+    public static let regDesktopKey = #"HKCU\Control Panel\Desktop"#
+    public static let regFontsKey = #"HKLM\Software\Microsoft\Windows NT\CurrentVersion\Fonts"#
+    public static let regFontSubstitutesKey = #"HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes"#
+    public static let regFontSystemLinkKey = #"HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontLink\SystemLink"#
+    public static let regWineReplacementsKey = #"HKCU\Software\Wine\Fonts\Replacements"#
 
     public static let dialogFontKeys: [String] = ["MS Shell Dlg", "MS Shell Dlg 2"]
     public static let uiFallbackFontKeys: [String] = [
@@ -582,49 +655,303 @@ public enum WineFontManager {
 
     // MARK: - Font Smoothing
 
-    public static func applyFontSmoothing(prefixPath: String, mode: String) throws {
-        let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
+    private static func smoothingValues(for mode: String) throws -> (clean: String, enable: String, type: UInt32, orient: UInt32) {
         let clean = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let enableVal: String
-        let typeVal: UInt32
-        let orientVal: UInt32
         switch clean {
         case "rgb":
-            enableVal = "2"
-            typeVal = 2
-            orientVal = 1
+            return (clean, "2", 2, 1)
         case "bgr":
-            enableVal = "2"
-            typeVal = 2
-            orientVal = 0
+            return (clean, "2", 2, 0)
         case "gray":
-            enableVal = "2"
-            typeVal = 1
-            orientVal = 1
+            return (clean, "2", 1, 1)
         case "none":
-            enableVal = "0"
-            typeVal = 0
-            orientVal = 1
+            return (clean, "0", 0, 1)
         default:
             throw WineFontError.unsupportedSmoothMode(mode)
         }
+    }
+
+    /// Builds a `WineRegistryCommandPlan` that updates ClearType/grayscale font smoothing
+    /// through `wine reg add` when the container has an active `wineserver`.
+    public static func fontSmoothingRegistryPlan(
+        mode: String,
+        flushWithWineserver: Bool = false
+    ) throws -> WineRegistryCommandPlan {
+        let spec = try smoothingValues(for: mode)
+        return WineRegistryCommandPlan(
+            wineInvocations: [
+                WineRegistryCommandPlan.regAddArguments(
+                    key: regDesktopKey,
+                    valueName: "FontSmoothing",
+                    type: .sz,
+                    data: spec.enable
+                ),
+                WineRegistryCommandPlan.regAddArguments(
+                    key: regDesktopKey,
+                    valueName: "FontSmoothingType",
+                    type: .dword,
+                    data: "\(spec.type)"
+                ),
+                WineRegistryCommandPlan.regAddArguments(
+                    key: regDesktopKey,
+                    valueName: "FontSmoothingOrientation",
+                    type: .dword,
+                    data: "\(spec.orient)"
+                ),
+                WineRegistryCommandPlan.regAddArguments(
+                    key: regDesktopKey,
+                    valueName: "FontSmoothingGamma",
+                    type: .dword,
+                    data: "1400"
+                ),
+            ],
+            flushWithWineserver: flushWithWineserver
+        )
+    }
+
+    /// Builds a `WineRegistryCommandPlan` that registers custom fonts in
+    /// `HKLM\Software\Microsoft\Windows NT\CurrentVersion\Fonts` via `wine reg add`.
+    public static func customFontsRegistryPlan(
+        entries: [FontRegistryMutationBatch.RegistryEntry],
+        flushWithWineserver: Bool = false
+    ) -> WineRegistryCommandPlan {
+        let invocations = entries.map { entry in
+            WineRegistryCommandPlan.regAddArguments(
+                key: regFontsKey,
+                valueName: entry.name,
+                type: .sz,
+                data: entry.value
+            )
+        }
+        return WineRegistryCommandPlan(
+            wineInvocations: invocations,
+            flushWithWineserver: flushWithWineserver
+        )
+    }
+
+    /// Builds a `WineRegistryCommandPlan` that removes font registrations from
+    /// `HKLM\Software\Microsoft\Windows NT\CurrentVersion\Fonts` via `wine reg delete`.
+    public static func removeFontsRegistryPlan(
+        registryNames: [String],
+        flushWithWineserver: Bool = false
+    ) -> WineRegistryCommandPlan {
+        let invocations = registryNames.map { name in
+            WineRegistryCommandPlan.regDeleteArguments(key: regFontsKey, valueName: name)
+        }
+        return WineRegistryCommandPlan(
+            wineInvocations: invocations,
+            flushWithWineserver: flushWithWineserver
+        )
+    }
+
+    /// Builds a `WineRegistryCommandPlan` executing `wine reg import <windowsRegPath>`.
+    public static func regImportCommandPlan(
+        windowsRegPath: String,
+        flushWithWineserver: Bool = false
+    ) -> WineRegistryCommandPlan {
+        WineRegistryCommandPlan(
+            wineInvocations: [["reg", "import", windowsRegPath]],
+            flushWithWineserver: flushWithWineserver
+        )
+    }
+
+    private static func escapeReg5String(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    private static func encodeReg5MultiSZHex(_ strings: [String]) -> String {
+        var bytes: [UInt8] = []
+        for str in strings where !str.isEmpty {
+            for unit in str.utf16 {
+                bytes.append(UInt8(unit & 0x00FF))
+                bytes.append(UInt8((unit >> 8) & 0x00FF))
+            }
+            bytes.append(0x00)
+            bytes.append(0x00)
+        }
+        // Final double-NUL terminator for REG_MULTI_SZ.
+        bytes.append(0x00)
+        bytes.append(0x00)
+        return "hex(7):" + bytes.map { String(format: "%02x", $0) }.joined(separator: ",")
+    }
+
+    /// Serializes a `FontRegistryMutationBatch` into a standard `Windows Registry Editor Version 5.00`
+    /// document suitable for single-shot online `wine reg import` (idempotent on missing keys/values
+    /// and lossless for Unicode/CJK font family names and `REG_MULTI_SZ` chains).
+    public static func buildWindowsReg5Document(for batch: FontRegistryMutationBatch) -> String {
+        var lines: [String] = ["Windows Registry Editor Version 5.00", ""]
+
+        if !batch.fontsUpdates.isEmpty || !batch.fontsRemovals.isEmpty {
+            lines.append(#"[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Fonts]"#)
+            for name in batch.fontsRemovals {
+                lines.append("\"\(escapeReg5String(name))\"=-")
+            }
+            for entry in batch.fontsUpdates {
+                lines.append("\"\(escapeReg5String(entry.name))\"=\"\(escapeReg5String(entry.value))\"")
+            }
+            lines.append("")
+        }
+
+        if !batch.substitutesUpdates.isEmpty || !batch.substitutesRemovals.isEmpty {
+            lines.append(#"[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes]"#)
+            for name in batch.substitutesRemovals {
+                lines.append("\"\(escapeReg5String(name))\"=-")
+            }
+            for entry in batch.substitutesUpdates {
+                lines.append("\"\(escapeReg5String(entry.name))\"=\"\(escapeReg5String(entry.value))\"")
+            }
+            lines.append("")
+        }
+
+        if !batch.systemLinkUpdates.isEmpty || !batch.systemLinkRemovals.isEmpty {
+            lines.append(#"[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontLink\SystemLink]"#)
+            for name in batch.systemLinkRemovals {
+                lines.append("\"\(escapeReg5String(name))\"=-")
+            }
+            for entry in batch.systemLinkUpdates {
+                lines.append("\"\(escapeReg5String(entry.name))\"=\(encodeReg5MultiSZHex(entry.values))")
+            }
+            lines.append("")
+        }
+
+        if batch.deleteWineReplacementsSection {
+            lines.append(#"[-HKEY_CURRENT_USER\Software\Wine\Fonts\Replacements]"#)
+            lines.append("")
+        }
+
+        if !batch.wineReplacementsUpdates.isEmpty {
+            lines.append(#"[HKEY_CURRENT_USER\Software\Wine\Fonts\Replacements]"#)
+            for entry in batch.wineReplacementsUpdates {
+                lines.append("\"\(escapeReg5String(entry.name))\"=\"\(escapeReg5String(entry.value))\"")
+            }
+            lines.append("")
+        }
+
+        return lines.joined(separator: "\r\n")
+    }
+
+    /// Encodes a `.reg` v5 document as UTF-16LE with BOM (standard Windows Registry Editor format).
+    public static func encodeWindowsReg5UTF16LE(_ document: String) -> Data {
+        var out = Data([0xFF, 0xFE])
+        for unit in document.utf16 {
+            out.append(UInt8(unit & 0x00FF))
+            out.append(UInt8((unit >> 8) & 0x00FF))
+        }
+        return out
+    }
+
+    internal static func resolveOnlineRegistryEngine(
+        explicit: WineRegistryEngineConfig?,
+        wineRoot: String?
+    ) -> WineRegistryEngineConfig? {
+        if let explicit {
+            return explicit
+        }
+        guard let rawRoot = wineRoot?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawRoot.isEmpty,
+              !LegacyCrossOverMigration.isProtectedCrossOverPath(rawRoot) else {
+            return nil
+        }
+        let rootURL = URL(fileURLWithPath: rawRoot, isDirectory: true)
+        for binName in ["wine", "wine64"] {
+            let candidate = rootURL.appendingPathComponent("bin/\(binName)").path
+            if let resolved = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: candidate,
+                wineserverPath: rootURL.appendingPathComponent("bin/wineserver").path,
+                wineRoot: rootURL.path,
+                frameworksDir: nil
+            ) {
+                return resolved
+            }
+        }
+        return nil
+    }
+
+    internal static func executeFontRegistryBatchOnline(
+        _ batch: FontRegistryMutationBatch,
+        prefixRoot: URL,
+        engine: WineRegistryEngineConfig,
+        isPrefixOnline: ((String) -> Bool)? = nil
+    ) throws {
+        guard !batch.isEmpty else { return }
+        let fm = FileManager.default
+        let tempDir = prefixRoot.appendingPathComponent("drive_c/windows/temp", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let fileName = "vulmet-fonts-\(UUID().uuidString.prefix(12)).reg"
+        let tempRegURL = tempDir.appendingPathComponent(fileName)
+        let doc = buildWindowsReg5Document(for: batch)
+        try encodeWindowsReg5UTF16LE(doc).write(to: tempRegURL, options: .atomic)
+        defer { try? fm.removeItem(at: tempRegURL) }
+
+        let plan = regImportCommandPlan(
+            windowsRegPath: "C:\\windows\\temp\\\(fileName)",
+            flushWithWineserver: false
+        )
+        let res = WineRegistryCommandRunner.execute(
+            plan: plan,
+            prefixPath: prefixRoot.path,
+            engine: engine,
+            isPrefixOnline: isPrefixOnline
+        )
+        if !res.succeeded {
+            throw WineRegistryError.registryCommandFailedWhileOnline(
+                prefixPath: prefixRoot.path,
+                exitCode: res.lastExitCode,
+                stderr: res.stderr
+            )
+        }
+    }
+
+    public static func applyFontSmoothing(
+        prefixPath: String,
+        mode: String,
+        wineEngine: WineRegistryEngineConfig? = nil,
+        isPrefixOnline: ((String) -> Bool)? = nil
+    ) throws {
+        let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
+        let spec = try smoothingValues(for: mode)
 
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let online = (isPrefixOnline ?? WineRegistryCommandRunner.isPrefixOnline)(root.path)
+            if online {
+                guard let engine = wineEngine else {
+                    throw WineFontError.activeWineserverRequiresEngine(root.path)
+                }
+                let plan = try fontSmoothingRegistryPlan(mode: spec.clean, flushWithWineserver: false)
+                let res = WineRegistryCommandRunner.execute(
+                    plan: plan,
+                    prefixPath: root.path,
+                    engine: engine,
+                    isPrefixOnline: isPrefixOnline
+                )
+                guard res.succeeded else {
+                    throw WineRegistryError.registryCommandFailedWhileOnline(
+                        prefixPath: root.path,
+                        exitCode: res.lastExitCode,
+                        stderr: res.stderr
+                    )
+                }
+                updatePrefixMetadata(root: root, fields: ["font_smooth": spec.clean])
+                return
+            }
+
             let userRegURL = root.appendingPathComponent("user.reg")
             try WineRegistryEditor.updateRegistryFile(at: userRegURL, createIfMissing: true) { userText in
                 WineRegistryEditor.applySectionMutations(
                     in: userText,
                     section: desktopSection,
                     updates: [
-                        ("\"FontSmoothing\"", "\"\(enableVal)\""),
-                        ("\"FontSmoothingType\"", String(format: "dword:%08x", typeVal)),
-                        ("\"FontSmoothingOrientation\"", String(format: "dword:%08x", orientVal)),
+                        ("\"FontSmoothing\"", "\"\(spec.enable)\""),
+                        ("\"FontSmoothingType\"", String(format: "dword:%08x", spec.type)),
+                        ("\"FontSmoothingOrientation\"", String(format: "dword:%08x", spec.orient)),
                         ("\"FontSmoothingGamma\"", "dword:00000578"),
                     ]
                 )
             }
-            updatePrefixMetadata(root: root, fields: ["font_smooth": clean])
+            updatePrefixMetadata(root: root, fields: ["font_smooth": spec.clean])
         }
     }
 
@@ -742,53 +1069,87 @@ public enum WineFontManager {
     }
 
     @discardableResult
-    public static func addCustomFonts(prefixPath: String, urls: [URL]) throws -> [ManagedPrefixFontItem] {
+    public static func addCustomFonts(
+        prefixPath: String,
+        urls: [URL],
+        wineEngine: WineRegistryEngineConfig? = nil,
+        isPrefixOnline: ((String) -> Bool)? = nil
+    ) throws -> [ManagedPrefixFontItem] {
         let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
         let fm = FileManager.default
         let fontsDir = root.appendingPathComponent("drive_c/windows/Fonts", isDirectory: true)
         try fm.createDirectory(at: fontsDir, withIntermediateDirectories: true)
 
-        var regUpdates: [(key: String, value: String)] = []
-        var importedAny = false
-        for src in urls {
-            guard case .valid = FontCatalog.validateFontFile(at: src) else { continue }
-            let filename = src.lastPathComponent
-            let dst = fontsDir.appendingPathComponent(filename)
-            if fm.fileExists(atPath: dst.path) || (try? fm.destinationOfSymbolicLink(atPath: dst.path)) != nil {
-                try fm.removeItem(at: dst)
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let online = (isPrefixOnline ?? WineRegistryCommandRunner.isPrefixOnline)(root.path)
+            if online && wineEngine == nil {
+                throw WineFontError.activeWineserverRequiresEngine(root.path)
             }
-            try fm.copyItem(at: src, to: dst)
-            if FontCatalog.managedCJKFilenames.contains(filename.lowercased()) {
-                _ = try? patchPanCJKTTFForWine(at: dst)
-            }
-            let stem = src.deletingPathExtension().lastPathComponent
-            let matchedWeight = FontCatalog.managedWeight(forFilename: filename)
-            let regName = matchedWeight?.registryDisplayName ?? "\(stem) (TrueType)"
-            regUpdates.append((
-                key: "\"\(WineRegistryEditor.escapeRegString(regName))\"",
-                value: "\"\(WineRegistryEditor.escapeRegString(filename))\""
-            ))
-            importedAny = true
-        }
-        if !importedAny {
-            throw WineFontError.noValidFontsFound(urls.first?.deletingLastPathComponent().path ?? "")
-        }
 
-        let sysRegURL = root.appendingPathComponent("system.reg")
-        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
-            try WineRegistryEditor.updateRegistryFile(at: sysRegURL, createIfMissing: true) { sysText in
-                WineRegistryEditor.applySectionMutations(
-                    in: sysText,
-                    section: systemRegFontsSection,
-                    updates: regUpdates
-                )
+            var regEntries: [FontRegistryMutationBatch.RegistryEntry] = []
+            var importedAny = false
+            for src in urls {
+                guard case .valid = FontCatalog.validateFontFile(at: src) else { continue }
+                let filename = src.lastPathComponent
+                let dst = fontsDir.appendingPathComponent(filename)
+                let staged = fontsDir.appendingPathComponent(".vulmet-stage-\(UUID().uuidString.prefix(8))-\(filename)")
+                defer { try? fm.removeItem(at: staged) }
+                try fm.copyItem(at: src, to: staged)
+                if FontCatalog.managedCJKFilenames.contains(filename.lowercased()) {
+                    _ = try? patchPanCJKTTFForWine(at: staged)
+                }
+                if (try? fm.destinationOfSymbolicLink(atPath: dst.path)) != nil {
+                    try fm.removeItem(at: dst)
+                    try fm.moveItem(at: staged, to: dst)
+                } else if fm.fileExists(atPath: dst.path) {
+                    _ = try fm.replaceItemAt(dst, withItemAt: staged)
+                } else {
+                    try fm.moveItem(at: staged, to: dst)
+                }
+                let stem = src.deletingPathExtension().lastPathComponent
+                let matchedWeight = FontCatalog.managedWeight(forFilename: filename)
+                let regName = matchedWeight?.registryDisplayName ?? "\(stem) (TrueType)"
+                regEntries.append(.init(name: regName, value: filename))
+                importedAny = true
             }
+            if !importedAny {
+                throw WineFontError.noValidFontsFound(urls.first?.deletingLastPathComponent().path ?? "")
+            }
+
+            if online, let engine = wineEngine {
+                try executeFontRegistryBatchOnline(
+                    FontRegistryMutationBatch(fontsUpdates: regEntries),
+                    prefixRoot: root,
+                    engine: engine,
+                    isPrefixOnline: isPrefixOnline
+                )
+            } else {
+                let regUpdates = regEntries.map { entry in
+                    (
+                        key: "\"\(WineRegistryEditor.escapeRegString(entry.name))\"",
+                        value: "\"\(WineRegistryEditor.escapeRegString(entry.value))\""
+                    )
+                }
+                let sysRegURL = root.appendingPathComponent("system.reg")
+                try WineRegistryEditor.updateRegistryFile(at: sysRegURL, createIfMissing: true) { sysText in
+                    WineRegistryEditor.applySectionMutations(
+                        in: sysText,
+                        section: systemRegFontsSection,
+                        updates: regUpdates
+                    )
+                }
+            }
+            return listPrefixFonts(prefixPath: root.path)
         }
-        return listPrefixFonts(prefixPath: root.path)
     }
 
     @discardableResult
-    public static func removeCustomFont(prefixPath: String, filename: String) throws -> [ManagedPrefixFontItem] {
+    public static func removeCustomFont(
+        prefixPath: String,
+        filename: String,
+        wineEngine: WineRegistryEngineConfig? = nil,
+        isPrefixOnline: ((String) -> Bool)? = nil
+    ) throws -> [ManagedPrefixFontItem] {
         let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
         let clean = filename.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty,
@@ -801,37 +1162,71 @@ public enum WineFontManager {
         let fm = FileManager.default
         let fontsDir = root.appendingPathComponent("drive_c/windows/Fonts", isDirectory: true)
         let target = fontsDir.appendingPathComponent(clean)
-        if fm.fileExists(atPath: target.path) || (try? fm.destinationOfSymbolicLink(atPath: target.path)) != nil {
-            try fm.removeItem(at: target)
-        }
 
         let sysRegURL = root.appendingPathComponent("system.reg")
-        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
-            try WineRegistryEditor.updateRegistryFile(at: sysRegURL, createIfMissing: false) { sysText in
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let online = (isPrefixOnline ?? WineRegistryCommandRunner.isPrefixOnline)(root.path)
+            if online && wineEngine == nil {
+                throw WineFontError.activeWineserverRequiresEngine(root.path)
+            }
+
+            if fm.fileExists(atPath: target.path) || (try? fm.destinationOfSymbolicLink(atPath: target.path)) != nil {
+                try fm.removeItem(at: target)
+            }
+
+            if online, let engine = wineEngine {
+                let sysText = WineRegistryEditor.readRegistryFileIfExists(at: sysRegURL)
                 let existing = WineRegistryEditor.readSectionValues(in: sysText, section: systemRegFontsSection)
-                var removals = Set<String>()
+                var removalNames: [String] = []
+                var seen = Set<String>()
                 for (regName, regVal) in existing {
                     let filePart = regVal.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init) ?? regVal
-                    if filePart.lowercased() == clean.lowercased() {
-                        removals.insert("\"\(WineRegistryEditor.escapeRegString(regName))\"")
+                    if filePart.lowercased() == clean.lowercased(), seen.insert(regName.lowercased()).inserted {
+                        removalNames.append(regName)
                     }
                 }
-                guard !removals.isEmpty else { return sysText }
-                return WineRegistryEditor.applySectionMutations(
-                    in: sysText,
-                    section: systemRegFontsSection,
-                    updates: [],
-                    removals: removals
-                )
+                let stem = URL(fileURLWithPath: clean).deletingPathExtension().lastPathComponent
+                let fallbackName = FontCatalog.managedWeight(forFilename: clean)?.registryDisplayName ?? "\(stem) (TrueType)"
+                if seen.insert(fallbackName.lowercased()).inserted {
+                    removalNames.append(fallbackName)
+                }
+                if !removalNames.isEmpty {
+                    try executeFontRegistryBatchOnline(
+                        FontRegistryMutationBatch(fontsRemovals: removalNames),
+                        prefixRoot: root,
+                        engine: engine,
+                        isPrefixOnline: isPrefixOnline
+                    )
+                }
+            } else {
+                try WineRegistryEditor.updateRegistryFile(at: sysRegURL, createIfMissing: false) { sysText in
+                    let existing = WineRegistryEditor.readSectionValues(in: sysText, section: systemRegFontsSection)
+                    var removals = Set<String>()
+                    for (regName, regVal) in existing {
+                        let filePart = regVal.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init) ?? regVal
+                        if filePart.lowercased() == clean.lowercased() {
+                            removals.insert("\"\(WineRegistryEditor.escapeRegString(regName))\"")
+                        }
+                    }
+                    guard !removals.isEmpty else { return sysText }
+                    return WineRegistryEditor.applySectionMutations(
+                        in: sysText,
+                        section: systemRegFontsSection,
+                        updates: [],
+                        removals: removals
+                    )
+                }
             }
+            return listPrefixFonts(prefixPath: root.path)
         }
-        return listPrefixFonts(prefixPath: root.path)
     }
 
     public static func importWindowsFontsDirectory(
         prefixPath: String,
         directoryURL: URL,
-        smooth: String? = nil
+        smooth: String? = nil,
+        wineEngine: WineRegistryEngineConfig? = nil,
+        isPrefixOnline: ((String) -> Bool)? = nil
     ) throws -> (importedCount: Int, fonts: [ManagedPrefixFontItem]) {
         let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
         let fm = FileManager.default
@@ -852,18 +1247,27 @@ public enum WineFontManager {
             throw WineFontError.noValidFontsFound(directoryURL.path)
         }
 
-        let fontsDir = root.appendingPathComponent("drive_c/windows/Fonts", isDirectory: true)
-        _ = cleanupLegacyMacOSSymlinks(in: fontsDir)
-        let updatedFonts = try addCustomFonts(prefixPath: root.path, urls: validFiles)
-        _ = try applyCJKFontConfiguration(
-            prefixPath: root.path,
-            mode: "windows-native",
-            panCJKFontSource: nil,
-            wineRoot: nil,
-            smooth: smooth,
-            dpi: nil
-        )
-        return (validFiles.count, updatedFonts)
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let fontsDir = root.appendingPathComponent("drive_c/windows/Fonts", isDirectory: true)
+            _ = cleanupLegacyMacOSSymlinks(in: fontsDir)
+            _ = try addCustomFonts(
+                prefixPath: root.path,
+                urls: validFiles,
+                wineEngine: wineEngine,
+                isPrefixOnline: isPrefixOnline
+            )
+            _ = try applyCJKFontConfiguration(
+                prefixPath: root.path,
+                mode: "windows-native",
+                panCJKFontSource: nil,
+                wineRoot: nil,
+                smooth: smooth,
+                dpi: nil,
+                wineEngine: wineEngine,
+                isPrefixOnline: isPrefixOnline
+            )
+            return (validFiles.count, listPrefixFonts(prefixPath: root.path))
+        }
     }
 
 }

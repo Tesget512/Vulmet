@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct SaveBackupRecord: Codable, Identifiable, Equatable, Sendable {
@@ -375,18 +376,138 @@ public enum SaveBackupManager {
         return fmt.string(from: date)
     }
 
-    private static func runDitto(arguments: [String]) throws {
+    private final class StderrDrainState: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "org.vulmet.savebackup.stderr", qos: .userInitiated)
+        private var data = Data()
+        private var attached = false
+        private var closed = false
+        private var source: DispatchSourceRead?
+        private let group: DispatchGroup
+
+        init(group: DispatchGroup) {
+            self.group = group
+        }
+
+        func attach(to handle: FileHandle) {
+            queue.sync {
+                guard !attached && !closed else { return }
+                let fd = handle.fileDescriptor
+                guard fd >= 0 else { return }
+                let flags = Darwin.fcntl(fd, F_GETFL)
+                if flags >= 0 {
+                    _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+                }
+                attached = true
+                group.enter()
+                let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+                src.setEventHandler { [weak self] in
+                    self?.drainNonBlockingOnQueue(fd: fd)
+                }
+                src.setCancelHandler {
+                    try? handle.close()
+                }
+                source = src
+                src.resume()
+            }
+        }
+
+        private func drainNonBlockingOnQueue(fd: Int32) {
+            guard !closed else { return }
+            var buffer = [UInt8](repeating: 0, count: 16_384)
+            while true {
+                let n = Darwin.read(fd, &buffer, buffer.count)
+                if n > 0 {
+                    data.append(contentsOf: buffer[0..<n])
+                } else if n == 0 {
+                    finishOnQueue()
+                    return
+                } else {
+                    let err = errno
+                    if err == EINTR { continue }
+                    if err == EAGAIN || err == EWOULDBLOCK {
+                        return
+                    }
+                    finishOnQueue()
+                    return
+                }
+            }
+        }
+
+        private func finishOnQueue() {
+            guard !closed else { return }
+            closed = true
+            let src = source
+            source = nil
+            src?.cancel()
+            if attached {
+                group.leave()
+            }
+        }
+
+        func closeAndFinish(_ handle: FileHandle) -> Data {
+            queue.sync {
+                if attached && !closed {
+                    let fd = handle.fileDescriptor
+                    if fd >= 0 {
+                        drainNonBlockingOnQueue(fd: fd)
+                    }
+                    finishOnQueue()
+                } else if !attached && !closed {
+                    closed = true
+                    try? handle.close()
+                }
+                return data
+            }
+        }
+    }
+
+    /// Runs a child process while concurrently draining stderr so >64KB stderr output
+    /// can never deadlock `waitUntilExit()`, and applies a bounded post-exit drain window
+    /// so inherited FDs cannot hang the caller indefinitely.
+    internal static func runProcessCapturingStderr(
+        executable: String,
+        arguments: [String],
+        drainGraceSeconds: TimeInterval = 2.0
+    ) throws -> (exitCode: Int32, stderr: String) {
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
         let errPipe = Pipe()
         proc.standardError = errPipe
-        proc.standardOutput = FileHandle.nullDevice
-        try proc.run()
+
+        let errReadHandle = errPipe.fileHandleForReading
+        let errWriteHandle = errPipe.fileHandleForWriting
+
+        do {
+            try proc.run()
+        } catch {
+            try? errReadHandle.close()
+            try? errWriteHandle.close()
+            throw error
+        }
+
+        // Close parent's write end immediately so EOF arrives once the child closes stderr.
+        try? errWriteHandle.close()
+
+        let readGroup = DispatchGroup()
+        let drainState = StderrDrainState(group: readGroup)
+        drainState.attach(to: errReadHandle)
+
         proc.waitUntilExit()
-        if proc.terminationStatus != 0 {
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(proc.terminationStatus)"
+        let grace = max(0.1, drainGraceSeconds)
+        _ = readGroup.wait(timeout: .now() + grace)
+        let errData = drainState.closeAndFinish(errReadHandle)
+        let msg = String(decoding: errData, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (proc.terminationStatus, msg)
+    }
+
+    private static func runDitto(arguments: [String]) throws {
+        let res = try runProcessCapturingStderr(executable: "/usr/bin/ditto", arguments: arguments)
+        if res.exitCode != 0 {
+            let msg = res.stderr.isEmpty ? "exit \(res.exitCode)" : res.stderr
             throw SaveBackupError.dittoFailed(msg)
         }
     }

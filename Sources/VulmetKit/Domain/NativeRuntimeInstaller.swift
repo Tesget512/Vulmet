@@ -686,6 +686,7 @@ public enum NativeRuntimeInstaller {
                 minValidBytes: sharedDirectXArtifact.minValidBytes,
                 silentArguments: [],
                 verifyRelativePaths: [
+                    "drive_c/windows/system32/xactengine3_7.dll",
                     "drive_c/windows/syswow64/xactengine3_7.dll",
                 ],
                 sha256: sharedDirectXArtifact.sha256
@@ -693,7 +694,7 @@ public enum NativeRuntimeInstaller {
         ],
         strategy: .directXRedistExtract(
             cabPatternsX86: ["*_xact_*x86*", "*_x3daudio_*x86*", "*_xaudio_*x86*"],
-            cabPatternsX64: [],
+            cabPatternsX64: ["*_xact_*x64*", "*_x3daudio_*x64*", "*_xaudio_*x64*"],
             dllPatterns: ["xactengine*.dll", "xaudio*.dll", "x3daudio*.dll", "xapofx*.dll"],
             dllOverrides: {
                 var map: [String: String] = [:]
@@ -793,18 +794,91 @@ public enum NativeRuntimeInstaller {
     }
 
     /// Checks whether the target Wine prefix already has valid native VC++ 2015-2022 runtime DLLs
-    /// (`vcruntime140.dll` & `msvcp140.dll`), distinguishing native installs from Wine builtin stubs.
+    /// (`vcruntime140.dll` & `msvcp140.dll`) in `system32` AND (when present on WoW64 prefixes)
+    /// `syswow64`, requiring all checked files to be genuine non-Wine-builtin PE DLLs.
     public static func hasValidVCRun2022(prefixPath: String) -> Bool {
+        let fm = FileManager.default
         let root = URL(fileURLWithPath: prefixPath, isDirectory: true)
-        let vcruntime64 = root.appendingPathComponent("drive_c/windows/system32/vcruntime140.dll")
-        let msvcp64 = root.appendingPathComponent("drive_c/windows/system32/msvcp140.dll")
-        guard validatePEExecutable(at: vcruntime64, minBytes: 65_536).isValid,
-              validatePEExecutable(at: msvcp64, minBytes: 65_536).isValid else {
+        let sys32 = root.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+        guard hasValidVCRun2022Pair(in: sys32) else {
             return false
         }
-        // Wine bug #57518 may leave one of the two as Wine builtin on older prefixes;
-        // requiring at least one genuine native DLL prevents false positives on fresh prefixes.
-        return !isWineBuiltinDLL(at: vcruntime64) || !isWineBuiltinDLL(at: msvcp64)
+        let syswow64 = root.appendingPathComponent("drive_c/windows/syswow64", isDirectory: true)
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: syswow64.path, isDirectory: &isDir), isDir.boolValue {
+            guard hasValidVCRun2022Pair(in: syswow64) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func hasValidVCRun2022Pair(in directory: URL) -> Bool {
+        let vcruntime = directory.appendingPathComponent("vcruntime140.dll")
+        let msvcp = directory.appendingPathComponent("msvcp140.dll")
+        return isNativeWindowsDLL(at: vcruntime, minBytes: 65_536)
+            && isNativeWindowsDLL(at: msvcp, minBytes: 65_536)
+    }
+
+    /// Represents a single architecture-matched `regsvr32 /s` registration command for XACT / XAudio2.
+    public struct XACTRegistrationCommand: Equatable, Sendable {
+        public let architecture: String
+        public let regsvr32Path: String
+        public let dllWindowsPath: String
+
+        public init(architecture: String, regsvr32Path: String, dllWindowsPath: String) {
+            self.architecture = architecture
+            self.regsvr32Path = regsvr32Path
+            self.dllWindowsPath = dllWindowsPath
+        }
+
+        public var wineArguments: [String] {
+            [regsvr32Path, "/s", dllWindowsPath]
+        }
+    }
+
+    /// Builds architecture-matched `regsvr32 /s` commands for deployed XACT (`xactengine*.dll`)
+    /// and XAudio2 (`xaudio2_0.dll`..`xaudio2_7.dll`, excluding unsupported `xaudio2_8+`) COM DLLs:
+    /// 64-bit DLLs in `system32` are registered with `C:\windows\system32\regsvr32.exe` and
+    /// 32-bit DLLs in `syswow64` are registered with `C:\windows\syswow64\regsvr32.exe`.
+    public static func xactRegistrationCommands(prefixPath: String) -> [XACTRegistrationCommand] {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: prefixPath, isDirectory: true)
+        let allowedXAudioNames = Set((0...7).map { "xaudio2_\($0).dll" })
+
+        func commandsForDirectory(_ dir: URL, arch: String, winDir: String, regsvr32: String) -> [XACTRegistrationCommand] {
+            guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+                return []
+            }
+            let dlls = entries
+                .map(\.lastPathComponent)
+                .filter { name in
+                    let low = name.lowercased()
+                    return (low.hasPrefix("xactengine") && low.hasSuffix(".dll"))
+                        || allowedXAudioNames.contains(low)
+                }
+                .sorted { $0.lowercased() < $1.lowercased() }
+            return dlls.map { dll in
+                XACTRegistrationCommand(architecture: arch, regsvr32Path: regsvr32, dllWindowsPath: "\(winDir)\\\(dll)")
+            }
+        }
+
+        let sys32 = root.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
+        let syswow64 = root.appendingPathComponent("drive_c/windows/syswow64", isDirectory: true)
+        var commands: [XACTRegistrationCommand] = []
+        commands.append(contentsOf: commandsForDirectory(
+            sys32,
+            arch: "x64",
+            winDir: #"C:\windows\system32"#,
+            regsvr32: #"C:\windows\system32\regsvr32.exe"#
+        ))
+        commands.append(contentsOf: commandsForDirectory(
+            syswow64,
+            arch: "x86",
+            winDir: #"C:\windows\syswow64"#,
+            regsvr32: #"C:\windows\syswow64\regsvr32.exe"#
+        ))
+        return commands
     }
 
     /// Deduplicates a runtime verb queue, collapsing `vcrun2015`/`vcrun2017`/`vcrun2019` into

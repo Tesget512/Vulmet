@@ -1,6 +1,111 @@
 import AppKit
+import Darwin
 import Foundation
 import VulmetKit
+
+/// Concurrently drains a child `Process` pipe via non-blocking `O_NONBLOCK` + `DispatchSourceRead`
+/// and allows a bounded post-exit drain window so detached grandchildren that inherit
+/// stdout/stderr file descriptors can never deadlock completion handlers or continuations.
+final class BoundedPipeStreamCollector: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "org.vulmet.pipe.collector", qos: .userInitiated)
+    private var data = Data()
+    private var attached = false
+    private var closed = false
+    private var source: DispatchSourceRead?
+    private let group: DispatchGroup
+    private let onChunk: (@Sendable (String) -> Void)?
+
+    init(group: DispatchGroup, onChunk: (@Sendable (String) -> Void)? = nil) {
+        self.group = group
+        self.onChunk = onChunk
+    }
+
+    func attach(to handle: FileHandle) {
+        queue.sync {
+            guard !attached && !closed else { return }
+            let fd = handle.fileDescriptor
+            guard fd >= 0 else { return }
+            let flags = Darwin.fcntl(fd, F_GETFL)
+            if flags >= 0 {
+                _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            }
+            attached = true
+            group.enter()
+            let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+            src.setEventHandler { [weak self] in
+                self?.drainNonBlockingOnQueue(fd: fd)
+            }
+            src.setCancelHandler {
+                try? handle.close()
+            }
+            source = src
+            src.resume()
+        }
+    }
+
+    private func drainNonBlockingOnQueue(fd: Int32) {
+        guard !closed else { return }
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        var batch = Data()
+        var reachedEOF = false
+        while true {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n > 0 {
+                batch.append(contentsOf: buffer[0..<n])
+            } else if n == 0 {
+                reachedEOF = true
+                break
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    break
+                }
+                reachedEOF = true
+                break
+            }
+        }
+        if !batch.isEmpty {
+            data.append(batch)
+            if let onChunk {
+                let text = String(decoding: batch, as: UTF8.self)
+                if !text.isEmpty {
+                    onChunk(text)
+                }
+            }
+        }
+        if reachedEOF {
+            finishOnQueue()
+        }
+    }
+
+    private func finishOnQueue() {
+        guard !closed else { return }
+        closed = true
+        let src = source
+        source = nil
+        src?.cancel()
+        if attached {
+            group.leave()
+        }
+    }
+
+    func closeAndSnapshot(_ handle: FileHandle) -> Data {
+        queue.sync {
+            if attached && !closed {
+                let fd = handle.fileDescriptor
+                if fd >= 0 {
+                    drainNonBlockingOnQueue(fd: fd)
+                }
+                finishOnQueue()
+            } else if !attached && !closed {
+                closed = true
+                try? handle.close()
+            }
+            return data
+        }
+    }
+}
 
 /// Thread-safe holder capturing the most recent stdout/stderr line from background prefix operations.
 final class LatestLineState: @unchecked Sendable {
@@ -86,7 +191,16 @@ extension BackendService {
             phase: "停止容器后台进程…",
             cancellable: false
         )
-        await launchPrefixTool(prefixPath: oldPath, wineRoot: nil, tool: "kill")
+        let stopped = await stopPrefixNative(prefixPath: oldPath, wineRoot: nil)
+        let remainingCount = await Task.detached(priority: .userInitiated) {
+            ContainerProcessMonitor.runningProcesses(forPrefix: oldPath).count
+        }.value
+        guard stopped && remainingCount == 0 else {
+            let msg = "无法重命名容器：仍有 \(max(1, remainingCount)) 个关联进程正在运行，请先停止该容器内所有进程后重试。"
+            lastError = msg
+            operations.fail(id: opID, error: msg)
+            return false
+        }
 
         let registryURL = externalPrefixesRegistryURL
         let result: Result<String, Error> = await Task.detached(priority: .userInitiated) {
@@ -189,7 +303,16 @@ extension BackendService {
             phase: "正在停止容器并打包 .tar.gz…",
             cancellable: false
         )
-        await launchPrefixTool(prefixPath: prefixPath, wineRoot: nil, tool: "kill")
+        let stopped = await stopPrefixNative(prefixPath: prefixPath, wineRoot: nil)
+        let remainingCount = await Task.detached(priority: .userInitiated) {
+            ContainerProcessMonitor.runningProcesses(forPrefix: prefixPath).count
+        }.value
+        guard stopped && remainingCount == 0 else {
+            let msg = "无法导出容器：仍有 \(max(1, remainingCount)) 个关联进程正在运行，请先停止该容器内所有进程后重试。"
+            lastError = msg
+            operations.fail(id: opID, error: msg)
+            return nil
+        }
 
         let result: Result<PrefixArchiveExportResult, Error> = await Task.detached(priority: .userInitiated) {
             do {
@@ -641,9 +764,20 @@ extension BackendService {
         let operationID = operations.start(
             kind: .containerClone,
             title: "克隆容器 \(clean)",
-            phase: "APFS CoW 复制",
+            phase: "停止源容器后台进程…",
             cancellable: false
         )
+        let stopped = await stopPrefixNative(prefixPath: sourcePath, wineRoot: nil)
+        let remainingCount = await Task.detached(priority: .userInitiated) {
+            ContainerProcessMonitor.runningProcesses(forPrefix: sourcePath).count
+        }.value
+        guard stopped && remainingCount == 0 else {
+            let msg = "无法热克隆运行中的容器：源容器仍有 \(max(1, remainingCount)) 个存活进程，请先停止后重试。"
+            lastError = msg
+            operations.fail(id: operationID, error: msg)
+            return false
+        }
+        operations.update(id: operationID, phase: "APFS CoW 复制", detail: nil, progress: 0.25)
         let result: Result<PrefixCloneResult, Error> = await Task.detached(priority: .userInitiated) {
             do {
                 return .success(try PrefixCloneAndDrives.clonePrefix(sourcePath: sourcePath, newName: clean))
@@ -715,7 +849,14 @@ extension BackendService {
             return false
         }
 
-        await launchPrefixTool(prefixPath: resolvedTarget.path, wineRoot: nil, tool: "kill")
+        let stopped = await stopPrefixNative(prefixPath: resolvedTarget.path, wineRoot: nil)
+        let remainingCount = await Task.detached(priority: .userInitiated) {
+            ContainerProcessMonitor.runningProcesses(forPrefix: resolvedTarget.path).count
+        }.value
+        guard stopped && remainingCount == 0 else {
+            lastError = "无法删除容器：仍有 \(max(1, remainingCount)) 个关联进程正在运行，请先停止该容器内所有进程后重试。"
+            return false
+        }
 
         let trashResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
             let bgFM = FileManager.default
@@ -809,41 +950,53 @@ extension BackendService {
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
+
+        let finished = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in
+            finished.signal()
+        }
+
+        let readGroup = DispatchGroup()
+        let outCollector = BoundedPipeStreamCollector(group: readGroup)
+        let errCollector = BoundedPipeStreamCollector(group: readGroup)
+        outCollector.attach(to: outPipe.fileHandleForReading)
+        errCollector.attach(to: errPipe.fileHandleForReading)
+
         do {
             try proc.run()
         } catch {
+            _ = outCollector.closeAndSnapshot(outPipe.fileHandleForReading)
+            try? outPipe.fileHandleForWriting.close()
+            _ = errCollector.closeAndSnapshot(errPipe.fileHandleForReading)
+            try? errPipe.fileHandleForWriting.close()
             return ProcessResult(exitCode: 1, stdout: "", stderr: error.localizedDescription)
         }
-        var outData = Data()
-        var errData = Data()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global().async {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global().async {
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while proc.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if proc.isRunning {
+
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+
+        let effectiveTimeout = max(0.25, timeoutSeconds)
+        let waitResult = finished.wait(timeout: .now() + effectiveTimeout)
+        var timedOut = false
+        if waitResult == .timedOut {
+            timedOut = true
             proc.terminate()
-            Thread.sleep(forTimeInterval: 0.2)
-            if proc.isRunning {
+            if finished.wait(timeout: .now() + 0.5) == .timedOut && proc.isRunning {
                 _ = Darwin.kill(proc.processIdentifier, SIGKILL)
+                _ = finished.wait(timeout: .now() + 0.5)
             }
+        } else {
+            // Bounded post-exit drain so grandchildren inheriting pipe FDs cannot block forever.
+            _ = readGroup.wait(timeout: .now() + 1.5)
         }
-        proc.waitUntilExit()
-        group.wait()
+
+        let outData = outCollector.closeAndSnapshot(outPipe.fileHandleForReading)
+        let errData = errCollector.closeAndSnapshot(errPipe.fileHandleForReading)
+        let exitCode: Int32 = timedOut ? -2 : proc.terminationStatus
         return ProcessResult(
-            exitCode: proc.terminationStatus,
-            stdout: String(data: outData, encoding: .utf8) ?? "",
-            stderr: String(data: errData, encoding: .utf8) ?? ""
+            exitCode: exitCode,
+            stdout: String(decoding: outData, as: UTF8.self),
+            stderr: String(decoding: errData, as: UTF8.self)
         )
     }
 

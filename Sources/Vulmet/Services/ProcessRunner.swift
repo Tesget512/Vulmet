@@ -200,24 +200,33 @@ final class ProgressThrottle: @unchecked Sendable {
 final class EngineDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let destinationURL: URL
     private let expectedTotalHint: Int64
+    private let expectedSha256: String?
+    private let computeSha256: Bool
+    private let postDownloadValidator: (@Sendable (URL) throws -> Void)?
     private let onProgress: @Sendable (Int64, Int64) -> Void
-    var continuation: CheckedContinuation<Void, Error>?
+    var continuation: CheckedContinuation<String?, Error>?
     private let lock = NSLock()
     var finished = false
 
     init(
         destinationURL: URL,
         expectedTotalHint: Int64,
+        expectedSha256: String? = nil,
+        computeSha256: Bool = false,
+        postDownloadValidator: (@Sendable (URL) throws -> Void)? = nil,
         onProgress: @escaping @Sendable (Int64, Int64) -> Void,
-        continuation: CheckedContinuation<Void, Error>
+        continuation: CheckedContinuation<String?, Error>
     ) {
         self.destinationURL = destinationURL
         self.expectedTotalHint = expectedTotalHint
+        self.expectedSha256 = expectedSha256
+        self.computeSha256 = computeSha256
+        self.postDownloadValidator = postDownloadValidator
         self.onProgress = onProgress
         self.continuation = continuation
     }
 
-    func complete(_ result: Result<Void, Error>) {
+    func complete(_ result: Result<String?, Error>) {
         lock.lock()
         guard !finished, let cont = continuation else {
             lock.unlock()
@@ -227,8 +236,8 @@ final class EngineDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unche
         continuation = nil
         lock.unlock()
         switch result {
-        case .success:
-            cont.resume()
+        case .success(let sha):
+            cont.resume(returning: sha)
         case .failure(let err):
             cont.resume(throwing: err)
         }
@@ -251,13 +260,40 @@ final class EngineDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unche
             return
         }
         let fm = FileManager.default
-        do {
-            try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: destinationURL.path) {
-                try fm.removeItem(at: destinationURL)
+        let parentDir = destinationURL.deletingLastPathComponent()
+        let stagedURL = parentDir.appendingPathComponent(
+            ".\(destinationURL.lastPathComponent).download-\(UUID().uuidString).tmp"
+        )
+        var promoted = false
+        defer {
+            if !promoted {
+                try? fm.removeItem(at: stagedURL)
             }
-            try fm.moveItem(at: location, to: destinationURL)
-            complete(.success(()))
+        }
+        do {
+            try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            // Stage into a unique temporary file on the same volume as destinationURL
+            // so validation and atomic replacement never destroy an existing valid cache file.
+            try fm.moveItem(at: location, to: stagedURL)
+
+            var computedSha: String? = nil
+            if let expectedSha256, !expectedSha256.isEmpty {
+                computedSha = try DownloadSourceResolver.verifyFileSHA256(
+                    at: stagedURL,
+                    expectedHex: expectedSha256,
+                    removeOnMismatch: true
+                )
+            } else if computeSha256 {
+                computedSha = try DownloadSourceResolver.computeFileSHA256(at: stagedURL)
+            }
+
+            if let postDownloadValidator {
+                try postDownloadValidator(stagedURL)
+            }
+
+            try DownloadSourceResolver.atomicReplaceFile(at: destinationURL, with: stagedURL)
+            promoted = true
+            complete(.success(computedSha))
         } catch {
             complete(.failure(error))
         }
@@ -527,6 +563,7 @@ extension BackendService {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    @discardableResult
     func downloadArchiveWithFallback(
         url: URL,
         to destURL: URL,
@@ -538,9 +575,10 @@ extension BackendService {
         operationID: UUID,
         preferDirectFirst: Bool = false,
         expectedSha256: String? = nil,
+        requireSha256: Bool = false,
         customProgress: (@Sendable (Int64, Int64) -> Void)? = nil,
         postDownloadValidator: (@Sendable (URL) throws -> Void)? = nil
-    ) async throws {
+    ) async throws -> String {
         try await downloadFileWithProxyFallback(
             url: url,
             to: destURL,
@@ -552,11 +590,13 @@ extension BackendService {
             operationID: operationID,
             preferDirectFirst: preferDirectFirst,
             expectedSha256: expectedSha256,
+            requireSha256: requireSha256,
             customProgress: customProgress,
             postDownloadValidator: postDownloadValidator
         )
     }
 
+    @discardableResult
     func downloadFileWithProxyFallback(
         url: URL,
         to destURL: URL,
@@ -568,9 +608,16 @@ extension BackendService {
         operationID: UUID,
         preferDirectFirst: Bool = false,
         expectedSha256: String? = nil,
+        requireSha256: Bool = false,
         customProgress: (@Sendable (Int64, Int64) -> Void)? = nil,
         postDownloadValidator: (@Sendable (URL) throws -> Void)? = nil
-    ) async throws {
+    ) async throws -> String {
+        let normalizedSha = try DownloadSourceResolver.validateExpectedSHA256(
+            expectedSha256,
+            filename: destURL.lastPathComponent,
+            required: requireSha256
+        )
+
         let previousDownloadOp = activeDownloadOperationID
         activeDownloadOperationID = operationID
         defer {
@@ -611,9 +658,16 @@ extension BackendService {
         let systemProxy = await resolveSystemProxyAsync()
         let hasSystemProxy = systemProxy.isEnabled || preferredProxy != nil
         let preferMirrorsFirst = !hasSystemProxy
+        // Hard supply-chain rule: NEVER route through untrusted third-party proxy mirrors
+        // without a trusted SHA-256 digest.
+        let allowThirdPartyMirrors = (normalizedSha != nil)
+        if !allowThirdPartyMirrors && DownloadSourceResolver.isMirrorableGitHubURL(url) {
+            appendConsole("[download] no expected SHA-256 for \(destURL.lastPathComponent); restricting to official upstream HTTPS origin only")
+        }
         let candidates = DownloadSourceResolver.candidateURLs(
             for: url,
-            preferMirrorsFirst: preferMirrorsFirst
+            preferMirrorsFirst: preferMirrorsFirst,
+            allowThirdPartyMirrors: allowThirdPartyMirrors
         )
         var lastErr: Error?
 
@@ -623,7 +677,7 @@ extension BackendService {
             }
 
             let isLastCandidate = idx == candidates.count - 1
-            let requestTimeout: TimeInterval = (candidates.count > 1 && !isLastCandidate) ? 10 : 20
+            let requestTimeout: TimeInterval = (candidates.count > 1 && !isLastCandidate) ? 15 : 30
 
             let attempts: [(mode: URLSessionProxyMode, note: String?)]
             if candidate.isMirror {
@@ -676,38 +730,19 @@ extension BackendService {
                     appendConsole("[download] \(note)")
                 }
                 do {
-                    try await downloadFileWithProgress(
+                    let computedSha = try await downloadFileWithProgress(
                         url: candidate.url,
                         to: destURL,
                         expectedHint: expectedHint,
                         proxyMode: attempt.mode,
                         requestTimeout: requestTimeout,
+                        expectedSha256: normalizedSha,
+                        computeSha256: true,
+                        postDownloadValidator: postDownloadValidator,
                         onProgress: progressHandler
-                    )
-                    let shaHex = expectedSha256?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let computedSha = try await Task.detached(priority: .userInitiated) { () throws -> String in
-                        let sha: String
-                        if let shaHex, !shaHex.isEmpty {
-                            sha = try DownloadSourceResolver.verifyFileSHA256(
-                                at: destURL,
-                                expectedHex: shaHex,
-                                removeOnMismatch: true
-                            )
-                        } else {
-                            sha = try DownloadSourceResolver.computeFileSHA256(at: destURL)
-                        }
-                        if let postDownloadValidator {
-                            do {
-                                try postDownloadValidator(destURL)
-                            } catch {
-                                try? FileManager.default.removeItem(at: destURL)
-                                throw error
-                            }
-                        }
-                        return sha
-                    }.value
+                    ) ?? ""
                     appendConsole("[download] verified \(destURL.lastPathComponent) via \(candidate.label) (sha256: \(computedSha.prefix(16))…)")
-                    return
+                    return computedSha
                 } catch {
                     lastErr = error
                     if cancelledOperationIDs.contains(operationID) {
@@ -748,14 +783,18 @@ extension BackendService {
         )
     }
 
+    @discardableResult
     func downloadFileWithProgress(
         url: URL,
         to destURL: URL,
         expectedHint: Int64,
         proxyMode: URLSessionProxyMode,
         requestTimeout: TimeInterval = 20,
+        expectedSha256: String? = nil,
+        computeSha256: Bool = false,
+        postDownloadValidator: (@Sendable (URL) throws -> Void)? = nil,
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
-    ) async throws {
+    ) async throws -> String? {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = requestTimeout
         cfg.timeoutIntervalForResource = 1200
@@ -773,7 +812,18 @@ extension BackendService {
             }
         }
 
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+        var currentTask: URLSessionDownloadTask?
+        var currentSession: URLSession?
+        defer {
+            if let currentTask, activeDownloadTask === currentTask {
+                activeDownloadTask = nil
+            }
+            if let currentSession, activeDownloadSession === currentSession {
+                activeDownloadSession = nil
+            }
+        }
+
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String?, Error>) in
             let defaultThrottle = ProgressThrottle(interval: 0.1)
             let progressCallback: @Sendable (Int64, Int64) -> Void = onProgress ?? { [weak self] written, total in
                 let isComplete = total > 0 && written >= total
@@ -800,18 +850,21 @@ extension BackendService {
             let delegate = EngineDownloadDelegate(
                 destinationURL: destURL,
                 expectedTotalHint: expectedHint,
+                expectedSha256: expectedSha256,
+                computeSha256: computeSha256,
+                postDownloadValidator: postDownloadValidator,
                 onProgress: progressCallback,
                 continuation: cont
             )
             let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
             let task = session.downloadTask(with: url)
+            currentTask = task
+            currentSession = session
             self.activeDownloadTask = task
             self.activeDownloadSession = session
             task.resume()
             session.finishTasksAndInvalidate()
         }
-        activeDownloadTask = nil
-        activeDownloadSession = nil
     }
 
     func stripQuarantineAttribute(at url: URL) async {

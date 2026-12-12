@@ -655,6 +655,121 @@ public enum LibraryItemProcessMatcher {
         "client",
     ]
 
+    private static let redistributableExactNames: Set<String> = [
+        "dxsetup.exe",
+        "dxwebsetup.exe",
+        "msiexec.exe",
+        "werfault.exe",
+        "werfaultsecure.exe",
+        "wermgr.exe",
+        "steamerrorreporter.exe",
+        "steamerrorreporter64.exe",
+        "steamwebhelper.exe",
+        "steamservice.exe",
+        "gameoverlayui.exe",
+        "gameoverlayui64.exe",
+        "vdf_redist.exe",
+    ]
+
+    private static let redistributablePrefixes: [String] = [
+        "vcredist",
+        "vc_redist",
+        "ndp4",
+        "dotnetfx",
+        "windowsdesktop-runtime",
+        "oalinst",
+        "physx",
+    ]
+
+    private static let crashAndHelperSubstrings: [String] = [
+        "crashhandler",
+        "crashreporter",
+        "crashpad",
+        "bugsplat",
+        "steamerrorreporter",
+        "steamwebhelper",
+    ]
+
+    /// Returns `true` when `proc` is a Steam host/helper, Wine system service,
+    /// redistributable installer (`vc_redist*`, `vcredist*`, `dxsetup.exe`, `msiexec.exe`, etc.),
+    /// or crash reporter that must never be bound as a Steam game process.
+    public static func isRedistributableOrHelperProcess(_ proc: WineRunningProcess) -> Bool {
+        if proc.isSteamProcess || proc.isWineService {
+            return true
+        }
+        let lowerName = proc.windowsExecutableName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if redistributableExactNames.contains(lowerName) {
+            return true
+        }
+        if redistributablePrefixes.contains(where: { lowerName.hasPrefix($0) }) {
+            return true
+        }
+        if crashAndHelperSubstrings.contains(where: { lowerName.contains($0) }) {
+            return true
+        }
+        let normalizedCmd = proc.fullCommandLine
+            .replacingOccurrences(of: "\\", with: "/")
+            .lowercased()
+        if normalizedCmd.contains("/_commonredist/") {
+            return true
+        }
+        return false
+    }
+
+    /// Strictly matches a Steam game's `installdir` folder name using full path-segment
+    /// boundaries so short names like `game` never false-match `game2` or unrelated subdirectories.
+    public static func matchesSteamInstallDirectory(
+        commandLine: String,
+        installDirName: String
+    ) -> Bool {
+        let token = installDirName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+        guard !token.isEmpty else { return false }
+
+        let cmd = commandLine
+            .replacingOccurrences(of: "\\", with: "/")
+            .lowercased()
+        if cmd.contains("/steamapps/common/") {
+            return cmd.contains("/steamapps/common/\(token)/")
+        }
+        return cmd.contains("/\(token)/")
+    }
+
+    /// Strictly matches a process against a known non-Steam game executable path inside `prefixPath`.
+    public static func matchesKnownExecutable(
+        _ proc: WineRunningProcess,
+        knownExecutablePath: String,
+        prefixPath: String
+    ) -> Bool {
+        let trimmed = knownExecutablePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !SteamCompat.isSteamExecutable(trimmed) else { return false }
+        guard !isRedistributableOrHelperProcess(proc) else { return false }
+
+        let normExe = normalizeWindowsPath(trimmed, prefixPath: prefixPath)
+        guard !normExe.isEmpty else { return false }
+        let normCmd = normalizeWindowsPath(proc.fullCommandLine, prefixPath: prefixPath)
+        if normCmd == normExe
+            || normCmd.contains(normExe + " ")
+            || normCmd.contains(normExe + "\"")
+            || normCmd.contains(normExe + "'")
+            || normCmd.hasSuffix(normExe) {
+            return true
+        }
+        let targetExeName = normExe.split(separator: "/").last.map(String.init) ?? ""
+        guard !targetExeName.isEmpty,
+              proc.windowsExecutableName.lowercased() == targetExeName else {
+            return false
+        }
+        let dirTokens = appDirectoryTokens(exePath: trimmed, workingDir: "", prefixPath: prefixPath)
+        guard !dirTokens.isEmpty else { return true }
+        return dirTokens.contains { normCmd.contains($0 + "/") }
+    }
+
     private static func normalizeWindowsPath(_ raw: String, prefixPath: String) -> String {
         var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\\", with: "/")
@@ -766,11 +881,12 @@ public enum LibraryItemProcessMatcher {
                   !rawDir.isEmpty else {
                 return []
             }
-            let token = rawDir.replacingOccurrences(of: "\\", with: "/").lowercased()
             return samePrefix.filter { proc in
-                guard !proc.isSteamProcess else { return false }
-                let cmd = proc.fullCommandLine.replacingOccurrences(of: "\\", with: "/").lowercased()
-                return cmd.contains("/\(token)/") || cmd.contains("/\(token)")
+                guard !isRedistributableOrHelperProcess(proc) else { return false }
+                return matchesSteamInstallDirectory(
+                    commandLine: proc.fullCommandLine,
+                    installDirName: rawDir
+                )
             }
         }
 
@@ -798,6 +914,126 @@ public enum LibraryItemProcessMatcher {
             }
             return false
         }
+    }
+}
+
+// MARK: - Pure-Swift Steam Game Session State Machine
+
+/// Deterministic, unit-testable state machine governing `SteamGameSessionTracker` poll decisions:
+/// - Applies a consecutive-absence grace window when `!steamAlive` so Steam client self-updates
+///   or restarts do not prematurely end game tracking.
+/// - Strictly binds only processes matching the game's install directory (with path-segment
+///   boundaries) or known executable path, excluding redistributable/helper/crash-reporter
+///   processes and never blindly binding unrelated apps in a shared container.
+public struct SteamGameSessionStateMachine: Sendable {
+    public enum PollOutcome: Equatable, Sendable {
+        case continueTracking(newlyDetected: [WineRunningProcess], activePIDs: Set<Int32>)
+        case finishedGameExited
+        case finishedSteamExited
+        case finishedStartupTimeout
+    }
+
+    public let prefixPath: String
+    public let installDirName: String?
+    public let knownExecutablePath: String?
+    public let baselineNonSteamPIDs: Set<Int32>
+    public let steamAbsenceGracePolls: Int
+    public let emptyAfterLaunchGracePolls: Int
+    public let startupDeadline: Date
+
+    public private(set) var sawGameProcess: Bool = false
+    public private(set) var reportedPIDs: Set<Int32> = []
+    public private(set) var activeGamePIDs: Set<Int32> = []
+    public private(set) var consecutiveEmptyAfterLaunch: Int = 0
+    public private(set) var consecutiveSteamAbsentPolls: Int = 0
+
+    public init(
+        prefixPath: String,
+        installDirName: String?,
+        knownExecutablePath: String? = nil,
+        baselineNonSteamPIDs: Set<Int32> = [],
+        steamAbsenceGracePolls: Int = 5,
+        emptyAfterLaunchGracePolls: Int = 2,
+        startupTimeoutSeconds: TimeInterval = 60.0,
+        startedAt: Date = Date()
+    ) {
+        self.prefixPath = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+        let trimmedDir = installDirName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.installDirName = (trimmedDir?.isEmpty == false) ? trimmedDir : nil
+        let trimmedExe = knownExecutablePath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.knownExecutablePath = (trimmedExe?.isEmpty == false) ? trimmedExe : nil
+        self.baselineNonSteamPIDs = baselineNonSteamPIDs
+        self.steamAbsenceGracePolls = max(1, steamAbsenceGracePolls)
+        self.emptyAfterLaunchGracePolls = max(1, emptyAfterLaunchGracePolls)
+        self.startupDeadline = startedAt.addingTimeInterval(max(1.0, startupTimeoutSeconds))
+    }
+
+    /// Strictly selects only live processes belonging to this Steam game.
+    public func matchingGameProcesses(in snapshot: [WineRunningProcess]) -> [WineRunningProcess] {
+        snapshot.filter { proc in
+            guard !LibraryItemProcessMatcher.isRedistributableOrHelperProcess(proc) else {
+                return false
+            }
+            if let installDirName,
+               LibraryItemProcessMatcher.matchesSteamInstallDirectory(
+                   commandLine: proc.fullCommandLine,
+                   installDirName: installDirName
+               ) {
+                return true
+            }
+            if let knownExecutablePath,
+               LibraryItemProcessMatcher.matchesKnownExecutable(
+                   proc,
+                   knownExecutablePath: knownExecutablePath,
+                   prefixPath: prefixPath
+               ) {
+                return true
+            }
+            return false
+        }
+    }
+
+    public mutating func processPoll(
+        snapshot: [WineRunningProcess],
+        now: Date = Date()
+    ) -> PollOutcome {
+        let steamAlive = snapshot.contains(where: { $0.isSteamProcess })
+        let candidateGames = matchingGameProcesses(in: snapshot)
+
+        if !candidateGames.isEmpty {
+            sawGameProcess = true
+            consecutiveEmptyAfterLaunch = 0
+            consecutiveSteamAbsentPolls = 0
+            activeGamePIDs = Set(candidateGames.map(\.pid))
+            let newlyDetected = candidateGames.filter { !reportedPIDs.contains($0.pid) }
+            for proc in newlyDetected {
+                reportedPIDs.insert(proc.pid)
+            }
+            return .continueTracking(newlyDetected: newlyDetected, activePIDs: activeGamePIDs)
+        }
+
+        if sawGameProcess {
+            consecutiveEmptyAfterLaunch += 1
+            activeGamePIDs = []
+            if consecutiveEmptyAfterLaunch >= emptyAfterLaunchGracePolls {
+                return .finishedGameExited
+            }
+            return .continueTracking(newlyDetected: [], activePIDs: [])
+        }
+
+        if steamAlive {
+            consecutiveSteamAbsentPolls = 0
+        } else {
+            consecutiveSteamAbsentPolls += 1
+            if consecutiveSteamAbsentPolls >= steamAbsenceGracePolls {
+                return .finishedSteamExited
+            }
+        }
+
+        if now >= startupDeadline {
+            return .finishedStartupTimeout
+        }
+        return .continueTracking(newlyDetected: [], activePIDs: [])
     }
 }
 

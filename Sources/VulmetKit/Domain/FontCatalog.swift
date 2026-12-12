@@ -66,6 +66,9 @@ public struct ManagedCJKFontAsset: Identifiable, Hashable, Codable, Sendable {
     public let zhRoleTitle: String
     public let enRoleTitle: String
     public let weightEntries: [ManagedCJKFontWeight]
+    /// Optional pinned SHA-256 digest of the downloaded artifact (`.zip` or `.ttf`).
+    /// When `nil`, downloads MUST NOT route through untrusted third-party proxy mirrors.
+    public let sha256: String?
 
     public var id: String { role.rawValue }
 
@@ -75,6 +78,19 @@ public struct ManagedCJKFontAsset: Identifiable, Hashable, Codable, Sendable {
 
     public var isArchive: Bool {
         archiveEntryName != nil
+    }
+
+    public var hasPinnedSha256: Bool {
+        DownloadSourceResolver.isValidSHA256Hex(sha256)
+    }
+
+    /// Returns integrity-enforced download candidates: third-party mirrors are excluded whenever `sha256` is absent.
+    public func downloadCandidates(preferMirrorsFirst: Bool = true) -> [DownloadSourceCandidate] {
+        DownloadSourceResolver.candidateURLs(
+            for: downloadURL,
+            expectedSha256: sha256,
+            preferMirrorsFirst: preferMirrorsFirst
+        )
     }
 
     public var allFilenames: [String] {
@@ -95,7 +111,8 @@ public struct ManagedCJKFontAsset: Identifiable, Hashable, Codable, Sendable {
         license: String,
         zhRoleTitle: String,
         enRoleTitle: String,
-        weightEntries: [ManagedCJKFontWeight]? = nil
+        weightEntries: [ManagedCJKFontWeight]? = nil,
+        sha256: String? = nil
     ) {
         self.role = role
         self.filename = filename
@@ -118,6 +135,7 @@ public struct ManagedCJKFontAsset: Identifiable, Hashable, Codable, Sendable {
                 ),
             ]
         }
+        self.sha256 = sha256
     }
 }
 

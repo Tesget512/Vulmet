@@ -9,6 +9,8 @@ final class SteamGameSessionTracker {
 
     private struct TrackedSession {
         let prefixPath: String
+        let installDirName: String?
+        let knownExecutablePath: String?
         var trackedPIDs: Set<Int32>
         let task: Task<Void, Never>
     }
@@ -31,6 +33,8 @@ final class SteamGameSessionTracker {
         installDirName: String?,
         baselineNonSteamPIDs: Set<Int32>,
         startupTimeoutSeconds: TimeInterval = 60.0,
+        knownExecutablePath: String? = nil,
+        steamAbsenceGracePolls: Int = 5,
         onLog: @escaping @MainActor (String) -> Void,
         onDetectedGameProcess: @escaping @MainActor (Int32, String) -> Void,
         onFinished: @escaping @MainActor (Int32) -> Void
@@ -38,16 +42,17 @@ final class SteamGameSessionTracker {
         sessions[itemID]?.task.cancel()
         sessions.removeValue(forKey: itemID)
 
-        let normalizedInstallToken = installDirName?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-
         let task = Task { [weak self] in
-            let startupDeadline = Date().addingTimeInterval(max(30.0, startupTimeoutSeconds))
-            var sawGameProcess = false
-            var reportedPIDs: Set<Int32> = []
-            var activeGamePIDs: Set<Int32> = []
-            var consecutiveEmptyAfterLaunch = 0
+            var stateMachine = SteamGameSessionStateMachine(
+                prefixPath: prefixPath,
+                installDirName: installDirName,
+                knownExecutablePath: knownExecutablePath,
+                baselineNonSteamPIDs: baselineNonSteamPIDs,
+                steamAbsenceGracePolls: steamAbsenceGracePolls,
+                emptyAfterLaunchGracePolls: 2,
+                startupTimeoutSeconds: max(30.0, startupTimeoutSeconds),
+                startedAt: Date()
+            )
 
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -58,54 +63,24 @@ final class SteamGameSessionTracker {
                 }.value
                 if Task.isCancelled { return }
 
-                let steamAlive = snapshot.contains(where: { $0.isSteamProcess })
-                let allNonSteamCandidates = snapshot.filter { proc in
-                    guard !proc.isSteamProcess && !proc.isWineService else { return false }
-                    if !baselineNonSteamPIDs.contains(proc.pid) {
-                        return true
-                    }
-                    if let token = normalizedInstallToken, !token.isEmpty,
-                       proc.fullCommandLine.lowercased().contains(token) {
-                        return true
-                    }
-                    return false
-                }
-                let installDirMatches: [WineRunningProcess]
-                if let token = normalizedInstallToken, !token.isEmpty {
-                    installDirMatches = allNonSteamCandidates.filter {
-                        $0.fullCommandLine.replacingOccurrences(of: "\\", with: "/").lowercased().contains(token)
-                    }
-                } else {
-                    installDirMatches = []
-                }
-                let candidateGames = !installDirMatches.isEmpty ? installDirMatches : allNonSteamCandidates
-
-                if !candidateGames.isEmpty {
-                    sawGameProcess = true
-                    consecutiveEmptyAfterLaunch = 0
-                    activeGamePIDs = Set(candidateGames.map(\.pid))
-                    self?.updateTrackedPIDs(activeGamePIDs, for: itemID)
-
-                    for proc in candidateGames where !reportedPIDs.contains(proc.pid) {
-                        reportedPIDs.insert(proc.pid)
+                switch stateMachine.processPoll(snapshot: snapshot, now: Date()) {
+                case let .continueTracking(newlyDetected, activePIDs):
+                    self?.updateTrackedPIDs(activePIDs, for: itemID)
+                    for proc in newlyDetected {
                         onLog("[Vulmet Steam] Detected game process for AppID \(appID): \(proc.windowsExecutableName) (PID \(proc.pid))\n")
                         onDetectedGameProcess(proc.pid, proc.windowsExecutableName)
                     }
-                } else if sawGameProcess {
-                    consecutiveEmptyAfterLaunch += 1
-                    // Wait two consecutive polls (~3s) to cover launcher -> game sub-process handoff.
-                    if consecutiveEmptyAfterLaunch >= 2 {
-                        onLog("[Vulmet Steam] Game process for AppID \(appID) exited.\n")
-                        self?.sessions.removeValue(forKey: itemID)
-                        onFinished(0)
-                        return
-                    }
-                } else if !steamAlive {
-                    onLog("[Vulmet Steam] Steam exited before a game process appeared for AppID \(appID).\n")
+                case .finishedGameExited:
+                    onLog("[Vulmet Steam] Game process for AppID \(appID) exited.\n")
                     self?.sessions.removeValue(forKey: itemID)
                     onFinished(0)
                     return
-                } else if Date() >= startupDeadline {
+                case .finishedSteamExited:
+                    onLog("[Vulmet Steam] Steam remained absent for \(steamAbsenceGracePolls) consecutive polls before a game process appeared for AppID \(appID).\n")
+                    self?.sessions.removeValue(forKey: itemID)
+                    onFinished(0)
+                    return
+                case .finishedStartupTimeout:
                     onLog("[Vulmet Steam] Launch handoff for AppID \(appID) completed (no active game process detected within \(Int(startupTimeoutSeconds))s).\n")
                     self?.sessions.removeValue(forKey: itemID)
                     onFinished(0)
@@ -116,6 +91,8 @@ final class SteamGameSessionTracker {
 
         sessions[itemID] = TrackedSession(
             prefixPath: prefixPath,
+            installDirName: installDirName,
+            knownExecutablePath: knownExecutablePath,
             trackedPIDs: [],
             task: task
         )
@@ -126,7 +103,8 @@ final class SteamGameSessionTracker {
     }
 
     /// Stops tracking for `itemID` and optionally terminates any tracked game processes in that prefix.
-    /// Double-checks live prefix processes to guarantee Steam host/helper processes are never terminated.
+    /// Double-checks live prefix processes against strict game matching to guarantee Steam host/helper,
+    /// redistributable installers, and unrelated sibling apps are never terminated.
     func stopTracking(itemID: UUID, terminateProcesses: Bool) async {
         guard let tracked = sessions.removeValue(forKey: itemID) else { return }
         tracked.task.cancel()
@@ -135,9 +113,14 @@ final class SteamGameSessionTracker {
         let live = await Task.detached(priority: .utility) {
             ContainerProcessMonitor.runningProcesses(forPrefix: prefix)
         }.value
-        let steamOrServicePIDs = Set(live.filter { $0.isSteamProcess || $0.isWineService }.map(\.pid))
+        let verifier = SteamGameSessionStateMachine(
+            prefixPath: prefix,
+            installDirName: tracked.installDirName,
+            knownExecutablePath: tracked.knownExecutablePath
+        )
+        let verifiedLiveGamePIDs = Set(verifier.matchingGameProcesses(in: live).map(\.pid))
         for pid in tracked.trackedPIDs {
-            guard !steamOrServicePIDs.contains(pid) else { continue }
+            guard verifiedLiveGamePIDs.contains(pid) else { continue }
             _ = await ContainerProcessMonitor.terminateSingleProcess(
                 pid: pid,
                 expectedPrefixPath: prefix

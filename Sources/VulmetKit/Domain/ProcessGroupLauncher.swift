@@ -9,9 +9,16 @@ public final class ProcessGroupHandle: @unchecked Sendable {
     private let lock = NSLock()
     private var exited = false
     private var cachedExitCode: Int32 = -1
+    private let signalSender: @Sendable (pid_t, Int32) -> Int32
 
     public init(pid: pid_t) {
         self.pid = pid
+        self.signalSender = { target, sig in Darwin.kill(target, sig) }
+    }
+
+    internal init(pid: pid_t, signalSender: @escaping @Sendable (pid_t, Int32) -> Int32) {
+        self.pid = pid
+        self.signalSender = signalSender
     }
 
     public var isRunning: Bool {
@@ -38,19 +45,26 @@ public final class ProcessGroupHandle: @unchecked Sendable {
     /// after `graceSeconds` if any member of the process group is still alive.
     public func terminateProcessGroup(graceSeconds: TimeInterval = 0.35) {
         guard pid > 0 else { return }
-        // Send SIGTERM to the entire process group (-pid), plus direct pid as fallback.
-        _ = Darwin.kill(-pid, SIGTERM)
-        _ = Darwin.kill(pid, SIGTERM)
+        lock.lock()
+        let alreadyExited = exited
+        lock.unlock()
+        guard !alreadyExited else { return }
+
+        // Signal the process group (-pid) rather than an unverified single PID so reaping
+        // and PID reuse cannot signal an unrelated process.
+        _ = signalSender(-pid, SIGTERM)
 
         let pgid = pid
         let grace = max(0.05, graceSeconds)
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + grace) {
+            self.lock.lock()
+            let hasExited = self.exited
+            self.lock.unlock()
+            guard !hasExited else { return }
+
             // Check if any process remains in the process group.
-            if Darwin.kill(-pgid, 0) == 0 || errno == EPERM {
-                _ = Darwin.kill(-pgid, SIGKILL)
-            }
-            if Darwin.kill(pgid, 0) == 0 || errno == EPERM {
-                _ = Darwin.kill(pgid, SIGKILL)
+            if self.signalSender(-pgid, 0) == 0 || errno == EPERM {
+                _ = self.signalSender(-pgid, SIGKILL)
             }
         }
     }
@@ -58,17 +72,30 @@ public final class ProcessGroupHandle: @unchecked Sendable {
     /// Synchronous variant useful for cleanup or tests.
     public func terminateProcessGroupSync(graceSeconds: TimeInterval = 0.25) {
         guard pid > 0 else { return }
-        _ = Darwin.kill(-pid, SIGTERM)
-        _ = Darwin.kill(pid, SIGTERM)
+        lock.lock()
+        let alreadyExited = exited
+        lock.unlock()
+        guard !alreadyExited else { return }
+
+        _ = signalSender(-pid, SIGTERM)
         let deadline = Date().addingTimeInterval(max(0.05, graceSeconds))
         while Date() < deadline {
-            if Darwin.kill(-pid, 0) != 0 && errno == ESRCH {
+            lock.lock()
+            let hasExited = exited
+            lock.unlock()
+            if hasExited { return }
+            if signalSender(-pid, 0) != 0 && errno == ESRCH {
                 return
             }
             Thread.sleep(forTimeInterval: 0.03)
         }
-        _ = Darwin.kill(-pid, SIGKILL)
-        _ = Darwin.kill(pid, SIGKILL)
+        lock.lock()
+        let hasExitedAtDeadline = exited
+        lock.unlock()
+        guard !hasExitedAtDeadline else { return }
+        if signalSender(-pid, 0) == 0 || errno == EPERM {
+            _ = signalSender(-pid, SIGKILL)
+        }
     }
 }
 

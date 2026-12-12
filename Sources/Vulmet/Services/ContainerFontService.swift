@@ -15,6 +15,66 @@ extension BackendService {
         )
     }
 
+    /// Resolves the container's effective `WineRegistryEngineConfig` (preferring explicit root,
+    /// then container's `last_booted_wine_root` / `pinned` / summary engine, then global default)
+    /// so font registry mutations route cleanly through `WineRegistryCommandRunner` when the
+    /// container has an active `wineserver`.
+    private func resolveFontRegistryEngineConfig(
+        prefixPath: String,
+        explicitWineRoot: String?
+    ) -> WineRegistryEngineConfig? {
+        let normPrefix = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+        let meta = WineFontManager.readPrefixMetadata(root: URL(fileURLWithPath: normPrefix, isDirectory: true))
+        let slot = ContainerEngineSlotConfig.parse(metadata: meta)
+        let summary = prefixSummary(forPath: normPrefix)
+
+        var candidateRoots: [String] = []
+        let appendCandidate: (String?) -> Void = { raw in
+            let norm = ContainerEnginePolicy.normalizeWineRoot(raw)
+            guard !norm.isEmpty,
+                  !LegacyCrossOverMigration.isProtectedCrossOverPath(norm),
+                  !candidateRoots.contains(norm) else {
+                return
+            }
+            candidateRoots.append(norm)
+        }
+        appendCandidate(explicitWineRoot)
+        appendCandidate(slot.lastBootedWineRoot)
+        appendCandidate(summary?.lastBootedWineRoot)
+        appendCandidate(slot.pinnedWineRoot)
+        appendCandidate(summary?.wineRoot)
+        if let summary {
+            appendCandidate(resolveEffectiveEngine(for: summary).resolution.wineRoot)
+        }
+        appendCandidate(preferredWineRoot)
+
+        for root in candidateRoots {
+            if let engine = resolveWineEngine(forRoot: root) {
+                let wineserverPath = URL(fileURLWithPath: engine.wineRoot, isDirectory: true)
+                    .appendingPathComponent("bin/wineserver").path
+                if let cfg = WineRegistryEngineConfig.resolve(
+                    wineBinaryPath: engine.runner,
+                    wineserverPath: wineserverPath,
+                    wineRoot: engine.wineRoot,
+                    frameworksDir: engine.frameworksDir
+                ) {
+                    return cfg
+                }
+            }
+        }
+        if let fallback = resolveWineEngine(forRoot: "") {
+            let wineserverPath = URL(fileURLWithPath: fallback.wineRoot, isDirectory: true)
+                .appendingPathComponent("bin/wineserver").path
+            return WineRegistryEngineConfig.resolve(
+                wineBinaryPath: fallback.runner,
+                wineserverPath: wineserverPath,
+                wineRoot: fallback.wineRoot,
+                frameworksDir: fallback.frameworksDir
+            )
+        }
+        return nil
+    }
+
     func applyCJKFonts(
         prefixPath: String?,
         wineRoot: String?,
@@ -222,26 +282,9 @@ extension BackendService {
 
         operations.update(id: operationID, phase: "生成原生别名字库、修正比例度量与注册表…", progress: mapProgress(0.85))
         let effectiveWineRoot = wineRoot ?? preferredWineRoot
-        let wineserverPath: String?
-        if !effectiveWineRoot.isEmpty {
-            wineserverPath = URL(fileURLWithPath: effectiveWineRoot, isDirectory: true)
-                .appendingPathComponent("bin/wineserver").path
-        } else {
-            wineserverPath = nil
-        }
+        let registryEngine = resolveFontRegistryEngineConfig(prefixPath: targetRoot, explicitWineRoot: wineRoot)
         let result: Result<FontApplyResult, Error> = await Task.detached(priority: .userInitiated) {
             do {
-                // Flush any idle live wineserver before mutating system.reg/user.reg so it does not overwrite our edits on exit.
-                if let ws = wineserverPath, FileManager.default.isExecutableFile(atPath: ws) {
-                    var wsEnv = ProcessInfo.processInfo.environment
-                    wsEnv["WINEPREFIX"] = targetRoot
-                    _ = Self.runProcessWithTimeoutSync(
-                        executable: ws,
-                        arguments: ["-w"],
-                        environment: wsEnv,
-                        timeoutSeconds: 4.0
-                    )
-                }
                 let res = try WineFontManager.applyCJKFontConfiguration(
                     prefixPath: targetRoot,
                     mode: mode,
@@ -249,7 +292,8 @@ extension BackendService {
                     fontSources: fontSources,
                     wineRoot: effectiveWineRoot.isEmpty ? nil : effectiveWineRoot,
                     smooth: smooth,
-                    dpi: dpi
+                    dpi: dpi,
+                    wineEngine: registryEngine
                 )
                 return .success(res)
             } catch {
@@ -316,7 +360,7 @@ extension BackendService {
             return (weight, entryName)
         }
         guard !archiveEntries.isEmpty else {
-            try await downloadFileWithProxyFallback(
+            _ = try await downloadFileWithProxyFallback(
                 url: asset.downloadURL,
                 to: cachedURL,
                 expectedHint: asset.expectedDownloadBytes,
@@ -324,7 +368,17 @@ extension BackendService {
                 progressBase: progressBase,
                 progressSpan: progressSpan,
                 label: asset.filename,
-                operationID: operationID
+                operationID: operationID,
+                expectedSha256: asset.sha256,
+                postDownloadValidator: { stagedURL in
+                    if case .invalid(let reason) = FontCatalog.validateStaticTrueTypeFile(at: stagedURL) {
+                        throw NSError(
+                            domain: "VulmetFonts",
+                            code: 3,
+                            userInfo: [NSLocalizedDescriptionKey: reason]
+                        )
+                    }
+                }
             )
             return
         }
@@ -336,7 +390,7 @@ extension BackendService {
             try? FileManager.default.removeItem(at: tempExtractDir)
         }
 
-        try await downloadFileWithProxyFallback(
+        _ = try await downloadFileWithProxyFallback(
             url: asset.downloadURL,
             to: tempZip,
             expectedHint: asset.expectedDownloadBytes,
@@ -344,7 +398,8 @@ extension BackendService {
             progressBase: progressBase,
             progressSpan: progressSpan * 0.85,
             label: "\(asset.filename) (.zip)",
-            operationID: operationID
+            operationID: operationID,
+            expectedSha256: asset.sha256
         )
 
         try await Task.detached(priority: .userInitiated) {
@@ -380,10 +435,7 @@ extension BackendService {
                     )
                 }
                 let destURL = cacheDir.appendingPathComponent(entry.weight.filename)
-                if fm.fileExists(atPath: destURL.path) {
-                    try fm.removeItem(at: destURL)
-                }
-                try fm.moveItem(at: extracted, to: destURL)
+                try DownloadSourceResolver.atomicReplaceFile(at: destURL, with: extracted)
             }
         }.value
     }
@@ -393,12 +445,12 @@ extension BackendService {
         wineRoot: String?,
         mode: String
     ) async -> Bool {
-        _ = wineRoot
         lastError = nil
         guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
             lastError = "A Wine container is required."
             return false
         }
+        let registryEngine = resolveFontRegistryEngineConfig(prefixPath: targetRoot, explicitWineRoot: wineRoot)
         let operationID = operations.start(
             kind: .fontSetup,
             title: "配置字体平滑",
@@ -408,7 +460,11 @@ extension BackendService {
         )
         let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
             do {
-                try WineFontManager.applyFontSmoothing(prefixPath: targetRoot, mode: mode)
+                try WineFontManager.applyFontSmoothing(
+                    prefixPath: targetRoot,
+                    mode: mode,
+                    wineEngine: registryEngine
+                )
                 return .success(())
             } catch {
                 return .failure(error)
@@ -431,8 +487,8 @@ extension BackendService {
         prefixPath: String,
         wineRoot: String?
     ) async -> Bool {
-        _ = wineRoot
         lastError = nil
+        let registryEngine = resolveFontRegistryEngineConfig(prefixPath: prefixPath, explicitWineRoot: wineRoot)
         let operationID = operations.start(
             kind: .fontSetup,
             title: "清理冲突字库",
@@ -442,7 +498,10 @@ extension BackendService {
         )
         let result: Result<FontCleanupResult, Error> = await Task.detached(priority: .userInitiated) {
             do {
-                return .success(try WineFontManager.cleanConflictingFonts(prefixPath: prefixPath))
+                return .success(try WineFontManager.cleanConflictingFonts(
+                    prefixPath: prefixPath,
+                    wineEngine: registryEngine
+                ))
             } catch {
                 return .failure(error)
             }
@@ -471,12 +530,12 @@ extension BackendService {
         directoryURL: URL,
         smooth: String? = nil
     ) async -> Bool {
-        _ = wineRoot
         lastError = nil
         guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
             lastError = "A Wine container is required."
             return false
         }
+        let registryEngine = resolveFontRegistryEngineConfig(prefixPath: targetRoot, explicitWineRoot: wineRoot)
         let operationID = operations.start(
             kind: .fontSetup,
             title: "导入 Windows 字体",
@@ -489,7 +548,8 @@ extension BackendService {
                 return .success(try WineFontManager.importWindowsFontsDirectory(
                     prefixPath: targetRoot,
                     directoryURL: directoryURL,
-                    smooth: smooth
+                    smooth: smooth,
+                    wineEngine: registryEngine
                 ))
             } catch {
                 return .failure(error)
@@ -550,6 +610,7 @@ extension BackendService {
             lastError = "A Wine container is required."
             return false
         }
+        let registryEngine = resolveFontRegistryEngineConfig(prefixPath: targetRoot, explicitWineRoot: nil)
         let operationID = operations.start(
             kind: .fontSetup,
             title: "导入自定义字体",
@@ -560,7 +621,11 @@ extension BackendService {
         let urlsToCopy = validURLs
         let result: Result<[ManagedPrefixFontItem], Error> = await Task.detached(priority: .userInitiated) {
             do {
-                return .success(try WineFontManager.addCustomFonts(prefixPath: targetRoot, urls: urlsToCopy))
+                return .success(try WineFontManager.addCustomFonts(
+                    prefixPath: targetRoot,
+                    urls: urlsToCopy,
+                    wineEngine: registryEngine
+                ))
             } catch {
                 return .failure(error)
             }
@@ -585,6 +650,7 @@ extension BackendService {
             lastError = "A Wine container is required."
             return false
         }
+        let registryEngine = resolveFontRegistryEngineConfig(prefixPath: targetRoot, explicitWineRoot: nil)
         let operationID = operations.start(
             kind: .fontSetup,
             title: "移除自定义字体",
@@ -594,7 +660,11 @@ extension BackendService {
         )
         let result: Result<[ManagedPrefixFontItem], Error> = await Task.detached(priority: .userInitiated) {
             do {
-                return .success(try WineFontManager.removeCustomFont(prefixPath: targetRoot, filename: filename))
+                return .success(try WineFontManager.removeCustomFont(
+                    prefixPath: targetRoot,
+                    filename: filename,
+                    wineEngine: registryEngine
+                ))
             } catch {
                 return .failure(error)
             }

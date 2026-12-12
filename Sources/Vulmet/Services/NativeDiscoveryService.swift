@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import VulmetKit
 
@@ -811,21 +812,121 @@ extension BackendService {
     }
 
     func stopPrefixNative(prefixPath: String, wineRoot: String? = nil) async -> Bool {
-        let engine = resolveWineEngine(forRoot: wineRoot ?? "")
-        guard let engine else { return false }
-        let wineserver = URL(fileURLWithPath: engine.wineRoot).appendingPathComponent("bin/wineserver").path
-        guard FileManager.default.isExecutableFile(atPath: wineserver) else { return false }
+        let normPrefix = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+        guard !normPrefix.isEmpty else { return false }
+
+        // Resolve candidate Wine engines in priority order: explicit arg -> container's
+        // actual last_booted_wine_root / pinned wine_root -> summary effective engine -> global default.
+        let meta = WineFontManager.readPrefixMetadata(root: URL(fileURLWithPath: normPrefix, isDirectory: true))
+        let slot = ContainerEngineSlotConfig.parse(metadata: meta)
+        let summary = prefixSummary(forPath: normPrefix)
+
+        var candidateRoots: [String] = []
+        let appendCandidate: (String?) -> Void = { raw in
+            let norm = ContainerEnginePolicy.normalizeWineRoot(raw)
+            guard !norm.isEmpty,
+                  !LegacyCrossOverMigration.isProtectedCrossOverPath(norm),
+                  !candidateRoots.contains(norm) else {
+                return
+            }
+            candidateRoots.append(norm)
+        }
+        appendCandidate(wineRoot)
+        appendCandidate(slot.lastBootedWineRoot)
+        appendCandidate(summary?.lastBootedWineRoot)
+        appendCandidate(slot.pinnedWineRoot)
+        appendCandidate(summary?.wineRoot)
+        if let summary {
+            appendCandidate(resolveEffectiveEngine(for: summary).resolution.wineRoot)
+        }
+        appendCandidate(preferredWineRoot)
+
+        var candidateEngines: [WineEngineInfo] = []
+        var seenEngineRoots = Set<String>()
+        for root in candidateRoots {
+            if let eng = resolveWineEngine(forRoot: root),
+               seenEngineRoots.insert(eng.wineRoot).inserted {
+                candidateEngines.append(eng)
+            }
+        }
+        if candidateEngines.isEmpty, let fallback = resolveWineEngine(forRoot: "") {
+            candidateEngines.append(fallback)
+        }
+
         let supportDir = vulmetSupportDir
-        let res = await Task.detached(priority: .userInitiated) {
-            let env = Self.prepareMoltenVKFreeWineEnvironmentSync(
-                engine: engine,
-                prefixPath: prefixPath,
-                supportDir: supportDir,
-                baseEnv: ProcessInfo.processInfo.environment
-            )
-            return Self.runProcessSync(executable: wineserver, arguments: ["-k"], environment: env, currentDirectory: nil)
+        let stopped = await Task.detached(priority: .userInitiated) { () -> Bool in
+            let fm = FileManager.default
+
+            func waitUntilPrefixClear(timeoutSeconds: TimeInterval) -> [WineRunningProcess] {
+                let deadline = Date().addingTimeInterval(timeoutSeconds)
+                var remaining = ContainerProcessMonitor.runningProcesses(forPrefix: normPrefix)
+                while !remaining.isEmpty && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.1)
+                    remaining = ContainerProcessMonitor.runningProcesses(forPrefix: normPrefix)
+                }
+                return remaining
+            }
+
+            // Fast path: prefix already has zero running processes.
+            if ContainerProcessMonitor.runningProcesses(forPrefix: normPrefix).isEmpty {
+                return true
+            }
+
+            // Try `wineserver -k` using container-matched engine(s). Never treat non-zero exit
+            // (such as exit 1 from wineserver protocol mismatch) as unconditional success.
+            for engine in candidateEngines {
+                let wineserver = URL(fileURLWithPath: engine.wineRoot)
+                    .appendingPathComponent("bin/wineserver").path
+                guard fm.isExecutableFile(atPath: wineserver) else { continue }
+                let env = Self.prepareMoltenVKFreeWineEnvironmentSync(
+                    engine: engine,
+                    prefixPath: normPrefix,
+                    supportDir: supportDir,
+                    baseEnv: ProcessInfo.processInfo.environment
+                )
+                let res = Self.runProcessWithTimeoutSync(
+                    executable: wineserver,
+                    arguments: ["-k"],
+                    environment: env,
+                    timeoutSeconds: 8.0
+                )
+                let remaining = waitUntilPrefixClear(timeoutSeconds: res.exitCode == 0 ? 1.5 : 0.3)
+                if remaining.isEmpty {
+                    return true
+                }
+            }
+
+            // Fallback: gracefully SIGTERM remaining prefix-owned processes, then re-verify
+            // prefix ownership before escalating to SIGKILL so reused PIDs are never signaled.
+            var remaining = ContainerProcessMonitor.runningProcesses(forPrefix: normPrefix)
+            guard !remaining.isEmpty else { return true }
+
+            let orderedForTerm = remaining.sorted { lhs, rhs in
+                let lhsIsServer = lhs.windowsExecutableName.lowercased() == "wineserver"
+                let rhsIsServer = rhs.windowsExecutableName.lowercased() == "wineserver"
+                if lhsIsServer != rhsIsServer { return !lhsIsServer }
+                return lhs.pid < rhs.pid
+            }
+            for proc in orderedForTerm {
+                _ = Darwin.kill(proc.pid, SIGTERM)
+            }
+
+            remaining = waitUntilPrefixClear(timeoutSeconds: 1.5)
+            guard !remaining.isEmpty else { return true }
+
+            // Re-checked fresh snapshot: every PID here is still owned by `normPrefix`.
+            for proc in remaining {
+                _ = Darwin.kill(proc.pid, SIGKILL)
+            }
+
+            remaining = waitUntilPrefixClear(timeoutSeconds: 0.8)
+            return remaining.isEmpty
         }.value
-        return res.exitCode == 0 || res.exitCode == 1
+
+        if !stopped {
+            appendConsole("[prefix] Warning: residual processes remain in \(normPrefix) after stop attempt.")
+        }
+        return stopped
     }
 
     func applyRetinaAndDPINative(
@@ -959,27 +1060,30 @@ extension BackendService {
         do {
             try proc.run()
         } catch {
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForWriting.close()
             return ProcessResult(exitCode: 1, stdout: "", stderr: error.localizedDescription)
         }
-        var outData = Data()
-        var errData = Data()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global().async {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global().async {
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+
+        let readGroup = DispatchGroup()
+        let outCollector = BoundedPipeStreamCollector(group: readGroup)
+        let errCollector = BoundedPipeStreamCollector(group: readGroup)
+        outCollector.attach(to: outPipe.fileHandleForReading)
+        errCollector.attach(to: errPipe.fileHandleForReading)
+
         proc.waitUntilExit()
-        group.wait()
+        // Bounded post-exit drain prevents hangs if a detached child inherited pipe FDs.
+        _ = readGroup.wait(timeout: .now() + 2.0)
+        let outData = outCollector.closeAndSnapshot(outPipe.fileHandleForReading)
+        let errData = errCollector.closeAndSnapshot(errPipe.fileHandleForReading)
         return ProcessResult(
             exitCode: proc.terminationStatus,
-            stdout: String(data: outData, encoding: .utf8) ?? "",
-            stderr: String(data: errData, encoding: .utf8) ?? ""
+            stdout: String(decoding: outData, as: UTF8.self),
+            stderr: String(decoding: errData, as: UTF8.self)
         )
     }
 

@@ -455,14 +455,16 @@ public enum AccelVKDeploymentSyncPolicy {
     }
 
     /// Evaluates whether an existing prefix's deployed vkd3d-proton / DXVK DLLs are missing or out-of-sync
-    /// with the currently active managed graphics layers.
+    /// with the currently active managed graphics layers across both 64-bit (`system32`) and 32-bit (`syswow64`).
     public static func evaluate(
         prefixPath: String,
         installedAccelVKVersion: String?,
         installedVKD3DVersion: String?,
         installedDXVKVersion: String?,
         vkd3dDir: String?,
-        dxvkDir: String?
+        dxvkDir: String?,
+        requireManifest: Bool = false,
+        verifyRegistryOverrides: Bool = false
     ) -> AccelVKDeploymentSyncCheck {
         let hasPayloads = (vkd3dDir?.isEmpty == false) || (dxvkDir?.isEmpty == false)
         guard hasPayloads else {
@@ -471,41 +473,63 @@ public enum AccelVKDeploymentSyncPolicy {
 
         let fm = FileManager.default
         let prefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
-        let newMarkerURL = prefixURL.appendingPathComponent(".vulmet-accelvk.json")
-        // Legacy compatibility: read `.port86-accelvk.json` for prefixes deployed prior to the rename.
-        // Safe to remove once existing prefixes have been redeployed with `.vulmet-accelvk.json`.
-        let legacyMarkerURL = prefixURL.appendingPathComponent(".port86-accelvk.json")
-        let markerURL = fm.fileExists(atPath: newMarkerURL.path) ? newMarkerURL : legacyMarkerURL
+        let manifest = AccelVKPrefixDeployment.readManifest(at: prefixPath)
 
-        guard fm.fileExists(atPath: markerURL.path),
-              let data = try? Data(contentsOf: markerURL),
-              let marker = try? JSONDecoder().decode(MarkerRecord.self, from: data) else {
-            return AccelVKDeploymentSyncCheck(needsRedeploy: true, reason: "missing_marker")
+        let recordedAccelVKVersion: String?
+        let recordedVKD3DVersion: String?
+        let recordedDXVKVersion: String?
+
+        if let manifest {
+            guard manifest.schemaVersion == AccelVKDeploymentManifest.currentSchemaVersion else {
+                return AccelVKDeploymentSyncCheck(
+                    needsRedeploy: true,
+                    reason: "manifest_schema_mismatch(\(manifest.schemaVersion))"
+                )
+            }
+            recordedAccelVKVersion = manifest.accelvkVersion
+            recordedVKD3DVersion = manifest.vkd3dVersion
+            recordedDXVKVersion = manifest.dxvkVersion
+        } else if requireManifest {
+            return AccelVKDeploymentSyncCheck(needsRedeploy: true, reason: "missing_manifest")
+        } else {
+            let newMarkerURL = prefixURL.appendingPathComponent(AccelVKPrefixDeployment.legacyMarkerFileName)
+            // Legacy compatibility: read `.port86-accelvk.json` for prefixes deployed prior to the rename.
+            // Safe to remove once existing prefixes have been redeployed with `.vulmet-accelvk-manifest.json`.
+            let legacyMarkerURL = prefixURL.appendingPathComponent(AccelVKPrefixDeployment.port86LegacyMarkerFileName)
+            let markerURL = fm.fileExists(atPath: newMarkerURL.path) ? newMarkerURL : legacyMarkerURL
+
+            guard fm.fileExists(atPath: markerURL.path),
+                  let data = try? Data(contentsOf: markerURL),
+                  let marker = try? JSONDecoder().decode(MarkerRecord.self, from: data) else {
+                return AccelVKDeploymentSyncCheck(needsRedeploy: true, reason: "missing_marker")
+            }
+            recordedAccelVKVersion = marker.accelvkVersion
+            recordedVKD3DVersion = marker.vkd3dVersion
+            recordedDXVKVersion = marker.dxvkVersion
         }
 
         if let installedVKD3DVersion, !installedVKD3DVersion.isEmpty,
-           !VKD3DProtonPatchInspector.areEquivalentVersions(marker.vkd3dVersion, installedVKD3DVersion) {
+           !VKD3DProtonPatchInspector.areEquivalentVersions(recordedVKD3DVersion, installedVKD3DVersion) {
             return AccelVKDeploymentSyncCheck(
                 needsRedeploy: true,
-                reason: "vkd3d_version_changed(\(marker.vkd3dVersion ?? "none")->\(installedVKD3DVersion))"
+                reason: "vkd3d_version_changed(\(recordedVKD3DVersion ?? "none")->\(installedVKD3DVersion))"
             )
         }
         if let installedDXVKVersion, !installedDXVKVersion.isEmpty,
-           marker.dxvkVersion != installedDXVKVersion {
+           recordedDXVKVersion != installedDXVKVersion {
             return AccelVKDeploymentSyncCheck(
                 needsRedeploy: true,
-                reason: "dxvk_version_changed(\(marker.dxvkVersion ?? "none")->\(installedDXVKVersion))"
+                reason: "dxvk_version_changed(\(recordedDXVKVersion ?? "none")->\(installedDXVKVersion))"
             )
         }
         if let installedAccelVKVersion, !installedAccelVKVersion.isEmpty,
-           marker.accelvkVersion != installedAccelVKVersion {
+           recordedAccelVKVersion != installedAccelVKVersion {
             return AccelVKDeploymentSyncCheck(
                 needsRedeploy: true,
-                reason: "accelvk_version_changed(\(marker.accelvkVersion ?? "none")->\(installedAccelVKVersion))"
+                reason: "accelvk_version_changed(\(recordedAccelVKVersion ?? "none")->\(installedAccelVKVersion))"
             )
         }
 
-        let sys32 = prefixURL.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
         func fileSize(_ url: URL) -> UInt64? {
             guard let attrs = try? fm.attributesOfItem(atPath: url.path),
                   let size = attrs[.size] as? NSNumber else {
@@ -514,38 +538,109 @@ public enum AccelVKDeploymentSyncPolicy {
             return size.uint64Value
         }
 
-        if let vkd3dDir, !vkd3dDir.isEmpty {
-            let srcCore = URL(fileURLWithPath: vkd3dDir, isDirectory: true)
-                .appendingPathComponent("x64/d3d12core.dll")
-            let dstCore = sys32.appendingPathComponent("d3d12core.dll")
-            if let srcSz = fileSize(srcCore) {
-                guard let dstSz = fileSize(dstCore), dstSz == srcSz else {
-                    return AccelVKDeploymentSyncCheck(needsRedeploy: true, reason: "d3d12core_size_mismatch")
-                }
-                if VKD3DProtonPatchInspector.d3d12CoreSupportsAllowFLWithoutSparse(at: srcCore.path),
-                   !VKD3DProtonPatchInspector.d3d12CoreSupportsAllowFLWithoutSparse(at: dstCore.path) {
+        let syswow64 = prefixURL.appendingPathComponent("drive_c/windows/syswow64", isDirectory: true)
+        var isWowDir: ObjCBool = false
+        let hasSyswow64 = fm.fileExists(atPath: syswow64.path, isDirectory: &isWowDir) && isWowDir.boolValue
+        let manifestByPath: [String: AccelVKDeployedFileRecord] = Dictionary(
+            uniqueKeysWithValues: (manifest?.files ?? []).map { ($0.relativePath, $0) }
+        )
+        var expectedStems = Set<String>()
+
+        for spec in AccelVKPrefixDeployment.managedDLLSpecs {
+            if spec.arch == .x32 && !hasSyswow64 {
+                continue
+            }
+            guard let srcURL = spec.sourceURL(vkd3dDir: vkd3dDir, dxvkDir: dxvkDir),
+                  let srcSz = fileSize(srcURL) else {
+                continue
+            }
+            expectedStems.insert(spec.stem)
+
+            let dstURL = prefixURL.appendingPathComponent(spec.relativePath, isDirectory: false)
+            let isLegacyNamedX64 = spec.arch == .x64 && (spec.stem == "d3d12core" || spec.stem == "d3d11")
+
+            guard let dstSz = fileSize(dstURL) else {
+                let reason = isLegacyNamedX64
+                    ? "\(spec.stem)_size_mismatch"
+                    : "missing_\(spec.arch.rawValue)_\(spec.stem)"
+                return AccelVKDeploymentSyncCheck(needsRedeploy: true, reason: reason)
+            }
+            guard dstSz == srcSz else {
+                let reason = isLegacyNamedX64
+                    ? "\(spec.stem)_size_mismatch"
+                    : "\(spec.arch.rawValue)_\(spec.stem)_size_mismatch"
+                return AccelVKDeploymentSyncCheck(needsRedeploy: true, reason: reason)
+            }
+
+            if spec.stem == "d3d12core" {
+                let prefixTag = spec.arch == .x64 ? "d3d12core" : "x32_d3d12core"
+                if VKD3DProtonPatchInspector.d3d12CoreSupportsAllowFLWithoutSparse(at: srcURL.path),
+                   !VKD3DProtonPatchInspector.d3d12CoreSupportsAllowFLWithoutSparse(at: dstURL.path) {
                     return AccelVKDeploymentSyncCheck(
                         needsRedeploy: true,
-                        reason: "d3d12core_missing_allow_fl_without_sparse"
+                        reason: "\(prefixTag)_missing_allow_fl_without_sparse"
                     )
                 }
-                if VKD3DProtonPatchInspector.d3d12CoreSupportsEmulateTiledResources(at: srcCore.path),
-                   !VKD3DProtonPatchInspector.d3d12CoreSupportsEmulateTiledResources(at: dstCore.path) {
+                if VKD3DProtonPatchInspector.d3d12CoreSupportsEmulateTiledResources(at: srcURL.path),
+                   !VKD3DProtonPatchInspector.d3d12CoreSupportsEmulateTiledResources(at: dstURL.path) {
                     return AccelVKDeploymentSyncCheck(
                         needsRedeploy: true,
-                        reason: "d3d12core_missing_emulate_tiled_resources"
+                        reason: "\(prefixTag)_missing_emulate_tiled_resources"
+                    )
+                }
+            }
+
+            guard let srcDigest = try? AccelVKPrefixDeployment.computeSHA256AndSize(at: srcURL),
+                  let dstDigest = try? AccelVKPrefixDeployment.computeSHA256AndSize(at: dstURL),
+                  srcDigest.sha256 == dstDigest.sha256 else {
+                return AccelVKDeploymentSyncCheck(
+                    needsRedeploy: true,
+                    reason: "\(spec.arch.rawValue)_\(spec.stem)_hash_mismatch"
+                )
+            }
+
+            if let record = manifestByPath[spec.relativePath] {
+                if record.size != dstDigest.size || record.sha256 != dstDigest.sha256 {
+                    return AccelVKDeploymentSyncCheck(
+                        needsRedeploy: true,
+                        reason: "manifest_hash_mismatch_\(spec.arch.rawValue)_\(spec.stem)"
+                    )
+                }
+            } else if manifest != nil {
+                return AccelVKDeploymentSyncCheck(
+                    needsRedeploy: true,
+                    reason: "manifest_missing_entry_\(spec.arch.rawValue)_\(spec.stem)"
+                )
+            }
+        }
+
+        if let manifest {
+            for record in manifest.files {
+                let dstURL = prefixURL.appendingPathComponent(record.relativePath, isDirectory: false)
+                guard let dstDigest = try? AccelVKPrefixDeployment.computeSHA256AndSize(at: dstURL),
+                      dstDigest.size == record.size,
+                      dstDigest.sha256 == record.sha256 else {
+                    return AccelVKDeploymentSyncCheck(
+                        needsRedeploy: true,
+                        reason: "manifest_file_drifted(\(record.relativePath))"
                     )
                 }
             }
         }
 
-        if let dxvkDir, !dxvkDir.isEmpty {
-            let srcD3D11 = URL(fileURLWithPath: dxvkDir, isDirectory: true)
-                .appendingPathComponent("x64/d3d11.dll")
-            let dstD3D11 = sys32.appendingPathComponent("d3d11.dll")
-            if let srcSz = fileSize(srcD3D11) {
-                guard let dstSz = fileSize(dstD3D11), dstSz == srcSz else {
-                    return AccelVKDeploymentSyncCheck(needsRedeploy: true, reason: "d3d11_size_mismatch")
+        if verifyRegistryOverrides {
+            let userRegURL = prefixURL.appendingPathComponent("user.reg", isDirectory: false)
+            if fm.fileExists(atPath: userRegURL.path) {
+                let overrides = WineLaunchEnvironment.readPrefixRegistryDLLOverrides(prefixPath: prefixPath)
+                for stem in expectedStems.sorted() {
+                    let mode = (overrides[stem] ?? "").replacingOccurrences(of: " ", with: "")
+                    let hasNative = mode == "native" || mode == "n" || mode == "native,builtin" || mode == "n,b"
+                    if !hasNative {
+                        return AccelVKDeploymentSyncCheck(
+                            needsRedeploy: true,
+                            reason: "missing_registry_override(\(stem))"
+                        )
+                    }
                 }
             }
         }

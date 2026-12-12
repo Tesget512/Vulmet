@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum PEArchitecture: String, Codable, Equatable, Sendable {
@@ -84,6 +85,121 @@ public enum PEDependencyScanner {
         let virtualSize: UInt32
         let rawPointer: UInt32
         let rawSize: UInt32
+    }
+
+    private struct RVAResolution {
+        let fileOffset: UInt64
+        let maxReadableBytes: UInt64
+    }
+
+    private protocol PEByteReader {
+        var fileSize: UInt64 { get }
+        func readBytes(at offset: UInt64, count: Int) -> Data?
+    }
+
+    private struct DataPEByteReader: PEByteReader {
+        private let data: Data
+        let fileSize: UInt64
+
+        init(_ data: Data) {
+            self.data = data
+            self.fileSize = UInt64(data.count)
+        }
+
+        func readBytes(at offset: UInt64, count: Int) -> Data? {
+            guard count > 0, offset < fileSize else { return nil }
+            let available = fileSize - offset
+            guard available >= UInt64(count) else { return nil }
+            let start = data.startIndex + Int(offset)
+            let end = start + count
+            guard end <= data.endIndex else { return nil }
+            return Data(data[start..<end])
+        }
+    }
+
+    /// Bounded `FileHandle`/`pread` reader that avoids whole-file `mmap` (and `SIGBUS` on
+    /// removable drives or multi-GB installers) while caching 4 KB pages for table scans.
+    private final class BoundedFileHandlePEReader: PEByteReader {
+        private static let maxSingleReadBytes = 256 * 1024
+        private static let maxTotalBytesRead = 4 * 1024 * 1024
+        private static let blockCacheSize = 4096
+
+        private let handle: FileHandle
+        let fileSize: UInt64
+        private var totalBytesRead = 0
+        private var cachedOffset: UInt64 = 0
+        private var cachedData = Data()
+
+        init(url: URL) throws {
+            let handle = try FileHandle(forReadingFrom: url)
+            do {
+                let endOffset = try handle.seekToEnd()
+                self.handle = handle
+                self.fileSize = endOffset
+            } catch {
+                try? handle.close()
+                throw error
+            }
+        }
+
+        deinit {
+            try? handle.close()
+        }
+
+        func readBytes(at offset: UInt64, count: Int) -> Data? {
+            guard count > 0, count <= Self.maxSingleReadBytes else { return nil }
+            guard offset < fileSize, offset <= UInt64(Int64.max) else { return nil }
+            let available = fileSize - offset
+            guard available >= UInt64(count) else { return nil }
+
+            if !cachedData.isEmpty,
+               offset >= cachedOffset,
+               offset + UInt64(count) <= cachedOffset + UInt64(cachedData.count) {
+                let relStart = Int(offset - cachedOffset)
+                return Data(cachedData[relStart..<(relStart + count)])
+            }
+
+            let fetchLen = Int(min(
+                UInt64(max(count, Self.blockCacheSize)),
+                available,
+                UInt64(Self.maxSingleReadBytes)
+            ))
+            guard totalBytesRead + fetchLen <= Self.maxTotalBytesRead else { return nil }
+
+            let fd = handle.fileDescriptor
+            guard fd >= 0 else { return nil }
+
+            var buffer = [UInt8](repeating: 0, count: fetchLen)
+            var bytesRead = 0
+            while bytesRead < fetchLen {
+                let n = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                    guard let base = rawBuf.baseAddress else { return -1 }
+                    return Darwin.pread(
+                        fd,
+                        base.advanced(by: bytesRead),
+                        fetchLen - bytesRead,
+                        off_t(offset + UInt64(bytesRead))
+                    )
+                }
+                if n > 0 {
+                    bytesRead += n
+                } else if n == 0 {
+                    break
+                } else {
+                    if errno == EINTR { continue }
+                    return nil
+                }
+            }
+            guard bytesRead >= count else { return nil }
+            totalBytesRead += bytesRead
+
+            let fetched = Data(buffer[0..<bytesRead])
+            if bytesRead <= 16_384 {
+                cachedOffset = offset
+                cachedData = fetched
+            }
+            return Data(buffer[0..<count])
+        }
     }
 
     private struct MappingRule {
@@ -214,60 +330,86 @@ public enum PEDependencyScanner {
 
     /// Parses the PE32 / PE32+ Import Directory (and optional Delay-Load Import Directory) from raw bytes.
     public static func parseImportedDLLs(from data: Data) throws -> (architecture: PEArchitecture, dlls: [String]) {
-        guard data.count >= 0x40, data[0] == 0x4D, data[1] == 0x5A else {
-            throw PEDependencyScanError.invalidPEHeader
-        }
-        let eLfanew = Int(readUInt32LE(data, at: 0x3C))
-        guard eLfanew >= 0, eLfanew + 24 <= data.count else {
-            throw PEDependencyScanError.invalidPEHeader
-        }
-        guard data[eLfanew] == 0x50, data[eLfanew + 1] == 0x45,
-              data[eLfanew + 2] == 0x00, data[eLfanew + 3] == 0x00 else {
+        try parseImportedDLLs(from: DataPEByteReader(data))
+    }
+
+    /// Parses the PE32 / PE32+ Import Directory (and Delay-Load Import Directory) from a file on disk
+    /// using bounded `FileHandle`/`pread` reads without mapping the entire file into memory.
+    public static func parseImportedDLLs(fromFileAt url: URL) throws -> (architecture: PEArchitecture, dlls: [String]) {
+        let reader = try BoundedFileHandlePEReader(url: url)
+        return try parseImportedDLLs(from: reader)
+    }
+
+    private static func parseImportedDLLs(from reader: PEByteReader) throws -> (architecture: PEArchitecture, dlls: [String]) {
+        let fileSize = reader.fileSize
+        guard fileSize >= 0x40,
+              let dosHeader = reader.readBytes(at: 0, count: 0x40),
+              dosHeader[0] == 0x4D,
+              dosHeader[1] == 0x5A else {
             throw PEDependencyScanError.invalidPEHeader
         }
 
-        let coffOff = eLfanew + 4
-        let numSections = Int(readUInt16LE(data, at: coffOff + 2))
-        let sizeOpt = Int(readUInt16LE(data, at: coffOff + 16))
-        let optOff = coffOff + 20
-        guard sizeOpt >= 2, optOff + sizeOpt <= data.count else {
+        let eLfanew = UInt64(readUInt32LE(dosHeader, at: 0x3C))
+        guard eLfanew + 24 <= fileSize,
+              let peAndCoff = reader.readBytes(at: eLfanew, count: 24) else {
+            throw PEDependencyScanError.invalidPEHeader
+        }
+        guard peAndCoff[0] == 0x50, peAndCoff[1] == 0x45,
+              peAndCoff[2] == 0x00, peAndCoff[3] == 0x00 else {
             throw PEDependencyScanError.invalidPEHeader
         }
 
-        let magic = readUInt16LE(data, at: optOff)
+        let numSections = Int(readUInt16LE(peAndCoff, at: 4 + 2))
+        let sizeOpt = Int(readUInt16LE(peAndCoff, at: 4 + 16))
+        let optOff = eLfanew + 24
+        guard sizeOpt >= 2,
+              optOff + UInt64(sizeOpt) <= fileSize,
+              let optHeader = reader.readBytes(at: optOff, count: sizeOpt) else {
+            throw PEDependencyScanError.invalidPEHeader
+        }
+
+        let magic = readUInt16LE(optHeader, at: 0)
         let arch: PEArchitecture
-        let ddOff: Int
-        let numRvaOffset: Int
+        let ddRelOff: Int
+        let numRvaRelOff: Int
+        let imageBase: UInt64?
         if magic == 0x10B {
             arch = .pe32
-            numRvaOffset = optOff + 92
-            ddOff = optOff + 96
+            numRvaRelOff = 92
+            ddRelOff = 96
+            imageBase = sizeOpt >= 32 ? UInt64(readUInt32LE(optHeader, at: 28)) : nil
         } else if magic == 0x20B {
             arch = .pe32Plus
-            numRvaOffset = optOff + 108
-            ddOff = optOff + 112
+            numRvaRelOff = 108
+            ddRelOff = 112
+            imageBase = sizeOpt >= 32 ? readUInt64LE(optHeader, at: 24) : nil
         } else {
             throw PEDependencyScanError.invalidPEHeader
         }
 
         let numRvaAndSizes: Int
-        if numRvaOffset + 4 <= optOff + sizeOpt {
-            numRvaAndSizes = min(Int(readUInt32LE(data, at: numRvaOffset)), 16)
+        if numRvaRelOff + 4 <= sizeOpt {
+            numRvaAndSizes = min(Int(readUInt32LE(optHeader, at: numRvaRelOff)), 16)
         } else {
             numRvaAndSizes = 0
         }
 
-        let secOff = optOff + sizeOpt
+        let secOff = optOff + UInt64(sizeOpt)
+        let cappedSections = min(numSections, 128)
         var sections: [PESection] = []
-        sections.reserveCapacity(min(numSections, 128))
-        for i in 0..<min(numSections, 128) {
-            let soff = secOff + i * 40
-            guard soff + 40 <= data.count else { break }
-            let vs = readUInt32LE(data, at: soff + 8)
-            let va = readUInt32LE(data, at: soff + 12)
-            let rs = readUInt32LE(data, at: soff + 16)
-            let rp = readUInt32LE(data, at: soff + 20)
-            sections.append(PESection(virtualAddress: va, virtualSize: vs, rawPointer: rp, rawSize: rs))
+        if cappedSections > 0, secOff < fileSize {
+            let readableSections = Int(min(UInt64(cappedSections), (fileSize - secOff) / 40))
+            if readableSections > 0, let secTable = reader.readBytes(at: secOff, count: readableSections * 40) {
+                sections.reserveCapacity(readableSections)
+                for i in 0..<readableSections {
+                    let soff = i * 40
+                    let vs = readUInt32LE(secTable, at: soff + 8)
+                    let va = readUInt32LE(secTable, at: soff + 12)
+                    let rs = readUInt32LE(secTable, at: soff + 16)
+                    let rp = readUInt32LE(secTable, at: soff + 20)
+                    sections.append(PESection(virtualAddress: va, virtualSize: vs, rawPointer: rp, rawSize: rs))
+                }
+            }
         }
 
         var dlls: [String] = []
@@ -283,55 +425,70 @@ public enum PEDependencyScanner {
         }
 
         // DataDirectory[1]: Import Table (20-byte IMAGE_IMPORT_DESCRIPTOR records, Name RVA at +12)
-        if numRvaAndSizes > 1, ddOff + 16 <= optOff + sizeOpt {
-            let importRVA = readUInt32LE(data, at: ddOff + 8)
-            let importSize = readUInt32LE(data, at: ddOff + 12)
-            if importRVA != 0, importSize > 0, let importOff = rvaToOffset(importRVA, sections: sections) {
-                var cursor = importOff
-                var guardCount = 0
-                while cursor + 20 <= data.count && guardCount < 1024 {
-                    guardCount += 1
-                    let origFirstThunk = readUInt32LE(data, at: cursor)
-                    let timeDateStamp = readUInt32LE(data, at: cursor + 4)
-                    let forwarderChain = readUInt32LE(data, at: cursor + 8)
-                    let nameRVA = readUInt32LE(data, at: cursor + 12)
-                    let firstThunk = readUInt32LE(data, at: cursor + 16)
+        if numRvaAndSizes > 1, ddRelOff + 16 <= sizeOpt {
+            let importRVA = readUInt32LE(optHeader, at: ddRelOff + 8)
+            let importSize = readUInt32LE(optHeader, at: ddRelOff + 12)
+            if importRVA != 0, importSize > 0,
+               let importRes = resolveRVA(importRVA, sections: sections, fileSize: fileSize) {
+                let maxDescriptors = min(1024, Int(importRes.maxReadableBytes / 20))
+                for idx in 0..<maxDescriptors {
+                    let descOffset = importRes.fileOffset + UInt64(idx) * 20
+                    guard let desc = reader.readBytes(at: descOffset, count: 20) else { break }
+                    let origFirstThunk = readUInt32LE(desc, at: 0)
+                    let timeDateStamp = readUInt32LE(desc, at: 4)
+                    let forwarderChain = readUInt32LE(desc, at: 8)
+                    let nameRVA = readUInt32LE(desc, at: 12)
+                    let firstThunk = readUInt32LE(desc, at: 16)
                     if origFirstThunk == 0 && timeDateStamp == 0 && forwarderChain == 0 && nameRVA == 0 && firstThunk == 0 {
                         break
                     }
                     if nameRVA != 0,
-                       let nameOff = rvaToOffset(nameRVA, sections: sections),
-                       let name = readNullTerminatedASCII(data, at: nameOff) {
+                       let nameRes = resolveRVA(nameRVA, sections: sections, fileSize: fileSize),
+                       let name = readNullTerminatedASCII(from: reader, at: nameRes) {
                         appendDLL(name)
                     }
-                    cursor += 20
                 }
             }
         }
 
-        // DataDirectory[13]: Delay-Load Import Table (32-byte ImgDelayDescr records, szName RVA at +4)
-        if numRvaAndSizes > 13, ddOff + 112 <= optOff + sizeOpt {
-            let delayRVA = readUInt32LE(data, at: ddOff + 104)
-            let delaySize = readUInt32LE(data, at: ddOff + 108)
-            if delayRVA != 0, delaySize > 0, let delayOff = rvaToOffset(delayRVA, sections: sections) {
-                var cursor = delayOff
-                var guardCount = 0
-                while cursor + 32 <= data.count && guardCount < 512 {
-                    guardCount += 1
-                    let attrs = readUInt32LE(data, at: cursor)
-                    let nameRVA = readUInt32LE(data, at: cursor + 4)
-                    let hmodRVA = readUInt32LE(data, at: cursor + 8)
-                    let iatRVA = readUInt32LE(data, at: cursor + 12)
-                    if attrs == 0 && nameRVA == 0 && hmodRVA == 0 && iatRVA == 0 {
+        // DataDirectory[13]: Delay-Load Import Table (32-byte ImgDelayDescr records, szName RVA/VA at +4)
+        if numRvaAndSizes > 13, ddRelOff + 112 <= sizeOpt {
+            let delayRVA = readUInt32LE(optHeader, at: ddRelOff + 104)
+            let delaySize = readUInt32LE(optHeader, at: ddRelOff + 108)
+            if delayRVA != 0, delaySize > 0,
+               let delayRes = resolveRVA(delayRVA, sections: sections, fileSize: fileSize) {
+                let maxDescriptors = min(512, Int(delayRes.maxReadableBytes / 32))
+                for idx in 0..<maxDescriptors {
+                    let descOffset = delayRes.fileOffset + UInt64(idx) * 32
+                    guard let desc = reader.readBytes(at: descOffset, count: 32) else { break }
+                    let attrs = readUInt32LE(desc, at: 0)
+                    let nameField = readUInt32LE(desc, at: 4)
+                    let hmodField = readUInt32LE(desc, at: 8)
+                    let iatField = readUInt32LE(desc, at: 12)
+                    if attrs == 0 && nameField == 0 && hmodField == 0 && iatField == 0 {
                         break
                     }
-                    if (attrs & 1) != 0,
-                       nameRVA != 0,
-                       let nameOff = rvaToOffset(nameRVA, sections: sections),
-                       let name = readNullTerminatedASCII(data, at: nameOff) {
+                    let resolvedNameRVA: UInt32?
+                    if (attrs & 1) != 0 {
+                        // Delay-load v2: RVA format
+                        resolvedNameRVA = nameField != 0 ? nameField : nil
+                    } else if attrs == 0, nameField != 0, let imageBase {
+                        // Delay-load v1: VA format (VA = ImageBase + RVA)
+                        let va64 = UInt64(nameField)
+                        if va64 >= imageBase {
+                            let rva64 = va64 - imageBase
+                            resolvedNameRVA = (rva64 > 0 && rva64 <= UInt64(UInt32.max)) ? UInt32(rva64) : nil
+                        } else {
+                            resolvedNameRVA = nil
+                        }
+                    } else {
+                        resolvedNameRVA = nil
+                    }
+                    if let nameRVA = resolvedNameRVA,
+                       let nameRes = resolveRVA(nameRVA, sections: sections, fileSize: fileSize),
+                       let name = readNullTerminatedASCII(from: reader, at: nameRes) {
                         appendDLL(name)
                     }
-                    cursor += 32
                 }
             }
         }
@@ -349,9 +506,9 @@ public enum PEDependencyScanner {
         guard fm.fileExists(atPath: exeURL.path) else {
             throw PEDependencyScanError.fileNotFound(exeURL.path)
         }
-        let data = try Data(contentsOf: exeURL, options: [.mappedIfSafe])
-        return try scanData(
-            data,
+        let parsed = try parseImportedDLLs(fromFileAt: exeURL)
+        return buildReport(
+            parsed: parsed,
             executablePath: exeURL.path,
             appDirectory: exeURL.deletingLastPathComponent().path,
             containerRoot: containerRoot
@@ -365,6 +522,20 @@ public enum PEDependencyScanner {
         containerRoot: String?
     ) throws -> PEDependencyScanReport {
         let parsed = try parseImportedDLLs(from: data)
+        return buildReport(
+            parsed: parsed,
+            executablePath: executablePath,
+            appDirectory: appDirectory,
+            containerRoot: containerRoot
+        )
+    }
+
+    private static func buildReport(
+        parsed: (architecture: PEArchitecture, dlls: [String]),
+        executablePath: String,
+        appDirectory: String?,
+        containerRoot: String?
+    ) -> PEDependencyScanReport {
         let fm = FileManager.default
 
         var availableDLLs = Set<String>()
@@ -382,10 +553,18 @@ public enum PEDependencyScanner {
             let rootURL = URL(fileURLWithPath: root, isDirectory: true)
             let system32 = rootURL.appendingPathComponent("drive_c/windows/system32").path
             let syswow64 = rootURL.appendingPathComponent("drive_c/windows/syswow64").path
+            var isSysWOW64Dir: ObjCBool = false
+            let hasSysWOW64 = fm.fileExists(atPath: syswow64, isDirectory: &isSysWOW64Dir) && isSysWOW64Dir.boolValue
             switch parsed.architecture {
             case .pe32:
-                collectDLLNames(in: syswow64)
-                collectDLLNames(in: system32)
+                if hasSysWOW64 {
+                    // Standard 64-bit (WOW64) prefix: 32-bit DLLs live exclusively in syswow64.
+                    // Never mix 64-bit system32 DLLs into a 32-bit PE scan.
+                    collectDLLNames(in: syswow64)
+                } else {
+                    // Pure 32-bit (win32) prefix without syswow64.
+                    collectDLLNames(in: system32)
+                }
             case .pe32Plus:
                 collectDLLNames(in: system32)
             }
@@ -450,35 +629,62 @@ public enum PEDependencyScanner {
         return nil
     }
 
-    private static func rvaToOffset(_ rva: UInt32, sections: [PESection]) -> Int? {
+    private static func resolveRVA(_ rva: UInt32, sections: [PESection], fileSize: UInt64) -> RVAResolution? {
+        let rva64 = UInt64(rva)
         for sec in sections {
-            let span = max(sec.virtualSize, sec.rawSize)
-            if rva >= sec.virtualAddress && rva < sec.virtualAddress &+ span {
-                return Int(sec.rawPointer) + Int(rva - sec.virtualAddress)
-            }
+            let va64 = UInt64(sec.virtualAddress)
+            guard rva64 >= va64 else { continue }
+            let delta = rva64 - va64
+            // Reject BSS uninitialized tails (virtualSize > rawSize) that have no bytes on disk.
+            let mappedSize: UInt64 = sec.virtualSize > 0
+                ? min(UInt64(sec.virtualSize), UInt64(sec.rawSize))
+                : UInt64(sec.rawSize)
+            guard delta < mappedSize else { continue }
+            let (fileOff, overflow) = UInt64(sec.rawPointer).addingReportingOverflow(delta)
+            guard !overflow, fileOff < fileSize else { continue }
+            let remainingInFile = fileSize - fileOff
+            let remainingInSection = mappedSize - delta
+            return RVAResolution(
+                fileOffset: fileOff,
+                maxReadableBytes: min(remainingInFile, remainingInSection)
+            )
         }
         return nil
     }
 
-    private static func readNullTerminatedASCII(_ data: Data, at offset: Int, maxLength: Int = 260) -> String? {
-        guard offset >= 0, offset < data.count else { return nil }
-        var end = offset
-        let limit = min(data.count, offset + maxLength)
-        while end < limit && data[end] != 0 {
+    private static func readNullTerminatedASCII(
+        from reader: PEByteReader,
+        at resolution: RVAResolution,
+        maxLength: Int = 260
+    ) -> String? {
+        let limit = Int(min(UInt64(maxLength), resolution.maxReadableBytes))
+        guard limit > 0, let chunk = reader.readBytes(at: resolution.fileOffset, count: limit) else {
+            return nil
+        }
+        var end = 0
+        while end < chunk.count && chunk[end] != 0 {
             end += 1
         }
-        guard end > offset else { return nil }
-        return String(bytes: data[offset..<end], encoding: .ascii)
+        guard end > 0 else { return nil }
+        return String(bytes: chunk[0..<end], encoding: .ascii)
     }
 
     private static func readUInt16LE(_ data: Data, at offset: Int) -> UInt16 {
-        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        let base = data.startIndex + offset
+        return UInt16(data[base]) | (UInt16(data[base + 1]) << 8)
     }
 
     private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
-        UInt32(data[offset])
-            | (UInt32(data[offset + 1]) << 8)
-            | (UInt32(data[offset + 2]) << 16)
-            | (UInt32(data[offset + 3]) << 24)
+        let base = data.startIndex + offset
+        return UInt32(data[base])
+            | (UInt32(data[base + 1]) << 8)
+            | (UInt32(data[base + 2]) << 16)
+            | (UInt32(data[base + 3]) << 24)
+    }
+
+    private static func readUInt64LE(_ data: Data, at offset: Int) -> UInt64 {
+        let lo = UInt64(readUInt32LE(data, at: offset))
+        let hi = UInt64(readUInt32LE(data, at: offset + 4))
+        return lo | (hi << 32)
     }
 }

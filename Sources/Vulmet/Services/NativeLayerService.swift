@@ -181,7 +181,8 @@ extension BackendService {
 
     func fetchDataWithProxyFallback(
         url: URL,
-        preferredProxy: (url: String, host: String, port: Int)?
+        preferredProxy: (url: String, host: String, port: Int)?,
+        allowThirdPartyMirrors: Bool = true
     ) async throws -> Data {
         let systemProxy = await resolveSystemProxyAsync()
         let hasSystemProxy = systemProxy.isEnabled || preferredProxy != nil
@@ -221,7 +222,8 @@ extension BackendService {
 
         let candidates = DownloadSourceResolver.candidateURLs(
             for: url,
-            preferMirrorsFirst: !hasSystemProxy
+            preferMirrorsFirst: !hasSystemProxy,
+            allowThirdPartyMirrors: allowThirdPartyMirrors
         )
         var lastError: Error?
         for (idx, candidate) in candidates.enumerated() {
@@ -364,13 +366,38 @@ extension BackendService {
         let preferredProxy = await resolvePreferredProxyAsync()
         let prefixLabel = stepPrefix.isEmpty ? "" : "\(stepPrefix) "
 
-        // Pre-fetch sidecar SHA-256 so any corrupted mirror is discarded and switched automatically during download.
+        // Pre-fetch sidecar SHA-256 strictly from the official upstream origin (never third-party mirrors).
+        // Fail closed when a release publishes a checksum asset and fetching/parsing it fails.
         var expectedSha256: String? = nil
-        if let shaAsset, let shaURL = URL(string: shaAsset.downloadURL) {
-            if let shaData = try? await fetchDataWithProxyFallback(url: shaURL, preferredProxy: preferredProxy),
-               let shaText = String(data: shaData, encoding: .utf8) {
-                expectedSha256 = LayerCatalog.parseSha256(from: shaText, expectedFilename: primary.name)
+        if let shaAsset {
+            guard let shaURL = URL(string: shaAsset.downloadURL) else {
+                let msg = "无效的 \(kind.displayLabel) SHA-256 校验文件地址：\(shaAsset.downloadURL)"
+                lastError = msg
+                if ownsOp { operations.fail(id: opID, error: msg) }
+                return false
             }
+            let shaData: Data
+            do {
+                shaData = try await fetchDataWithProxyFallback(
+                    url: shaURL,
+                    preferredProxy: preferredProxy,
+                    allowThirdPartyMirrors: false
+                )
+            } catch {
+                if cancelledOperationIDs.contains(opID) { return false }
+                let msg = "获取 \(kind.displayLabel) 官方 SHA-256 校验文件失败，已中止安装：\(error.localizedDescription)"
+                lastError = msg
+                if ownsOp { operations.fail(id: opID, error: msg) }
+                return false
+            }
+            guard let shaText = String(data: shaData, encoding: .utf8),
+                  let parsedHash = LayerCatalog.parseSha256(from: shaText, expectedFilename: primary.name) else {
+                let msg = "无法从 \(shaAsset.name) 解析 \(primary.name) 的有效 SHA-256 校验值，已中止安装。"
+                lastError = msg
+                if ownsOp { operations.fail(id: opID, error: msg) }
+                return false
+            }
+            expectedSha256 = parsedHash
         }
 
         // Stage 1: Download archive (0% -> 75% of span)
@@ -401,8 +428,9 @@ extension BackendService {
             }
         }
 
+        let actualSha: String
         do {
-            try await downloadArchiveWithFallback(
+            actualSha = try await downloadArchiveWithFallback(
                 url: archiveURL,
                 to: tmpArchive,
                 expectedHint: Int64(primary.size),
@@ -412,6 +440,7 @@ extension BackendService {
                 label: "\(kind.displayLabel) \(release.tagName)",
                 operationID: opID,
                 expectedSha256: expectedSha256,
+                requireSha256: shaAsset != nil,
                 customProgress: progressHandler
             )
         } catch {
@@ -422,7 +451,7 @@ extension BackendService {
             return false
         }
 
-        // Stage 2: Compute & Verify SHA-256 off @MainActor (75% -> 85% of span)
+        // Stage 2: Confirm verified SHA-256 returned by the single-pass download verifier (75% -> 85% of span)
         layerDownloadPhase = "verifying"
         layerDownloadProgress = progressBase + progressSpan * 0.78
         layerDownloadStatusText = "\(prefixLabel)校验 SHA-256…"
@@ -432,26 +461,6 @@ extension BackendService {
             detail: primary.name,
             progress: progressBase + progressSpan * 0.78
         )
-
-        let actualShaResult: Result<String, Error> = await Task.detached(priority: .userInitiated) {
-            do {
-                let hex = try Self.computeFileSHA256(at: tmpArchive)
-                return .success(hex)
-            } catch {
-                return .failure(error)
-            }
-        }.value
-
-        let actualSha: String
-        switch actualShaResult {
-        case .success(let hex):
-            actualSha = hex
-        case .failure(let err):
-            let msg = "计算 SHA-256 失败：\(err.localizedDescription)"
-            lastError = msg
-            if ownsOp { operations.fail(id: opID, error: msg) }
-            return false
-        }
 
         if let expectedSha256, actualSha.lowercased() != expectedSha256.lowercased() {
             await Task.detached(priority: .utility) {
@@ -719,6 +728,53 @@ extension BackendService {
         }
     }
 
+    func restoreAccelVKFromPrefix(prefixPath: String) async -> Bool {
+        let opID = operations.start(
+            kind: .graphicsLayer,
+            title: "还原容器 AccelVK DLL",
+            phase: "恢复原始系统 DLL 与注册表覆写…",
+            detail: URL(fileURLWithPath: prefixPath).lastPathComponent,
+            cancellable: false
+        )
+        let prefixWineRoot = prefixes.first(where: { $0.path == prefixPath })?.wineRoot
+        let engine = resolveWineEngine(forRoot: prefixWineRoot ?? "")
+        let supportDir = vulmetSupportDir
+
+        let res: Result<AccelVKRestoreResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let engineConfig = Self.resolveRegistryEngineConfigSync(
+                    engine: engine,
+                    targetRoot: prefixPath,
+                    supportDir: supportDir
+                )
+                let restored = try Self.restoreAccelVKPrefixSync(
+                    prefixPath: prefixPath,
+                    wineBinaryPath: engineConfig?.wineBinaryPath,
+                    wineserverPath: engineConfig?.wineserverPath,
+                    frameworksDir: engineConfig?.frameworksDir
+                )
+                return .success(restored)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch res {
+        case .success(let restored):
+            let detail = restored.didChange
+                ? "已恢复 \(restored.restoredFromBackupCount) 个备份，移除 \(restored.removedDeployedCount) 个部署文件"
+                : "容器未部署 AccelVK"
+            operations.update(id: opID, phase: "还原完成", detail: detail, progress: 1.0)
+            completeOperationWithAutoDismiss(id: opID)
+            await refreshPrefixes()
+            return true
+        case .failure(let err):
+            lastError = "还原容器 AccelVK 失败：\(err.localizedDescription)"
+            operations.fail(id: opID, error: lastError ?? "还原失败")
+            return false
+        }
+    }
+
     func removeLayerNative(kind: String) async -> Bool {
         guard let managed = ManagedLayerKind(rawValue: kind) else { return false }
         let opID = operations.start(
@@ -863,16 +919,91 @@ extension BackendService {
             let tarErr = Pipe()
             tarProc.standardError = tarErr
 
+            let zstdErrRead = zstdErr.fileHandleForReading
+            let tarErrRead = tarErr.fileHandleForReading
+            defer {
+                try? pipe.fileHandleForReading.close()
+                try? pipe.fileHandleForWriting.close()
+                try? zstdErrRead.close()
+                try? zstdErr.fileHandleForWriting.close()
+                try? tarErrRead.close()
+                try? tarErr.fileHandleForWriting.close()
+            }
+
             try zstdProc.run()
-            try tarProc.run()
-            pipe.fileHandleForWriting.closeFile()
+            do {
+                try tarProc.run()
+            } catch {
+                try? pipe.fileHandleForReading.close()
+                try? pipe.fileHandleForWriting.close()
+                if zstdProc.isRunning {
+                    zstdProc.terminate()
+                }
+                zstdProc.waitUntilExit()
+                throw error
+            }
+
+            // Close parent copies of both inter-process pipe ends and child stderr write ends
+            // immediately so `zstd` receives SIGPIPE if `tar` exits early and stderr drains reach EOF.
+            try? pipe.fileHandleForWriting.close()
+            try? pipe.fileHandleForReading.close()
+            try? zstdErr.fileHandleForWriting.close()
+            try? tarErr.fileHandleForWriting.close()
+
+            // Drain both stderr pipes concurrently before waiting for exit to eliminate >64KB buffer deadlocks.
+            let drainGroup = DispatchGroup()
+            final class DataBox: @unchecked Sendable { var data = Data() }
+            let zstdErrBox = DataBox()
+            let tarErrBox = DataBox()
+
+            let drainHandle: (FileHandle, DataBox) -> Void = { handle, box in
+                let fd = handle.fileDescriptor
+                guard fd >= 0 else { return }
+                var buffer = [UInt8](repeating: 0, count: 16_384)
+                while true {
+                    let n = Darwin.read(fd, &buffer, buffer.count)
+                    if n > 0 {
+                        if box.data.count < 512 * 1024 {
+                            let keep = min(n, 512 * 1024 - box.data.count)
+                            box.data.append(contentsOf: buffer[0..<keep])
+                        }
+                    } else if n == 0 {
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else {
+                        break
+                    }
+                }
+            }
+
+            drainGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                drainHandle(zstdErrRead, zstdErrBox)
+                drainGroup.leave()
+            }
+            drainGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                drainHandle(tarErrRead, tarErrBox)
+                drainGroup.leave()
+            }
 
             tarProc.waitUntilExit()
+            if tarProc.terminationStatus != 0 && zstdProc.isRunning {
+                zstdProc.terminate()
+            }
             zstdProc.waitUntilExit()
+            drainGroup.wait()
+
             if tarProc.terminationStatus != 0 || zstdProc.terminationStatus != 0 {
-                let errText = String(data: tarErr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                throw NSError(domain: "VulmetExtract", code: Int(tarProc.terminationStatus), userInfo: [
-                    NSLocalizedDescriptionKey: errText.isEmpty ? "zstd/tar 解压失败" : errText
+                let tarMsg = String(decoding: tarErrBox.data, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let zstdMsg = String(decoding: zstdErrBox.data, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let combined = [tarMsg, zstdMsg].filter { !$0.isEmpty }.joined(separator: "\n")
+                let exitCode = tarProc.terminationStatus != 0 ? tarProc.terminationStatus : zstdProc.terminationStatus
+                throw NSError(domain: "VulmetExtract", code: Int(exitCode), userInfo: [
+                    NSLocalizedDescriptionKey: combined.isEmpty ? "zstd/tar 解压失败 (exit \(exitCode))" : combined
                 ])
             }
             return
@@ -1012,80 +1143,31 @@ extension BackendService {
         wineserverPath: String? = nil,
         frameworksDir: String? = nil
     ) throws -> Int {
-        let fm = FileManager.default
-        let prefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
-        let sys32 = prefixURL.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
-        let syswow64 = prefixURL.appendingPathComponent("drive_c/windows/syswow64", isDirectory: true)
-        try fm.createDirectory(at: sys32, withIntermediateDirectories: true)
-        let hasSyswow64 = fm.fileExists(atPath: syswow64.path)
-
-        var copiedCount = 0
-        var deployedStems: [String] = []
-        var seenStems = Set<String>()
-        func recordStem(_ filename: String) {
-            let stem = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent.lowercased()
-            if !stem.isEmpty, seenStems.insert(stem).inserted {
-                deployedStems.append(stem)
-            }
-        }
-        func copyDLL(from src: URL, to destDir: URL) throws -> Bool {
-            guard fm.fileExists(atPath: src.path) else { return false }
-            let dst = destDir.appendingPathComponent(src.lastPathComponent)
-            try? fm.removeItem(at: dst)
-            try fm.copyItem(at: src, to: dst)
-            copiedCount += 1
-            return true
-        }
-
-        if let vkd3dDir, !vkd3dDir.isEmpty {
-            let root = URL(fileURLWithPath: vkd3dDir, isDirectory: true)
-            for dll in ["d3d12.dll", "d3d12core.dll"] {
-                let copied64 = try copyDLL(from: root.appendingPathComponent("x64/\(dll)"), to: sys32)
-                var copied32 = false
-                if hasSyswow64 {
-                    copied32 = try copyDLL(from: root.appendingPathComponent("x86/\(dll)"), to: syswow64)
-                }
-                if copied64 || copied32 {
-                    recordStem(dll)
-                }
-            }
-        }
-
-        if let dxvkDir, !dxvkDir.isEmpty {
-            let root = URL(fileURLWithPath: dxvkDir, isDirectory: true)
-            for dll in ["dxgi.dll", "d3d11.dll", "d3d10core.dll", "d3d9.dll", "d3d8.dll"] {
-                let copied64 = try copyDLL(from: root.appendingPathComponent("x64/\(dll)"), to: sys32)
-                var copied32 = false
-                if hasSyswow64 {
-                    copied32 = try copyDLL(from: root.appendingPathComponent("x32/\(dll)"), to: syswow64)
-                }
-                if copied64 || copied32 {
-                    recordStem(dll)
-                }
-            }
-        }
-
-        // Persist base graphics DLL overrides to HKCU\Software\Wine\DllOverrides so per-executable
-        // AppDefaults\<exe>\DllOverrides (e.g. steamwebhelper.exe) win naturally under .accelvk.
-        if !deployedStems.isEmpty {
-            _ = try WineRegistryEditor.applyDLLOverrides(
-                prefixPath: prefixPath,
-                overrides: deployedStems.map { (dll: $0, mode: "native,builtin") },
-                wineBinaryPath: wineBinaryPath,
-                wineserverPath: wineserverPath,
-                frameworksDir: frameworksDir
-            )
-        }
-
-        let marker = PrefixAccelVKMarker(
+        let result = try AccelVKPrefixDeployment.deploy(
+            prefixPath: prefixPath,
+            vkd3dDir: vkd3dDir,
+            dxvkDir: dxvkDir,
             accelvkVersion: accelvkVersion,
             vkd3dVersion: vkd3dVersion,
             dxvkVersion: dxvkVersion,
-            deployedAt: Int(Date().timeIntervalSince1970)
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
         )
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try enc.encode(marker).write(to: prefixURL.appendingPathComponent(".vulmet-accelvk.json"), options: .atomic)
-        return copiedCount
+        return result.deployedCount
+    }
+
+    nonisolated static func restoreAccelVKPrefixSync(
+        prefixPath: String,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> AccelVKRestoreResult {
+        try AccelVKPrefixDeployment.restorePrefix(
+            at: prefixPath,
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        )
     }
 }
