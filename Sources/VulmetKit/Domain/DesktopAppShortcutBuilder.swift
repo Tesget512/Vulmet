@@ -69,6 +69,97 @@ public enum DesktopAppShortcutBuilder {
         "no_proxy",
     ]
 
+    /// Strict POSIX/zsh environment variable identifier validation (`^[A-Za-z_][A-Za-z0-9_]*$`).
+    public static func isValidEnvironmentVariableKey(_ key: String) -> Bool {
+        let scalars = key.unicodeScalars
+        guard let first = scalars.first else { return false }
+        let firstVal = first.value
+        let validStart = (firstVal >= 65 && firstVal <= 90)
+            || (firstVal >= 97 && firstVal <= 122)
+            || firstVal == 95
+        guard validStart else { return false }
+        for scalar in scalars.dropFirst() {
+            let v = scalar.value
+            let validBody = (v >= 65 && v <= 90)
+                || (v >= 97 && v <= 122)
+                || (v >= 48 && v <= 57)
+                || v == 95
+            if !validBody {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Builds an isolated shortcut bundle identifier outside `org.vulmet.app.*`.
+    public static func bundleIdentifier(for shortID: String) -> String {
+        let cleaned = shortID.lowercased().unicodeScalars.filter { scalar in
+            let v = scalar.value
+            return (v >= 97 && v <= 122) || (v >= 48 && v <= 57) || v == 45
+        }
+        let suffix = cleaned.isEmpty ? "item" : String(String.UnicodeScalarView(cleaned))
+        return "org.vulmet.shortcut.\(suffix)"
+    }
+
+    /// Resolves a non-impersonating shortcut display/bundle title. Never falls back to `"VulmetApp"`.
+    public static func resolveBundleTitle(title: String, exePath: String) -> String {
+        let cleanTitle = title
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTitle.isEmpty {
+            return cleanTitle
+        }
+
+        let normalizedExe = exePath
+            .replacingOccurrences(of: "\\", with: "/")
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !normalizedExe.isEmpty {
+            let fileName = (normalizedExe as NSString).lastPathComponent
+            let stem = (fileName as NSString).deletingPathExtension
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stem.isEmpty,
+               stem != ".",
+               stem != "..",
+               stem.caseInsensitiveCompare("VulmetApp") != .orderedSame,
+               stem.caseInsensitiveCompare("Vulmet") != .orderedSame {
+                return stem
+            }
+        }
+        return "Windows App"
+    }
+
+    /// Builds the isolated `Info.plist` dictionary for a desktop shortcut `.app` bundle.
+    public static func buildInfoPlist(
+        shortID: String,
+        title: String,
+        exePath: String,
+        hasCustomIcon: Bool = false
+    ) -> [String: Any] {
+        let bundleTitle = resolveBundleTitle(title: title, exePath: exePath)
+        var plist: [String: Any] = [
+            "CFBundleDevelopmentRegion": "en",
+            "CFBundleExecutable": "launcher",
+            "CFBundleIdentifier": bundleIdentifier(for: shortID),
+            "CFBundleInfoDictionaryVersion": "6.0",
+            "CFBundleName": bundleTitle,
+            "CFBundleDisplayName": bundleTitle,
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+            "LSBackgroundOnly": true,
+            "NSHighResolutionCapable": true,
+        ]
+        if hasCustomIcon {
+            plist["CFBundleIconFile"] = "AppIcon"
+        }
+        return plist
+    }
+
     public static func shellQuote(_ value: String) -> String {
         if value.isEmpty { return "''" }
         return "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
@@ -80,7 +171,7 @@ public enum DesktopAppShortcutBuilder {
     ) -> [String: String] {
         let allowed = exportedEnvKeys.union(userEnvKeys)
         var out: [String: String] = [:]
-        for (k, v) in fullEnv where allowed.contains(k) && !k.isEmpty {
+        for (k, v) in fullEnv where allowed.contains(k) && isValidEnvironmentVariableKey(k) {
             out[k] = v
         }
         return out
@@ -100,7 +191,7 @@ public enum DesktopAppShortcutBuilder {
         ]
 
         for key in input.environment.keys.sorted() {
-            guard let value = input.environment[key] else { continue }
+            guard isValidEnvironmentVariableKey(key), let value = input.environment[key] else { continue }
             lines.append("export \(key)=\(shellQuote(value))")
         }
 

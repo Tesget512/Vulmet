@@ -610,20 +610,22 @@ public enum WineFontManager {
         }
 
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let userRegURL = root.appendingPathComponent("user.reg")
-        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        userText = WineRegistryEditor.applySectionMutations(
-            in: userText,
-            section: desktopSection,
-            updates: [
-                ("\"FontSmoothing\"", "\"\(enableVal)\""),
-                ("\"FontSmoothingType\"", String(format: "dword:%08x", typeVal)),
-                ("\"FontSmoothingOrientation\"", String(format: "dword:%08x", orientVal)),
-                ("\"FontSmoothingGamma\"", "dword:00000578"),
-            ]
-        )
-        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
-        updatePrefixMetadata(root: root, fields: ["font_smooth": clean])
+        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let userRegURL = root.appendingPathComponent("user.reg")
+            try WineRegistryEditor.updateRegistryFile(at: userRegURL, createIfMissing: true) { userText in
+                WineRegistryEditor.applySectionMutations(
+                    in: userText,
+                    section: desktopSection,
+                    updates: [
+                        ("\"FontSmoothing\"", "\"\(enableVal)\""),
+                        ("\"FontSmoothingType\"", String(format: "dword:%08x", typeVal)),
+                        ("\"FontSmoothingOrientation\"", String(format: "dword:%08x", orientVal)),
+                        ("\"FontSmoothingGamma\"", "dword:00000578"),
+                    ]
+                )
+            }
+            updatePrefixMetadata(root: root, fields: ["font_smooth": clean])
+        }
     }
 
     public static func parseFontSmoothing(userReg: String) -> String {
@@ -681,7 +683,7 @@ public enum WineFontManager {
         let root = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL
         let fontsDir = root.appendingPathComponent("drive_c/windows/Fonts", isDirectory: true)
         let sysRegURL = root.appendingPathComponent("system.reg")
-        let sysRegText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? ""
+        let sysRegText = WineRegistryEditor.readRegistryFileIfExists(at: sysRegURL)
         let registered = WineRegistryEditor.readSectionValues(in: sysRegText, section: systemRegFontsSection)
 
         var fileToFamilies: [String: [String]] = [:]
@@ -773,13 +775,15 @@ public enum WineFontManager {
         }
 
         let sysRegURL = root.appendingPathComponent("system.reg")
-        var sysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        sysText = WineRegistryEditor.applySectionMutations(
-            in: sysText,
-            section: systemRegFontsSection,
-            updates: regUpdates
-        )
-        try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
+        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            try WineRegistryEditor.updateRegistryFile(at: sysRegURL, createIfMissing: true) { sysText in
+                WineRegistryEditor.applySectionMutations(
+                    in: sysText,
+                    section: systemRegFontsSection,
+                    updates: regUpdates
+                )
+            }
+        }
         return listPrefixFonts(prefixPath: root.path)
     }
 
@@ -802,24 +806,23 @@ public enum WineFontManager {
         }
 
         let sysRegURL = root.appendingPathComponent("system.reg")
-        if fm.fileExists(atPath: sysRegURL.path) {
-            var sysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? ""
-            let existing = WineRegistryEditor.readSectionValues(in: sysText, section: systemRegFontsSection)
-            var removals = Set<String>()
-            for (regName, regVal) in existing {
-                let filePart = regVal.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init) ?? regVal
-                if filePart.lowercased() == clean.lowercased() {
-                    removals.insert("\"\(WineRegistryEditor.escapeRegString(regName))\"")
+        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            try WineRegistryEditor.updateRegistryFile(at: sysRegURL, createIfMissing: false) { sysText in
+                let existing = WineRegistryEditor.readSectionValues(in: sysText, section: systemRegFontsSection)
+                var removals = Set<String>()
+                for (regName, regVal) in existing {
+                    let filePart = regVal.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init) ?? regVal
+                    if filePart.lowercased() == clean.lowercased() {
+                        removals.insert("\"\(WineRegistryEditor.escapeRegString(regName))\"")
+                    }
                 }
-            }
-            if !removals.isEmpty {
-                sysText = WineRegistryEditor.applySectionMutations(
+                guard !removals.isEmpty else { return sysText }
+                return WineRegistryEditor.applySectionMutations(
                     in: sysText,
                     section: systemRegFontsSection,
                     updates: [],
                     removals: removals
                 )
-                try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
             }
         }
         return listPrefixFonts(prefixPath: root.path)

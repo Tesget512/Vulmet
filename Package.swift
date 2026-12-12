@@ -7,8 +7,7 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "Vulmet", targets: ["Vulmet"]),
-        .executable(name: "WineActivator", targets: ["WineActivator"])
+        .executable(name: "Vulmet", targets: ["Vulmet"])
     ],
     targets: [
         .target(
@@ -19,14 +18,6 @@ let package = Package(
             name: "Vulmet",
             dependencies: ["VulmetKit"],
             path: "Sources/Vulmet"
-        ),
-        .executableTarget(
-            name: "WineActivator",
-            dependencies: ["VulmetKit"],
-            path: "Sources/WineActivator",
-            linkerSettings: [
-                .linkedFramework("AppKit")
-            ]
         ),
         .testTarget(
             name: "VulmetKitTests",

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct WinverSpec: Equatable, Sendable {
@@ -32,6 +33,9 @@ public enum WineRegistryError: LocalizedError, Equatable {
     case invalidPrefixPath(String)
     case unsupportedWindowsVersion(String)
     case invalidDLLOverrideSpec(String)
+    case registryFileReadFailed(path: String, reason: String)
+    case registryFileWriteFailed(path: String, reason: String)
+    case registryCommandFailedWhileOnline(prefixPath: String, exitCode: Int32, stderr: String)
 
     public var errorDescription: String? {
         switch self {
@@ -41,12 +45,43 @@ public enum WineRegistryError: LocalizedError, Equatable {
             return "Unsupported Windows version '\(version)'. Expected one of: win11, win10, win81, win7, winxp."
         case .invalidDLLOverrideSpec(let raw):
             return "Invalid DLL override specification: '\(raw)' (expected NAME=MODE)."
+        case .registryFileReadFailed(let path, let reason):
+            return "Failed to safely read Wine registry file '\(path)': \(reason)"
+        case .registryFileWriteFailed(let path, let reason):
+            return "Failed to safely write Wine registry file '\(path)': \(reason)"
+        case .registryCommandFailedWhileOnline(let prefixPath, let exitCode, let stderr):
+            let detail = stderr.isEmpty ? "exit code \(exitCode)" : "exit code \(exitCode): \(stderr)"
+            return "Wine registry command failed while prefix '\(prefixPath)' is actively running (\(detail)); refusing to overwrite .reg files on disk."
         }
+    }
+}
+
+/// Decoded Wine registry file snapshot that preserves the source encoding so non-UTF-8
+/// legacy bytes (e.g. GBK / Shift-JIS / Windows-1252) round-trip 1:1 without loss.
+public struct WineRegistryFileContents: Equatable, Sendable {
+    public var text: String
+    public let encoding: String.Encoding
+    public let existedOnDisk: Bool
+    public let originalByteCount: Int
+
+    public init(
+        text: String,
+        encoding: String.Encoding = .utf8,
+        existedOnDisk: Bool = false,
+        originalByteCount: Int = 0
+    ) {
+        self.text = text
+        self.encoding = encoding
+        self.existedOnDisk = existedOnDisk
+        self.originalByteCount = originalByteCount
     }
 }
 
 /// Pure-Swift Wine registry (`user.reg` / `system.reg`) reader & atomic editor.
 public enum WineRegistryEditor {
+    public static let defaultRegistryHeader = "WINE REGISTRY Version 2\n"
+    public static let hardwareFontsSection =
+        "[System\\\\ControlSet001\\\\Hardware Profiles\\\\Current\\\\Software\\\\Fonts]"
     public static let internetSettingsSection =
         "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings]"
     public static let internetSettingsConnectionsSection =
@@ -124,64 +159,204 @@ public enum WineRegistryEditor {
         return url
     }
 
+    private static func isNoSuchFileError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoSuchFileError {
+            return true
+        }
+        if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isNoSuchFileError(underlying)
+        }
+        return false
+    }
+
+    /// Safely reads a Wine `.reg` file while preserving its source encoding.
+    /// - Returns `defaultRegistryHeader` ONLY when the file genuinely does not exist (`ENOENT`).
+    /// - For existing files, decodes UTF-8 first and falls back to lossless `.isoLatin1` so
+    ///   non-UTF-8 bytes are preserved 1:1 on write-back.
+    /// - Throws `WineRegistryError.registryFileReadFailed` on I/O errors, directories, broken symlinks,
+    ///   or undecodable data; NEVER silently wipes an existing file.
+    public static func readRegistryFileWithEncoding(at url: URL) throws -> WineRegistryFileContents {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        let exists = fm.fileExists(atPath: url.path, isDirectory: &isDir)
+        if !exists {
+            if (try? fm.destinationOfSymbolicLink(atPath: url.path)) != nil {
+                throw WineRegistryError.registryFileReadFailed(
+                    path: url.path,
+                    reason: "Registry path is a broken symbolic link."
+                )
+            }
+            return WineRegistryFileContents(
+                text: defaultRegistryHeader,
+                encoding: .utf8,
+                existedOnDisk: false,
+                originalByteCount: 0
+            )
+        }
+        if isDir.boolValue {
+            throw WineRegistryError.registryFileReadFailed(
+                path: url.path,
+                reason: "Registry path is a directory, not a regular file."
+            )
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            if isNoSuchFileError(error),
+               (try? fm.destinationOfSymbolicLink(atPath: url.path)) == nil {
+                return WineRegistryFileContents(
+                    text: defaultRegistryHeader,
+                    encoding: .utf8,
+                    existedOnDisk: false,
+                    originalByteCount: 0
+                )
+            }
+            throw WineRegistryError.registryFileReadFailed(
+                path: url.path,
+                reason: error.localizedDescription
+            )
+        }
+
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return WineRegistryFileContents(
+                text: utf8,
+                encoding: .utf8,
+                existedOnDisk: true,
+                originalByteCount: data.count
+            )
+        }
+        if let latin1 = String(data: data, encoding: .isoLatin1) {
+            return WineRegistryFileContents(
+                text: latin1,
+                encoding: .isoLatin1,
+                existedOnDisk: true,
+                originalByteCount: data.count
+            )
+        }
+        throw WineRegistryError.registryFileReadFailed(
+            path: url.path,
+            reason: "Unable to decode existing registry file as UTF-8 or ISO-Latin-1."
+        )
+    }
+
+    /// Safely reads a Wine `.reg` file, returning `defaultRegistryHeader` ONLY when the file does not exist.
+    public static func readRegistryFile(at url: URL) throws -> String {
+        try readRegistryFileWithEncoding(at: url).text
+    }
+
+    /// Safely reads an existing `.reg` file, returning `nil` ONLY when the file genuinely does not exist.
+    /// Throws if the file exists but cannot be read or decoded.
+    public static func readExistingRegistryFileIfExists(at url: URL) throws -> WineRegistryFileContents? {
+        let snapshot = try readRegistryFileWithEncoding(at: url)
+        return snapshot.existedOnDisk ? snapshot : nil
+    }
+
+    /// Lossless read-only helper for inspection paths that should return `""` when a `.reg` file is absent.
+    /// Decodes UTF-8 first and falls back to `.isoLatin1` so non-UTF-8 `.reg` files remain readable.
+    public static func readRegistryFileIfExists(at url: URL) -> String {
+        guard let snapshot = try? readExistingRegistryFileIfExists(at: url) else {
+            return ""
+        }
+        return snapshot.text
+    }
+
+    /// Atomically writes a Wine `.reg` file using the preserved `encoding` (`.utf8` or `.isoLatin1`).
+    /// Refuses to overwrite an existing non-empty file with empty content.
+    public static func writeRegistryFile(
+        _ content: String,
+        to url: URL,
+        encoding: String.Encoding = .utf8
+    ) throws {
+        if content.isEmpty,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? NSNumber,
+           size.intValue > 0 {
+            throw WineRegistryError.registryFileWriteFailed(
+                path: url.path,
+                reason: "Refusing to overwrite non-empty registry file with empty content."
+            )
+        }
+        guard let data = content.data(using: encoding, allowLossyConversion: false) else {
+            throw WineRegistryError.registryFileWriteFailed(
+                path: url.path,
+                reason: "Content could not be encoded losslessly using \(encoding)."
+            )
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            throw WineRegistryError.registryFileWriteFailed(
+                path: url.path,
+                reason: error.localizedDescription
+            )
+        }
+    }
+
+    /// Safely reads, transforms, and atomically writes a `.reg` file while preserving its source encoding.
+    @discardableResult
+    public static func updateRegistryFile(
+        at url: URL,
+        createIfMissing: Bool = true,
+        transform: (String) throws -> String
+    ) throws -> Bool {
+        let snapshot: WineRegistryFileContents
+        if createIfMissing {
+            snapshot = try readRegistryFileWithEncoding(at: url)
+        } else {
+            guard let existing = try readExistingRegistryFileIfExists(at: url) else {
+                return false
+            }
+            snapshot = existing
+        }
+        let baseText = (snapshot.existedOnDisk && snapshot.originalByteCount == 0 && snapshot.text.isEmpty)
+            ? defaultRegistryHeader
+            : snapshot.text
+        let updated = try transform(baseText)
+        if snapshot.existedOnDisk && updated == snapshot.text {
+            return false
+        }
+        try writeRegistryFile(updated, to: url, encoding: snapshot.encoding)
+        return true
+    }
+
+    private static func handleRuntimeCommandResult(
+        _ result: WineRegistryCommandExecutionResult,
+        prefixPath: String
+    ) throws -> Bool {
+        if result.succeeded {
+            return true
+        }
+        if WineRegistryCommandRunner.isPrefixOnline(prefixPath) {
+            throw WineRegistryError.registryCommandFailedWhileOnline(
+                prefixPath: prefixPath,
+                exitCode: result.lastExitCode,
+                stderr: result.stderr
+            )
+        }
+        return false
+    }
+
+    private static let horizontalWhitespaceAndCR = CharacterSet(charactersIn: " \t\r")
+
+    private static func trimHorizontalAndCR(_ line: String) -> String {
+        line.trimmingCharacters(in: horizontalWhitespaceAndCR)
+    }
+
+    private static func hasLineContinuation(_ line: String) -> Bool {
+        trimHorizontalAndCR(line).hasSuffix("\\")
+    }
+
     /// Exact section-aware upsert into Wine registry text (`user.reg` or `system.reg`).
     /// `section` must include brackets, e.g. `"[Software\\\\Wine]"`.
+    /// Properly replaces multi-line backslash (`\`) continuation values without leaving orphaned lines.
     public static func upsertRegValue(in text: String, section: String, key: String, value: String) -> String {
-        var lines = text.components(separatedBy: "\n")
-        let targetLower = section.lowercased()
-        let targetKeyNorm = normalizedKeyForComparison(key)
-        var sectionIdx: Int? = nil
-        var nextSectionIdx = lines.count
-
-        for (idx, rawLine) in lines.enumerated() {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("[") {
-                if sectionIdx != nil {
-                    nextSectionIdx = idx
-                    break
-                }
-                let low = trimmed.lowercased()
-                if low == targetLower || low.hasPrefix(targetLower + " ") {
-                    sectionIdx = idx
-                }
-            }
-        }
-
-        let entry = "\(key)=\(value)"
-        if let sIdx = sectionIdx {
-            var insertIdx = sIdx + 1
-            if insertIdx < nextSectionIdx && lines[insertIdx].trimmingCharacters(in: .whitespaces).hasPrefix("#time=") {
-                insertIdx += 1
-            }
-            var replaced = false
-            var newBody: [String] = []
-            for i in (sIdx + 1)..<nextSectionIdx {
-                let line = lines[i]
-                if let parsed = splitRegLine(line),
-                   normalizedKeyForComparison(parsed.key) == targetKeyNorm {
-                    if !replaced {
-                        newBody.append(entry)
-                        replaced = true
-                    }
-                    continue
-                }
-                newBody.append(line)
-            }
-            if !replaced {
-                let relativeInsert = max(0, min(insertIdx - (sIdx + 1), newBody.count))
-                newBody.insert(entry, at: relativeInsert)
-            }
-            lines.replaceSubrange((sIdx + 1)..<nextSectionIdx, with: newBody)
-            return lines.joined(separator: "\n")
-        }
-
-        if let last = lines.last, !last.isEmpty {
-            lines.append("")
-        }
-        lines.append("\(section) \(Int(Date().timeIntervalSince1970))")
-        lines.append(entry)
-        lines.append("")
-        return lines.joined(separator: "\n")
+        applySectionMutations(in: text, section: section, updates: [(key: key, value: value)])
     }
 
     /// Escapes a string for Wine's `WINE REGISTRY Version 2` format (`server/registry.c`).
@@ -288,7 +463,7 @@ public enum WineRegistryEditor {
     }
 
     private static func splitRegLine(_ rawLine: String) -> (key: String, value: String)? {
-        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        let trimmed = trimHorizontalAndCR(rawLine)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("["), !trimmed.hasPrefix("#"), !trimmed.hasPrefix(";") else {
             return nil
         }
@@ -356,7 +531,7 @@ public enum WineRegistryEditor {
         var nextSectionIdx = lines.count
 
         for (idx, rawLine) in lines.enumerated() {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            let trimmed = trimHorizontalAndCR(rawLine)
             if trimmed.hasPrefix("[") {
                 if sectionIdx != nil {
                     nextSectionIdx = idx
@@ -395,7 +570,7 @@ public enum WineRegistryEditor {
                         }
                         var cursor = i
                         while cursor + 1 < nextSectionIdx,
-                              lines[cursor].trimmingCharacters(in: .whitespaces).hasSuffix("\\") {
+                              hasLineContinuation(lines[cursor]) {
                             cursor += 1
                         }
                         i = cursor + 1
@@ -404,19 +579,28 @@ public enum WineRegistryEditor {
                     if removalNorms.contains(norm) {
                         var cursor = i
                         while cursor + 1 < nextSectionIdx,
-                              lines[cursor].trimmingCharacters(in: .whitespaces).hasSuffix("\\") {
+                              hasLineContinuation(lines[cursor]) {
                             cursor += 1
                         }
                         i = cursor + 1
                         continue
                     }
+                    newBody.append(line)
+                    var cursor = i
+                    while cursor + 1 < nextSectionIdx,
+                          hasLineContinuation(lines[cursor]) {
+                        cursor += 1
+                        newBody.append(lines[cursor])
+                    }
+                    i = cursor + 1
+                    continue
                 }
                 newBody.append(line)
                 i += 1
             }
 
             var insertIdx = 0
-            if !newBody.isEmpty && newBody[0].trimmingCharacters(in: .whitespaces).hasPrefix("#time=") {
+            if !newBody.isEmpty && trimHorizontalAndCR(newBody[0]).hasPrefix("#time=") {
                 insertIdx = 1
             }
             var toInsert: [String] = []
@@ -454,7 +638,7 @@ public enum WineRegistryEditor {
         var nextSectionIdx = lines.count
 
         for (idx, rawLine) in lines.enumerated() {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            let trimmed = trimHorizontalAndCR(rawLine)
             if trimmed.hasPrefix("[") {
                 if sectionIdx != nil {
                     nextSectionIdx = idx
@@ -478,7 +662,7 @@ public enum WineRegistryEditor {
         let lines = text.components(separatedBy: .newlines)
         var idx = 0
         while idx < lines.count {
-            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            let trimmed = trimHorizontalAndCR(lines[idx])
             if trimmed.hasPrefix("[") {
                 let low = trimmed.lowercased()
                 inSection = (low == targetLower || low.hasPrefix(targetLower + " "))
@@ -492,7 +676,7 @@ public enum WineRegistryEditor {
                 while combined.hasSuffix("\\"), idx + 1 < lines.count {
                     combined.removeLast()
                     idx += 1
-                    combined += lines[idx].trimmingCharacters(in: .whitespaces)
+                    combined += trimHorizontalAndCR(lines[idx])
                 }
                 return combined
             }
@@ -516,19 +700,30 @@ public enum WineRegistryEditor {
         let targetLower = section.lowercased()
         var inSection = false
         var values: [String: String] = [:]
-        for rawLine in text.components(separatedBy: .newlines) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        let lines = text.components(separatedBy: .newlines)
+        var idx = 0
+        while idx < lines.count {
+            let trimmed = trimHorizontalAndCR(lines[idx])
             if trimmed.hasPrefix("[") {
                 let low = trimmed.lowercased()
                 inSection = (low == targetLower || low.hasPrefix(targetLower + " "))
+                idx += 1
                 continue
             }
-            guard inSection, trimmed.hasPrefix("\""), let parsed = splitRegLine(trimmed) else { continue }
-            let rawKey = unquoteAndUnescapeRegToken(parsed.key)
-            let rawVal = unquoteAndUnescapeRegToken(parsed.value)
-            if !rawKey.isEmpty {
-                values[rawKey] = rawVal
+            if inSection, trimmed.hasPrefix("\""), let parsed = splitRegLine(trimmed) {
+                var combinedValue = parsed.value
+                while combinedValue.hasSuffix("\\"), idx + 1 < lines.count {
+                    combinedValue.removeLast()
+                    idx += 1
+                    combinedValue += trimHorizontalAndCR(lines[idx])
+                }
+                let rawKey = unquoteAndUnescapeRegToken(parsed.key)
+                let rawVal = unquoteAndUnescapeRegToken(combinedValue)
+                if !rawKey.isEmpty {
+                    values[rawKey] = rawVal
+                }
             }
+            idx += 1
         }
         return values
     }
@@ -558,7 +753,7 @@ public enum WineRegistryEditor {
                 let normalized = rawName.lowercased().hasSuffix(".dll")
                     ? String(rawName.dropLast(4))
                     : rawName
-                guard !normalized.isEmpty else {
+                guard !normalized.isEmpty, !normalized.unicodeScalars.contains("\0") else {
                     throw WineRegistryError.invalidDLLOverrideSpec(raw)
                 }
                 parsed.append((name: normalized, mode: mode))
@@ -578,40 +773,40 @@ public enum WineRegistryEditor {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let clampedDPI = max(72, min(384, dpi))
 
-        if let engine = WineRegistryEngineConfig.resolve(
-            wineBinaryPath: wineBinaryPath,
-            wineserverPath: wineserverPath,
-            frameworksDir: frameworksDir
-        ) {
-            let plan = WineRegistryCommandPlan.dpiPlan(dpi: clampedDPI)
-            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
-            if result.succeeded {
-                return
+        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                let plan = WineRegistryCommandPlan.dpiPlan(dpi: clampedDPI)
+                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                if try handleRuntimeCommandResult(result, prefixPath: root.path) {
+                    return
+                }
             }
-        }
 
-        let hexDPI = String(format: "%08x", clampedDPI)
+            let hexDPI = String(format: "%08x", clampedDPI)
 
-        let userRegURL = root.appendingPathComponent("user.reg")
-        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        userText = upsertRegValue(
-            in: userText,
-            section: "[Control Panel\\\\Desktop]",
-            key: "\"LogPixels\"",
-            value: "dword:\(hexDPI)"
-        )
-        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
+            let userRegURL = root.appendingPathComponent("user.reg")
+            try updateRegistryFile(at: userRegURL, createIfMissing: true) { userText in
+                upsertRegValue(
+                    in: userText,
+                    section: "[Control Panel\\\\Desktop]",
+                    key: "\"LogPixels\"",
+                    value: "dword:\(hexDPI)"
+                )
+            }
 
-        let sysRegURL = root.appendingPathComponent("system.reg")
-        if FileManager.default.fileExists(atPath: sysRegURL.path) {
-            var sysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-            sysText = upsertRegValue(
-                in: sysText,
-                section: "[System\\\\CurrentControlSet\\\\Hardware Profiles\\\\Current\\\\Software\\\\Fonts]",
-                key: "\"LogPixels\"",
-                value: "dword:\(hexDPI)"
-            )
-            try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
+            let sysRegURL = root.appendingPathComponent("system.reg")
+            try updateRegistryFile(at: sysRegURL, createIfMissing: false) { sysText in
+                upsertRegValue(
+                    in: sysText,
+                    section: hardwareFontsSection,
+                    key: "\"LogPixels\"",
+                    value: "dword:\(hexDPI)"
+                )
+            }
         }
     }
 
@@ -626,32 +821,34 @@ public enum WineRegistryEditor {
         let root = try validatePrefixRoot(prefixPath)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
-        if let engine = WineRegistryEngineConfig.resolve(
-            wineBinaryPath: wineBinaryPath,
-            wineserverPath: wineserverPath,
-            frameworksDir: frameworksDir
-        ) {
-            let plan = WineRegistryCommandPlan.retinaModePlan(enabled: enabled, dpi: dpi)
-            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
-            if result.succeeded {
-                syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
-                return
+        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                let plan = WineRegistryCommandPlan.retinaModePlan(enabled: enabled, dpi: dpi)
+                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                if try handleRuntimeCommandResult(result, prefixPath: root.path) {
+                    syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
+                    return
+                }
             }
+
+            let retinaVal = enabled ? "Y" : "N"
+
+            let userRegURL = root.appendingPathComponent("user.reg")
+            try updateRegistryFile(at: userRegURL, createIfMissing: true) { userText in
+                upsertRegValue(
+                    in: userText,
+                    section: "[Software\\\\Wine\\\\Mac Driver]",
+                    key: "\"RetinaMode\"",
+                    value: "\"\(retinaVal)\""
+                )
+            }
+            try applyDPI(prefixPath: root.path, dpi: dpi)
+            syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
         }
-
-        let retinaVal = enabled ? "Y" : "N"
-
-        let userRegURL = root.appendingPathComponent("user.reg")
-        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        userText = upsertRegValue(
-            in: userText,
-            section: "[Software\\\\Wine\\\\Mac Driver]",
-            key: "\"RetinaMode\"",
-            value: "\"\(retinaVal)\""
-        )
-        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
-        try applyDPI(prefixPath: root.path, dpi: dpi)
-        syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
     }
 
     /// Synchronizes `[Software\\Wine\\Mac Driver] "RetinaMode"` (`"Y"` / `"N"`) in `user.reg`
@@ -666,30 +863,32 @@ public enum WineRegistryEditor {
         let root = try validatePrefixRoot(prefixPath)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
-        if let engine = WineRegistryEngineConfig.resolve(
-            wineBinaryPath: wineBinaryPath,
-            wineserverPath: wineserverPath,
-            frameworksDir: frameworksDir
-        ) {
-            let plan = WineRegistryCommandPlan.retinaModeOnlyPlan(enabled: enabled)
-            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
-            if result.succeeded {
-                syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
-                return
+        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                let plan = WineRegistryCommandPlan.retinaModeOnlyPlan(enabled: enabled)
+                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                if try handleRuntimeCommandResult(result, prefixPath: root.path) {
+                    syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
+                    return
+                }
             }
-        }
 
-        let retinaVal = enabled ? "Y" : "N"
-        let userRegURL = root.appendingPathComponent("user.reg")
-        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        userText = upsertRegValue(
-            in: userText,
-            section: "[Software\\\\Wine\\\\Mac Driver]",
-            key: "\"RetinaMode\"",
-            value: "\"\(retinaVal)\""
-        )
-        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
-        syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
+            let retinaVal = enabled ? "Y" : "N"
+            let userRegURL = root.appendingPathComponent("user.reg")
+            try updateRegistryFile(at: userRegURL, createIfMissing: true) { userText in
+                upsertRegValue(
+                    in: userText,
+                    section: "[Software\\\\Wine\\\\Mac Driver]",
+                    key: "\"RetinaMode\"",
+                    value: "\"\(retinaVal)\""
+                )
+            }
+            syncPrefixMetadataRetinaMode(prefixRoot: root, enabled: enabled)
+        }
     }
 
     @discardableResult
@@ -704,49 +903,59 @@ public enum WineRegistryEditor {
         let (spec, plan) = try WineRegistryCommandPlan.winverPlan(version: version)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
-        if let engine = WineRegistryEngineConfig.resolve(
-            wineBinaryPath: wineBinaryPath,
-            wineserverPath: wineserverPath,
-            frameworksDir: frameworksDir
-        ) {
-            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
-            if result.succeeded {
-                syncPrefixMetadataWinver(prefixRoot: root, version: spec.id)
-                return spec
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                if try handleRuntimeCommandResult(result, prefixPath: root.path) {
+                    syncPrefixMetadataWinver(prefixRoot: root, version: spec.id)
+                    return spec
+                }
             }
+
+            let userRegURL = root.appendingPathComponent("user.reg")
+            try updateRegistryFile(at: userRegURL, createIfMissing: true) { userText in
+                upsertRegValue(
+                    in: userText,
+                    section: "[Software\\\\Wine]",
+                    key: "\"Version\"",
+                    value: "\"\(spec.id)\""
+                )
+            }
+
+            let sysRegURL = root.appendingPathComponent("system.reg")
+            let majorHex = String(format: "%08x", spec.major)
+            let minorHex = String(format: "%08x", spec.minor)
+            try updateRegistryFile(at: sysRegURL, createIfMissing: true) { existingSys in
+                var sysText = existingSys
+                for section in [
+                    "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]",
+                    "[Software\\\\Wow6432Node\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]",
+                ] {
+                    sysText = applySectionMutations(
+                        in: sysText,
+                        section: section,
+                        updates: [
+                            ("\"CurrentVersion\"", "\"\(spec.currentVersion)\""),
+                            ("\"CurrentBuild\"", "\"\(spec.currentBuild)\""),
+                            ("\"CurrentBuildNumber\"", "\"\(spec.currentBuild)\""),
+                            ("\"CurrentMajorVersionNumber\"", "dword:\(majorHex)"),
+                            ("\"CurrentMinorVersionNumber\"", "dword:\(minorHex)"),
+                            ("\"ProductName\"", "\"\(spec.productName)\""),
+                            ("\"CSDVersion\"", "\"\(spec.csdVersion)\""),
+                        ]
+                    )
+                }
+                return sysText
+            }
+
+            // Keep .vulmet-prefix.json metadata in sync if present.
+            syncPrefixMetadataWinver(prefixRoot: root, version: spec.id)
+            return spec
         }
-
-        let userRegURL = root.appendingPathComponent("user.reg")
-        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        userText = upsertRegValue(
-            in: userText,
-            section: "[Software\\\\Wine]",
-            key: "\"Version\"",
-            value: "\"\(spec.id)\""
-        )
-        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
-
-        let sysRegURL = root.appendingPathComponent("system.reg")
-        var sysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        let majorHex = String(format: "%08x", spec.major)
-        let minorHex = String(format: "%08x", spec.minor)
-        for section in [
-            "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]",
-            "[Software\\\\Wow6432Node\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]",
-        ] {
-            sysText = upsertRegValue(in: sysText, section: section, key: "\"CurrentVersion\"", value: "\"\(spec.currentVersion)\"")
-            sysText = upsertRegValue(in: sysText, section: section, key: "\"CurrentBuild\"", value: "\"\(spec.currentBuild)\"")
-            sysText = upsertRegValue(in: sysText, section: section, key: "\"CurrentBuildNumber\"", value: "\"\(spec.currentBuild)\"")
-            sysText = upsertRegValue(in: sysText, section: section, key: "\"CurrentMajorVersionNumber\"", value: "dword:\(majorHex)")
-            sysText = upsertRegValue(in: sysText, section: section, key: "\"CurrentMinorVersionNumber\"", value: "dword:\(minorHex)")
-            sysText = upsertRegValue(in: sysText, section: section, key: "\"ProductName\"", value: "\"\(spec.productName)\"")
-            sysText = upsertRegValue(in: sysText, section: section, key: "\"CSDVersion\"", value: "\"\(spec.csdVersion)\"")
-        }
-        try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
-
-        // Keep .vulmet-prefix.json metadata in sync if present.
-        syncPrefixMetadataWinver(prefixRoot: root, version: spec.id)
-        return spec
     }
 
     private static func syncPrefixMetadataWinver(prefixRoot: URL, version: String) {
@@ -807,7 +1016,9 @@ public enum WineRegistryEditor {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
                 .replacingOccurrences(of: " ", with: "")
-            guard !normalizedName.isEmpty, validDLLOverrideModes.contains(mode) else {
+            guard !normalizedName.isEmpty,
+                  !normalizedName.unicodeScalars.contains("\0"),
+                  validDLLOverrideModes.contains(mode) else {
                 throw WineRegistryError.invalidDLLOverrideSpec("\(item.dll)=\(item.mode)")
             }
             normalizedOverrides.append((dll: normalizedName, mode: mode))
@@ -816,30 +1027,31 @@ public enum WineRegistryEditor {
 
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
-        if let engine = WineRegistryEngineConfig.resolve(
-            wineBinaryPath: wineBinaryPath,
-            wineserverPath: wineserverPath,
-            frameworksDir: frameworksDir
-        ) {
-            let plan = WineRegistryCommandPlan.dllOverridesPlan(overrides: normalizedOverrides)
-            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
-            if result.succeeded {
-                return applied
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                let plan = WineRegistryCommandPlan.dllOverridesPlan(overrides: normalizedOverrides)
+                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                if try handleRuntimeCommandResult(result, prefixPath: root.path) {
+                    return applied
+                }
             }
-        }
 
-        let userRegURL = root.appendingPathComponent("user.reg")
-        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        for item in normalizedOverrides {
-            userText = upsertRegValue(
-                in: userText,
-                section: "[Software\\\\Wine\\\\DllOverrides]",
-                key: "\"\(item.dll)\"",
-                value: "\"\(item.mode)\""
-            )
+            let userRegURL = root.appendingPathComponent("user.reg")
+            try updateRegistryFile(at: userRegURL, createIfMissing: true) { userText in
+                applySectionMutations(
+                    in: userText,
+                    section: "[Software\\\\Wine\\\\DllOverrides]",
+                    updates: normalizedOverrides.map { item in
+                        ("\"\(escapeRegString(item.dll))\"", "\"\(escapeRegString(item.mode))\"")
+                    }
+                )
+            }
+            return applied
         }
-        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
-        return applied
     }
 
     public static func applyGamepadMode(
@@ -852,32 +1064,34 @@ public enum WineRegistryEditor {
         let root = try validatePrefixRoot(prefixPath)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
-        if let engine = WineRegistryEngineConfig.resolve(
-            wineBinaryPath: wineBinaryPath,
-            wineserverPath: wineserverPath,
-            frameworksDir: frameworksDir
-        ) {
-            let plan = WineRegistryCommandPlan.gamepadPlan(mode: mode)
-            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
-            if result.succeeded {
-                return
+        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                let plan = WineRegistryCommandPlan.gamepadPlan(mode: mode)
+                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                if try handleRuntimeCommandResult(result, prefixPath: root.path) {
+                    return
+                }
+            }
+
+            let spec = GamepadConfig.registrySpec(for: mode)
+            let sysRegURL = root.appendingPathComponent("system.reg")
+            let section = GamepadRegistrySpec.wineBusSystemRegSection
+            try updateRegistryFile(at: sysRegURL, createIfMissing: true) { sysText in
+                applySectionMutations(
+                    in: sysText,
+                    section: section,
+                    updates: [
+                        ("\"Enable SDL\"", String(format: "dword:%08x", spec.enableSDL)),
+                        ("\"DisableHidraw\"", String(format: "dword:%08x", spec.disableHidraw)),
+                        ("\"Map Controllers\"", String(format: "dword:%08x", spec.mapControllers)),
+                    ]
+                )
             }
         }
-
-        let spec = GamepadConfig.registrySpec(for: mode)
-        let sysRegURL = root.appendingPathComponent("system.reg")
-        var sysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        let section = GamepadRegistrySpec.wineBusSystemRegSection
-        sysText = applySectionMutations(
-            in: sysText,
-            section: section,
-            updates: [
-                ("\"Enable SDL\"", String(format: "dword:%08x", spec.enableSDL)),
-                ("\"DisableHidraw\"", String(format: "dword:%08x", spec.disableHidraw)),
-                ("\"Map Controllers\"", String(format: "dword:%08x", spec.mapControllers)),
-            ]
-        )
-        try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
     }
 
     /// Pure string transform syncing `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
@@ -958,71 +1172,80 @@ public enum WineRegistryEditor {
     ) throws -> Bool {
         let root = try validatePrefixRoot(prefixPath)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let userRegURL = root.appendingPathComponent("user.reg")
-        let sysRegURL = root.appendingPathComponent("system.reg")
-        let existingText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        let existingSysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
 
-        let currentEnable = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyEnable\"")?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        let currentServer = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyServer\"")
-        let currentOverride = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyOverride\"")
-        let currentDefaultConn = normalizeHexRegValue(
-            readRegValue(in: existingText, section: internetSettingsConnectionsSection, key: "\"DefaultConnectionSettings\"")
-        )
-        let currentWinHttp64 = normalizeHexRegValue(
-            readRegValue(in: existingSysText, section: internetSettingsConnectionsSection, key: "\"WinHttpSettings\"")
-        )
-        let currentWinHttp32 = normalizeHexRegValue(
-            readRegValue(in: existingSysText, section: winHttpConnectionsWow64Section, key: "\"WinHttpSettings\"")
-        )
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let userRegURL = root.appendingPathComponent("user.reg")
+            let sysRegURL = root.appendingPathComponent("system.reg")
+            let userSnapshot = try readRegistryFileWithEncoding(at: userRegURL)
+            let sysSnapshot = try readRegistryFileWithEncoding(at: sysRegURL)
+            let existingText = (userSnapshot.existedOnDisk && userSnapshot.originalByteCount == 0 && userSnapshot.text.isEmpty)
+                ? defaultRegistryHeader
+                : userSnapshot.text
+            let existingSysText = (sysSnapshot.existedOnDisk && sysSnapshot.originalByteCount == 0 && sysSnapshot.text.isEmpty)
+                ? defaultRegistryHeader
+                : sysSnapshot.text
 
-        let desiredEnable = proxy.isEnabled ? "dword:00000001" : "dword:00000000"
-        let desiredServer = proxy.windowsProxyServerValue().map { "\"\(escapeRegString($0))\"" }
-        let desiredOverride = proxy.isEnabled ? "\"\(escapeRegString(proxy.windowsProxyOverrideValue()))\"" : nil
-        let desiredDefaultConn = normalizeHexRegValue(
-            SystemProxyConfiguration.wineRegHexValue(from: proxy.defaultConnectionSettingsBinaryData())
-        )
-        let desiredWinHttp = normalizeHexRegValue(
-            SystemProxyConfiguration.wineRegHexValue(from: proxy.winHttpSettingsBinaryData())
-        )
+            let currentEnable = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyEnable\"")?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let currentServer = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyServer\"")
+            let currentOverride = readRegValue(in: existingText, section: internetSettingsSection, key: "\"ProxyOverride\"")
+            let currentDefaultConn = normalizeHexRegValue(
+                readRegValue(in: existingText, section: internetSettingsConnectionsSection, key: "\"DefaultConnectionSettings\"")
+            )
+            let currentWinHttp64 = normalizeHexRegValue(
+                readRegValue(in: existingSysText, section: internetSettingsConnectionsSection, key: "\"WinHttpSettings\"")
+            )
+            let currentWinHttp32 = normalizeHexRegValue(
+                readRegValue(in: existingSysText, section: winHttpConnectionsWow64Section, key: "\"WinHttpSettings\"")
+            )
 
-        let alreadyInSync: Bool
-        if proxy.isEnabled {
-            alreadyInSync = (currentEnable == desiredEnable)
-                && (currentServer == desiredServer)
-                && (currentOverride == desiredOverride)
-                && (currentDefaultConn == desiredDefaultConn)
-                && (currentWinHttp64 == desiredWinHttp)
-                && (currentWinHttp32 == desiredWinHttp)
-        } else {
-            alreadyInSync = (currentEnable == desiredEnable) && (currentServer == nil || currentServer == "\"\"")
-                && (currentDefaultConn == desiredDefaultConn)
-                && (currentWinHttp64 == desiredWinHttp)
-                && (currentWinHttp32 == desiredWinHttp)
-        }
-        if alreadyInSync {
-            return false
-        }
+            let desiredEnable = proxy.isEnabled ? "dword:00000001" : "dword:00000000"
+            let desiredServer = proxy.windowsProxyServerValue().map { "\"\(escapeRegString($0))\"" }
+            let desiredOverride = proxy.isEnabled ? "\"\(escapeRegString(proxy.windowsProxyOverrideValue()))\"" : nil
+            let desiredDefaultConn = normalizeHexRegValue(
+                SystemProxyConfiguration.wineRegHexValue(from: proxy.defaultConnectionSettingsBinaryData())
+            )
+            let desiredWinHttp = normalizeHexRegValue(
+                SystemProxyConfiguration.wineRegHexValue(from: proxy.winHttpSettingsBinaryData())
+            )
 
-        if let engine = WineRegistryEngineConfig.resolve(
-            wineBinaryPath: wineBinaryPath,
-            wineserverPath: wineserverPath,
-            frameworksDir: frameworksDir
-        ) {
-            let plan = WineRegistryCommandPlan.internetSettingsProxyPlan(proxy: proxy)
-            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
-            if result.succeeded {
-                return true
+            let alreadyInSync: Bool
+            if proxy.isEnabled {
+                alreadyInSync = (currentEnable == desiredEnable)
+                    && (currentServer == desiredServer)
+                    && (currentOverride == desiredOverride)
+                    && (currentDefaultConn == desiredDefaultConn)
+                    && (currentWinHttp64 == desiredWinHttp)
+                    && (currentWinHttp32 == desiredWinHttp)
+            } else {
+                alreadyInSync = (currentEnable == desiredEnable) && (currentServer == nil || currentServer == "\"\"")
+                    && (currentDefaultConn == desiredDefaultConn)
+                    && (currentWinHttp64 == desiredWinHttp)
+                    && (currentWinHttp32 == desiredWinHttp)
             }
-        }
+            if alreadyInSync {
+                return false
+            }
 
-        let updated = applyInternetSettingsProxy(in: existingText, proxy: proxy)
-        try updated.write(to: userRegURL, atomically: true, encoding: .utf8)
-        let updatedSys = applyWinHttpProxySettings(in: existingSysText, proxy: proxy)
-        try updatedSys.write(to: sysRegURL, atomically: true, encoding: .utf8)
-        return true
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                let plan = WineRegistryCommandPlan.internetSettingsProxyPlan(proxy: proxy)
+                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                if try handleRuntimeCommandResult(result, prefixPath: root.path) {
+                    return true
+                }
+            }
+
+            let updated = applyInternetSettingsProxy(in: existingText, proxy: proxy)
+            try writeRegistryFile(updated, to: userRegURL, encoding: userSnapshot.encoding)
+            let updatedSys = applyWinHttpProxySettings(in: existingSysText, proxy: proxy)
+            try writeRegistryFile(updatedSys, to: sysRegURL, encoding: sysSnapshot.encoding)
+            return true
+        }
     }
 
     /// Computes any missing Windows display-adapter driver metadata values required by
@@ -1146,73 +1369,76 @@ public enum WineRegistryEditor {
         frameworksDir: String? = nil
     ) throws -> [String] {
         let root = try validatePrefixRoot(prefixPath)
-        let sysRegURL = root.appendingPathComponent("system.reg")
-        guard let existingSysText = try? String(contentsOf: sysRegURL, encoding: .utf8) else {
-            return []
-        }
-        var missing = missingDisplayDriverMetadata(in: existingSysText, isAccelVK: isAccelVK)
-        if forceClassResync {
-            // On cold `wineserver` boot, Wine's `win32u.so` display init recreates
-            // `Control\Class\{4D36E968-...}\0000` in memory and may not yet have flushed
-            // `system.reg` to disk. Re-emit the non-destructive supplemental class keys
-            // (`ProviderName`, `Catalyst_Version`, `ReleaseVersion`) so live registry queries
-            // immediately observe them without overwriting Wine's `DriverVersion` / `RadeonSoftwareVersion`.
-            let classValues = readSectionValues(in: existingSysText, section: displayClass0000Section)
-            let desc = (classValues.first(where: { $0.key.caseInsensitiveCompare("DriverDesc") == .orderedSame })?.value ?? "").lowercased()
-            let hasRadeonKey = classValues.keys.contains(where: { $0.caseInsensitiveCompare("RadeonSoftwareVersion") == .orderedSame })
-            let isAMD = isAccelVK || hasRadeonKey || desc.contains("radeon") || desc.contains("amd")
-            let isNVIDIA = !isAMD && (desc.contains("nvidia") || desc.contains("geforce") || desc.contains("rtx") || desc.contains("gtx"))
-            let isIntel = !isAMD && !isNVIDIA && desc.contains("intel")
-            func appendUnique(_ key: String, _ section: String, _ name: String, _ value: String) {
-                if !missing.contains(where: { $0.key == key && $0.valueName.caseInsensitiveCompare(name) == .orderedSame }) {
-                    missing.append((key, section, name, value))
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let sysRegURL = root.appendingPathComponent("system.reg")
+            guard let sysSnapshot = try readExistingRegistryFileIfExists(at: sysRegURL) else {
+                return []
+            }
+            let existingSysText = sysSnapshot.text
+            var missing = missingDisplayDriverMetadata(in: existingSysText, isAccelVK: isAccelVK)
+            if forceClassResync {
+                // On cold `wineserver` boot, Wine's `win32u.so` display init recreates
+                // `Control\Class\{4D36E968-...}\0000` in memory and may not yet have flushed
+                // `system.reg` to disk. Re-emit the non-destructive supplemental class keys
+                // (`ProviderName`, `Catalyst_Version`, `ReleaseVersion`) so live registry queries
+                // immediately observe them without overwriting Wine's `DriverVersion` / `RadeonSoftwareVersion`.
+                let classValues = readSectionValues(in: existingSysText, section: displayClass0000Section)
+                let desc = (classValues.first(where: { $0.key.caseInsensitiveCompare("DriverDesc") == .orderedSame })?.value ?? "").lowercased()
+                let hasRadeonKey = classValues.keys.contains(where: { $0.caseInsensitiveCompare("RadeonSoftwareVersion") == .orderedSame })
+                let isAMD = isAccelVK || hasRadeonKey || desc.contains("radeon") || desc.contains("amd")
+                let isNVIDIA = !isAMD && (desc.contains("nvidia") || desc.contains("geforce") || desc.contains("rtx") || desc.contains("gtx"))
+                let isIntel = !isAMD && !isNVIDIA && desc.contains("intel")
+                func appendUnique(_ key: String, _ section: String, _ name: String, _ value: String) {
+                    if !missing.contains(where: { $0.key == key && $0.valueName.caseInsensitiveCompare(name) == .orderedSame }) {
+                        missing.append((key, section, name, value))
+                    }
+                }
+                if isAMD {
+                    let radeonVer = classValues.first(where: { $0.key.caseInsensitiveCompare("RadeonSoftwareVersion") == .orderedSame })?.value
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let effectiveRadeonVer = (radeonVer?.isEmpty == false) ? radeonVer! : "28.10.10"
+                    let releaseVer = "\(effectiveRadeonVer).01-261211a-AMD-Software-Adrenalin-Edition"
+                    appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "Advanced Micro Devices, Inc.")
+                    appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "Catalyst_Version", effectiveRadeonVer)
+                    appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ReleaseVersion", releaseVer)
+                } else if isNVIDIA {
+                    appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "NVIDIA")
+                } else if isIntel {
+                    appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "Intel Corporation")
                 }
             }
-            if isAMD {
-                let radeonVer = classValues.first(where: { $0.key.caseInsensitiveCompare("RadeonSoftwareVersion") == .orderedSame })?.value
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let effectiveRadeonVer = (radeonVer?.isEmpty == false) ? radeonVer! : "28.10.10"
-                let releaseVer = "\(effectiveRadeonVer).01-261211a-AMD-Software-Adrenalin-Edition"
-                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "Advanced Micro Devices, Inc.")
-                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "Catalyst_Version", effectiveRadeonVer)
-                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ReleaseVersion", releaseVer)
-            } else if isNVIDIA {
-                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "NVIDIA")
-            } else if isIntel {
-                appendUnique(WineRegistryCommandPlan.displayClass0000Key, displayClass0000Section, "ProviderName", "Intel Corporation")
-            }
-        }
-        guard !missing.isEmpty else { return [] }
+            guard !missing.isEmpty else { return [] }
 
-        if let engine = WineRegistryEngineConfig.resolve(
-            wineBinaryPath: wineBinaryPath,
-            wineserverPath: wineserverPath,
-            frameworksDir: frameworksDir
-        ) {
-            // Never block on `wineserver -w` during live post-boot resync while Steam/games are running;
-            // `wine reg add` updates the live wineserver registry immediately and wineserver flushes asynchronously.
-            let plan = WineRegistryCommandPlan.displayDriverMetadataPlan(
-                entries: missing.map { ($0.key, $0.valueName, $0.data) },
-                flushWithWineserver: !forceClassResync
-            )
-            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
-            if result.succeeded {
-                return missing.map(\.valueName)
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                // Never block on `wineserver -w` during live post-boot resync while Steam/games are running;
+                // `wine reg add` updates the live wineserver registry immediately and wineserver flushes asynchronously.
+                let plan = WineRegistryCommandPlan.displayDriverMetadataPlan(
+                    entries: missing.map { ($0.key, $0.valueName, $0.data) },
+                    flushWithWineserver: !forceClassResync
+                )
+                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                if try handleRuntimeCommandResult(result, prefixPath: root.path) {
+                    return missing.map(\.valueName)
+                }
             }
-        }
 
-        var updated = existingSysText
-        let grouped = Dictionary(grouping: missing, by: \.section)
-        for section in grouped.keys.sorted() {
-            let items = grouped[section] ?? []
-            updated = applySectionMutations(
-                in: updated,
-                section: section,
-                updates: items.map { ("\"\($0.valueName)\"", "\"\(escapeRegString($0.data))\"") }
-            )
+            var updated = existingSysText
+            let grouped = Dictionary(grouping: missing, by: \.section)
+            for section in grouped.keys.sorted() {
+                let items = grouped[section] ?? []
+                updated = applySectionMutations(
+                    in: updated,
+                    section: section,
+                    updates: items.map { ("\"\(escapeRegString($0.valueName))\"", "\"\(escapeRegString($0.data))\"") }
+                )
+            }
+            try writeRegistryFile(updated, to: sysRegURL, encoding: sysSnapshot.encoding)
+            return missing.map(\.valueName)
         }
-        try updated.write(to: sysRegURL, atomically: true, encoding: .utf8)
-        return missing.map(\.valueName)
     }
 
     /// Sets `HKCU\Software\Wine\WineDbg\ShowCrashDialog = dword:00000000` when the key is absent,
@@ -1227,31 +1453,36 @@ public enum WineRegistryEditor {
         frameworksDir: String? = nil
     ) throws -> Bool {
         let root = try validatePrefixRoot(prefixPath)
-        let userRegURL = root.appendingPathComponent("user.reg")
-        let existingUserText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        if readRegValue(in: existingUserText, section: wineDbgSection, key: "\"ShowCrashDialog\"") != nil {
-            return false
-        }
-
-        if let engine = WineRegistryEngineConfig.resolve(
-            wineBinaryPath: wineBinaryPath,
-            wineserverPath: wineserverPath,
-            frameworksDir: frameworksDir
-        ) {
-            let plan = WineRegistryCommandPlan.wineDbgCrashDialogPlan(showCrashDialog: false)
-            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
-            if result.succeeded {
-                return true
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let userRegURL = root.appendingPathComponent("user.reg")
+            let userSnapshot = try readRegistryFileWithEncoding(at: userRegURL)
+            let existingUserText = (userSnapshot.existedOnDisk && userSnapshot.originalByteCount == 0 && userSnapshot.text.isEmpty)
+                ? defaultRegistryHeader
+                : userSnapshot.text
+            if readRegValue(in: existingUserText, section: wineDbgSection, key: "\"ShowCrashDialog\"") != nil {
+                return false
             }
-        }
 
-        let updated = applySectionMutations(
-            in: existingUserText,
-            section: wineDbgSection,
-            updates: [("\"ShowCrashDialog\"", "dword:00000000")]
-        )
-        try updated.write(to: userRegURL, atomically: true, encoding: .utf8)
-        return true
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                let plan = WineRegistryCommandPlan.wineDbgCrashDialogPlan(showCrashDialog: false)
+                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                if try handleRuntimeCommandResult(result, prefixPath: root.path) {
+                    return true
+                }
+            }
+
+            let updated = applySectionMutations(
+                in: existingUserText,
+                section: wineDbgSection,
+                updates: [("\"ShowCrashDialog\"", "dword:00000000")]
+            )
+            try writeRegistryFile(updated, to: userRegURL, encoding: userSnapshot.encoding)
+            return true
+        }
     }
 
     public static func parseWinver(userReg: String, systemReg: String) -> String {

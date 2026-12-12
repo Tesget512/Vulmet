@@ -330,25 +330,71 @@ public struct WineRegistryCommandExecutionResult: Equatable, Sendable {
     public let flushedWineserver: Bool
     public let lastExitCode: Int32
     public let stderr: String
+    public let skippedWineserverFlushBecauseOnline: Bool
 
     public init(
         succeeded: Bool,
         executedCommands: Int,
         flushedWineserver: Bool,
         lastExitCode: Int32,
-        stderr: String
+        stderr: String,
+        skippedWineserverFlushBecauseOnline: Bool = false
     ) {
         self.succeeded = succeeded
         self.executedCommands = executedCommands
         self.flushedWineserver = flushedWineserver
         self.lastExitCode = lastExitCode
         self.stderr = stderr
+        self.skippedWineserverFlushBecauseOnline = skippedWineserverFlushBecauseOnline
     }
 }
 
 /// Executes official Wine runtime registry commands (`wine reg add`, `winecfg -v`) in a clean,
 /// MoltenVK-free and AccelVK-ICD-free environment followed by `wineserver -w`.
 public enum WineRegistryCommandRunner {
+    private final class PrefixLockRegistry: @unchecked Sendable {
+        static let shared = PrefixLockRegistry()
+        private let tableLock = NSLock()
+        private var locks: [String: NSRecursiveLock] = [:]
+
+        func lock(for prefixPath: String) -> NSRecursiveLock {
+            let key = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+            tableLock.lock()
+            defer { tableLock.unlock() }
+            if let existing = locks[key] {
+                return existing
+            }
+            let created = NSRecursiveLock()
+            locks[key] = created
+            return created
+        }
+    }
+
+    /// Serializes registry mutations targeting the same normalized Wine prefix path.
+    /// Uses a per-prefix `NSRecursiveLock` so re-entrant helpers on the same thread never deadlock
+    /// while concurrent writers to the same prefix execute strictly in order.
+    @discardableResult
+    public static func withPrefixLock<T>(
+        prefixPath: String,
+        _ body: () throws -> T
+    ) rethrows -> T {
+        let lock = PrefixLockRegistry.shared.lock(for: prefixPath)
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    /// Returns `true` when the prefix currently has any running Wine process or `wineserver`.
+    public static func isPrefixOnline(_ prefixPath: String) -> Bool {
+        !ContainerProcessMonitor.runningProcesses(forPrefix: prefixPath).isEmpty
+    }
+
+    private static func hasActiveNonWineserverProcesses(in prefixPath: String) -> Bool {
+        ContainerProcessMonitor.runningProcesses(forPrefix: prefixPath).contains { proc in
+            proc.windowsExecutableName.lowercased() != "wineserver"
+        }
+    }
+
     private static let strippedGraphicsEnvKeys: [String] = [
         "VK_ICD_FILENAMES",
         "VK_DRIVER_FILES",
@@ -435,7 +481,9 @@ public enum WineRegistryCommandRunner {
         prefixPath: String,
         engine: WineRegistryEngineConfig,
         baseEnv: [String: String] = ProcessInfo.processInfo.environment,
-        timeoutSeconds: TimeInterval = 30
+        timeoutSeconds: TimeInterval = 30,
+        flushTimeoutSeconds: TimeInterval? = nil,
+        isPrefixOnline: ((String) -> Bool)? = nil
     ) -> WineRegistryCommandExecutionResult {
         let validatedRoot: URL
         do {
@@ -471,65 +519,141 @@ public enum WineRegistryCommandRunner {
             )
         }
 
-        let env = buildCleanEnvironment(
-            prefixPath: validatedRoot.path,
-            wineRoot: engine.wineRoot,
-            frameworksDir: engine.frameworksDir,
-            baseEnv: baseEnv
-        )
-
-        var executed = 0
-        for args in plan.wineInvocations {
-            let res = runProcessSync(
-                executable: engine.wineBinaryPath,
-                arguments: args,
-                environment: env,
-                currentDirectory: validatedRoot.path,
-                timeoutSeconds: timeoutSeconds
+        return withPrefixLock(prefixPath: validatedRoot.path) {
+            let env = buildCleanEnvironment(
+                prefixPath: validatedRoot.path,
+                wineRoot: engine.wineRoot,
+                frameworksDir: engine.frameworksDir,
+                baseEnv: baseEnv
             )
-            executed += 1
-            if res.exitCode != 0 {
-                return WineRegistryCommandExecutionResult(
-                    succeeded: false,
-                    executedCommands: executed,
-                    flushedWineserver: false,
-                    lastExitCode: res.exitCode,
-                    stderr: res.stderr
+
+            let onlineChecker = isPrefixOnline ?? Self.isPrefixOnline
+            let wasOnlineBefore = onlineChecker(validatedRoot.path)
+
+            var executed = 0
+            for args in plan.wineInvocations {
+                let res = runProcessSync(
+                    executable: engine.wineBinaryPath,
+                    arguments: args,
+                    environment: env,
+                    currentDirectory: validatedRoot.path,
+                    timeoutSeconds: timeoutSeconds
                 )
+                executed += 1
+                if res.exitCode != 0 {
+                    return WineRegistryCommandExecutionResult(
+                        succeeded: false,
+                        executedCommands: executed,
+                        flushedWineserver: false,
+                        lastExitCode: res.exitCode,
+                        stderr: res.stderr
+                    )
+                }
+            }
+
+            var flushed = false
+            var skippedFlushBecauseOnline = false
+            var flushWarning = ""
+
+            if plan.flushWithWineserver,
+               let wineserver = engine.wineserverPath,
+               !wineserver.contains("/Applications/CrossOver.app"),
+               FileManager.default.isExecutableFile(atPath: wineserver) {
+                let onlineAfter: Bool
+                if wasOnlineBefore {
+                    onlineAfter = true
+                } else if let customChecker = isPrefixOnline {
+                    onlineAfter = customChecker(validatedRoot.path)
+                } else {
+                    // Avoid treating the transient `wineserver` spawned by `wine reg add` itself as
+                    // an active user session, while still skipping `-w` if a real app/Steam booted.
+                    onlineAfter = hasActiveNonWineserverProcesses(in: validatedRoot.path)
+                }
+
+                if onlineAfter {
+                    // Live `wineserver` already applied the `reg add` / `winecfg` update in memory.
+                    // Never block on `wineserver -w` while the prefix is online.
+                    skippedFlushBecauseOnline = true
+                } else {
+                    let effectiveFlushTimeout = flushTimeoutSeconds ?? min(timeoutSeconds, 10.0)
+                    let wsRes = runProcessSync(
+                        executable: wineserver,
+                        arguments: ["-w"],
+                        environment: env,
+                        currentDirectory: validatedRoot.path,
+                        timeoutSeconds: effectiveFlushTimeout
+                    )
+                    if wsRes.exitCode == 0 {
+                        flushed = true
+                    } else {
+                        // All registry commands already exited 0. A `wineserver -w` timeout or
+                        // non-zero wait status only means wineserver stayed alive; never report
+                        // command failure or trigger a stale direct `.reg` disk overwrite.
+                        flushWarning = wsRes.stderr
+                    }
+                }
+            }
+
+            return WineRegistryCommandExecutionResult(
+                succeeded: true,
+                executedCommands: executed,
+                flushedWineserver: flushed,
+                lastExitCode: 0,
+                stderr: flushWarning,
+                skippedWineserverFlushBecauseOnline: skippedFlushBecauseOnline
+            )
+        }
+    }
+
+    private final class PipeDrainState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        private var closed = false
+        private let group: DispatchGroup
+        private let keepData: Bool
+
+        init(group: DispatchGroup, keepData: Bool) {
+            self.group = group
+            self.keepData = keepData
+        }
+
+        func handleReadable(_ handle: FileHandle) {
+            lock.lock()
+            guard !closed else {
+                lock.unlock()
+                return
+            }
+            let chunk = (try? handle.read(upToCount: 65536)) ?? Data()
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                closed = true
+                lock.unlock()
+                group.leave()
+                return
+            }
+            if keepData {
+                data.append(chunk)
+            }
+            lock.unlock()
+        }
+
+        func closeAndDrain(_ handle: FileHandle) {
+            lock.lock()
+            let shouldLeave = !closed
+            closed = true
+            handle.readabilityHandler = nil
+            try? handle.close()
+            lock.unlock()
+            if shouldLeave {
+                group.leave()
             }
         }
 
-        var flushed = false
-        if plan.flushWithWineserver,
-           let wineserver = engine.wineserverPath,
-           !wineserver.contains("/Applications/CrossOver.app"),
-           FileManager.default.isExecutableFile(atPath: wineserver) {
-            let wsRes = runProcessSync(
-                executable: wineserver,
-                arguments: ["-w"],
-                environment: env,
-                currentDirectory: validatedRoot.path,
-                timeoutSeconds: timeoutSeconds
-            )
-            if wsRes.exitCode != 0 {
-                return WineRegistryCommandExecutionResult(
-                    succeeded: false,
-                    executedCommands: executed,
-                    flushedWineserver: false,
-                    lastExitCode: wsRes.exitCode,
-                    stderr: wsRes.stderr
-                )
-            }
-            flushed = true
+        func snapshotData() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return data
         }
-
-        return WineRegistryCommandExecutionResult(
-            succeeded: true,
-            executedCommands: executed,
-            flushedWineserver: flushed,
-            lastExitCode: 0,
-            stderr: ""
-        )
     }
 
     private static func runProcessSync(
@@ -559,44 +683,55 @@ public enum WineRegistryCommandRunner {
             finished.signal()
         }
 
-        final class DataBox: @unchecked Sendable {
-            var data = Data()
-        }
-        let errBox = DataBox()
-        let readGroup = DispatchGroup()
-
         do {
             try process.run()
         } catch {
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForWriting.close()
             return (-1, error.localizedDescription)
         }
 
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+
+        let outReadHandle = outPipe.fileHandleForReading
+        let errReadHandle = errPipe.fileHandleForReading
+        let readGroup = DispatchGroup()
+        let outState = PipeDrainState(group: readGroup, keepData: false)
+        let errState = PipeDrainState(group: readGroup, keepData: true)
+
         readGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            _ = outPipe.fileHandleForReading.readDataToEndOfFile()
-            readGroup.leave()
+        outReadHandle.readabilityHandler = { handle in
+            outState.handleReadable(handle)
         }
         readGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
-            readGroup.leave()
+        errReadHandle.readabilityHandler = { handle in
+            errState.handleReadable(handle)
         }
 
-        let waitResult = finished.wait(timeout: .now() + max(1.0, timeoutSeconds))
+        let effectiveTimeout = max(0.25, timeoutSeconds)
+        let waitResult = finished.wait(timeout: .now() + effectiveTimeout)
         if waitResult == .timedOut {
             process.terminate()
-            _ = finished.wait(timeout: .now() + 2.0)
+            _ = finished.wait(timeout: .now() + 1.0)
             if process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
                 _ = finished.wait(timeout: .now() + 1.0)
             }
-            _ = readGroup.wait(timeout: .now() + 1.0)
-            return (-2, "Process timed out after \(Int(timeoutSeconds))s")
+            outState.closeAndDrain(outReadHandle)
+            errState.closeAndDrain(errReadHandle)
+            return (-2, "Process timed out after \(Int(ceil(effectiveTimeout)))s")
         }
 
-        _ = readGroup.wait(timeout: .now() + 2.0)
-        let stderrText = String(data: errBox.data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let drainGrace: TimeInterval = process.terminationStatus == 0 ? 0.5 : 2.0
+        _ = readGroup.wait(timeout: .now() + drainGrace)
+        outState.closeAndDrain(outReadHandle)
+        errState.closeAndDrain(errReadHandle)
+
+        let stderrText = String(decoding: errState.snapshotData(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return (process.terminationStatus, stderrText)
     }
 }

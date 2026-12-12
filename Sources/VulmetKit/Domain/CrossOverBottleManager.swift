@@ -396,7 +396,7 @@ public enum CrossOverBottleManager {
             }
         }
 
-        let userReg = (try? String(contentsOf: bottleURL.appendingPathComponent("user.reg"), encoding: .utf8)) ?? ""
+        let userReg = WineRegistryEditor.readRegistryFileIfExists(at: bottleURL.appendingPathComponent("user.reg"))
         let options = extractOptions(from: env, userReg: userReg)
         let installed = manifestExists && backend == "dxvk"
         let sys32 = bottleURL.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
@@ -563,23 +563,23 @@ public enum CrossOverBottleManager {
 
         // Update user.reg VC++ DllOverrides cleanly in pure Swift.
         let userRegURL = stdBottle.appendingPathComponent("user.reg")
-        if fm.fileExists(atPath: userRegURL.path) {
-            var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-            if options.nativeVcruntime {
-                userText = WineRegistryEditor.applySectionMutations(
-                    in: userText,
-                    section: "[Software\\\\Wine\\\\DllOverrides]",
-                    updates: vcruntimeOverrideDLLs.map { ("\"\($0)\"", "\"native,builtin\"") }
-                )
-            } else {
-                userText = WineRegistryEditor.applySectionMutations(
-                    in: userText,
-                    section: "[Software\\\\Wine\\\\DllOverrides]",
-                    updates: [],
-                    removals: Set(vcruntimeOverrideDLLs.map { "\"\($0)\"" })
-                )
+        try WineRegistryCommandRunner.withPrefixLock(prefixPath: stdBottle.path) {
+            try WineRegistryEditor.updateRegistryFile(at: userRegURL, createIfMissing: false) { userText in
+                if options.nativeVcruntime {
+                    return WineRegistryEditor.applySectionMutations(
+                        in: userText,
+                        section: "[Software\\\\Wine\\\\DllOverrides]",
+                        updates: vcruntimeOverrideDLLs.map { ("\"\(WineRegistryEditor.escapeRegString($0))\"", "\"native,builtin\"") }
+                    )
+                } else {
+                    return WineRegistryEditor.applySectionMutations(
+                        in: userText,
+                        section: "[Software\\\\Wine\\\\DllOverrides]",
+                        updates: [],
+                        removals: Set(vcruntimeOverrideDLLs.map { "\"\(WineRegistryEditor.escapeRegString($0))\"" })
+                    )
+                }
             }
-            try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
         }
 
         guard let inspected = inspectBottle(at: stdBottle) else {

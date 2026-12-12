@@ -697,6 +697,7 @@ extension BackendService {
             do {
                 let bgFM = FileManager.default
                 try bgFM.createDirectory(at: enginesRoot, withIntermediateDirectories: true)
+                WineEngineBundleNormalizer.ensureEnginesNoIndexMarker(enginesRoot: enginesRoot)
                 try bgFM.createDirectory(at: stagingDir, withIntermediateDirectories: true)
                 return .success(())
             } catch {
@@ -913,12 +914,31 @@ extension BackendService {
         downloadStatusText = "Extracting & verifying \(asset.name)..."
         let safeTag = tagName.replacingOccurrences(of: "/", with: "_")
         let destDir = defaultEnginesRoot.appendingPathComponent(safeTag, isDirectory: true)
+        let enginesRoot = defaultEnginesRoot
         await Task.detached(priority: .userInitiated) {
+            WineEngineBundleNormalizer.ensureEnginesNoIndexMarker(enginesRoot: enginesRoot)
             try? FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
         }.value
 
         let tarRes = await extractWineArchive(archiveURL: tmpArchive, to: destDir)
+        var normalizeFailure: String?
         if tarRes.exitCode == 0 {
+            let normResult: Result<WineEngineBundleNormalizer.NormalizationResult?, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    let res = try WineEngineBundleNormalizer.normalizeExtractedEngineDirectory(
+                        at: destDir,
+                        enginesRoot: enginesRoot
+                    )
+                    return .success(res)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            if case .failure(let error) = normResult {
+                normalizeFailure = error.localizedDescription
+            }
+        }
+        if tarRes.exitCode == 0, normalizeFailure == nil {
             await stripQuarantineAttribute(at: destDir)
             await writeEngineMetadataIfNeeded(
                 in: destDir,
@@ -948,6 +968,11 @@ extension BackendService {
         if tarRes.exitCode != 0 {
             lastError = "Extraction failed: \(tarRes.stderr)"
             operations.fail(id: operationID, error: lastError ?? "Extraction failed.")
+            return false
+        }
+        if let normalizeFailure {
+            lastError = "Wine bundle normalization failed: \(normalizeFailure)"
+            operations.fail(id: operationID, error: lastError ?? "Wine bundle normalization failed.")
             return false
         }
         finishOperation(
@@ -1188,6 +1213,7 @@ extension BackendService {
         lastError = nil
         let enginesRoot = defaultEnginesRoot
         await Task.detached(priority: .userInitiated) {
+            WineEngineBundleNormalizer.ensureEnginesNoIndexMarker(enginesRoot: enginesRoot)
             try? FileManager.default.createDirectory(at: enginesRoot, withIntermediateDirectories: true)
         }.value
 
@@ -1206,21 +1232,21 @@ extension BackendService {
                 downloadPhase = ""
                 return false
             }
-            let dest = defaultEnginesRoot.appendingPathComponent(url.lastPathComponent, isDirectory: true)
-            let copyResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            let copyResult: Result<WineEngineBundleNormalizer.NormalizationResult, Error> = await Task.detached(priority: .userInitiated) {
                 do {
-                    let bgFM = FileManager.default
-                    try? bgFM.removeItem(at: dest)
-                    try bgFM.copyItem(at: url, to: dest)
-                    return .success(())
+                    let normalized = try WineEngineBundleNormalizer.importAppBundleAsPlainDirectory(
+                        sourceAppURL: url,
+                        enginesRoot: enginesRoot
+                    )
+                    return .success(normalized)
                 } catch {
                     return .failure(error)
                 }
             }.value
             switch copyResult {
-            case .success:
-                await stripQuarantineAttribute(at: dest)
-                importedDestDir = dest
+            case .success(let normalized):
+                await stripQuarantineAttribute(at: normalized.destinationDir)
+                importedDestDir = normalized.destinationDir
                 importedDisplayName = url.deletingPathExtension().lastPathComponent
             case .failure(let error):
                 lastError = error.localizedDescription
@@ -1259,6 +1285,31 @@ extension BackendService {
                 }
                 lastError = "Extraction failed: \(res.stderr)"
                 operations.fail(id: operationID, error: lastError ?? "Extraction failed.")
+                activeDownloadOperationID = nil
+                isDownloadingEngine = false
+                downloadPhase = ""
+                downloadStatusText = ""
+                return false
+            }
+            let normResult: Result<WineEngineBundleNormalizer.NormalizationResult?, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    let normalized = try WineEngineBundleNormalizer.normalizeExtractedEngineDirectory(
+                        at: dest,
+                        enginesRoot: enginesRoot
+                    )
+                    return .success(normalized)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            if case .failure(let error) = normResult {
+                if !existedBefore {
+                    await Task.detached(priority: .utility) {
+                        try? FileManager.default.removeItem(at: dest)
+                    }.value
+                }
+                lastError = "Wine bundle normalization failed: \(error.localizedDescription)"
+                operations.fail(id: operationID, error: lastError ?? "Wine bundle normalization failed.")
                 activeDownloadOperationID = nil
                 isDownloadingEngine = false
                 downloadPhase = ""

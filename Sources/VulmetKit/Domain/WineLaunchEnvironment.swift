@@ -748,7 +748,8 @@ public enum WineLaunchEnvironment {
         let userRegURL = URL(fileURLWithPath: trimmed, isDirectory: true)
             .standardizedFileURL
             .appendingPathComponent("user.reg")
-        guard let userReg = try? String(contentsOf: userRegURL, encoding: .utf8) else {
+        let userReg = WineRegistryEditor.readRegistryFileIfExists(at: userRegURL)
+        guard !userReg.isEmpty else {
             return [:]
         }
         let raw = WineRegistryEditor.readSectionValues(in: userReg, section: "[Software\\\\Wine\\\\DllOverrides]")

@@ -429,35 +429,40 @@ public enum SteamIsolationManager {
         let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
-        if let engine = WineRegistryEngineConfig.resolve(
-            wineBinaryPath: wineBinaryPath,
-            wineserverPath: wineserverPath,
-            frameworksDir: frameworksDir
-        ) {
-            let plan = WineRegistryCommandPlan.gpuAccelWebViewsPlan(disableGPUAccel: disableGPUAccel)
-            let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
-            if result.succeeded {
-                return disableGPUAccel
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                let plan = WineRegistryCommandPlan.gpuAccelWebViewsPlan(disableGPUAccel: disableGPUAccel)
+                let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                if result.succeeded {
+                    return disableGPUAccel
+                }
+                if WineRegistryCommandRunner.isPrefixOnline(root.path) {
+                    throw WineRegistryError.registryCommandFailedWhileOnline(
+                        prefixPath: root.path,
+                        exitCode: result.lastExitCode,
+                        stderr: result.stderr
+                    )
+                }
             }
-        }
 
-        let userRegURL = root.appendingPathComponent("user.reg")
-        let existing = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        let value = disableGPUAccel ? "dword:00000000" : "dword:00000001"
-        var updated = WineRegistryEditor.upsertRegValue(
-            in: existing,
-            section: valveSteamSection,
-            key: gpuAccelWebViewsKey,
-            value: value
-        )
-        updated = WineRegistryEditor.upsertRegValue(
-            in: updated,
-            section: valveSteamSection,
-            key: gpuAccelWebViewsV3Key,
-            value: value
-        )
-        try updated.write(to: userRegURL, atomically: true, encoding: .utf8)
-        return disableGPUAccel
+            let userRegURL = root.appendingPathComponent("user.reg")
+            let value = disableGPUAccel ? "dword:00000000" : "dword:00000001"
+            try WineRegistryEditor.updateRegistryFile(at: userRegURL, createIfMissing: true) { existing in
+                WineRegistryEditor.applySectionMutations(
+                    in: existing,
+                    section: valveSteamSection,
+                    updates: [
+                        (gpuAccelWebViewsKey, value),
+                        (gpuAccelWebViewsV3Key, value),
+                    ]
+                )
+            }
+            return disableGPUAccel
+        }
     }
 
     /// Returns `true` iff `[Software\\Valve\\Steam]` sets `"GPUAccelWebViewsV3"=dword:00000000`
@@ -485,7 +490,8 @@ public enum SteamIsolationManager {
         let userRegURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
             .standardizedFileURL
             .appendingPathComponent("user.reg")
-        guard let text = try? String(contentsOf: userRegURL, encoding: .utf8) else {
+        let text = WineRegistryEditor.readRegistryFileIfExists(at: userRegURL)
+        guard !text.isEmpty else {
             return false
         }
         return parseGPUAccelWebViewsDisabled(userReg: text)
@@ -572,41 +578,42 @@ public enum SteamIsolationManager {
 
         // Update user.reg AppDefaults for steamwebhelper.exe directly (never affecting child 3D games).
         let userRegURL = root.appendingPathComponent("user.reg")
-        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
-        if dxvkDeployed {
-            userText = WineRegistryEditor.applySectionMutations(
-                in: userText,
-                section: appDefaultsSection,
-                updates: overrideStems.map { ("\"\($0)\"", "\"native,builtin\"") }
-            )
-        } else if mode == .inProcessDisableGPU {
-            // Without app-local DXVK, keep steamwebhelper.exe on builtin software rendering so it never hits GPU quirks.
-            userText = WineRegistryEditor.applySectionMutations(
-                in: userText,
-                section: appDefaultsSection,
-                updates: overrideStems.map { ("\"\($0)\"", "\"builtin\"") }
-            )
-        } else {
-            userText = WineRegistryEditor.applySectionMutations(
-                in: userText,
-                section: appDefaultsSection,
-                updates: [],
-                removals: Set(overrideStems.map { "\"\($0)\"" })
-            )
+        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            try WineRegistryEditor.updateRegistryFile(at: userRegURL, createIfMissing: true) { existingUser in
+                var userText = existingUser
+                if dxvkDeployed {
+                    userText = WineRegistryEditor.applySectionMutations(
+                        in: userText,
+                        section: appDefaultsSection,
+                        updates: overrideStems.map { ("\"\($0)\"", "\"native,builtin\"") }
+                    )
+                } else if mode == .inProcessDisableGPU {
+                    // Without app-local DXVK, keep steamwebhelper.exe on builtin software rendering so it never hits GPU quirks.
+                    userText = WineRegistryEditor.applySectionMutations(
+                        in: userText,
+                        section: appDefaultsSection,
+                        updates: overrideStems.map { ("\"\($0)\"", "\"builtin\"") }
+                    )
+                } else {
+                    userText = WineRegistryEditor.applySectionMutations(
+                        in: userText,
+                        section: appDefaultsSection,
+                        updates: [],
+                        removals: Set(overrideStems.map { "\"\($0)\"" })
+                    )
+                }
+                let gpuValue = disableGPUAccelWebViews ? "dword:00000000" : "dword:00000001"
+                userText = WineRegistryEditor.applySectionMutations(
+                    in: userText,
+                    section: valveSteamSection,
+                    updates: [
+                        (gpuAccelWebViewsKey, gpuValue),
+                        (gpuAccelWebViewsV3Key, gpuValue),
+                    ]
+                )
+                return userText
+            }
         }
-        userText = WineRegistryEditor.upsertRegValue(
-            in: userText,
-            section: valveSteamSection,
-            key: gpuAccelWebViewsKey,
-            value: disableGPUAccelWebViews ? "dword:00000000" : "dword:00000001"
-        )
-        userText = WineRegistryEditor.upsertRegValue(
-            in: userText,
-            section: valveSteamSection,
-            key: gpuAccelWebViewsV3Key,
-            value: disableGPUAccelWebViews ? "dword:00000000" : "dword:00000001"
-        )
-        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
 
         return SteamIsolationResult(
             dxvkIsolated: dxvkDeployed,

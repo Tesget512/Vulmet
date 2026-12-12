@@ -651,7 +651,13 @@ extension BackendService {
         let resolvedBottlePath = item.runnerMode == .crossoverBottle
             ? (bottleInfo?.bottlePath ?? resolveContainerRoot(prefixPath: nil, crossoverBottle: bottleName))
             : nil
-        let fallbackAppIcon = Bundle.main.resourceURL?.appendingPathComponent("AppIcon.icns")
+
+        if FileManager.default.fileExists(atPath: targetURL.path) {
+            _ = await runExecutableDirect(
+                path: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+                arguments: ["-u", targetURL.path]
+            )
+        }
 
         let bundleBuildResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
             do {
@@ -775,7 +781,7 @@ extension BackendService {
                     if effectiveHUD {
                         env["MTL_HUD_ENABLED"] = "1"
                     }
-                    for (k, v) in item.customEnv where k != "WINEDLLOVERRIDES" && !k.isEmpty {
+                    for (k, v) in item.customEnv where k != "WINEDLLOVERRIDES" && DesktopAppShortcutBuilder.isValidEnvironmentVariableKey(k) {
                         env[k] = v
                     }
                     let mergedOverrides = WineLaunchEnvironment.mergeDLLOverrides(
@@ -806,29 +812,6 @@ extension BackendService {
                 try fm.createDirectory(at: macOSURL, withIntermediateDirectories: true)
                 try fm.createDirectory(at: resURL, withIntermediateDirectories: true)
 
-                let shortID = String(item.id.uuidString.prefix(8)).lowercased()
-                let cleanTitle = item.title
-                    .replacingOccurrences(of: "\0", with: "")
-                    .replacingOccurrences(of: "\r", with: " ")
-                    .replacingOccurrences(of: "\n", with: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let bundleTitle = cleanTitle.isEmpty ? "VulmetApp" : cleanTitle
-                let plist: [String: Any] = [
-                    "CFBundleDevelopmentRegion": "en",
-                    "CFBundleExecutable": "launcher",
-                    "CFBundleIconFile": "AppIcon",
-                    "CFBundleIdentifier": "org.vulmet.app.shortcut.\(shortID)",
-                    "CFBundleInfoDictionaryVersion": "6.0",
-                    "CFBundleName": bundleTitle,
-                    "CFBundleDisplayName": bundleTitle,
-                    "CFBundlePackageType": "APPL",
-                    "CFBundleShortVersionString": "1.0",
-                    "CFBundleVersion": "1",
-                    "NSHighResolutionCapable": true,
-                ]
-                let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-                try plistData.write(to: contentsURL.appendingPathComponent("Info.plist"))
-
                 let script = DesktopAppShortcutBuilder.buildLauncherScript(shortcutInput)
                 let launcherURL = macOSURL.appendingPathComponent("launcher")
                 try script.write(to: launcherURL, atomically: true, encoding: .utf8)
@@ -845,16 +828,31 @@ extension BackendService {
 
         let icnsDest = resURL.appendingPathComponent("AppIcon.icns")
         await generateIcnsIcon(fromPath: item.iconPath, to: icnsDest)
-        await Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            if !fm.fileExists(atPath: icnsDest.path),
-               let appIcon = fallbackAppIcon,
-               fm.fileExists(atPath: appIcon.path) {
-                try? fm.copyItem(at: appIcon, to: icnsDest)
+
+        let shortID = String(item.id.uuidString.prefix(8)).lowercased()
+        let plistWriteResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let hasCustomIcon = FileManager.default.fileExists(atPath: icnsDest.path)
+                let plist = DesktopAppShortcutBuilder.buildInfoPlist(
+                    shortID: shortID,
+                    title: item.title,
+                    exePath: exe,
+                    hasCustomIcon: hasCustomIcon
+                )
+                let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                try plistData.write(to: contentsURL.appendingPathComponent("Info.plist"))
+                return .success(())
+            } catch {
+                return .failure(error)
             }
         }.value
+        if case .failure(let error) = plistWriteResult {
+            return .failure(error)
+        }
 
-        _ = await runExecutableDirect(path: "/usr/bin/codesign", arguments: ["--force", "--deep", "-s", "-", targetURL.path])
+        let launcherURL = macOSURL.appendingPathComponent("launcher")
+        _ = await runExecutableDirect(path: "/usr/bin/codesign", arguments: ["--force", "-s", "-", launcherURL.path])
+        _ = await runExecutableDirect(path: "/usr/bin/codesign", arguments: ["--force", "-s", "-", targetURL.path])
         return .success(targetURL)
     }
 

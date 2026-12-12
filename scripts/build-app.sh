@@ -14,7 +14,6 @@ CLI_DIR="${VULMET_CLI_DIR:-${PORT86_CLI_DIR:-}}"
 CANDIDATE=""
 INSTALL_APP=0
 INSTALL_DIR="/Applications"
-KEEP_DIST_APP=0
 
 usage() {
   cat >&2 <<'EOF'
@@ -25,9 +24,8 @@ Options:
   --cli-dir <dir>        Explicit CLI dir containing gptk-x86, gameportingtoolkit-x86, gptk-x86-doctor
   --out-dir <dir>        Output directory (default: ./dist)
   --candidate <label>    Optional lowercase candidate label
-  --install              Install signed .app to /Applications (or --install-dir) and clean up dist/*.app
+  --install              Atomically install signed .app to /Applications (or --install-dir) and refresh Launch Services
   --install-dir <dir>    Target directory for --install (default: /Applications)
-  --keep-dist-app        Keep dist/Vulmet.app after --install (default: remove to prevent duplicate icons)
   -h, --help             Show this help
 EOF
   exit 2
@@ -76,7 +74,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --keep-dist-app)
-      KEEP_DIST_APP=1
+      echo "build-app: warning: --keep-dist-app is ignored to prevent duplicate Spotlight/Launch Services .app entries" >&2
       shift
       ;;
     -h|--help)
@@ -103,10 +101,11 @@ fi
 
 # Never allow MinGW/Wine toolchains on PATH when building native macOS binaries.
 SYS_PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+SHORT_SHA=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
+COMMIT_COUNT=$(git -C "$REPO_ROOT" rev-list --count HEAD 2>/dev/null || echo "1")
 if [ -n "${RELEASE_VERSION:-}" ]; then
   VER="$RELEASE_VERSION"
 else
-  SHORT_SHA=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
   if DESCR=$(git -C "$REPO_ROOT" describe --tags --match 'v*' --dirty 2>/dev/null); then
     case "$DESCR" in
       *-*) VER="v0.1.0-preview-${SHORT_SHA}" ;;
@@ -118,7 +117,13 @@ else
 fi
 VER_SAFE=$(printf "%s" "$VER" | tr '/' '_')
 SHORT_VER=$(printf "%s" "$VER" | sed 's/^v//' | cut -d'-' -f1)
-[ -n "$SHORT_VER" ] || SHORT_VER="0.1.0"
+case "$SHORT_VER" in
+  ''|*[!0-9.]*) SHORT_VER="0.1.0" ;;
+esac
+case "$COMMIT_COUNT" in
+  ''|*[!0-9]*) COMMIT_COUNT="1" ;;
+esac
+BUNDLE_VERSION="${SHORT_VER}.${COMMIT_COUNT}"
 
 APP_NAME="Vulmet"
 APP_DISPLAY_NAME="$APP_NAME"
@@ -128,9 +133,21 @@ if [ -n "$CANDIDATE" ]; then
   BUNDLE_ID="$BUNDLE_ID.candidate.$CANDIDATE"
   VER_SAFE="$VER_SAFE-$CANDIDATE"
 fi
-APP_BUNDLE="$DIST_ROOT/${APP_DISPLAY_NAME}.app"
 ZIP_NAME="Vulmet-${VER_SAFE}-macos-x86_64.zip"
 ZIP_PATH="$DIST_ROOT/$ZIP_NAME"
+
+STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/vulmet-stage.XXXXXX")
+INSTALL_STAGE=""
+cleanup_staging() {
+  rm -rf "$STAGE_DIR"
+  if [ -n "$INSTALL_STAGE" ] && [ -d "$INSTALL_STAGE" ]; then
+    rm -rf "$INSTALL_STAGE"
+  fi
+}
+trap cleanup_staging EXIT
+APP_BUNDLE="$STAGE_DIR/${APP_DISPLAY_NAME}.app"
+TMP_ICON="$STAGE_DIR/icon"
+mkdir -p "$TMP_ICON"
 
 BUNDLED_WINETRICKS="$REPO_ROOT/Resources/tools/winetricks"
 if [ ! -f "$BUNDLED_WINETRICKS" ]; then
@@ -169,10 +186,7 @@ SWIFT_BIN=$(cd "$REPO_ROOT" && PATH="$SYS_PATH" xcrun -sdk macosx swift build -c
 [ -x "$SWIFT_BIN" ] || { echo "build-app: missing built executable $SWIFT_BIN" >&2; exit 1; }
 
 echo "[2/5] Generating AppIcon.icns..."
-TMP_ICON=$(mktemp -d "${TMPDIR:-/tmp}/vulmet-icon.XXXXXX")
-trap 'rm -rf "$TMP_ICON"' EXIT
 PATH="$SYS_PATH" xcrun -sdk macosx swift "$REPO_ROOT/scripts/make-app-icon.swift" "$TMP_ICON/AppIcon.icns"
-PATH="$SYS_PATH" "$REPO_ROOT/scripts/build-wine-app.sh" "$TMP_ICON/Wine.app"
 
 echo "[3/5] Assembling ${APP_BUNDLE}..."
 rm -rf "$APP_BUNDLE"
@@ -180,7 +194,6 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/share" "$A
 cp -p "$SWIFT_BIN" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp -p "$TMP_ICON/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-cp -R "$TMP_ICON/Wine.app" "$APP_BUNDLE/Contents/Resources/Wine.app"
 cp -p "$BUNDLED_WINETRICKS" "$APP_BUNDLE/Contents/Resources/tools/winetricks"
 chmod 755 "$APP_BUNDLE/Contents/Resources/tools/winetricks"
 if [ -f "$BUNDLED_GFX_PROBE" ]; then
@@ -254,7 +267,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${SHORT_VER}</string>
-    <key>CFBundleVersion</key><string>${VER_SAFE}</string>
+    <key>CFBundleVersion</key><string>${BUNDLE_VERSION}</string>
+    <key>VulmetBuildVersion</key><string>${VER_SAFE}</string>
+    <key>VulmetGitCommit</key><string>${SHORT_SHA}</string>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>CFBundleLocalizations</key>
     <array>
@@ -265,6 +280,13 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSHumanReadableCopyright</key><string>GPL-3.0-only (Combined bundle also carries GPL-3.0 / LGPL-2.1-or-later components)</string>
+EOF
+
+# Candidate builds omit document associations so Spotlight and Finder "Open With" never show duplicates.
+# Primary builds declare only .exe via macOS CoreTypes' exported com.microsoft.windows-executable (Alternate)
+# and never import UTIs for .bat/.cmd/.msi so text editors and archive tools remain default handlers.
+if [ -z "$CANDIDATE" ]; then
+cat >> "$APP_BUNDLE/Contents/Info.plist" <<'EOF'
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -275,100 +297,21 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
             <array>
                 <string>com.microsoft.windows-executable</string>
             </array>
-            <key>CFBundleTypeExtensions</key>
-            <array>
-                <string>exe</string>
-            </array>
-        </dict>
-        <dict>
-            <key>CFBundleTypeName</key><string>Windows Installer Package</string>
-            <key>CFBundleTypeRole</key><string>Viewer</string>
-            <key>LSHandlerRank</key><string>Alternate</string>
-            <key>LSItemContentTypes</key>
-            <array>
-                <string>com.microsoft.msi-installer</string>
-            </array>
-            <key>CFBundleTypeExtensions</key>
-            <array>
-                <string>msi</string>
-            </array>
-        </dict>
-        <dict>
-            <key>CFBundleTypeName</key><string>Windows Batch Script</string>
-            <key>CFBundleTypeRole</key><string>Viewer</string>
-            <key>LSHandlerRank</key><string>Alternate</string>
-            <key>LSItemContentTypes</key>
-            <array>
-                <string>com.microsoft.windows-batch-script</string>
-            </array>
-            <key>CFBundleTypeExtensions</key>
-            <array>
-                <string>bat</string>
-                <string>cmd</string>
-            </array>
         </dict>
     </array>
-    <key>UTImportedTypeDeclarations</key>
-    <array>
-        <dict>
-            <key>UTTypeIdentifier</key><string>com.microsoft.windows-executable</string>
-            <key>UTTypeDescription</key><string>Windows Executable</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.data</string>
-                <string>public.executable</string>
-            </array>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>exe</string>
-                </array>
-            </dict>
-        </dict>
-        <dict>
-            <key>UTTypeIdentifier</key><string>com.microsoft.msi-installer</string>
-            <key>UTTypeDescription</key><string>Windows Installer Package</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.data</string>
-            </array>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>msi</string>
-                </array>
-            </dict>
-        </dict>
-        <dict>
-            <key>UTTypeIdentifier</key><string>com.microsoft.windows-batch-script</string>
-            <key>UTTypeDescription</key><string>Windows Batch Script</string>
-            <key>UTTypeConformsTo</key>
-            <array>
-                <string>public.plain-text</string>
-                <string>public.script</string>
-            </array>
-            <key>UTTypeTagSpecification</key>
-            <dict>
-                <key>public.filename-extension</key>
-                <array>
-                    <string>bat</string>
-                    <string>cmd</string>
-                </array>
-            </dict>
-        </dict>
-    </array>
+EOF
+fi
+
+cat >> "$APP_BUNDLE/Contents/Info.plist" <<'EOF'
 </dict>
 </plist>
 EOF
 
 echo "[4/5] Ad-hoc signing bundle (inside-out)..."
-PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE/Contents/Resources/Wine.app"
 [ -n "$EMBED_DOCTOR" ] && PATH="$SYS_PATH" codesign --force -s - "$EMBED_DOCTOR"
 [ -n "$EMBED_WINEMETAL" ] && PATH="$SYS_PATH" codesign --force -s - "$EMBED_WINEMETAL"
+PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE"
-PATH="$SYS_PATH" codesign --verify --deep --strict "$APP_BUNDLE/Contents/Resources/Wine.app"
 [ -n "$EMBED_DOCTOR" ] && PATH="$SYS_PATH" codesign --verify --strict "$EMBED_DOCTOR"
 [ -n "$EMBED_WINEMETAL" ] && PATH="$SYS_PATH" codesign --verify --strict "$EMBED_WINEMETAL"
 PATH="$SYS_PATH" codesign --verify --deep --strict "$APP_BUNDLE"
@@ -382,21 +325,57 @@ ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
 )
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+# Never leave stale .app bundles inside dist/ (prevents duplicate Spotlight & Launch Services entries).
+for stale_dist_app in "$DIST_ROOT"/*.app; do
+  if [ -e "$stale_dist_app" ]; then
+    [ -x "$LSREGISTER" ] && "$LSREGISTER" -u "$stale_dist_app" >/dev/null 2>&1 || true
+    rm -rf "$stale_dist_app"
+  fi
+done
+
 INSTALLED_APP=""
 if [ "$INSTALL_APP" -eq 1 ]; then
   mkdir -p "$INSTALL_DIR"
   INSTALLED_APP="${INSTALL_DIR}/${APP_DISPLAY_NAME}.app"
-  echo "[6/6] Installing to $INSTALLED_APP and deduplicating LaunchServices..."
-  rm -rf "$INSTALLED_APP"
-  ditto "$APP_BUNDLE" "$INSTALLED_APP"
-  PATH="$SYS_PATH" codesign --verify --deep --strict "$INSTALLED_APP"
-  if [ "$KEEP_DIST_APP" -eq 0 ]; then
-    [ -x "$LSREGISTER" ] && "$LSREGISTER" -u "$APP_BUNDLE" >/dev/null 2>&1 || true
-    # Legacy cleanup: unregister any stale pre-rename dist/Port86.app LaunchServices entry.
-    [ -x "$LSREGISTER" ] && "$LSREGISTER" -u "$DIST_ROOT/Port86.app" >/dev/null 2>&1 || true
-    rm -rf "$APP_BUNDLE"
+  echo "[6/6] Atomically installing to $INSTALLED_APP and refreshing Launch Services..."
+  INSTALL_STAGE=$(mktemp -d "${INSTALL_DIR}/.${APP_NAME}.install.XXXXXX")
+  STAGED_TARGET="${INSTALL_STAGE}/${APP_DISPLAY_NAME}.app"
+  ditto "$APP_BUNDLE" "$STAGED_TARGET"
+  PATH="$SYS_PATH" codesign --verify --deep --strict "$STAGED_TARGET"
+
+  PREV_BACKUP="${INSTALL_STAGE}/previous.app"
+  if [ -e "$INSTALLED_APP" ]; then
+    mv "$INSTALLED_APP" "$PREV_BACKUP"
   fi
+  if mv "$STAGED_TARGET" "$INSTALLED_APP"; then
+    rm -rf "$INSTALL_STAGE"
+    INSTALL_STAGE=""
+  else
+    if [ -e "$PREV_BACKUP" ]; then
+      mv "$PREV_BACKUP" "$INSTALLED_APP" || true
+    fi
+    echo "build-app: atomic install failed for $INSTALLED_APP" >&2
+    exit 1
+  fi
+
+  PATH="$SYS_PATH" codesign --verify --deep --strict "$INSTALLED_APP"
   if [ -x "$LSREGISTER" ]; then
+    "$LSREGISTER" -u "$APP_BUNDLE" >/dev/null 2>&1 || true
+    "$LSREGISTER" -u "$DIST_ROOT/Vulmet.app" >/dev/null 2>&1 || true
+    "$LSREGISTER" -u "$DIST_ROOT/Port86.app" >/dev/null 2>&1 || true
+    "$LSREGISTER" -u "/Applications/Port86.app" >/dev/null 2>&1 || true
+    "$LSREGISTER" -u "$HOME/Applications/Port86.app" >/dev/null 2>&1 || true
+    if [ "$INSTALL_DIR" = "/Applications" ]; then
+      "$LSREGISTER" -u "$HOME/Applications/Vulmet.app" >/dev/null 2>&1 || true
+    fi
+    if [ -z "$CANDIDATE" ] && command -v mdfind >/dev/null 2>&1; then
+      mdfind "kMDItemCFBundleIdentifier == '${BUNDLE_ID}'" 2>/dev/null | while IFS= read -r other_app; do
+        if [ -n "$other_app" ] && [ "$other_app" != "$INSTALLED_APP" ]; then
+          "$LSREGISTER" -u "$other_app" >/dev/null 2>&1 || true
+        fi
+      done
+    fi
     "$LSREGISTER" -gc >/dev/null 2>&1 || true
     "$LSREGISTER" -f "$INSTALLED_APP" >/dev/null 2>&1 || true
   fi
@@ -406,7 +385,7 @@ echo "Vulmet App Ready:"
 if [ -n "$INSTALLED_APP" ]; then
   echo "  App    : $INSTALLED_APP"
 else
-  echo "  App    : $APP_BUNDLE"
+  echo "  App    : (not installed; pass --install to deploy to /Applications)"
 fi
 echo "  Zip    : $ZIP_PATH"
 echo "  SHA256 : $(cat "${ZIP_PATH}.sha256")"

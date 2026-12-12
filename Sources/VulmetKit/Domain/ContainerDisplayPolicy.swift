@@ -115,7 +115,7 @@ public enum ContainerDisplayPolicy {
     ) throws -> ContainerDisplayLaunchSyncResult {
         let root = try WineRegistryEditor.validatePrefixRoot(prefixPath)
         let userRegURL = root.appendingPathComponent("user.reg")
-        let userRegText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? ""
+        let userRegText = try WineRegistryEditor.readExistingRegistryFileIfExists(at: userRegURL)?.text ?? ""
         let metadata = WineFontManager.readPrefixMetadata(root: root)
 
         let configuredRetina = resolveConfiguredRetinaMode(

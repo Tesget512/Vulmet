@@ -186,7 +186,7 @@ final class PureSwiftCoreDecouplingTests: XCTestCase {
         var ureg = try String(contentsOf: prefix.appendingPathComponent("user.reg"), encoding: .utf8)
         var sreg = try String(contentsOf: prefix.appendingPathComponent("system.reg"), encoding: .utf8)
         XCTAssertEqual(WineRegistryEditor.readRegValue(in: ureg, section: "[Control Panel\\\\Desktop]", key: "\"LogPixels\""), "dword:00000078")
-        XCTAssertEqual(WineRegistryEditor.readRegValue(in: sreg, section: "[System\\\\CurrentControlSet\\\\Hardware Profiles\\\\Current\\\\Software\\\\Fonts]", key: "\"LogPixels\""), "dword:00000078")
+        XCTAssertEqual(WineRegistryEditor.readRegValue(in: sreg, section: "[System\\\\ControlSet001\\\\Hardware Profiles\\\\Current\\\\Software\\\\Fonts]", key: "\"LogPixels\""), "dword:00000078")
 
         // Apply RetinaMode ON (sync DPI 144)
         try WineRegistryEditor.applyRetinaMode(prefixPath: prefix.path, enabled: true, dpi: 144)

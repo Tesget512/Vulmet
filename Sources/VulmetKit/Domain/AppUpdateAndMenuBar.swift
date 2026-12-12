@@ -140,6 +140,11 @@ public enum AppUpdateChecker {
     public static let releasesPageURL = URL(string: "https://github.com/Tesget512/Vulmet/releases")!
 
     public static func currentAppVersion(bundle: Bundle = .main) -> String {
+        let buildVer = (bundle.infoDictionary?["VulmetBuildVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let buildVer, !buildVer.isEmpty, AppVersion(parsing: buildVer) != nil {
+            return buildVer
+        }
         let bundleVer = (bundle.infoDictionary?["CFBundleVersion"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let bundleVer, !bundleVer.isEmpty, AppVersion(parsing: bundleVer) != nil {

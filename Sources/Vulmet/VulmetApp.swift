@@ -182,20 +182,74 @@ final class OpenURLRouter {
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var backendService: BackendService?
+    var openMainWindow: (() -> Void)?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
     func application(_ sender: NSApplication, open urls: [URL]) {
-        Task { @MainActor in
-            OpenURLRouter.shared.receive(urls)
-        }
+        OpenURLRouter.shared.receive(urls)
+        _ = ensureMainWindowVisible(in: sender)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !flag else { return true }
+        return !ensureMainWindowVisible(in: sender)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        let menuBarEnabled = AppTerminationPolicy.isMenuBarEnabled()
+        let hasActiveOperations: Bool
+        let hasActiveDownloads: Bool
+        let hasRunningSessions: Bool
+        if let service = backendService {
+            hasActiveOperations = !service.operations.active.isEmpty
+                || service.hasActiveOperation
+                || service.isInstallingApp
+                || service.isSteamBusy
+                || service.installerProcess != nil
+            hasActiveDownloads = service.isDownloadingEngine
+                || service.isInstallingLayer
+                || service.activeDownloadTask != nil
+                || service.activeDownloadOperationID != nil
+            hasRunningSessions = service.sessionLogStore.hasRunningSessions
+                || service.sessionLogStore.appSessions.values.contains(where: \.isRunning)
+                || !service.sessionLogStore.liveDetectedRunningItemIDs.isEmpty
+                || !service.sessionProcesses.isEmpty
+        } else {
+            hasActiveOperations = false
+            hasActiveDownloads = false
+            hasRunningSessions = false
+        }
+        return AppTerminationPolicy.shouldTerminateAfterLastWindowClosed(
+            menuBarEnabled: menuBarEnabled,
+            hasActiveOperations: hasActiveOperations,
+            hasActiveDownloads: hasActiveDownloads,
+            hasRunningSessions: hasRunningSessions
+        )
+    }
+
+    private func ensureMainWindowVisible(in app: NSApplication) -> Bool {
+        app.activate(ignoringOtherApps: true)
+        if let existing = app.windows.first(where: { $0.canBecomeMain && $0.isVisible }) {
+            existing.makeKeyAndOrderFront(nil)
+            return true
+        }
+        if let minimized = app.windows.first(where: { $0.canBecomeMain && $0.isMiniaturized }) {
+            minimized.deminiaturize(nil)
+            minimized.makeKeyAndOrderFront(nil)
+            return true
+        }
+        if let openMainWindow {
+            openMainWindow()
+            return true
+        }
+        return false
     }
 }
 
@@ -238,6 +292,7 @@ struct VulmetApp: App {
     var body: some Scene {
         WindowGroup("Vulmet", id: "main") {
             MainWindowView(
+                appDelegate: appDelegate,
                 service: service,
                 libraryStore: libraryStore,
                 selectedRoute: $selectedRoute
@@ -308,10 +363,12 @@ struct VulmetApp: App {
 }
 
 private struct MainWindowView: View {
+    let appDelegate: AppDelegate
     @ObservedObject var service: BackendService
     @ObservedObject var libraryStore: LibraryStore
     @Binding var selectedRoute: AppRoute?
     @EnvironmentObject private var l10n: L10n
+    @Environment(\.openWindow) private var openWindow
 
     @State private var routeMountState = RouteMountState<AppRoute>(initialRoute: .library)
     @StateObject private var libraryToolbar = LibraryToolbarCoordinator()
@@ -444,7 +501,13 @@ private struct MainWindowView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 900, minHeight: 620)
+        .onAppear {
+            appDelegate.backendService = service
+            appDelegate.openMainWindow = { openWindow(id: "main") }
+        }
         .task {
+            appDelegate.backendService = service
+            appDelegate.openMainWindow = { openWindow(id: "main") }
             OpenURLRouter.shared.handler = { urls in
                 service.handleIncomingURLs(urls)
             }

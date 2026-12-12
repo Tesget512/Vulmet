@@ -335,4 +335,250 @@ final class ContainerProcessMonitorTests: XCTestCase {
         let onlySteamService = filtered.filter { $0.pid == 701 }
         XCTAssertTrue(LibraryItemProcessMatcher.matchProcesses(for: steamItem, in: onlySteamService).isEmpty)
     }
+
+    func testCollectAllPIDsTreatsReturnValueAsPIDCountNotByteCount() {
+        let expectedPIDs: [Int32] = [101, 202, 303, 404]
+        var observedByteSizes: [Int32] = []
+
+        let collected = ContainerProcessMonitor.collectAllPIDs(
+            maxAttempts: 3,
+            initialPadding: 4,
+            probeCount: { Int32(expectedPIDs.count) },
+            fillBuffer: { buffer, byteSize in
+                observedByteSizes.append(byteSize)
+                let slotCapacity = Int(byteSize) / MemoryLayout<Int32>.stride
+                let countToWrite = min(slotCapacity, expectedPIDs.count)
+                for idx in 0..<countToWrite {
+                    buffer[idx] = expectedPIDs[idx]
+                }
+                return Int32(countToWrite)
+            }
+        )
+
+        XCTAssertEqual(observedByteSizes, [Int32(8 * MemoryLayout<Int32>.stride)])
+        XCTAssertEqual(collected, expectedPIDs)
+    }
+
+    func testCollectAllPIDsRetriesWithExpandedBufferWhenFilled() {
+        let allPIDs: [Int32] = (1...300).map { Int32(1000 + $0) }
+        var probeCalls = 0
+        var observedCapacities: [Int] = []
+
+        let collected = ContainerProcessMonitor.collectAllPIDs(
+            maxAttempts: 4,
+            initialPadding: 0,
+            probeCount: {
+                probeCalls += 1
+                // Simulate stale initial probe returning far fewer PIDs than currently active.
+                return probeCalls == 1 ? 4 : 4
+            },
+            fillBuffer: { buffer, byteSize in
+                let slotCapacity = Int(byteSize) / MemoryLayout<Int32>.stride
+                observedCapacities.append(slotCapacity)
+                let countToWrite = min(slotCapacity, allPIDs.count)
+                for idx in 0..<countToWrite {
+                    buffer[idx] = allPIDs[idx]
+                }
+                return Int32(countToWrite)
+            }
+        )
+
+        XCTAssertEqual(collected, allPIDs)
+        XCTAssertEqual(observedCapacities.count, 3)
+        XCTAssertEqual(observedCapacities[0], 4)
+        XCTAssertGreaterThan(observedCapacities[1], observedCapacities[0])
+        XCTAssertGreaterThan(observedCapacities[2], observedCapacities[1])
+        XCTAssertGreaterThan(observedCapacities[2], allPIDs.count)
+    }
+
+    func testCollectAllPIDsLiveIncludesCurrentProcess() {
+        let livePIDs = ContainerProcessMonitor.collectAllPIDs()
+        XCTAssertFalse(livePIDs.isEmpty)
+        XCTAssertTrue(
+            livePIDs.contains(getpid()),
+            "Current process PID \(getpid()) should be discovered by collectAllPIDs()"
+        )
+    }
+
+    func testParseKernProcArgs2HandlesUnalignedDataSlice() {
+        var payload = Data()
+        var argc: Int32 = 2
+        withUnsafeBytes(of: &argc) { payload.append(contentsOf: $0) }
+        payload.append(contentsOf: "/opt/wine/bin/wine64\0\0".utf8)
+        payload.append(contentsOf: "C:\\Games\\Sample.exe\0".utf8)
+        payload.append(contentsOf: "-fullscreen\0".utf8)
+        payload.append(contentsOf: "WINEPREFIX=/Users/tester/Prefixes/Main\0\0".utf8)
+
+        for misalignment in [1, 2, 3] {
+            var padded = Data(repeating: 0xAB, count: misalignment)
+            padded.append(payload)
+            let slice = padded.dropFirst(misalignment)
+
+            let parsed = ContainerProcessMonitor.parseKernProcArgs2(slice)
+            XCTAssertNotNil(parsed, "Failed to parse unaligned Data slice at offset \(misalignment)")
+            XCTAssertEqual(parsed?.executablePath, "/opt/wine/bin/wine64")
+            XCTAssertEqual(parsed?.arguments, ["C:\\Games\\Sample.exe", "-fullscreen"])
+            XCTAssertEqual(parsed?.environment["WINEPREFIX"], "/Users/tester/Prefixes/Main")
+        }
+    }
+
+    func testMapByNormalizedPrefixPathDeduplicatesSymlinkCollisionsKeepingFirst() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("vulmet-prefix-map-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let realPrefix = tempRoot.appendingPathComponent("RealContainer", isDirectory: true)
+        try fm.createDirectory(at: realPrefix, withIntermediateDirectories: true)
+        let symlinkPrefix = tempRoot.appendingPathComponent("AliasContainer", isDirectory: true)
+        try fm.createSymbolicLink(at: symlinkPrefix, withDestinationURL: realPrefix)
+
+        struct DummyPrefix: Equatable {
+            let label: String
+            let path: String
+        }
+
+        let entries = [
+            DummyPrefix(label: "first-symlink", path: symlinkPrefix.path),
+            DummyPrefix(label: "second-real", path: realPrefix.path),
+            DummyPrefix(label: "third-trailing-slash", path: realPrefix.path + "/"),
+            DummyPrefix(label: "empty-ignored", path: "   "),
+        ]
+
+        let mapped = ContainerProcessMonitor.mapByNormalizedPrefixPath(entries, path: \.path)
+        let canonicalKey = ContainerProcessMonitor.normalizePrefixPath(realPrefix.path)
+
+        XCTAssertEqual(mapped.count, 1)
+        XCTAssertEqual(mapped[canonicalKey]?.label, "first-symlink")
+    }
+
+    func testSteamInstallDirectoryCacheHitsWhenUnchangedAndRefreshesOnMtimeOrContentChange() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("vulmet-steam-cache-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let prefix = tempRoot.appendingPathComponent("SteamPrefix", isDirectory: true)
+        let steamRoot = prefix.appendingPathComponent("drive_c/Program Files (x86)/Steam", isDirectory: true)
+        let steamApps = steamRoot.appendingPathComponent("steamapps", isDirectory: true)
+        let commonDir = steamApps.appendingPathComponent("common", isDirectory: true)
+        let initialGameDir = commonDir.appendingPathComponent("Hollow Knight", isDirectory: true)
+        try fm.createDirectory(at: initialGameDir, withIntermediateDirectories: true)
+        try Data().write(to: steamRoot.appendingPathComponent("Steam.exe"))
+
+        let vdfURL = steamApps.appendingPathComponent("libraryfolders.vdf")
+        try "\"libraryfolders\"\n{\n}\n".write(to: vdfURL, atomically: true, encoding: .utf8)
+
+        let manifestURL = steamApps.appendingPathComponent("appmanifest_367520.acf")
+        let initialManifest = """
+        "AppState"
+        {
+            "appid" "367520"
+            "name" "Hollow Knight"
+            "installdir" "Hollow Knight"
+        }
+        """
+        try initialManifest.write(to: manifestURL, atomically: true, encoding: .utf8)
+
+        let prefixAlias = tempRoot.appendingPathComponent("SteamPrefixAlias", isDirectory: true)
+        try fm.createSymbolicLink(at: prefixAlias, withDestinationURL: prefix)
+
+        let cache = SteamInstallDirectoryCache()
+
+        // 1) Initial lookup resolves from disk.
+        XCTAssertEqual(
+            cache.resolveInstallDirName(appID: "367520", prefixPath: prefix.path),
+            "Hollow Knight"
+        )
+        XCTAssertEqual(cache.diskResolutionCount, 1)
+
+        // 2) Repeat lookup with unchanged mtime hits cache (including via symlinked prefix alias).
+        XCTAssertEqual(
+            cache.resolveInstallDirName(appID: "367520", prefixPath: prefix.path),
+            "Hollow Knight"
+        )
+        XCTAssertEqual(
+            cache.resolveInstallDirName(appID: "367520", prefixPath: prefixAlias.path),
+            "Hollow Knight"
+        )
+        XCTAssertEqual(cache.diskResolutionCount, 1)
+
+        // 3) Manifest content + mtime update invalidates cache and returns new installdir.
+        let updatedGameDir = commonDir.appendingPathComponent("Hollow Knight Silksong", isDirectory: true)
+        try fm.createDirectory(at: updatedGameDir, withIntermediateDirectories: true)
+        let updatedManifest = """
+        "AppState"
+        {
+            "appid" "367520"
+            "name" "Hollow Knight"
+            "installdir" "Hollow Knight Silksong"
+        }
+        """
+        try updatedManifest.write(to: manifestURL, atomically: true, encoding: .utf8)
+        let bumpedTime1 = Date().addingTimeInterval(10)
+        try fm.setAttributes([.modificationDate: bumpedTime1], ofItemAtPath: manifestURL.path)
+
+        XCTAssertEqual(
+            cache.resolveInstallDirName(appID: "367520", prefixPath: prefix.path),
+            "Hollow Knight Silksong"
+        )
+        XCTAssertEqual(cache.diskResolutionCount, 2)
+
+        // 4) Pure mtime touch without content change triggers refresh, then subsequent lookup caches again.
+        let bumpedTime2 = Date().addingTimeInterval(20)
+        try fm.setAttributes([.modificationDate: bumpedTime2], ofItemAtPath: manifestURL.path)
+
+        XCTAssertEqual(
+            cache.resolveInstallDirName(appID: "367520", prefixPath: prefix.path),
+            "Hollow Knight Silksong"
+        )
+        XCTAssertEqual(cache.diskResolutionCount, 3)
+        XCTAssertEqual(
+            cache.resolveInstallDirName(appID: "367520", prefixPath: prefix.path),
+            "Hollow Knight Silksong"
+        )
+        XCTAssertEqual(cache.diskResolutionCount, 3)
+
+        // 5) Missing game caches negative result until libraryfolders.vdf is updated to point to an extra library.
+        XCTAssertNil(cache.resolveInstallDirName(appID: "999999", prefixPath: prefix.path))
+        XCTAssertEqual(cache.diskResolutionCount, 4)
+        XCTAssertNil(cache.resolveInstallDirName(appID: "999999", prefixPath: prefix.path))
+        XCTAssertEqual(cache.diskResolutionCount, 4)
+
+        let extraLib = tempRoot.appendingPathComponent("ExtraSteamLib", isDirectory: true)
+        let extraSteamApps = extraLib.appendingPathComponent("steamapps", isDirectory: true)
+        let extraGameDir = extraSteamApps.appendingPathComponent("common/ExtraGame", isDirectory: true)
+        try fm.createDirectory(at: extraGameDir, withIntermediateDirectories: true)
+        let extraManifest = """
+        "AppState"
+        {
+            "appid" "999999"
+            "installdir" "ExtraGame"
+        }
+        """
+        try extraManifest.write(
+            to: extraSteamApps.appendingPathComponent("appmanifest_999999.acf"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let updatedVDF = """
+        "libraryfolders"
+        {
+            "0"
+            {
+                "path" "\(extraLib.path)"
+            }
+        }
+        """
+        try updatedVDF.write(to: vdfURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(30)], ofItemAtPath: vdfURL.path)
+
+        XCTAssertEqual(
+            cache.resolveInstallDirName(appID: "999999", prefixPath: prefix.path),
+            "ExtraGame"
+        )
+        XCTAssertEqual(cache.diskResolutionCount, 5)
+    }
 }

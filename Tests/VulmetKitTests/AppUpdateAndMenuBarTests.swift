@@ -98,4 +98,67 @@ final class AppUpdateAndMenuBarTests: XCTestCase {
         XCTAssertTrue(snap.recentItems[0].displayTitle.hasSuffix("…"))
         XCTAssertFalse(snap.recentItems.contains(where: { $0.fullTitle == "Recent 6 (Should Drop)" }))
     }
+
+    func testAppTerminationPolicyRespectsMenuBarKeepAliveAndActiveWork() {
+        // Menu bar enabled always keeps app alive on last window close.
+        XCTAssertFalse(AppTerminationPolicy.shouldTerminateAfterLastWindowClosed(
+            menuBarEnabled: true,
+            hasActiveOperations: false,
+            hasActiveDownloads: false,
+            hasRunningSessions: false
+        ))
+        XCTAssertFalse(AppTerminationPolicy.shouldTerminateAfterLastWindowClosed(
+            menuBarEnabled: true,
+            hasActiveOperations: true,
+            hasActiveDownloads: true,
+            hasRunningSessions: true
+        ))
+
+        // Menu bar disabled still keeps app alive while any operation, download, or session is active.
+        XCTAssertFalse(AppTerminationPolicy.shouldTerminateAfterLastWindowClosed(
+            menuBarEnabled: false,
+            hasActiveOperations: true,
+            hasActiveDownloads: false,
+            hasRunningSessions: false
+        ))
+        XCTAssertFalse(AppTerminationPolicy.shouldTerminateAfterLastWindowClosed(
+            menuBarEnabled: false,
+            hasActiveOperations: false,
+            hasActiveDownloads: true,
+            hasRunningSessions: false
+        ))
+        XCTAssertFalse(AppTerminationPolicy.shouldTerminateAfterLastWindowClosed(
+            menuBarEnabled: false,
+            hasActiveOperations: false,
+            hasActiveDownloads: false,
+            hasRunningSessions: true
+        ))
+
+        // Only terminate when menu bar keep-alive is disabled AND completely idle.
+        XCTAssertTrue(AppTerminationPolicy.shouldTerminateAfterLastWindowClosed(
+            menuBarEnabled: false,
+            hasActiveOperations: false,
+            hasActiveDownloads: false,
+            hasRunningSessions: false
+        ))
+    }
+
+    func testAppTerminationPolicyMenuBarDefaultMatchesAppStorage() throws {
+        let suiteName = "org.vulmet.tests.termination.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Unset UserDefaults key must default to true (matching @AppStorage in VulmetApp/GeneralSettingsView).
+        XCTAssertTrue(AppTerminationPolicy.isMenuBarEnabled(in: defaults))
+
+        // Legacy key fallback is respected when canonical key is unset.
+        defaults.set(false, forKey: VulmetDefaults.Keys.legacyMenuBarEnabled)
+        XCTAssertFalse(AppTerminationPolicy.isMenuBarEnabled(in: defaults))
+
+        // Canonical key takes precedence.
+        defaults.set(true, forKey: VulmetDefaults.Keys.menuBarEnabled)
+        XCTAssertTrue(AppTerminationPolicy.isMenuBarEnabled(in: defaults))
+        defaults.set(false, forKey: VulmetDefaults.Keys.menuBarEnabled)
+        XCTAssertFalse(AppTerminationPolicy.isMenuBarEnabled(in: defaults))
+    }
 }

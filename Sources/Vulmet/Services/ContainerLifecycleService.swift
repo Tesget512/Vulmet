@@ -291,9 +291,16 @@ extension BackendService {
         noWinetricks: Bool = true,
         retinaMode: Bool? = nil
     ) async -> PrefixSummary? {
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else {
-            lastError = "Prefix name is required."
+        let cleanName: String
+        let targetURL: URL
+        do {
+            cleanName = try PrefixPathValidation.validateContainerName(name)
+            targetURL = try PrefixPathValidation.validatedManagedPrefixURL(
+                name: cleanName,
+                managedPrefixesRoot: defaultPrefixesRoot
+            )
+        } catch {
+            lastError = error.localizedDescription
             return nil
         }
         let trimmedRequestedRoot = wineRoot.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -308,8 +315,6 @@ extension BackendService {
         let effectiveDPI = defaultRetina
             ? ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: true, currentDPI: dpi)
             : dpi
-        let safeFolder = cleanName.replacingOccurrences(of: "/", with: "_")
-        let targetURL = defaultPrefixesRoot.appendingPathComponent(safeFolder, isDirectory: true)
         let targetPath = targetURL.path
 
         lastError = nil

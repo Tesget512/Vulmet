@@ -251,10 +251,17 @@ final class WineRegistryCommandTests: XCTestCase {
         XCTAssertEqual(
             WineRegistryEditor.readRegValue(
                 in: sysReg,
-                section: "[System\\\\CurrentControlSet\\\\Hardware Profiles\\\\Current\\\\Software\\\\Fonts]",
+                section: "[System\\\\ControlSet001\\\\Hardware Profiles\\\\Current\\\\Software\\\\Fonts]",
                 key: "\"LogPixels\""
             ),
             "dword:00000090"
+        )
+        XCTAssertNil(
+            WineRegistryEditor.readRegValue(
+                in: sysReg,
+                section: "[System\\\\CurrentControlSet\\\\Hardware Profiles\\\\Current\\\\Software\\\\Fonts]",
+                key: "\"LogPixels\""
+            )
         )
         XCTAssertEqual(WineRegistryEditor.parseWinver(userReg: userReg, systemReg: sysReg), "win11")
         let overrides = WineRegistryEditor.readSectionValues(in: userReg, section: "[Software\\\\Wine\\\\DllOverrides]")
@@ -374,5 +381,173 @@ final class WineRegistryCommandTests: XCTestCase {
         """.write(to: userRegURL, atomically: true, encoding: .utf8)
         let third = try WineRegistryEditor.ensureCrashDialogDisabled(prefixPath: prefix.path)
         XCTAssertFalse(third)
+    }
+
+    func testOnlinePrefixSkipsWineserverFlushAndSucceedsImmediately() throws {
+        let binDir = tempRoot.appendingPathComponent("online-engine/bin", isDirectory: true)
+        let wineBin = binDir.appendingPathComponent("wine")
+        let wineserverBin = binDir.appendingPathComponent("wineserver")
+        let prefixDir = tempRoot.appendingPathComponent("online-prefix", isDirectory: true)
+        let wineLog = tempRoot.appendingPathComponent("online-wine.log")
+        let wsMarker = tempRoot.appendingPathComponent("wineserver-was-called.marker")
+        try FileManager.default.createDirectory(at: prefixDir, withIntermediateDirectories: true)
+
+        try makeExecutableScript(
+            at: wineBin,
+            body: """
+            #!/bin/sh
+            printf '%s\\n' "$*" >> "\(wineLog.path)"
+            exit 0
+            """
+        )
+        try makeExecutableScript(
+            at: wineserverBin,
+            body: """
+            #!/bin/sh
+            touch "\(wsMarker.path)"
+            sleep 30
+            exit 0
+            """
+        )
+
+        let engine = try XCTUnwrap(
+            WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBin.path,
+                wineserverPath: wineserverBin.path
+            )
+        )
+        let start = Date()
+        let result = WineRegistryCommandRunner.execute(
+            plan: WineRegistryCommandPlan.dpiPlan(dpi: 144),
+            prefixPath: prefixDir.path,
+            engine: engine,
+            timeoutSeconds: 10,
+            isPrefixOnline: { _ in true }
+        )
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertTrue(result.succeeded)
+        XCTAssertEqual(result.executedCommands, 2)
+        XCTAssertFalse(result.flushedWineserver)
+        XCTAssertTrue(result.skippedWineserverFlushBecauseOnline)
+        XCTAssertEqual(result.lastExitCode, 0)
+        XCTAssertLessThan(elapsed, 3.0, "Online prefix must skip blocking wineserver -w immediately")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: wsMarker.path),
+            "wineserver -w must not be invoked when prefix is already online"
+        )
+    }
+
+    func testWineserverFlushTimeoutDoesNotReportRegAddFailureOrTriggerDirectWrite() throws {
+        let binDir = tempRoot.appendingPathComponent("timeout-engine/bin", isDirectory: true)
+        let wineBin = binDir.appendingPathComponent("wine")
+        let wineserverBin = binDir.appendingPathComponent("wineserver")
+        let prefixDir = tempRoot.appendingPathComponent("timeout-prefix", isDirectory: true)
+        try FileManager.default.createDirectory(at: prefixDir, withIntermediateDirectories: true)
+
+        let userRegURL = prefixDir.appendingPathComponent("user.reg")
+        let sentinelContent = "WINE REGISTRY Version 2\n\n[Control Panel\\\\Desktop]\n\"Sentinel\"=\"keep-untouched\"\n"
+        try sentinelContent.write(to: userRegURL, atomically: true, encoding: .utf8)
+
+        try makeExecutableScript(at: wineBin, body: "#!/bin/sh\nexit 0\n")
+        try makeExecutableScript(at: wineserverBin, body: "#!/bin/sh\nsleep 15\nexit 0\n")
+
+        let engine = try XCTUnwrap(
+            WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBin.path,
+                wineserverPath: wineserverBin.path
+            )
+        )
+
+        let start = Date()
+        let result = WineRegistryCommandRunner.execute(
+            plan: WineRegistryCommandPlan.dpiPlan(dpi: 144),
+            prefixPath: prefixDir.path,
+            engine: engine,
+            timeoutSeconds: 5.0,
+            flushTimeoutSeconds: 0.4,
+            isPrefixOnline: { _ in false }
+        )
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertTrue(result.succeeded, "wineserver -w timeout must NOT fail a succeeded reg add plan")
+        XCTAssertEqual(result.executedCommands, 2)
+        XCTAssertFalse(result.flushedWineserver)
+        XCTAssertFalse(result.skippedWineserverFlushBecauseOnline)
+        XCTAssertEqual(result.lastExitCode, 0)
+        XCTAssertLessThan(elapsed, 4.0)
+
+        // Direct `.reg` file on disk must remain untouched (no dirty-disk overwrite fallback).
+        let diskAfter = try String(contentsOf: userRegURL, encoding: .utf8)
+        XCTAssertEqual(diskAfter, sentinelContent)
+    }
+
+    func testPerPrefixLockSerializesConcurrentCommandExecutionsAcrossSymlinkAliases() throws {
+        let binDir = tempRoot.appendingPathComponent("serial-engine/bin", isDirectory: true)
+        let wineBin = binDir.appendingPathComponent("wine")
+        let prefixDir = tempRoot.appendingPathComponent("serial-prefix", isDirectory: true)
+        let aliasURL = tempRoot.appendingPathComponent("serial-prefix-alias")
+        let traceLog = tempRoot.appendingPathComponent("serial-trace.log")
+        try FileManager.default.createDirectory(at: prefixDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: aliasURL, withDestinationURL: prefixDir)
+
+        try makeExecutableScript(
+            at: wineBin,
+            body: """
+            #!/bin/sh
+            TAG="$1"
+            printf 'BEGIN:%s\\n' "$TAG" >> "\(traceLog.path)"
+            sleep 0.2
+            printf 'END:%s\\n' "$TAG" >> "\(traceLog.path)"
+            exit 0
+            """
+        )
+
+        let engine = try XCTUnwrap(
+            WineRegistryEngineConfig.resolve(wineBinaryPath: wineBin.path)
+        )
+
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "test.regcmd.concurrent", attributes: .concurrent)
+        let paths = [prefixDir.path, aliasURL.path + "/"]
+        let tags = ["A", "B"]
+
+        for idx in 0..<2 {
+            group.enter()
+            queue.async {
+                let plan = WineRegistryCommandPlan(
+                    wineInvocations: [[tags[idx]]],
+                    flushWithWineserver: false
+                )
+                let res = WineRegistryCommandRunner.execute(
+                    plan: plan,
+                    prefixPath: paths[idx],
+                    engine: engine,
+                    isPrefixOnline: { _ in false }
+                )
+                XCTAssertTrue(res.succeeded)
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 10.0), .success)
+
+        let events = try String(contentsOf: traceLog, encoding: .utf8)
+            .components(separatedBy: .newlines)
+            .filter { !$0.isEmpty }
+        XCTAssertEqual(events.count, 4)
+        let validOrder1 = ["BEGIN:A", "END:A", "BEGIN:B", "END:B"]
+        let validOrder2 = ["BEGIN:B", "END:B", "BEGIN:A", "END:A"]
+        XCTAssertTrue(
+            events == validOrder1 || events == validOrder2,
+            "Expected non-interleaved serialized execution, got \(events)"
+        )
+
+        // Verify re-entrant lock acquisition on the same thread does not deadlock.
+        let nestedResult = WineRegistryCommandRunner.withPrefixLock(prefixPath: prefixDir.path) {
+            WineRegistryCommandRunner.withPrefixLock(prefixPath: aliasURL.path) {
+                42
+            }
+        }
+        XCTAssertEqual(nestedResult, 42)
     }
 }

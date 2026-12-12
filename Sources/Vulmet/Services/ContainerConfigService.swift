@@ -58,7 +58,8 @@ extension BackendService {
 
     nonisolated static func readPrefixGamepadModeSync(prefixPath: String) -> GamepadInputMode {
         let sysRegURL = URL(fileURLWithPath: prefixPath, isDirectory: true).appendingPathComponent("system.reg")
-        guard let text = try? String(contentsOf: sysRegURL, encoding: .utf8) else {
+        let text = WineRegistryEditor.readRegistryFileIfExists(at: sysRegURL)
+        guard !text.isEmpty else {
             return .auto
         }
         return GamepadConfig.parseMode(fromSystemReg: text)
@@ -126,7 +127,9 @@ extension BackendService {
             currentDPI = summary.dpi
         } else {
             currentDPI = await Task.detached(priority: .userInitiated) {
-                let ureg = (try? String(contentsOf: URL(fileURLWithPath: targetRoot).appendingPathComponent("user.reg"), encoding: .utf8)) ?? ""
+                let ureg = WineRegistryEditor.readRegistryFileIfExists(
+                    at: URL(fileURLWithPath: targetRoot).appendingPathComponent("user.reg")
+                )
                 return Self.parseRegLogPixels(ureg) ?? 96
             }.value
         }

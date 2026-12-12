@@ -127,12 +127,27 @@ extension BackendService {
 
         // 1. Vulmet managed Engines directory
         let enginesDir = supportDir.appendingPathComponent("Engines", isDirectory: true)
+        if fm.fileExists(atPath: enginesDir.path) {
+            WineEngineBundleNormalizer.ensureEnginesNoIndexMarker(enginesRoot: enginesDir)
+        }
         if let entries = try? fm.contentsOfDirectory(
             at: enginesDir,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) {
-            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            for rawEntry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                // Auto-migrate any legacy `.app` shell inside Vulmet's managed Engines/ root into
+                // a plain directory (`engine/` + `frameworks/`) so Spotlight and Launch Services
+                // never pick up nested Wine `.app` bundles.
+                let entry: URL
+                if let normalized = try? WineEngineBundleNormalizer.normalizeExtractedEngineDirectory(
+                    at: rawEntry,
+                    enginesRoot: enginesDir
+                ) {
+                    entry = normalized.destinationDir
+                } else {
+                    entry = rawEntry
+                }
                 let newMetaFile = entry.appendingPathComponent("vulmet-engine.json")
                 // Legacy compatibility: discover Wine engines packaged with `port86-engine.json`.
                 let legacyMetaFile = entry.appendingPathComponent("port86-engine.json")
@@ -194,6 +209,8 @@ extension BackendService {
                     where sub.pathExtension.lowercased() == "app" {
                         let nestedWineRoot = sub.appendingPathComponent("Contents/Resources/wine", isDirectory: true)
                         if findWineBinary(in: nestedWineRoot) != nil {
+                            let nestedFW = sub.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+                            let resolvedNestedFW = fm.fileExists(atPath: nestedFW.path) ? nestedFW.path : nil
                             let appBaseName = sub.deletingPathExtension().lastPathComponent
                             registerEngine(
                                 name: "\(appBaseName) (\(entry.lastPathComponent))",
@@ -202,7 +219,7 @@ extension BackendService {
                                 version: entry.lastPathComponent,
                                 source: "vulmet",
                                 explicitFlavor: nil,
-                                frameworksDir: nil,
+                                frameworksDir: resolvedNestedFW,
                                 license: "LGPL-2.1+",
                                 sha256: nil,
                                 engineId: entry.lastPathComponent
@@ -385,7 +402,7 @@ extension BackendService {
             for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: entry.path, isDirectory: &isDir), isDir.boolValue {
-                    let std = entry.standardizedFileURL.path
+                    let std = ContainerProcessMonitor.normalizePrefixPath(entry.path)
                     if seenPaths.insert(std).inserted {
                         candidateDirs.append(entry)
                     }
@@ -399,7 +416,7 @@ extension BackendService {
             let url = URL(fileURLWithPath: trimmed, isDirectory: true)
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                let std = url.standardizedFileURL.path
+                let std = ContainerProcessMonitor.normalizePrefixPath(url.path)
                 if seenPaths.insert(std).inserted {
                     candidateDirs.append(url)
                 }
@@ -418,8 +435,8 @@ extension BackendService {
         let systemRegURL = dir.appendingPathComponent("system.reg")
         let initialized = fm.fileExists(atPath: driveC.path) && fm.fileExists(atPath: systemRegURL.path)
 
-        let userReg = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? ""
-        let systemReg = (try? String(contentsOf: systemRegURL, encoding: .utf8)) ?? ""
+        let userReg = WineRegistryEditor.readRegistryFileIfExists(at: userRegURL)
+        let systemReg = WineRegistryEditor.readRegistryFileIfExists(at: systemRegURL)
         let meta = WineFontManager.readPrefixMetadata(root: dir)
 
         let dpi = parseRegLogPixels(userReg) ?? 96

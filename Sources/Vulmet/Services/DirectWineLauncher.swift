@@ -493,7 +493,10 @@ extension BackendService {
             }
 
             if !steamIPCHandoff {
-                if let audioRepair = try? PrefixAudioHealthInspector.repair(prefixPath: item.winePrefix),
+                // Only direct-edit `user.reg` for audio repair when the prefix has no active
+                // `wineserver`/processes; otherwise live `wineserver` owns the registry in memory.
+                if !prefixHadRunningProcesses,
+                   let audioRepair = try? PrefixAudioHealthInspector.repair(prefixPath: item.winePrefix),
                    audioRepair.didChange {
                     var parts: [String] = []
                     if !audioRepair.removedOverrides.isEmpty {

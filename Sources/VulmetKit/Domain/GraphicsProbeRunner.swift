@@ -617,7 +617,8 @@ public enum PrefixAudioHealthInspector {
         let userRegURL = URL(fileURLWithPath: trimmed, isDirectory: true)
             .standardizedFileURL
             .appendingPathComponent("user.reg")
-        guard let userReg = try? String(contentsOf: userRegURL, encoding: .utf8) else {
+        let userReg = WineRegistryEditor.readRegistryFileIfExists(at: userRegURL)
+        guard !userReg.isEmpty else {
             return PrefixAudioHealth(
                 prefixPath: trimmed,
                 driverSetting: nil,
@@ -665,29 +666,33 @@ public enum PrefixAudioHealthInspector {
             return PrefixAudioRepairResult(removedOverrides: [], resetAudioDriverKey: false)
         }
 
-        let userRegURL = root.appendingPathComponent("user.reg")
-        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let userRegURL = root.appendingPathComponent("user.reg")
+            try WineRegistryEditor.updateRegistryFile(at: userRegURL, createIfMissing: false) { existingUser in
+                var userText = existingUser
+                if !health.brokenNativeAudioOverrides.isEmpty {
+                    let removalKeys = Set(health.brokenNativeAudioOverrides.map {
+                        "\"\(WineRegistryEditor.escapeRegString($0))\""
+                    })
+                    userText = WineRegistryEditor.applySectionMutations(
+                        in: userText,
+                        section: "[Software\\\\Wine\\\\DllOverrides]",
+                        updates: [],
+                        removals: removalKeys
+                    )
+                }
 
-        if !health.brokenNativeAudioOverrides.isEmpty {
-            let removalKeys = Set(health.brokenNativeAudioOverrides.map { "\"\($0)\"" })
-            userText = WineRegistryEditor.applySectionMutations(
-                in: userText,
-                section: "[Software\\\\Wine\\\\DllOverrides]",
-                updates: [],
-                removals: removalKeys
-            )
+                if health.hasDisabledOrInvalidDriver {
+                    userText = WineRegistryEditor.applySectionMutations(
+                        in: userText,
+                        section: "[Software\\\\Wine\\\\Drivers]",
+                        updates: [],
+                        removals: ["\"Audio\""]
+                    )
+                }
+                return userText
+            }
         }
-
-        if health.hasDisabledOrInvalidDriver {
-            userText = WineRegistryEditor.applySectionMutations(
-                in: userText,
-                section: "[Software\\\\Wine\\\\Drivers]",
-                updates: [],
-                removals: ["\"Audio\""]
-            )
-        }
-
-        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
         return PrefixAudioRepairResult(
             removedOverrides: health.brokenNativeAudioOverrides,
             resetAudioDriverKey: health.hasDisabledOrInvalidDriver

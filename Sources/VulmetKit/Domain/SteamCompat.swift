@@ -604,7 +604,8 @@ public enum SteamCompat {
         let userRegURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
             .standardizedFileURL
             .appendingPathComponent("user.reg")
-        guard let text = try? String(contentsOf: userRegURL, encoding: .utf8) else {
+        let text = WineRegistryEditor.readRegistryFileIfExists(at: userRegURL)
+        guard !text.isEmpty else {
             return nil
         }
         return parsePrefixDisplaySettings(userReg: text)

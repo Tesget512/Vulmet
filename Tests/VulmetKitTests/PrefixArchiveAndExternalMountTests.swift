@@ -214,4 +214,57 @@ final class PrefixArchiveAndExternalMountTests: XCTestCase {
         XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: dosDir.appendingPathComponent("e::").path))
         XCTAssertNotNil(try? fm.destinationOfSymbolicLink(atPath: dosDir.appendingPathComponent("f:").path))
     }
+
+    func testSelfExportWithHostUserSymlinksPassesSelfImportCleanly() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent("vulmet-archive-hostlinks-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: sandbox) }
+
+        let prefixesRoot = sandbox.appendingPathComponent("Prefixes", isDirectory: true)
+        let srcPrefix = prefixesRoot.appendingPathComponent("WineBox", isDirectory: true)
+        let userDir = srcPrefix.appendingPathComponent("drive_c/users/crossover", isDirectory: true)
+        let appDataDir = userDir.appendingPathComponent("AppData/Roaming", isDirectory: true)
+        let archiveURL = sandbox.appendingPathComponent("WineBox-backup.tar.gz")
+
+        try fm.createDirectory(at: appDataDir, withIntermediateDirectories: true)
+        try Data("REGEDIT4\n".utf8).write(to: srcPrefix.appendingPathComponent("system.reg"))
+        try Data("save-payload".utf8).write(to: appDataDir.appendingPathComponent("config.ini"))
+        // Host-pointing absolute symlinks created by Wine under drive_c/users/<user>/
+        try fm.createSymbolicLink(atPath: userDir.appendingPathComponent("Documents").path, withDestinationPath: "/Users/someone/Documents")
+        try fm.createSymbolicLink(atPath: userDir.appendingPathComponent("Desktop").path, withDestinationPath: "/Users/someone/Desktop")
+        try fm.createSymbolicLink(atPath: userDir.appendingPathComponent("Downloads").path, withDestinationPath: "/Users/someone/Downloads")
+        // Valid internal relative symlink inside the prefix must be preserved.
+        try fm.createSymbolicLink(atPath: userDir.appendingPathComponent("Application Data").path, withDestinationPath: "AppData/Roaming")
+        try PrefixArchiveManager.rebuildDosDevices(in: srcPrefix)
+
+        let excluded = PrefixArchiveManager.hostPointingUserSymlinkRelativePaths(in: srcPrefix)
+        XCTAssertEqual(excluded, [
+            "drive_c/users/crossover/Desktop",
+            "drive_c/users/crossover/Documents",
+            "drive_c/users/crossover/Downloads",
+        ])
+
+        let exported = try PrefixArchiveManager.exportPrefix(
+            prefixPath: srcPrefix.path,
+            destinationArchiveURL: archiveURL
+        )
+        XCTAssertGreaterThan(exported.archiveBytes, 0)
+
+        // Self-import must succeed without escapingSymlinkDetected.
+        let imported = try PrefixArchiveManager.importPrefix(
+            archiveURL: archiveURL,
+            destinationName: "RestoredWineBox",
+            destinationParent: prefixesRoot
+        )
+        let restoredRoot = URL(fileURLWithPath: imported.restoredPrefixPath, isDirectory: true)
+        XCTAssertEqual(
+            try String(contentsOf: restoredRoot.appendingPathComponent("drive_c/users/crossover/AppData/Roaming/config.ini"), encoding: .utf8),
+            "save-payload"
+        )
+        XCTAssertEqual(
+            try fm.destinationOfSymbolicLink(atPath: restoredRoot.appendingPathComponent("drive_c/users/crossover/Application Data").path),
+            "AppData/Roaming"
+        )
+        XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: restoredRoot.appendingPathComponent("drive_c/users/crossover/Documents").path))
+    }
 }

@@ -65,27 +65,26 @@ extension WineFontManager {
         let removedLower = Set(removed.map { $0.lowercased() })
         var removedRegEntries: [String] = []
         let sysRegURL = root.appendingPathComponent("system.reg")
-        if fm.fileExists(atPath: sysRegURL.path) {
-            var sysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? ""
-            let existing = WineRegistryEditor.readSectionValues(in: sysText, section: systemRegFontsSection)
-            var removals = Set<String>()
-            for (regName, regVal) in existing {
-                let filePart = regVal.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init)?.lowercased() ?? ""
-                // Legacy compatibility: also purge any orphan `Port86*` synthetic font registry keys
-                // left over from pre-Vulmet containers when cleaning up fonts.
-                if removedLower.contains(filePart) || regName.lowercased().hasPrefix("port86") {
-                    removals.insert("\"\(WineRegistryEditor.escapeRegString(regName))\"")
-                    removedRegEntries.append(regName)
+        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            try WineRegistryEditor.updateRegistryFile(at: sysRegURL, createIfMissing: false) { sysText in
+                let existing = WineRegistryEditor.readSectionValues(in: sysText, section: systemRegFontsSection)
+                var removals = Set<String>()
+                for (regName, regVal) in existing {
+                    let filePart = regVal.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init)?.lowercased() ?? ""
+                    // Legacy compatibility: also purge any orphan `Port86*` synthetic font registry keys
+                    // left over from pre-Vulmet containers when cleaning up fonts.
+                    if removedLower.contains(filePart) || regName.lowercased().hasPrefix("port86") {
+                        removals.insert("\"\(WineRegistryEditor.escapeRegString(regName))\"")
+                        removedRegEntries.append(regName)
+                    }
                 }
-            }
-            if !removals.isEmpty {
-                sysText = WineRegistryEditor.applySectionMutations(
+                guard !removals.isEmpty else { return sysText }
+                return WineRegistryEditor.applySectionMutations(
                     in: sysText,
                     section: systemRegFontsSection,
                     updates: [],
                     removals: removals
                 )
-                try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
             }
         }
 
@@ -358,8 +357,12 @@ extension WineFontManager {
         }
 
         // Update system.reg
+        try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
         let sysRegURL = root.appendingPathComponent("system.reg")
-        var sysText = (try? String(contentsOf: sysRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        let sysSnapshot = try WineRegistryEditor.readRegistryFileWithEncoding(at: sysRegURL)
+        var sysText = (sysSnapshot.existedOnDisk && sysSnapshot.originalByteCount == 0 && sysSnapshot.text.isEmpty)
+            ? WineRegistryEditor.defaultRegistryHeader
+            : sysSnapshot.text
 
         var fontRegUpdates: [(key: String, value: String)] = baseSystemFontEntries(wineRoot: wineRoot).map { entry in
             (
@@ -497,11 +500,14 @@ extension WineFontManager {
                 removals: linkRemovals
             )
         }
-        try sysText.write(to: sysRegURL, atomically: true, encoding: .utf8)
+        try WineRegistryEditor.writeRegistryFile(sysText, to: sysRegURL, encoding: sysSnapshot.encoding)
 
         // Update user.reg (Unified Pan-CJK DirectWrite/GDI Replacements)
         let userRegURL = root.appendingPathComponent("user.reg")
-        var userText = (try? String(contentsOf: userRegURL, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
+        let userSnapshot = try WineRegistryEditor.readRegistryFileWithEncoding(at: userRegURL)
+        var userText = (userSnapshot.existedOnDisk && userSnapshot.originalByteCount == 0 && userSnapshot.text.isEmpty)
+            ? WineRegistryEditor.defaultRegistryHeader
+            : userSnapshot.text
         while true {
             let stripped = WineRegistryEditor.removeSection(in: userText, section: wineReplacementsSection)
             if stripped == userText { break }
@@ -535,7 +541,8 @@ extension WineFontManager {
                 updates: replacementUpdates
             )
         }
-        try userText.write(to: userRegURL, atomically: true, encoding: .utf8)
+        try WineRegistryEditor.writeRegistryFile(userText, to: userRegURL, encoding: userSnapshot.encoding)
+        }
 
         if let smooth, !smooth.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             try applyFontSmoothing(prefixPath: root.path, mode: smooth)

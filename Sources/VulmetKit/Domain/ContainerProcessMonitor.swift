@@ -150,7 +150,7 @@ public enum ContainerProcessMonitor {
     public static func parseKernProcArgs2(_ data: Data) -> (executablePath: String, arguments: [String], environment: [String: String])? {
         guard data.count >= MemoryLayout<Int32>.size else { return nil }
         let argc: Int32 = data.withUnsafeBytes { raw in
-            raw.load(as: Int32.self)
+            raw.loadUnaligned(as: Int32.self)
         }
         guard argc >= 0 && argc < 4096 else { return nil }
 
@@ -441,22 +441,82 @@ public enum ContainerProcessMonitor {
         )
     }
 
-    public static func listOwnProcessRecords() -> [RawProcessRecord] {
-        let estimatedCount = proc_listallpids(nil, 0)
-        guard estimatedCount > 0 else { return [] }
-        let capacity = Int(estimatedCount) + 64
-        var pids = [Int32](repeating: 0, count: capacity)
-        let bytesWritten = pids.withUnsafeMutableBytes { raw in
-            proc_listallpids(raw.baseAddress, Int32(raw.count))
+    /// Collects all system PIDs using a `proc_listallpids`-compatible callback.
+    ///
+    /// macOS `proc_listallpids(buffer, buffersize)` takes `buffersize` in bytes and returns
+    /// the **number of PIDs** written (not bytes). When the buffer fills to capacity
+    /// (`returnedCount >= capacity`), this retries with an expanded buffer to avoid truncating
+    /// PIDs on busy systems.
+    public static func collectAllPIDs(
+        maxAttempts: Int = 4,
+        initialPadding: Int = 128,
+        probeCount: () -> Int32 = { proc_listallpids(nil, 0) },
+        fillBuffer: (_ buffer: UnsafeMutablePointer<Int32>, _ byteSize: Int32) -> Int32 = { ptr, byteSize in
+            proc_listallpids(UnsafeMutableRawPointer(ptr), byteSize)
         }
-        guard bytesWritten > 0 else { return [] }
-        let count = Int(bytesWritten) / MemoryLayout<Int32>.size
+    ) -> [Int32] {
+        let attempts = max(1, maxAttempts)
+        let estimatedCount = probeCount()
+        guard estimatedCount > 0 else { return [] }
+
+        let maxCapacity = 1_048_576
+        let padding = max(0, initialPadding)
+        var capacity = min(max(1, Int(estimatedCount) + padding), maxCapacity)
+
+        for attempt in 0..<attempts {
+            let byteSize = capacity * MemoryLayout<Int32>.stride
+            guard byteSize <= Int(Int32.max) else { break }
+
+            var pids = [Int32](repeating: 0, count: capacity)
+            let returnedCount = pids.withUnsafeMutableBufferPointer { buf -> Int32 in
+                guard let base = buf.baseAddress else { return -1 }
+                return fillBuffer(base, Int32(byteSize))
+            }
+            guard returnedCount > 0 else { return [] }
+
+            let validCount = min(Int(returnedCount), pids.count)
+            if Int(returnedCount) < pids.count || attempt == attempts - 1 {
+                return Array(pids.prefix(validCount))
+            }
+
+            // Buffer filled to capacity; processes may have been truncated. Grow and retry.
+            let nextProbe = Int(probeCount())
+            let expanded = max(capacity * 2, max(nextProbe, capacity) + max(256, padding))
+            let nextCapacity = min(expanded, maxCapacity)
+            if nextCapacity <= capacity {
+                return Array(pids.prefix(validCount))
+            }
+            capacity = nextCapacity
+        }
+        return []
+    }
+
+    /// Builds a dictionary keyed by normalized canonical prefix path, keeping the first element
+    /// when multiple paths (such as symlinks or trailing-slash aliases) resolve to the same prefix.
+    /// Entries whose paths normalize to empty are omitted.
+    public static func mapByNormalizedPrefixPath<Value>(
+        _ items: [Value],
+        path: (Value) -> String,
+        normalizer: (String) -> String = normalizePrefixPath
+    ) -> [String: Value] {
+        Dictionary(
+            items.compactMap { item -> (String, Value)? in
+                let normalized = normalizer(path(item))
+                guard !normalized.isEmpty else { return nil }
+                return (normalized, item)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    public static func listOwnProcessRecords() -> [RawProcessRecord] {
+        let pids = collectAllPIDs()
+        guard !pids.isEmpty else { return [] }
         let selfPID = getpid()
 
         var records: [RawProcessRecord] = []
-        records.reserveCapacity(min(count, 128))
-        for i in 0..<min(count, pids.count) {
-            let pid = pids[i]
+        records.reserveCapacity(min(pids.count, 128))
+        for pid in pids {
             guard pid > 1, pid != selfPID else { continue }
             if let record = inspectProcess(pid: pid) {
                 records.append(record)
@@ -738,5 +798,223 @@ public enum LibraryItemProcessMatcher {
             }
             return false
         }
+    }
+}
+
+// MARK: - Mtime-Cached Steam Install Directory Lookup
+
+/// Thread-safe mtime/stat-validated cache for resolving a Steam game's `installdir` folder name
+/// (`<library>/steamapps/common/<installdir>`) from `libraryfolders.vdf` and `appmanifest_<appID>.acf`.
+///
+/// Designed for periodic background process-matching loops so unchanged VDF/ACF manifests are not
+/// repeatedly opened and parsed on every poll tick.
+public final class SteamInstallDirectoryCache: @unchecked Sendable {
+    public struct FileStatFingerprint: Equatable, Sendable {
+        public let exists: Bool
+        public let mtimeSeconds: Int
+        public let mtimeNanoseconds: Int
+        public let size: Int64
+        public let inode: UInt64
+
+        public static func capture(atPath path: String) -> FileStatFingerprint {
+            var st = stat()
+            guard stat(path, &st) == 0 else {
+                return FileStatFingerprint(
+                    exists: false,
+                    mtimeSeconds: 0,
+                    mtimeNanoseconds: 0,
+                    size: 0,
+                    inode: 0
+                )
+            }
+            return FileStatFingerprint(
+                exists: true,
+                mtimeSeconds: Int(st.st_mtimespec.tv_sec),
+                mtimeNanoseconds: Int(st.st_mtimespec.tv_nsec),
+                size: Int64(st.st_size),
+                inode: UInt64(st.st_ino)
+            )
+        }
+    }
+
+    private struct CacheKey: Hashable {
+        let normalizedPrefixPath: String
+        let appID: String
+        let itemExePath: String
+        let itemWorkingDir: String
+    }
+
+    private struct CacheEntry {
+        let installDirName: String?
+        let trackedFiles: [(path: String, fingerprint: FileStatFingerprint)]
+    }
+
+    private let lock = NSLock()
+    private var entries: [CacheKey: CacheEntry] = [:]
+    private var _diskResolutionCount: Int = 0
+    private let maxEntries: Int
+
+    public init(maxEntries: Int = 512) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    /// Number of full disk VDF/ACF resolutions performed (incremented on cache miss or mtime invalidation).
+    public var diskResolutionCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _diskResolutionCount
+    }
+
+    public func invalidateAll() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
+    }
+
+    /// Resolves the Steam game's `installdir` leaf directory name, returning a cached result whenever
+    /// all tracked manifest/library stat fingerprints are unchanged.
+    public func resolveInstallDirName(
+        appID: String,
+        prefixPath: String,
+        itemExePath: String? = nil,
+        itemWorkingDir: String? = nil,
+        fileManager: FileManager = .default
+    ) -> String? {
+        let cleanID = appID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SteamArtworkResolver.isValidAppID(cleanID) else { return nil }
+
+        let normalizedPrefix = ContainerProcessMonitor.normalizePrefixPath(prefixPath)
+        guard !normalizedPrefix.isEmpty else { return nil }
+
+        let trimmedExe = itemExePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedWork = itemWorkingDir?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let key = CacheKey(
+            normalizedPrefixPath: normalizedPrefix,
+            appID: cleanID,
+            itemExePath: trimmedExe,
+            itemWorkingDir: trimmedWork
+        )
+
+        let cachedEntry: CacheEntry? = {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[key]
+        }()
+
+        if let cached = cachedEntry, Self.fingerprintsMatch(cached.trackedFiles) {
+            return cached.installDirName
+        }
+
+        let resolved = Self.resolveFromDisk(
+            appID: cleanID,
+            normalizedPrefix: normalizedPrefix,
+            itemExePath: trimmedExe.isEmpty ? nil : trimmedExe,
+            itemWorkingDir: trimmedWork.isEmpty ? nil : trimmedWork,
+            fileManager: fileManager
+        )
+
+        lock.lock()
+        _diskResolutionCount += 1
+        if entries.count >= maxEntries && entries[key] == nil {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[key] = resolved
+        lock.unlock()
+
+        return resolved.installDirName
+    }
+
+    private static func fingerprintsMatch(_ trackedFiles: [(path: String, fingerprint: FileStatFingerprint)]) -> Bool {
+        guard !trackedFiles.isEmpty else { return false }
+        for item in trackedFiles {
+            if FileStatFingerprint.capture(atPath: item.path) != item.fingerprint {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func resolveFromDisk(
+        appID: String,
+        normalizedPrefix: String,
+        itemExePath: String?,
+        itemWorkingDir: String?,
+        fileManager: FileManager
+    ) -> CacheEntry {
+        var trackedPaths: [String] = []
+        var seenPaths = Set<String>()
+        func track(_ path: String) {
+            guard !path.isEmpty, seenPaths.insert(path).inserted else { return }
+            trackedPaths.append(path)
+        }
+
+        let steamRoot = SteamLibraryScanner.resolveSteamRoot(
+            prefixPath: normalizedPrefix,
+            itemExePath: itemExePath,
+            itemWorkingDir: itemWorkingDir,
+            fileManager: fileManager
+        )
+
+        guard let steamRoot else {
+            track(normalizedPrefix + "/drive_c")
+            track(normalizedPrefix + "/drive_c/Program Files (x86)")
+            track(normalizedPrefix + "/drive_c/Program Files")
+            track(normalizedPrefix + "/drive_c/Program Files (x86)/Steam")
+            track(normalizedPrefix + "/drive_c/Program Files/Steam")
+            track(normalizedPrefix + "/drive_c/Steam")
+            if let rawWork = itemWorkingDir,
+               let resolvedWork = SteamLibraryScanner.resolveWindowsPath(rawWork, inPrefix: normalizedPrefix, fileManager: fileManager) {
+                track(resolvedWork.path)
+            }
+            if let rawExe = itemExePath,
+               let resolvedExe = SteamLibraryScanner.resolveWindowsPath(rawExe, inPrefix: normalizedPrefix, fileManager: fileManager) {
+                track(resolvedExe.deletingLastPathComponent().path)
+            }
+            let tracked = trackedPaths.map { ($0, FileStatFingerprint.capture(atPath: $0)) }
+            return CacheEntry(installDirName: nil, trackedFiles: tracked)
+        }
+
+        track(steamRoot.path)
+        track(normalizedPrefix + "/dosdevices")
+        if let primarySteamApps = SteamLibraryScanner.steamAppsDirectory(in: steamRoot, fileManager: fileManager) {
+            track(primarySteamApps.appendingPathComponent("libraryfolders.vdf").path)
+        } else {
+            track(steamRoot.appendingPathComponent("steamapps").path)
+            track(steamRoot.appendingPathComponent("steamapps/libraryfolders.vdf").path)
+        }
+        track(steamRoot.appendingPathComponent("config/libraryfolders.vdf").path)
+
+        let libraries = SteamLibraryScanner.discoverLibraryRoots(
+            prefixPath: normalizedPrefix,
+            steamRoot: steamRoot,
+            fileManager: fileManager
+        )
+
+        var resolvedInstallDirName: String? = nil
+        for lib in libraries {
+            guard let steamApps = SteamLibraryScanner.steamAppsDirectory(in: lib, fileManager: fileManager) else {
+                track(lib.appendingPathComponent("steamapps").path)
+                continue
+            }
+            let manifest = steamApps.appendingPathComponent("appmanifest_\(appID).acf")
+            track(manifest.path)
+            guard let text = try? String(contentsOf: manifest, encoding: .utf8),
+                  let installDir = SteamLibraryScanner.extractVDFValue(key: "installdir", from: text),
+                  !installDir.isEmpty else {
+                continue
+            }
+            let dir = steamApps
+                .appendingPathComponent("common", isDirectory: true)
+                .appendingPathComponent(installDir, isDirectory: true)
+            track(dir.path)
+            var isDir: ObjCBool = false
+            if fileManager.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue {
+                resolvedInstallDirName = dir.standardizedFileURL.lastPathComponent
+                break
+            }
+        }
+
+        let tracked = trackedPaths.map { ($0, FileStatFingerprint.capture(atPath: $0)) }
+        return CacheEntry(installDirName: resolvedInstallDirName, trackedFiles: tracked)
     }
 }
