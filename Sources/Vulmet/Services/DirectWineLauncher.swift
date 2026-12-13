@@ -466,7 +466,7 @@ extension BackendService {
                         Task { @MainActor [weak self] in
                             self?.appendSessionLog(
                                 itemID: itemID,
-                                text: "[Vulmet AccelVK] Auto-upgraded vkd3d-proton layer (\(upgradeReason)): \(vkd3dVer ?? "none") -> \(newVer) (allow_fl_without_sparse, emulate_tiled_resources)\n"
+                                text: "[Vulmet AccelVK] Auto-upgraded vkd3d-proton layer (\(upgradeReason)): \(vkd3dVer ?? "none") -> \(newVer) (allow_fl_without_sparse default; emulate_tiled_resources opt-in)\n"
                             )
                             await self?.refreshLayers()
                         }
@@ -812,6 +812,8 @@ extension BackendService {
                 }
             }
 
+            let containerEmulateTiled = ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: item.winePrefix)
+            let effectiveEmulateTiled = item.options.emulateTiledResources || containerEmulateTiled
             let builtLaunch = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
                 backend: backendKind,
                 wineRoot: launchWineRoot,
@@ -839,7 +841,8 @@ extension BackendService {
                 engineCapabilities: baseEngine.resolvedCapabilities,
                 gamepadMode: item.gamepadMode,
                 sdlGameControllerConfig: item.sdlGameControllerConfig,
-                systemProxy: effectiveAppProxy
+                systemProxy: effectiveAppProxy,
+                emulateTiledResources: effectiveEmulateTiled
             ))
             var env = builtLaunch.env
             let engineAdaptation = builtLaunch.adaptation
@@ -1243,6 +1246,35 @@ extension BackendService {
             }
 
             do {
+                if !prefixHadRunningProcesses && !item.winePrefix.isEmpty,
+                   let readinessEngine = WineRegistryEngineConfig.resolve(
+                       wineBinaryPath: launchWineBin,
+                       wineserverPath: baseWineserverPath,
+                       wineRoot: launchWineRoot,
+                       frameworksDir: launchFWDir
+                   ) {
+                    // Deterministic cold-start readiness: keep `wineserver -p20` alive and trigger
+                    // `win32u.so` display initialization through `rundll32.exe user32.dll,LockWorkStation`
+                    // under the launch graphics environment, then re-sync supplemental display/PCI
+                    // metadata into the live warm `wineserver` before the game process starts.
+                    let readiness = WineRegistryCommandRunner.warmUpColdPrefixAndWaitForDisplayReady(
+                        prefixPath: item.winePrefix,
+                        engine: readinessEngine,
+                        launchEnvironment: env
+                    )
+                    let resynced = (try? WineRegistryEditor.syncDisplayDriverMetadata(
+                        prefixPath: item.winePrefix,
+                        isAccelVK: backendKind == .accelvk,
+                        forceClassResync: true,
+                        wineBinaryPath: baseEngine.runner,
+                        wineserverPath: baseWineserverPath,
+                        frameworksDir: baseEngine.frameworksDir
+                    )) ?? []
+                    let coldStartSummary = "[Vulmet GPU] Cold-start wineserver/display readiness ready=\(readiness.ready) attempts=\(readiness.attempts) elapsed=\(readiness.elapsedMilliseconds)ms resynced=\(resynced.count)\n"
+                    await MainActor.run {
+                        self.appendSessionLog(itemID: itemID, text: coldStartSummary)
+                    }
+                }
                 let baselineWindowNumbers = InteractiveWindowActivator.snapshotOnScreenWindowNumbers()
                 try proc.run()
                 try? outPipe?.fileHandleForWriting.close()
@@ -1257,38 +1289,40 @@ extension BackendService {
                 let executableName = URL(fileURLWithPath: exe).lastPathComponent
                 let targetPrefix = item.winePrefix.isEmpty ? nil : item.winePrefix
                 if !prefixHadRunningProcesses && !item.winePrefix.isEmpty {
-                    // Wine's `win32u.so` recreates `Control\Class\{4D36E968-...}\0000` once during
-                    // cold `wineserver` display initialization, clearing custom supplemental values.
-                    // Re-sync idempotently after display init so games see `ProviderName` / `Catalyst_Version`.
+                    // Deterministic post-launch verification: if a first GUI window triggers a late
+                    // `win32u.so` display class refresh after `proc.run()`, poll live registry
+                    // readiness and re-sync immediately instead of using blind 3s/7s sleeps.
                     let resyncPrefix = item.winePrefix
                     let resyncIsAccelVK = (backendKind == .accelvk)
                     let resyncRunner = baseEngine.runner
                     let resyncWineserver = baseWineserverPath
                     let resyncFW = baseEngine.frameworksDir
                     Task.detached(priority: .utility) {
-                        try? await Task.sleep(nanoseconds: 3_000_000_000)
-                        guard !ContainerProcessMonitor.runningProcesses(forPrefix: resyncPrefix).isEmpty else {
-                            return
-                        }
-                        _ = try? WineRegistryEditor.syncDisplayDriverMetadata(
-                            prefixPath: resyncPrefix,
-                            isAccelVK: resyncIsAccelVK,
-                            forceClassResync: true,
+                        guard let engine = WineRegistryEngineConfig.resolve(
                             wineBinaryPath: resyncRunner,
                             wineserverPath: resyncWineserver,
                             frameworksDir: resyncFW
-                        )
-                        try? await Task.sleep(nanoseconds: 7_000_000_000)
-                        guard !ContainerProcessMonitor.runningProcesses(forPrefix: resyncPrefix).isEmpty else {
+                        ) else {
                             return
                         }
-                        _ = try? WineRegistryEditor.syncDisplayDriverMetadata(
+                        _ = WineRegistryCommandRunner.ensureLiveDisplayMetadataPresent(
                             prefixPath: resyncPrefix,
-                            isAccelVK: resyncIsAccelVK,
-                            forceClassResync: true,
-                            wineBinaryPath: resyncRunner,
-                            wineserverPath: resyncWineserver,
-                            frameworksDir: resyncFW
+                            engine: engine,
+                            timeoutSeconds: 5.0,
+                            pollIntervalSeconds: 0.25,
+                            isPrefixActive: {
+                                !ContainerProcessMonitor.runningProcesses(forPrefix: resyncPrefix).isEmpty
+                            },
+                            resync: {
+                                _ = try? WineRegistryEditor.syncDisplayDriverMetadata(
+                                    prefixPath: resyncPrefix,
+                                    isAccelVK: resyncIsAccelVK,
+                                    forceClassResync: true,
+                                    wineBinaryPath: resyncRunner,
+                                    wineserverPath: resyncWineserver,
+                                    frameworksDir: resyncFW
+                                )
+                            }
                         )
                     }
                 }

@@ -315,7 +315,20 @@ final class ShaderCacheAndRetinaTests: XCTestCase {
             prefixPath: "/tmp/prefix",
             accelVKDir: "/tmp/accelvk"
         ))
-        XCTAssertEqual(accelEnv["VKD3D_CONFIG"], "allow_fl_without_sparse,emulate_tiled_resources")
+        XCTAssertEqual(accelEnv["VKD3D_CONFIG"], "allow_fl_without_sparse")
+        XCTAssertFalse((accelEnv["VKD3D_CONFIG"] ?? "").contains("nodxr"))
+        XCTAssertFalse((accelEnv["VKD3D_CONFIG"] ?? "").contains("emulate_tiled_resources"))
+
+        // Opt-in emulateTiledResources appends emulate_tiled_resources without injecting nodxr.
+        let tiledEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx/engine",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: "/tmp/accelvk",
+            emulateTiledResources: true
+        ))
+        XCTAssertEqual(tiledEnv["VKD3D_CONFIG"], "allow_fl_without_sparse,emulate_tiled_resources")
+        XCTAssertFalse((tiledEnv["VKD3D_CONFIG"] ?? "").contains("nodxr"))
 
         // Explicit user override replaces default cleanly.
         let userCustom = WineLaunchEnvironment.build(WineDirectLaunchInput(
@@ -367,7 +380,7 @@ final class ShaderCacheAndRetinaTests: XCTestCase {
 
         // Desktop shortcut export & command preview preserve VKD3D_CONFIG.
         let exported = DesktopAppShortcutBuilder.selectExportedEnvironment(from: accelEnv)
-        XCTAssertEqual(exported["VKD3D_CONFIG"], "allow_fl_without_sparse,emulate_tiled_resources")
+        XCTAssertEqual(exported["VKD3D_CONFIG"], "allow_fl_without_sparse")
         let preview = LaunchCommandPreviewBuilder.build(
             executablePath: "/opt/wine/bin/wine",
             arguments: ["game.exe"],
@@ -375,8 +388,63 @@ final class ShaderCacheAndRetinaTests: XCTestCase {
         )
         XCTAssertEqual(
             preview.environmentEntries.first(where: { $0.key == "VKD3D_CONFIG" })?.value,
-            "allow_fl_without_sparse,emulate_tiled_resources"
+            "allow_fl_without_sparse"
         )
+    }
+
+    func testColdStartWaitForConditionPollsDeterministically() {
+        var fakeNow: TimeInterval = 100.0
+        var sleeps: [TimeInterval] = []
+        var calls = 0
+
+        let readyAfterRetries = WineRegistryCommandRunner.waitForCondition(
+            timeoutSeconds: 2.0,
+            pollIntervalSeconds: 0.25,
+            now: { fakeNow },
+            sleep: { dt in
+                sleeps.append(dt)
+                fakeNow += dt
+            },
+            probe: {
+                calls += 1
+                return calls >= 3
+            }
+        )
+        XCTAssertTrue(readyAfterRetries.satisfied)
+        XCTAssertEqual(readyAfterRetries.attempts, 3)
+        XCTAssertEqual(sleeps, [0.25, 0.25])
+        XCTAssertEqual(readyAfterRetries.elapsedMilliseconds, 500)
+
+        // Bounded timeout terminates cleanly without hanging.
+        var fakeNow2: TimeInterval = 200.0
+        var sleeps2: [TimeInterval] = []
+        let timedOut = WineRegistryCommandRunner.waitForCondition(
+            timeoutSeconds: 0.6,
+            pollIntervalSeconds: 0.25,
+            now: { fakeNow2 },
+            sleep: { dt in
+                sleeps2.append(dt)
+                fakeNow2 += dt
+            },
+            probe: { false }
+        )
+        XCTAssertFalse(timedOut.satisfied)
+        XCTAssertEqual(timedOut.attempts, 4)
+        XCTAssertEqual(sleeps2.count, 3)
+        XCTAssertGreaterThanOrEqual(timedOut.elapsedMilliseconds, 600)
+    }
+
+    func testContainerAccelVKPolicyDefaultsToFalseAndPersists() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vulmet-accelvk-policy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        XCTAssertFalse(ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: tmp.path))
+        ContainerAccelVKPolicy.saveEmulateTiledResources(true, prefixPath: tmp.path)
+        XCTAssertTrue(ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: tmp.path))
+        ContainerAccelVKPolicy.saveEmulateTiledResources(false, prefixPath: tmp.path)
+        XCTAssertFalse(ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: tmp.path))
     }
 
     // MARK: - 3. ContainerDisplayPolicy & RetinaMode / LogPixels Sync

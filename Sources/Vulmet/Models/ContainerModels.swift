@@ -14,6 +14,7 @@ struct WineLaunchOptions: Codable, Equatable {
     var msync: Bool = false
     var esync: Bool = false
     var dxrEnabled: Bool = LibraryItemDefaultOptions.standard.dxrRaytracing
+    var emulateTiledResources: Bool = false
     var gpuErrors: Bool = false
     var debugMetal: Bool = false
     var nativeVcruntime: Bool = false
@@ -37,6 +38,7 @@ struct WineLaunchOptions: Codable, Equatable {
         case msync
         case esync
         case dxrEnabled = "dxr_enabled"
+        case emulateTiledResources = "emulate_tiled_resources"
         case gpuErrors = "gpu_errors"
         case debugMetal = "debug_metal"
         case nativeVcruntime = "native_vcruntime"
@@ -57,6 +59,7 @@ struct WineLaunchOptions: Codable, Equatable {
         esync = try c.decodeIfPresent(Bool.self, forKey: .esync) ?? false
         dxrEnabled = try c.decodeIfPresent(Bool.self, forKey: .dxrEnabled)
             ?? LibraryItemDefaultOptions.standard.dxrRaytracing
+        emulateTiledResources = try c.decodeIfPresent(Bool.self, forKey: .emulateTiledResources) ?? false
         gpuErrors = try c.decodeIfPresent(Bool.self, forKey: .gpuErrors)
             ?? LibraryItemDefaultOptions.standard.amdGPUErrors
         debugMetal = try c.decodeIfPresent(Bool.self, forKey: .debugMetal)
@@ -561,6 +564,7 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
     let presetsApplied: [String]
     let accelvkDeployed: Bool
     let accelvkVersion: String?
+    let emulateTiledResources: Bool
     let networkProxyMode: NetworkProxyMode
 
     var id: String { path }
@@ -590,6 +594,7 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         case presetsApplied = "presets_applied"
         case accelvkDeployed = "accelvk_deployed"
         case accelvkVersion = "accelvk_version"
+        case emulateTiledResources = "accelvk_emulate_tiled_resources"
         case networkProxyMode = "network_proxy_mode"
     }
 
@@ -615,6 +620,7 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         presetsApplied: [String],
         accelvkDeployed: Bool = false,
         accelvkVersion: String? = nil,
+        emulateTiledResources: Bool = ContainerAccelVKPolicy.defaultEmulateTiledResources,
         networkProxyMode: NetworkProxyMode = ContainerProxyPolicy.defaultMode
     ) {
         self.name = name
@@ -639,6 +645,7 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         self.presetsApplied = presetsApplied
         self.accelvkDeployed = accelvkDeployed
         self.accelvkVersion = accelvkVersion
+        self.emulateTiledResources = emulateTiledResources
         self.networkProxyMode = networkProxyMode
     }
 
@@ -671,6 +678,8 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         presetsApplied = try c.decodeIfPresent([String].self, forKey: .presetsApplied) ?? []
         accelvkDeployed = try c.decodeIfPresent(Bool.self, forKey: .accelvkDeployed) ?? false
         accelvkVersion = try c.decodeIfPresent(String.self, forKey: .accelvkVersion)
+        emulateTiledResources = try c.decodeIfPresent(Bool.self, forKey: .emulateTiledResources)
+            ?? ContainerAccelVKPolicy.defaultEmulateTiledResources
         networkProxyMode = try c.decodeIfPresent(NetworkProxyMode.self, forKey: .networkProxyMode)
             ?? ContainerProxyPolicy.defaultMode
     }

@@ -212,12 +212,12 @@ build_arch() {
   echo "[vkd3d-build] Building $arch ($cross_file)..."
   if [[ -d "$bdir" ]]; then
     meson setup --wipe --cross-file "$SOURCE_ABS/$cross_file" \
-      --buildtype release --strip \
+      --buildtype release -Db_ndebug=true --strip \
       --prefix "$STAGE_DIR" --bindir "$arch" --libdir "$arch" \
       "$bdir" "$SOURCE_ABS"
   else
     meson setup --cross-file "$SOURCE_ABS/$cross_file" \
-      --buildtype release --strip \
+      --buildtype release -Db_ndebug=true --strip \
       --prefix "$STAGE_DIR" --bindir "$arch" --libdir "$arch" \
       "$bdir" "$SOURCE_ABS"
   fi

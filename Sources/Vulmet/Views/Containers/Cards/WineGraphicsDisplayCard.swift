@@ -74,6 +74,37 @@ struct WineGraphicsDisplayCard: View {
 
             Divider()
 
+            ContainerLabeledRow(
+                l10n.t("平铺资源模拟（emulate_tiled_resources）", "Emulate Tiled Resources (emulate_tiled_resources)"),
+                subtitle: l10n.t(
+                    "默认关闭（仅启用 allow_fl_without_sparse）。仅当游戏需要 CreateReservedResource（如 RE Engine）时按需开启。",
+                    "Off by default (allow_fl_without_sparse only). Enable only for titles requiring CreateReservedResource (e.g. RE Engine)."
+                )
+            ) {
+                HStack(spacing: 8) {
+                    BadgeChip(
+                        text: prefix.emulateTiledResources ? "ON" : "OFF",
+                        tint: prefix.emulateTiledResources ? .green : .secondary
+                    )
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { prefix.emulateTiledResources },
+                            set: { enabled in
+                                Task { _ = await service.applyEmulateTiledResources(prefixPath: prefix.path, enabled: enabled) }
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(service.isBusy)
+                    .accessibilityLabel(l10n.t("平铺资源模拟", "Emulate Tiled Resources"))
+                }
+            }
+
+            Divider()
+
             ContainerLabeledRow(l10n.t("Windows 版本", "Windows Version")) {
                 HStack(spacing: 8) {
                     Picker("", selection: $selectedWinver) {

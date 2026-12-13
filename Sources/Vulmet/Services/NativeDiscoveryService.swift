@@ -423,6 +423,7 @@ extension BackendService {
         let installedVerbs = WinetricksRunner.readInstalledVerbs(prefixPath: path, recorded: recordedVerbs)
         let recordedPresets = (meta["presets_applied"] as? [String]) ?? []
         let slotConfig = ContainerEngineSlotConfig.parse(metadata: meta)
+        let emulateTiled = ContainerAccelVKPolicy.resolveEmulateTiledResources(metadata: meta)
         let proxyMode = ContainerProxyPolicy.resolve(metadata: meta)
 
         return PrefixSummary(
@@ -447,6 +448,7 @@ extension BackendService {
             presetsApplied: recordedPresets,
             accelvkDeployed: accelvkDeployed,
             accelvkVersion: accelvkVersion,
+            emulateTiledResources: emulateTiled,
             networkProxyMode: proxyMode
         )
     }

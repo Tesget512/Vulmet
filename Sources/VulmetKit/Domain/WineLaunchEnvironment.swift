@@ -30,6 +30,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
     public let gamepadMode: GamepadInputMode?
     public let sdlGameControllerConfig: String
     public let systemProxy: SystemProxyConfiguration?
+    public let emulateTiledResources: Bool
 
     public init(
         backend: GraphicsBackendKind,
@@ -60,7 +61,8 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         engineCapabilities: WineEngineCapabilities? = nil,
         gamepadMode: GamepadInputMode? = nil,
         sdlGameControllerConfig: String = "",
-        systemProxy: SystemProxyConfiguration? = nil
+        systemProxy: SystemProxyConfiguration? = nil,
+        emulateTiledResources: Bool = false
     ) {
         self.backend = backend
         self.wineRoot = wineRoot
@@ -91,6 +93,37 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         self.gamepadMode = gamepadMode
         self.sdlGameControllerConfig = sdlGameControllerConfig
         self.systemProxy = systemProxy
+        self.emulateTiledResources = emulateTiledResources
+    }
+}
+
+/// Persists per-container opt-in AccelVK `vkd3d-proton` settings in `.vulmet-prefix.json`.
+public enum ContainerAccelVKPolicy {
+    public static let emulateTiledResourcesMetadataKey = "accelvk_emulate_tiled_resources"
+    public static let defaultEmulateTiledResources = false
+
+    public static func resolveEmulateTiledResources(metadata: [String: Any]) -> Bool {
+        if let flag = metadata[emulateTiledResourcesMetadataKey] as? Bool {
+            return flag
+        }
+        if let num = metadata[emulateTiledResourcesMetadataKey] as? NSNumber {
+            return num.boolValue
+        }
+        return defaultEmulateTiledResources
+    }
+
+    public static func readEmulateTiledResources(prefixPath: String) -> Bool {
+        let root = URL(fileURLWithPath: prefixPath, isDirectory: true)
+        let meta = WineFontManager.readPrefixMetadata(root: root)
+        return resolveEmulateTiledResources(metadata: meta)
+    }
+
+    public static func saveEmulateTiledResources(_ enabled: Bool, prefixPath: String) {
+        let root = URL(fileURLWithPath: prefixPath, isDirectory: true)
+        WineFontManager.updatePrefixMetadata(
+            root: root,
+            fields: [emulateTiledResourcesMetadataKey: enabled]
+        )
     }
 }
 
@@ -144,9 +177,57 @@ public enum WineLaunchEnvironment {
     public static let defaultMesaShaderCacheMaxSize: String = "12G"
 
     /// Opt-in vkd3d-proton config flags for AccelVK (macOS AMDRadeonX6000.kext has no hardware
-    /// sparse/PRT support: decouple FL 12_0/12_1 and back reserved/tiled resources safely with
-    /// committed device-local VRAM without submitting vkQueueBindSparse).
-    public static let defaultAccelVKVKD3DConfig: String = "allow_fl_without_sparse,emulate_tiled_resources"
+    /// sparse/PRT support: decouple FL 12_0/12_1 cleanly without enabling tiled-resource emulation
+    /// globally; titles requiring committed reserved-resource fallback opt in via `emulate_tiled_resources`).
+    /// Native DXR stays enabled by default; legacy D3DMetal-x86 switches are never mapped to `nodxr`.
+    public static let defaultAccelVKVKD3DConfig: String = "allow_fl_without_sparse"
+
+    /// Parses a comma-separated `VKD3D_CONFIG` string into unique ordered tokens (case-insensitive dedup).
+    public static func parseVKD3DConfigTokens(_ raw: String?) -> [String] {
+        guard let raw else { return [] }
+        var out: [String] = []
+        var seen = Set<String>()
+        for piece in raw.split(separator: ",") {
+            let tok = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tok.isEmpty else { continue }
+            let low = tok.lowercased()
+            if seen.insert(low).inserted {
+                out.append(tok)
+            }
+        }
+        return out
+    }
+
+    /// Resolves the effective `VKD3D_CONFIG` value for AccelVK by combining base/default tokens,
+    /// user overrides, and optional opt-in `emulate_tiled_resources` without duplicating tokens
+    /// and without ever injecting `nodxr`. An explicit empty `userConfig == ""` opts out cleanly.
+    public static func resolveAccelVKVKD3DConfig(
+        emulateTiledResources: Bool,
+        baseConfig: String?,
+        userConfig: String?
+    ) -> String {
+        if let userConfig {
+            let trimmed = userConfig.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return ""
+            }
+            var tokens = parseVKD3DConfigTokens(trimmed)
+            let lowerSet = Set(tokens.map { $0.lowercased() })
+            if emulateTiledResources && !lowerSet.contains("emulate_tiled_resources") {
+                tokens.append("emulate_tiled_resources")
+            }
+            return tokens.joined(separator: ",")
+        }
+
+        let baseTokens = parseVKD3DConfigTokens(baseConfig)
+        var tokens = baseTokens.isEmpty ? parseVKD3DConfigTokens(defaultAccelVKVKD3DConfig) : baseTokens
+
+        if emulateTiledResources && !tokens.contains(where: { $0.caseInsensitiveCompare("emulate_tiled_resources") == .orderedSame }) {
+            tokens.append("emulate_tiled_resources")
+        }
+
+        return tokens.joined(separator: ",")
+    }
 
     /// Standard Windows non-KnownDLL proxy DLL stems commonly shipped next to an app executable
     /// (UnityDoorstop/BepInEx/MelonLoader/UE4SS/ASI loaders, localization hooks, input/audio/legacy DX wrappers).
@@ -1033,7 +1114,11 @@ public enum WineLaunchEnvironment {
             injectDefaultEnvIfUnset(key: "MESA_SHADER_CACHE_DIR", value: resolvedMesaCacheDir, into: &env, userEnv: input.userEnv)
             injectDefaultEnvIfUnset(key: "MESA_SHADER_CACHE_MAX_SIZE", value: resolvedMesaMaxSize, into: &env, userEnv: input.userEnv)
             injectDefaultEnvIfUnset(key: "VKD3D_SHADER_CACHE_PATH", value: resolvedVKD3DCacheDir, into: &env, userEnv: input.userEnv)
-            injectDefaultEnvIfUnset(key: "VKD3D_CONFIG", value: Self.defaultAccelVKVKD3DConfig, into: &env, userEnv: input.userEnv)
+            env["VKD3D_CONFIG"] = Self.resolveAccelVKVKD3DConfig(
+                emulateTiledResources: input.emulateTiledResources,
+                baseConfig: env["VKD3D_CONFIG"],
+                userConfig: input.userEnv["VKD3D_CONFIG"]
+            )
             if let drircDir = resolveAccelVKDrircConfigDir(accelVKDir: input.accelVKDir) {
                 injectDefaultEnvIfUnset(key: "DRIRC_CONFIGDIR", value: drircDir, into: &env, userEnv: input.userEnv)
             }

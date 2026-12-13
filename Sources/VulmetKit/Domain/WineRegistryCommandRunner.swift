@@ -393,6 +393,28 @@ public struct WineRegistryCommandExecutionResult: Equatable, Sendable {
     }
 }
 
+public struct ColdStartDisplayReadinessResult: Equatable, Sendable {
+    public let ready: Bool
+    public let attempts: Int
+    public let elapsedMilliseconds: Int
+    public let wineserverOnline: Bool
+    public let driverDescPresent: Bool
+
+    public init(
+        ready: Bool,
+        attempts: Int,
+        elapsedMilliseconds: Int,
+        wineserverOnline: Bool,
+        driverDescPresent: Bool
+    ) {
+        self.ready = ready
+        self.attempts = attempts
+        self.elapsedMilliseconds = elapsedMilliseconds
+        self.wineserverOnline = wineserverOnline
+        self.driverDescPresent = driverDescPresent
+    }
+}
+
 /// Executes official Wine runtime registry commands (`wine reg add`, `winecfg -v`) in a clean,
 /// MoltenVK-free and AccelVK-ICD-free environment followed by `wineserver -w`.
 public enum WineRegistryCommandRunner {
@@ -700,6 +722,177 @@ public enum WineRegistryCommandRunner {
         }
     }
 
+    /// Generic deterministic readiness poller with bounded deadline and injectable clock/sleep for tests.
+    public static func waitForCondition(
+        timeoutSeconds: TimeInterval,
+        pollIntervalSeconds: TimeInterval = 0.15,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        sleep: (TimeInterval) -> Void = { interval in
+            guard interval > 0 else { return }
+            Thread.sleep(forTimeInterval: interval)
+        },
+        probe: () -> Bool
+    ) -> (satisfied: Bool, attempts: Int, elapsedMilliseconds: Int) {
+        let start = now()
+        let deadline = start + max(0, timeoutSeconds)
+        let interval = max(0.01, pollIntervalSeconds)
+        var attempts = 0
+        while true {
+            attempts += 1
+            if probe() {
+                let elapsedMs = max(0, Int(((now() - start) * 1000.0).rounded()))
+                return (true, attempts, elapsedMs)
+            }
+            let current = now()
+            if current >= deadline {
+                let elapsedMs = max(0, Int(((current - start) * 1000.0).rounded()))
+                return (false, attempts, elapsedMs)
+            }
+            let remaining = deadline - current
+            sleep(min(interval, remaining))
+        }
+    }
+
+    /// Queries a single Windows registry value from the live `wineserver` via `wine reg query`.
+    /// Returns the trimmed stdout text when the value exists (`exitCode == 0`), or `nil` otherwise.
+    public static func queryLiveRegistryValue(
+        key: String,
+        valueName: String,
+        prefixPath: String,
+        engine: WineRegistryEngineConfig,
+        timeoutSeconds: TimeInterval = 4.0
+    ) -> String? {
+        let cleanEnv = buildCleanEnvironment(
+            prefixPath: prefixPath,
+            wineRoot: engine.wineRoot,
+            frameworksDir: engine.frameworksDir
+        )
+        let res = runProcessCapturingOutputSync(
+            executable: engine.wineBinaryPath,
+            arguments: ["reg", "query", key, "/v", valueName],
+            environment: cleanEnv,
+            currentDirectory: prefixPath,
+            timeoutSeconds: timeoutSeconds
+        )
+        guard res.exitCode == 0 else { return nil }
+        let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Deterministically warms a cold `wineserver` (`wineserver -p20`), triggers `win32u.so` /
+    /// `winemac.drv` one-time cold display initialization via `rundll32.exe user32.dll,LockWorkStation`
+    /// under the isolated launch graphics environment before the target app starts, and polls until
+    /// `wineserver` is online and `Control\Class\{4D36E968-...}\0000\DriverDesc` is queryable.
+    public static func warmUpColdPrefixAndWaitForDisplayReady(
+        prefixPath: String,
+        engine: WineRegistryEngineConfig,
+        launchEnvironment: [String: String]? = nil,
+        wineserverPersistSeconds: Int = 20,
+        timeoutSeconds: TimeInterval = 6.0,
+        pollIntervalSeconds: TimeInterval = 0.15
+    ) -> ColdStartDisplayReadinessResult {
+        var bootEnv = launchEnvironment ?? buildCleanEnvironment(
+            prefixPath: prefixPath,
+            wineRoot: engine.wineRoot,
+            frameworksDir: engine.frameworksDir
+        )
+        bootEnv["WINEPREFIX"] = prefixPath
+        bootEnv["WINEDEBUG"] = "-all"
+
+        if let ws = engine.wineserverPath {
+            _ = runProcessSync(
+                executable: ws,
+                arguments: ["-p\(max(5, wineserverPersistSeconds))"],
+                environment: bootEnv,
+                currentDirectory: prefixPath,
+                timeoutSeconds: 4.0
+            )
+        }
+
+        _ = runProcessSync(
+            executable: engine.wineBinaryPath,
+            arguments: ["rundll32.exe", "user32.dll,LockWorkStation"],
+            environment: bootEnv,
+            currentDirectory: prefixPath,
+            timeoutSeconds: 10.0
+        )
+
+        var lastWineserverOnline = false
+        var lastDriverDescPresent = false
+        let waitOutcome = waitForCondition(
+            timeoutSeconds: timeoutSeconds,
+            pollIntervalSeconds: pollIntervalSeconds
+        ) {
+            lastWineserverOnline = isPrefixOnline(prefixPath)
+            guard lastWineserverOnline else {
+                lastDriverDescPresent = false
+                return false
+            }
+            let queried = queryLiveRegistryValue(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                valueName: "DriverDesc",
+                prefixPath: prefixPath,
+                engine: engine,
+                timeoutSeconds: 3.0
+            )
+            lastDriverDescPresent = (queried != nil)
+            return lastDriverDescPresent
+        }
+
+        return ColdStartDisplayReadinessResult(
+            ready: waitOutcome.satisfied,
+            attempts: waitOutcome.attempts,
+            elapsedMilliseconds: waitOutcome.elapsedMilliseconds,
+            wineserverOnline: lastWineserverOnline,
+            driverDescPresent: lastDriverDescPresent
+        )
+    }
+
+    /// Deterministically checks whether the live `wineserver` display class registry still holds
+    /// `ProviderName` (returning immediately once confirmed, or invoking `resync` if `win32u.so`
+    /// recreated the key after launch). Replaces blind post-launch `Task.sleep(3s/7s)` waits.
+    @discardableResult
+    public static func ensureLiveDisplayMetadataPresent(
+        prefixPath: String,
+        engine: WineRegistryEngineConfig,
+        timeoutSeconds: TimeInterval = 5.0,
+        pollIntervalSeconds: TimeInterval = 0.25,
+        isPrefixActive: () -> Bool = { true },
+        resync: () -> Void
+    ) -> (verified: Bool, didResync: Bool, attempts: Int) {
+        var didResync = false
+        let outcome = waitForCondition(
+            timeoutSeconds: timeoutSeconds,
+            pollIntervalSeconds: pollIntervalSeconds
+        ) {
+            guard isPrefixActive() else {
+                return true
+            }
+            guard isPrefixOnline(prefixPath) else {
+                return false
+            }
+            if queryLiveRegistryValue(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                valueName: "ProviderName",
+                prefixPath: prefixPath,
+                engine: engine,
+                timeoutSeconds: 2.5
+            ) != nil {
+                return true
+            }
+            resync()
+            didResync = true
+            return queryLiveRegistryValue(
+                key: WineRegistryCommandPlan.displayClass0000Key,
+                valueName: "ProviderName",
+                prefixPath: prefixPath,
+                engine: engine,
+                timeoutSeconds: 2.5
+            ) != nil
+        }
+        return (outcome.satisfied, didResync, outcome.attempts)
+    }
+
     private static func runProcessSync(
         executable: String,
         arguments: [String],
@@ -707,6 +900,25 @@ public enum WineRegistryCommandRunner {
         currentDirectory: String?,
         timeoutSeconds: TimeInterval
     ) -> (exitCode: Int32, stderr: String) {
+        let res = runProcessCapturingOutputSync(
+            executable: executable,
+            arguments: arguments,
+            environment: environment,
+            currentDirectory: currentDirectory,
+            timeoutSeconds: timeoutSeconds,
+            captureStdout: false
+        )
+        return (res.exitCode, res.stderr)
+    }
+
+    private static func runProcessCapturingOutputSync(
+        executable: String,
+        arguments: [String],
+        environment: [String: String],
+        currentDirectory: String?,
+        timeoutSeconds: TimeInterval,
+        captureStdout: Bool = true
+    ) -> (exitCode: Int32, stdout: String, stderr: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -734,7 +946,7 @@ public enum WineRegistryCommandRunner {
             try? outPipe.fileHandleForWriting.close()
             try? errPipe.fileHandleForReading.close()
             try? errPipe.fileHandleForWriting.close()
-            return (-1, error.localizedDescription)
+            return (-1, "", error.localizedDescription)
         }
 
         try? outPipe.fileHandleForWriting.close()
@@ -743,7 +955,7 @@ public enum WineRegistryCommandRunner {
         let outReadHandle = outPipe.fileHandleForReading
         let errReadHandle = errPipe.fileHandleForReading
         let readGroup = DispatchGroup()
-        let outState = PipeDrainState(group: readGroup, keepData: false)
+        let outState = PipeDrainState(group: readGroup, keepData: captureStdout)
         let errState = PipeDrainState(group: readGroup, keepData: true)
 
         readGroup.enter()
@@ -766,7 +978,7 @@ public enum WineRegistryCommandRunner {
             }
             outState.closeAndDrain(outReadHandle)
             errState.closeAndDrain(errReadHandle)
-            return (-2, "Process timed out after \(Int(ceil(effectiveTimeout)))s")
+            return (-2, "", "Process timed out after \(Int(ceil(effectiveTimeout)))s")
         }
 
         let drainGrace: TimeInterval = process.terminationStatus == 0 ? 0.5 : 2.0
@@ -774,8 +986,11 @@ public enum WineRegistryCommandRunner {
         outState.closeAndDrain(outReadHandle)
         errState.closeAndDrain(errReadHandle)
 
+        let stdoutText = captureStdout
+            ? String(decoding: outState.snapshotData(), as: UTF8.self)
+            : ""
         let stderrText = String(decoding: errState.snapshotData(), as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (process.terminationStatus, stderrText)
+        return (process.terminationStatus, stdoutText, stderrText)
     }
 }

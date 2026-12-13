@@ -468,7 +468,18 @@ struct EditLibraryItemSheet: View {
                 }
 
                 if selectedTab == .advanced {
-                    if draft.graphicsBackend == .d3dmetal {
+                    if draft.graphicsBackend == .accelvk {
+                        Section(l10n.t("AccelVK (RADV / vkd3d-proton) 调优", "AccelVK (RADV / vkd3d-proton) Options")) {
+                            Toggle(
+                                l10n.t("平铺资源模拟 (emulate_tiled_resources)", "Emulate Tiled Resources (emulate_tiled_resources)"),
+                                isOn: $draft.options.emulateTiledResources
+                            )
+                            .help(l10n.t(
+                                "默认关闭。仅当游戏需要 CreateReservedResource（如 RE Engine）时开启，向 VKD3D_CONFIG 追加 emulate_tiled_resources。",
+                                "Off by default. Enable only for games requiring CreateReservedResource (e.g. RE Engine) to append emulate_tiled_resources to VKD3D_CONFIG."
+                            ))
+                        }
+                    } else if draft.graphicsBackend == .d3dmetal {
                         Section(l10n.t("D3DMetal-x86 调优", "D3DMetal-x86 Options")) {
                             Toggle("Metal HUD", isOn: $draft.options.hud)
                             Toggle("MetalFX Compat", isOn: $draft.options.metalfx)
@@ -878,6 +889,8 @@ struct EditLibraryItemSheet: View {
         let mesaCache = ShaderCacheManager.defaultMesaCacheRoot().path
         let vkd3dCache = ShaderCacheManager.defaultVKD3DCacheRoot().path
         let d3dMetalRT = service.resolvedRuntimePath
+        let containerEmulateTiled = service.prefixSummary(forPath: draft.winePrefix)?.emulateTiledResources ?? false
+        let effectiveEmulateTiled = draft.options.emulateTiledResources || containerEmulateTiled
 
         let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
             backend: backendKind,
@@ -904,7 +917,8 @@ struct EditLibraryItemSheet: View {
             workingDir: workDir,
             engineCapabilities: baseEngine?.resolvedCapabilities,
             gamepadMode: draft.gamepadMode,
-            sdlGameControllerConfig: draft.sdlGameControllerConfig
+            sdlGameControllerConfig: draft.sdlGameControllerConfig,
+            emulateTiledResources: effectiveEmulateTiled
         ))
 
         let appArgs = ChromiumCompatibility.mergeLaunchArguments(

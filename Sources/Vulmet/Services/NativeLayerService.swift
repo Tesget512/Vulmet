@@ -1184,19 +1184,58 @@ extension BackendService {
         currentVersion: String?
     ) -> (path: String, version: String, didUpgrade: Bool, reason: String?)? {
         let fm = FileManager.default
-        if let currentDir, !currentDir.isEmpty,
-           VKD3DProtonPatchInspector.layerSupportsAllVulmetPatches(layerDir: currentDir) {
-            // Existing patched layers (including historical `v3.2-port86.2`) are accepted as-is
-            // without forcing re-extraction or prompting the user.
-            let ver = (currentVersion?.isEmpty == false)
-                ? currentVersion!
-                : URL(fileURLWithPath: currentDir).lastPathComponent
-            return (currentDir, ver, false, nil)
-        }
-
         let kindRoot = supportDir
             .appendingPathComponent("Layers", isDirectory: true)
             .appendingPathComponent(ManagedLayerKind.vkd3dProton.storageFolderName, isDirectory: true)
+        let bundledArchive = VKD3DProtonPatchInspector.locateBundledPatchedArchive(
+            bundleResourceURL: bundleResourceURL
+        )
+        let bundledSHA: String? = bundledArchive.flatMap { try? computeFileSHA256(at: $0.url) }
+        let currentMeta: LayerCurrentMetadata? = {
+            let url = kindRoot.appendingPathComponent("current.json")
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return try? JSONDecoder().decode(LayerCurrentMetadata.self, from: data)
+        }()
+
+        if let currentDir, !currentDir.isEmpty,
+           VKD3DProtonPatchInspector.layerSupportsAllVulmetPatches(layerDir: currentDir) {
+            let ver = (currentVersion?.isEmpty == false)
+                ? currentVersion!
+                : URL(fileURLWithPath: currentDir).lastPathComponent
+            // If the app ships an updated bundled archive for the same canonical version with a
+            // different SHA-256 than the installed bundled/local-patch layer, refresh automatically.
+            let isBundledOrLocalManaged = currentMeta?.sourceUrl.map {
+                $0.hasPrefix("bundled://") || $0.hasPrefix("local-patch://")
+            } ?? false
+            let needsBundledHashRefresh: Bool = {
+                guard isBundledOrLocalManaged,
+                      let bundled = bundledArchive,
+                      let bundledSHA,
+                      VKD3DProtonPatchInspector.areEquivalentVersions(ver, bundled.version),
+                      let installedSHA = currentMeta?.sha256?.lowercased(),
+                      !installedSHA.isEmpty else {
+                    return false
+                }
+                return installedSHA != bundledSHA.lowercased()
+            }()
+            if !needsBundledHashRefresh {
+                return (currentDir, ver, false, nil)
+            }
+            if let bundled = bundledArchive,
+               let bundledSHA,
+               let installedPath = try? extractAndInstallLayerSync(
+                   kind: .vkd3dProton,
+                   archiveURL: bundled.url,
+                   version: bundled.version,
+                   sha256: bundledSHA,
+                   sourceURL: "bundled://vulmet/vkd3d-proton/\(bundled.version)",
+                   supportDir: supportDir
+               ),
+               VKD3DProtonPatchInspector.layerSupportsAllVulmetPatches(layerDir: installedPath) {
+                return (installedPath, bundled.version, true, "refreshed_bundled_patched_vkd3d(\(bundled.version))")
+            }
+            return (currentDir, ver, false, nil)
+        }
 
         if let entries = try? fm.contentsOfDirectory(
             at: kindRoot,

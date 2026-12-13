@@ -16,10 +16,13 @@ This patch adds an opt-in VKD3D_CONFIG=emulate_tiled_resources flag:
 - Routes CreateReservedResource/1/2 to d3d12_resource_create_reserved_fallback(),
   backing each reserved resource with committed device-local memory (never
   emitting vkQueueBindSparse or unmapped GPU VA), with live/peak VRAM tracking
-  and a 75% device-local VRAM safety cap.
+  derived from committed allocation size and a 75% device-local VRAM safety cap.
 - Extends fallback d3d12_resource_get_tiling() to handle 1D, 2D, and 3D
-  standard 64 KiB tile shapes safely, guards GetResourceTiling() / CopyTiles(),
-  and treats UpdateTileMappings() / CopyTileMappings() as clean no-ops.
+  standard 64 KiB tile shapes accurately (using byte_count * block_byte_count
+  for block-compressed BC1-BC7 formats), guards CopyResource() against NULL
+  resources and mismatched subresource layer/level counts, guards
+  GetResourceTiling() / CopyTiles(), and treats UpdateTileMappings() /
+  CopyTileMappings() as clean no-ops.
 
 ---
 diff --git a/include/private/config_flag_decl.h b/include/private/config_flag_decl.h
@@ -57,10 +60,85 @@ index b3d6ec8..44a8567 100644
  static inline const char *debugstr_guid(const GUID *guid)
  {
 diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
-index 5cae6ad..72dfa31 100644
+index 5cae6ad..5809d29 100644
 --- a/libs/vkd3d/command.c
 +++ b/libs/vkd3d/command.c
-@@ -11773,6 +11773,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
+@@ -11267,14 +11267,20 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
+ 
+     TRACE("iface %p, dst_resource %p, src_resource %p.\n", iface, dst, src);
+ 
++    dst_resource = impl_from_ID3D12Resource(dst);
++    src_resource = impl_from_ID3D12Resource(src);
++    if (!dst_resource || !src_resource)
++    {
++        WARN("Ignoring CopyResource with NULL resource (dst=%p, src=%p).\n",
++                dst_resource, src_resource);
++        return;
++    }
++
+     d3d12_command_list_check_render_pass_validation(list, "CopyResource called within a render pass.\n", true);
+     d3d12_command_list_flush_dgc_batch(list);
+ 
+     vk_procs = &list->device->vk_procs;
+ 
+-    dst_resource = impl_from_ID3D12Resource(dst);
+-    src_resource = impl_from_ID3D12Resource(src);
+-
+     if (list->type == D3D12_COMMAND_LIST_TYPE_COPY)
+     {
+         if (!(dst_resource->flags & VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE) ||
+@@ -11346,20 +11352,43 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
+             return;
+         }
+ 
+-        assert(d3d12_resource_is_texture(dst_resource));
+-        assert(d3d12_resource_is_texture(src_resource));
+-        assert(level_count == d3d12_resource_desc_get_active_level_count(&src_resource->desc));
+-        assert(layer_count == d3d12_resource_desc_get_layer_count(&src_resource->desc));
++        if (!d3d12_resource_is_texture(dst_resource) || !d3d12_resource_is_texture(src_resource))
++        {
++            WARN_ONCE("Ignoring CopyResource with non-texture resource (dst dim=%u, src dim=%u).\n",
++                    dst_resource->desc.Dimension, src_resource->desc.Dimension);
++            return;
++        }
++
++        {
++            unsigned int src_level_count = d3d12_resource_desc_get_active_level_count(&src_resource->desc);
++            unsigned int src_layer_count = d3d12_resource_desc_get_layer_count(&src_resource->desc);
++            if (level_count != src_level_count || layer_count != src_layer_count)
++            {
++                WARN_ONCE("CopyResource subresource mismatch (dst levels=%u layers=%u dim=%u %llux%ux%u fmt=#%x, "
++                        "src levels=%u layers=%u dim=%u %llux%ux%u fmt=#%x); clamping to common range.\n",
++                        level_count, layer_count, dst_resource->desc.Dimension,
++                        (unsigned long long)dst_resource->desc.Width, dst_resource->desc.Height,
++                        dst_resource->desc.DepthOrArraySize, dst_resource->format->dxgi_format,
++                        src_level_count, src_layer_count, src_resource->desc.Dimension,
++                        (unsigned long long)src_resource->desc.Width, src_resource->desc.Height,
++                        src_resource->desc.DepthOrArraySize, src_resource->format->dxgi_format);
++                level_count = min(level_count, src_level_count);
++                layer_count = min(layer_count, src_layer_count);
++                if (!level_count || !layer_count)
++                    return;
++            }
++        }
+ 
+         for (j = 0; j < plane_count; j++)
+         {
+             for (i = 0; i < level_count; ++i)
+             {
+                 bool writes_full_subresource;
+-                subresource_idx = i + j * d3d12_resource_desc_get_sub_resource_count_per_plane(&dst_resource->desc);
+-
+-                if (!vk_image_copy_from_d3d12(&vk_image_copy, subresource_idx, subresource_idx,
++                unsigned int src_subresource_idx = i + j * d3d12_resource_desc_get_sub_resource_count_per_plane(&src_resource->desc);
++                subresource_idx = i + j * d3d12_resource_desc_get_sub_resource_count_per_plane(&dst_resource->desc);
++
++                if (!vk_image_copy_from_d3d12(&vk_image_copy, src_subresource_idx, subresource_idx,
+                         &src_resource->desc, &dst_resource->desc, src_resource->format, dst_resource->format, NULL, 0, 0, 0))
+                 {
+                     WARN("Degenerate copy for level %u, skipping.\n", i);
+                     continue;
+@@ -11773,6 +11802,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
      tiled_res = impl_from_ID3D12Resource(tiled_resource);
      linear_res = impl_from_ID3D12Resource(buffer);
  
@@ -74,7 +152,7 @@ index 5cae6ad..72dfa31 100644
      if (list->type == D3D12_COMMAND_LIST_TYPE_COPY)
      {
          if (!(tiled_res->flags & VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE) ||
-@@ -23722,6 +23729,11 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
+@@ -23722,6 +23758,11 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
              !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING] ||
              !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING]->queue_count)
      {
@@ -86,7 +164,7 @@ index 5cae6ad..72dfa31 100644
          WARN_ONCE("Ignoring UpdateTileMappings because tiled/sparse resources are not supported on this device "
                  "(TiledResourcesTier=%u, sparseBinding=%u).\n",
                  device->d3d12_caps.options.TiledResourcesTier,
-@@ -23926,6 +23938,11 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_CopyTileMappings(ID3D12CommandQueue
+@@ -23926,6 +23967,11 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_CopyTileMappings(ID3D12CommandQueue
              !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING] ||
              !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING]->queue_count)
      {
@@ -225,12 +303,14 @@ index 09ba2b9..07ba9a4 100644
          WARN("Attempting to use sparse residency query in shader %016"PRIx64", but this requires sparse tier 2.\n", meta->hash);
          return false;
 diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
-index 524bb48..c2983c7 100644
+index 524bb48..5f70d10 100644
 --- a/libs/vkd3d/resource.c
 +++ b/libs/vkd3d/resource.c
-@@ -2104,38 +2104,77 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
+@@ -2103,39 +2103,81 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
+         };
  
          const struct standard_sizes *sizes = NULL;
++        const unsigned int elem_bytes = format->byte_count * format->block_byte_count;
  
 -        for (i = 0; i < ARRAY_SIZE(size_table) && !sizes; i++)
 -            if (size_table[i].byte_count == format->byte_count && desc->SampleDesc.Count == size_table[i].samples)
@@ -262,7 +342,7 @@ index 524bb48..c2983c7 100644
 +            const struct standard_sizes_3d *s3d = NULL;
 +
 +            for (i = 0; i < ARRAY_SIZE(size_table_3d) && !s3d; i++)
-+                if (size_table_3d[i].byte_count == format->byte_count)
++                if (size_table_3d[i].byte_count == elem_bytes)
 +                    s3d = &size_table_3d[i];
 +
 +            if (s3d)
@@ -282,7 +362,7 @@ index 524bb48..c2983c7 100644
          {
 -            block_extent.width = sizes->width * format->block_width;
 -            block_extent.height = sizes->height * format->block_height;
-+            unsigned int bpp = format->byte_count ? format->byte_count : 4;
++            unsigned int bpp = elem_bytes ? elem_bytes : 4;
 +            block_extent.width = max(1u, (VKD3D_TILE_SIZE / bpp)) * format->block_width;
 +            block_extent.height = 1;
 +            block_extent.depth = 1;
@@ -294,7 +374,7 @@ index 524bb48..c2983c7 100644
 -            block_extent.width = 256;
 -            block_extent.height = 256;
 +            for (i = 0; i < ARRAY_SIZE(size_table) && !sizes; i++)
-+                if (size_table[i].byte_count == format->byte_count && desc->SampleDesc.Count == size_table[i].samples)
++                if (size_table[i].byte_count == elem_bytes && desc->SampleDesc.Count == size_table[i].samples)
 +                    sizes = &size_table[i];
 +
 +            if (sizes)
@@ -304,7 +384,9 @@ index 524bb48..c2983c7 100644
 +            }
 +            else
 +            {
-+                WARN("Unrecognized byte_size %u, samples %u pair.\n", format->byte_count, desc->SampleDesc.Count);
++                WARN("Unrecognized elem_bytes %u (byte_count=%u, block_byte_count=%u), samples %u pair.\n",
++                        elem_bytes, format->byte_count, format->block_byte_count,
++                        desc->SampleDesc.Count);
 +                block_extent.width = 256;
 +                block_extent.height = 256;
 +            }
@@ -322,7 +404,7 @@ index 524bb48..c2983c7 100644
  
          tile_count = 0;
  
-@@ -2145,12 +2184,13 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
+@@ -2145,12 +2187,13 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
              VkExtent3D mip_extent = d3d12_resource_desc_get_subresource_extent(desc, format, mip_level);
              unsigned int tile_count_w = align(mip_extent.width, block_extent.width) / block_extent.width;
              unsigned int tile_count_h = align(mip_extent.height, block_extent.height) / block_extent.height;
@@ -338,7 +420,7 @@ index 524bb48..c2983c7 100644
          }
  
          *total_tile_count = tile_count;
-@@ -3931,10 +3971,75 @@ void d3d12_resource_decref_retained(struct d3d12_resource *resource)
+@@ -3931,10 +3974,75 @@ void d3d12_resource_decref_retained(struct d3d12_resource *resource)
      d3d12_resource_decref(resource);
  }
  
@@ -414,7 +496,7 @@ index 524bb48..c2983c7 100644
      if (resource->flags & VKD3D_RESOURCE_RESERVED)
          d3d12_resource_wait_for_sparse_init(resource);
  
-@@ -4811,6 +4916,52 @@ HRESULT d3d12_resource_create_reserved(struct d3d12_device *device,
+@@ -4811,6 +4919,55 @@ HRESULT d3d12_resource_create_reserved(struct d3d12_device *device,
              !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING] ||
              !device->queue_families[VKD3D_QUEUE_FAMILY_SPARSE_BINDING]->queue_count)
      {
@@ -434,7 +516,10 @@ index 524bb48..c2983c7 100644
 +            if (SUCCEEDED(hr) && *resource)
 +            {
 +                struct d3d12_resource *fb = *resource;
-+                uint64_t est_bytes = (uint64_t)fb->sparse.tile_count * VKD3D_TILE_SIZE;
++                uint64_t alloc_bytes = fb->mem.resource.size
++                        ? (uint64_t)fb->mem.resource.size
++                        : (fb->private_mem.resource.size ? (uint64_t)fb->private_mem.resource.size : 0);
++                uint64_t est_bytes = alloc_bytes ? alloc_bytes : ((uint64_t)fb->sparse.tile_count * VKD3D_TILE_SIZE);
 +                uint64_t cnt = vkd3d_atomic_uint64_increment(&g_reserved_fallback_count, vkd3d_memory_order_relaxed);
 +                uint64_t live = reserved_fallback_add_live(est_bytes);
 +                uint64_t peak = reserved_fallback_update_peak(live);

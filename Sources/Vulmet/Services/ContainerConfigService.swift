@@ -79,6 +79,23 @@ extension BackendService {
         return true
     }
 
+    func applyEmulateTiledResources(
+        prefixPath: String?,
+        enabled: Bool
+    ) async -> Bool {
+        lastError = nil
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
+            lastError = "A Wine container is required."
+            return false
+        }
+        await Task.detached(priority: .userInitiated) {
+            ContainerAccelVKPolicy.saveEmulateTiledResources(enabled, prefixPath: targetRoot)
+        }.value
+        appendConsole("[prefix] AccelVK emulate_tiled_resources set to \(enabled ? "on" : "off") for \(targetRoot)")
+        await refreshPrefixes()
+        return true
+    }
+
     func applyGamepadMode(
         prefixPath: String?,
         wineRoot: String?,

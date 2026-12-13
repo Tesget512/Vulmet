@@ -467,6 +467,8 @@ extension BackendService {
 
                     let mesaCache = ShaderCacheManager.defaultMesaCacheRoot().path
                     let vkd3dCache = ShaderCacheManager.defaultVKD3DCacheRoot().path
+                    let effectiveEmulateTiled = item.options.emulateTiledResources
+                        || ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: item.winePrefix)
                     let fullEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
                         backend: backendKind,
                         wineRoot: launchWineRoot,
@@ -493,7 +495,8 @@ extension BackendService {
                             prefixPath: item.winePrefix
                         ),
                         appLocalProxyOverrides: proxyDiscovery.overrides,
-                        workingDir: workDir
+                        workingDir: workDir,
+                        emulateTiledResources: effectiveEmulateTiled
                     ))
                     let exportedEnv = DesktopAppShortcutBuilder.selectExportedEnvironment(
                         from: fullEnv,
