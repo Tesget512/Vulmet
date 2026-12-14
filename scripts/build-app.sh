@@ -108,17 +108,17 @@ if [ -n "${RELEASE_VERSION:-}" ]; then
 else
   if DESCR=$(git -C "$REPO_ROOT" describe --tags --match 'v*' --dirty 2>/dev/null); then
     case "$DESCR" in
-      *-*) VER="v0.2.2-preview-${SHORT_SHA}" ;;
+      *-*) VER="v0.3.0-preview-${SHORT_SHA}" ;;
       *) VER="$DESCR" ;;
     esac
   else
-    VER="v0.2.2-preview-${SHORT_SHA}"
+    VER="v0.3.0-preview-${SHORT_SHA}"
   fi
 fi
 VER_SAFE=$(printf "%s" "$VER" | tr '/' '_')
 SHORT_VER=$(printf "%s" "$VER" | sed 's/^v//' | cut -d'-' -f1)
 case "$SHORT_VER" in
-  ''|*[!0-9.]*) SHORT_VER="0.2.2" ;;
+  ''|*[!0-9.]*) SHORT_VER="0.3.0" ;;
 esac
 case "$COMMIT_COUNT" in
   ''|*[!0-9]*) COMMIT_COUNT="1" ;;
@@ -177,13 +177,16 @@ fi
 
 mkdir -p "$DIST_ROOT"
 
-echo "[1/5] Building Vulmet SwiftUI release binary (x86_64)..."
+echo "[1/5] Building Vulmet SwiftUI & CLI release binaries (x86_64)..."
 (
   cd "$REPO_ROOT"
   PATH="$SYS_PATH" xcrun -sdk macosx swift build -c release --arch x86_64
 )
-SWIFT_BIN=$(cd "$REPO_ROOT" && PATH="$SYS_PATH" xcrun -sdk macosx swift build -c release --arch x86_64 --show-bin-path)/Vulmet
+BIN_DIR=$(cd "$REPO_ROOT" && PATH="$SYS_PATH" xcrun -sdk macosx swift build -c release --arch x86_64 --show-bin-path)
+SWIFT_BIN="$BIN_DIR/Vulmet"
+CLI_BIN="$BIN_DIR/vulmet-cli"
 [ -x "$SWIFT_BIN" ] || { echo "build-app: missing built executable $SWIFT_BIN" >&2; exit 1; }
+[ -x "$CLI_BIN" ] || { echo "build-app: missing built CLI executable $CLI_BIN" >&2; exit 1; }
 
 echo "[2/5] Generating AppIcon.icns..."
 PATH="$SYS_PATH" xcrun -sdk macosx swift "$REPO_ROOT/scripts/make-app-icon.swift" "$TMP_ICON/AppIcon.icns"
@@ -193,6 +196,12 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/share" "$APP_BUNDLE/Contents/Resources/tools"
 cp -p "$SWIFT_BIN" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+cp -p "$CLI_BIN" "$APP_BUNDLE/Contents/MacOS/vulmet-cli"
+chmod 755 "$APP_BUNDLE/Contents/MacOS/vulmet-cli"
+if [ "$(stat -f %i "$APP_BUNDLE/Contents/MacOS/$APP_NAME")" = "$(stat -f %i "$APP_BUNDLE/Contents/MacOS/vulmet-cli")" ]; then
+  echo "build-app: FATAL case-insensitive filename collision between $APP_NAME and vulmet-cli" >&2
+  exit 1
+fi
 cp -p "$TMP_ICON/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp -p "$BUNDLED_WINETRICKS" "$APP_BUNDLE/Contents/Resources/tools/winetricks"
 chmod 755 "$APP_BUNDLE/Contents/Resources/tools/winetricks"
@@ -310,10 +319,12 @@ EOF
 echo "[4/5] Ad-hoc signing bundle (inside-out)..."
 [ -n "$EMBED_DOCTOR" ] && PATH="$SYS_PATH" codesign --force -s - "$EMBED_DOCTOR"
 [ -n "$EMBED_WINEMETAL" ] && PATH="$SYS_PATH" codesign --force -s - "$EMBED_WINEMETAL"
+PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE/Contents/MacOS/vulmet-cli"
 PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE"
 [ -n "$EMBED_DOCTOR" ] && PATH="$SYS_PATH" codesign --verify --strict "$EMBED_DOCTOR"
 [ -n "$EMBED_WINEMETAL" ] && PATH="$SYS_PATH" codesign --verify --strict "$EMBED_WINEMETAL"
+PATH="$SYS_PATH" codesign --verify --strict "$APP_BUNDLE/Contents/MacOS/vulmet-cli"
 PATH="$SYS_PATH" codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "[5/5] Packaging $ZIP_PATH..."

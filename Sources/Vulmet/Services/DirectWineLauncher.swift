@@ -328,6 +328,41 @@ extension BackendService {
         let effectiveHUD = hudManager.effectiveMode(for: item.hudOverride)
         let hudActive = effectiveHUD != .off
 
+        let sessionTeeWriter: SessionLogTeeWriter? = {
+            let debugEnv = ProcessInfo.processInfo.environment
+            let explicitFile = debugEnv["VULMET_SESSION_LOG_FILE"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let targetURL: URL?
+            if !explicitFile.isEmpty {
+                targetURL = URL(fileURLWithPath: explicitFile)
+            } else if let dirRaw = debugEnv["VULMET_SESSION_LOG_DIR"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !dirRaw.isEmpty {
+                let sanitizedTitle = item.title
+                    .replacingOccurrences(of: "/", with: "_")
+                    .replacingOccurrences(of: " ", with: "_")
+                let name = "\(sanitizedTitle.isEmpty ? "session" : sanitizedTitle)-\(itemID.uuidString.prefix(8)).log"
+                targetURL = URL(fileURLWithPath: dirRaw, isDirectory: true).appendingPathComponent(name)
+            } else {
+                targetURL = nil
+            }
+            guard let targetURL else { return nil }
+            do {
+                let writer = try SessionLogTeeWriter(fileURL: targetURL)
+                writer.append("[Vulmet Direct] Preparing \(effectiveBackend.rawValue) runtime...\n")
+                return writer
+            } catch {
+                fputs("[Vulmet Debug] Failed to open session log tee file \(targetURL.path): \(error.localizedDescription)\n", stderr)
+                return nil
+            }
+        }()
+        if let prevTee = sessionLogTeeWriters.removeValue(forKey: itemID) {
+            prevTee.close()
+        }
+        if let sessionTeeWriter {
+            sessionLogTeeWriters[itemID] = sessionTeeWriter
+        }
+
         appSessions[itemID] = AppRunSession(
             id: itemID,
             title: item.title,
@@ -865,6 +900,16 @@ extension BackendService {
                 isElectronOrChromium: !isSteamExe && isElectronApp,
                 backend: backendKind
             )
+            var extraLaunchArgsNote: String? = nil
+            if let extraArgsRaw = baseEnv["VULMET_LAUNCH_EXTRA_ARGS"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !extraArgsRaw.isEmpty {
+                let extraArgs = Self.splitLaunchDebugArguments(extraArgsRaw)
+                if !extraArgs.isEmpty {
+                    appArgs.append(contentsOf: extraArgs)
+                    extraLaunchArgsNote = "[Vulmet Debug] Appended VULMET_LAUNCH_EXTRA_ARGS: \(extraArgs.joined(separator: " "))"
+                }
+            }
             let steamDXVKIsolated = isSteamExe
                 ? SteamIsolationManager.isDXVKIsolated(prefixPath: item.winePrefix)
                 : false
@@ -960,8 +1005,10 @@ extension BackendService {
                 steamScaleNote ?? "",
                 steamIPCHandoff ? "[Vulmet Steam] Steam already running in prefix; forwarding -applaunch \(steamGameAppID ?? "") via IPC" : "",
                 isElectronApp ? "[Vulmet Direct] Electron/Chromium mode: stdout -> /dev/null, stderr -> event-driven log file, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
+                extraLaunchArgsNote ?? "",
             ])
             let summaryLines = summaryParts.filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
+            sessionTeeWriter?.append(summaryLines)
 
             await MainActor.run {
                 self.appendSessionLog(itemID: itemID, text: summaryLines)
@@ -1048,6 +1095,7 @@ extension BackendService {
 
             let forwardChunk: @Sendable (Data) -> Void = { [weak self] data in
                 guard !data.isEmpty else { return }
+                sessionTeeWriter?.append(data)
                 let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
                 guard !text.isEmpty else { return }
                 let lines = lineState.append(text)
@@ -1083,6 +1131,14 @@ extension BackendService {
                 drainQueue.async {
                     let remOut = outReader?.drainAndCloseOnQueue() ?? Data()
                     let remErr = errReader?.drainAndCloseOnQueue() ?? errFileTailer?.drainAndStopOnQueue() ?? Data()
+                    if !remOut.isEmpty {
+                        sessionTeeWriter?.append(remOut)
+                    }
+                    if !remErr.isEmpty {
+                        sessionTeeWriter?.append(remErr)
+                    }
+                    sessionTeeWriter?.append("\n[Process exited with code \(code)]\n")
+                    sessionTeeWriter?.close()
                     var trailingLines: [String] = []
                     if !remOut.isEmpty {
                         let s = String(data: remOut, encoding: .utf8) ?? String(decoding: remOut, as: UTF8.self)
@@ -1398,6 +1454,8 @@ extension BackendService {
                 outReader?.cancel()
                 errReader?.cancel()
                 errFileTailer?.cancel()
+                sessionTeeWriter?.append("[launch error] \(error.localizedDescription)\n")
+                sessionTeeWriter?.close()
                 try? outPipe?.fileHandleForWriting.close()
                 try? errPipe?.fileHandleForWriting.close()
                 try? electronErrWriteHandle?.close()
@@ -1463,5 +1521,44 @@ extension BackendService {
             operations.fail(id: opID, error: "容器内未找到 steam.exe：\(steamExe)")
             lastError = "容器内未找到 steam.exe。"
         }
+    }
+
+    nonisolated static func splitLaunchDebugArguments(_ raw: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        var escaping = false
+        for ch in raw {
+            if escaping {
+                current.append(ch)
+                escaping = false
+                continue
+            }
+            if ch == "\\" && !inSingle {
+                escaping = true
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+                continue
+            }
+            if ch.isWhitespace && !inSingle && !inDouble {
+                if !current.isEmpty {
+                    result.append(current)
+                    current.removeAll()
+                }
+                continue
+            }
+            current.append(ch)
+        }
+        if !current.isEmpty {
+            result.append(current)
+        }
+        return result
     }
 }

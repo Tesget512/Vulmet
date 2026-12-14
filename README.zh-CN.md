@@ -70,7 +70,17 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-macos-x86_64 --install
 ```
 
-如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.2.2`。
+如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.3.0`。
+
+### CLI 控制与自动化测试调试接口
+
+`Vulmet.app` 内置签名命令行控制器 `/Applications/Vulmet.app/Contents/MacOS/vulmet-cli`，同时为 GUI 提供自动化调试环境变量钩子：
+
+- **工作区与库查询**：`vulmet-cli version [--json]`、`vulmet-cli status [--json]`、`vulmet-cli doctor [--json]`、`vulmet-cli library list [--json]`、`vulmet-cli library show <query> [--json]`
+- **容器与运行时控制**：`vulmet-cli prefix list|ps|kill|sync-gpu <prefix>`、`vulmet-cli runtime prepare [--accelvk-dir <dir>] [--dll-overlay-dir <dir>]`、`vulmet-cli env <query-or-prefix> [flags] [--format shell|json]`
+- **无头启动与性能剖析**：`vulmet-cli launch <query> [options]` 与 `vulmet-cli exec --prefix <name-or-path> --exe <path> [options] [-- args...]`，原生支持 `--log-dir`（统一落盘 `stdout.log`/`stderr.log`/`frame_prof.log`/`gpu_telemetry.csv`/`session.json`）、`--perf-stats`、`--wsi-stats`、`--info-log`、`--wsi-dump-*`、`--dll-overlay-dir`、`--ensure-steam-host`、`--circuit-breaker` 与 `--timeout`
+- **GPU 遥测、无损抓帧与缓存维护**：`vulmet-cli telemetry [--interval <s>] [--count <n>] [--csv <path>] [--circuit-breaker] [--json]`、`vulmet-cli capture --dump-dir <dir> --trigger <path> --out <png> [--10bit]`、`vulmet-cli cache inspect|prune-corrupt [--since <epoch>] [--until <epoch>] [--dry-run] [--json]`
+- **GUI 自动化调试环境变量**：`VULMET_AUTOLAUNCH_TARGET=<uuid|appID|title|steam>`、`VULMET_SESSION_LOG_FILE=<path>` / `VULMET_SESSION_LOG_DIR=<dir>`、`VULMET_LAUNCH_EXTRA_ARGS="<args>"`、`VULMET_AUTO_QUIT_ON_EXIT=1`
 
 ### `scripts/build-app.sh` 主要参数
 

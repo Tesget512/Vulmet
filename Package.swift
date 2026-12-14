@@ -7,7 +7,8 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "Vulmet", targets: ["Vulmet"])
+        .executable(name: "Vulmet", targets: ["Vulmet"]),
+        .executable(name: "vulmet-cli", targets: ["VulmetCLI"])
     ],
     targets: [
         .target(
@@ -18,6 +19,11 @@ let package = Package(
             name: "Vulmet",
             dependencies: ["VulmetKit"],
             path: "Sources/Vulmet"
+        ),
+        .executableTarget(
+            name: "VulmetCLI",
+            dependencies: ["VulmetKit"],
+            path: "Sources/VulmetCLI"
         ),
         .testTarget(
             name: "VulmetKitTests",

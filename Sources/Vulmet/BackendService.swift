@@ -373,6 +373,7 @@ final class BackendService: ObservableObject {
     }
 
     var sessionProcesses: [UUID: Process] = [:]
+    var sessionLogTeeWriters: [UUID: SessionLogTeeWriter] = [:]
     /// Retains cold-started Steam host `Process` instances spawned for Steam game launches
     /// without binding them to `sessionProcesses[gameItemID]` (so stopping a game never kills Steam).
     var detachedSteamHostProcesses: [ObjectIdentifier: Process] = [:]

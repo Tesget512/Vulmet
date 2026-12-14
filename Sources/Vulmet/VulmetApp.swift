@@ -430,6 +430,8 @@ private struct MainWindowView: View {
 
     @State private var routeMountState = RouteMountState<AppRoute>(initialRoute: .library)
     @StateObject private var libraryToolbar = LibraryToolbarCoordinator()
+    @State private var autoLaunchTrackedItemID: UUID? = nil
+    @State private var autoLaunchSawRunning: Bool = false
     @AppStorage("libraryViewMode") private var libraryViewModeRaw: String = LibraryViewMode.grid.rawValue
     @State private var settingsSection: SettingsSection = {
         let env = ProcessInfo.processInfo.environment
@@ -603,13 +605,67 @@ private struct MainWindowView: View {
             await service.refreshAll(extraPrefixes: extra)
             LiveProcessSyncService.shared.startMonitoring(service: service, store: libraryStore)
             service.scheduleAutomaticUpdateCheckIfNeeded()
-            if ProcessInfo.processInfo.environment["VULMET_AUTOLAUNCH_STEAM"] == "1" {
+            let launchEnv = ProcessInfo.processInfo.environment
+            if let rawTarget = launchEnv["VULMET_AUTOLAUNCH_TARGET"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawTarget.isEmpty {
+                let lowerTarget = rawTarget.lowercased()
+                let resolvedItem: LibraryItem?
+                if lowerTarget == "steam" {
+                    resolvedItem = libraryStore.items.first(where: {
+                        !$0.isLegacyCrossOverItem
+                            && ($0.isManagedSteamClient || ($0.isSteamClient && $0.resolvedSteamAppID.isEmpty)
+                                || (!$0.isSteamGame && SteamCompat.isSteamExecutable($0.exePath)))
+                    })
+                } else {
+                    resolvedItem = libraryStore.items.first(where: {
+                        !$0.isLegacyCrossOverItem && $0.id.uuidString.caseInsensitiveCompare(rawTarget) == .orderedSame
+                    }) ?? libraryStore.items.first(where: {
+                        !$0.isLegacyCrossOverItem && !$0.resolvedSteamAppID.isEmpty
+                            && $0.resolvedSteamAppID.caseInsensitiveCompare(rawTarget) == .orderedSame
+                    }) ?? libraryStore.items.first(where: {
+                        !$0.isLegacyCrossOverItem && !$0.resolvedProductID.isEmpty
+                            && $0.resolvedProductID.caseInsensitiveCompare(rawTarget) == .orderedSame
+                    }) ?? libraryStore.items.first(where: {
+                        !$0.isLegacyCrossOverItem && $0.title.caseInsensitiveCompare(rawTarget) == .orderedSame
+                    }) ?? {
+                        let subs = libraryStore.items.filter {
+                            !$0.isLegacyCrossOverItem && $0.title.localizedCaseInsensitiveContains(rawTarget)
+                        }
+                        return subs.count == 1 ? subs[0] : nil
+                    }()
+                }
+                if let resolvedItem {
+                    autoLaunchTrackedItemID = resolvedItem.id
+                    service.launchLibraryItem(resolvedItem, store: libraryStore)
+                } else if lowerTarget == "steam" {
+                    _ = await service.launchManagedSteam()
+                }
+            } else if launchEnv["VULMET_AUTOLAUNCH_STEAM"] == "1" {
                 if let steamItem = libraryStore.items.first(where: {
-                    !$0.isLegacyCrossOverItem && ($0.isSteamClient || SteamCompat.isSteamExecutable($0.exePath))
+                    !$0.isLegacyCrossOverItem
+                        && ($0.isManagedSteamClient || ($0.isSteamClient && $0.resolvedSteamAppID.isEmpty)
+                            || (!$0.isSteamGame && SteamCompat.isSteamExecutable($0.exePath)))
                 }) {
+                    autoLaunchTrackedItemID = steamItem.id
                     service.launchLibraryItem(steamItem, store: libraryStore)
                 } else {
                     _ = await service.launchManagedSteam()
+                }
+            }
+        }
+        .onChange(of: service.sessionLogStore.status.runningItemIDs) { _, runningIDs in
+            guard ProcessInfo.processInfo.environment["VULMET_AUTO_QUIT_ON_EXIT"] == "1",
+                  let trackedID = autoLaunchTrackedItemID else {
+                return
+            }
+            if runningIDs.contains(trackedID) {
+                autoLaunchSawRunning = true
+            } else if autoLaunchSawRunning {
+                autoLaunchTrackedItemID = nil
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    NSApplication.shared.terminate(nil)
                 }
             }
         }
