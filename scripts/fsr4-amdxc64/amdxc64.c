@@ -615,6 +615,7 @@ static BOOL                g_fsr4_env_present = FALSE;
 static BOOL                g_fsr4_env_enabled = FALSE;
 static BOOL                g_mlfg_env_present = FALSE;
 static BOOL                g_mlfg_env_enabled = FALSE;
+static BOOL                g_prefer_ffx_240 = FALSE;
 
 static BOOL CALLBACK init_provider_once(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
@@ -629,19 +630,31 @@ static BOOL CALLBACK init_provider_once(PINIT_ONCE once, PVOID param, PVOID *ctx
     g_mlfg_env_present = (env != NULL);
     g_mlfg_env_enabled = (env && strcmp(env, "1") == 0);
 
+    env = getenv("VULMET_FSR4_PREFER_FFX_240");
+    g_prefer_ffx_240 = (env && strcmp(env, "1") == 0);
+
     const char *custom_path = getenv("VULMET_AMDXCFFX64_PATH");
     if (custom_path && *custom_path)
     {
         g_amdffx = LoadLibraryA(custom_path);
         AMDXC_LOG("LoadLibraryA(VULMET_AMDXCFFX64_PATH='%s') -> %p", custom_path, (void *)g_amdffx);
     }
-    if (!g_amdffx)
+    if (!g_amdffx && !g_prefer_ffx_240)
     {
         g_amdffx = LoadLibraryA("amdxcffx64.dll");
         AMDXC_LOG("LoadLibraryA('amdxcffx64.dll') -> %p", (void *)g_amdffx);
     }
     if (!g_amdffx)
+    {
+        if (g_prefer_ffx_240)
+        {
+            HMODULE ffxUp = GetModuleHandleA("amd_fidelityfx_upscaler_dx12.dll");
+            if (ffxUp)
+                install_scoped_iat_hook(ffxUp);
+            AMDXC_LOG("VULMET_FSR4_PREFER_FFX_240=1: skipping legacy amdxcffx64.dll fallback (upscaler=%p)", (void *)ffxUp);
+        }
         return TRUE;
+    }
 
     install_scoped_iat_hook(g_amdffx);
 
@@ -708,7 +721,16 @@ static HRESULT STDMETHODCALLTYPE AMDFSR4FFX_UpdateFfxApiProvider(IAmdExtFfxApi *
 
     if (!g_fsr4_env_enabled && !self->rdna2) return E_NOTIMPL;
     if (g_fsr4_env_present && !g_fsr4_env_enabled) return E_NOTIMPL;
-    if (!g_amdffx) return E_NOINTERFACE;
+    if (!g_amdffx)
+    {
+        if (g_prefer_ffx_240)
+        {
+            AMDXC_LOG("UpdateFfxApiProvider(descType=0x%llx) -> E_NOTIMPL (keeping official GPUOpen FFX 2.4.0 4.1.2 provider)",
+                      (unsigned long long)data->descType);
+            return E_NOTIMPL;
+        }
+        return E_NOINTERFACE;
+    }
 
     if (g_pUpdateFfxApiProviderEx)
     {
@@ -963,11 +985,17 @@ HRESULT __cdecl AmdExtD3DCreateInterface(IUnknown *outer, REFIID iid, void **obj
             const char *base = strrchr(modPath, '\\');
             base = base ? base + 1 : modPath;
             if (_stricmp(base, "amdxcffx64.dll") == 0 ||
-                _stricmp(base, "amd_fidelityfx_upscaler_dx12.dll") == 0)
+                _stricmp(base, "amd_fidelityfx_upscaler_dx12.dll") == 0 ||
+                _stricmp(base, "amd_fidelityfx_dx12.dll") == 0)
             {
                 install_scoped_iat_hook(callerMod);
             }
         }
+    }
+    {
+        HMODULE ffxUp = GetModuleHandleA("amd_fidelityfx_upscaler_dx12.dll");
+        if (ffxUp && ffxUp != callerMod)
+            install_scoped_iat_hook(ffxUp);
     }
 
     if (IsEqualGUID(iid, &IID_IAmdExtFfxApi))

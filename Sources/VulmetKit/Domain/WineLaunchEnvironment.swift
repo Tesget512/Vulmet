@@ -15,6 +15,9 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
     public let userEnv: [String: String]
     public let baseEnv: [String: String]
     public let hudEnabled: Bool
+    public let hudMode: HUDDisplayMode
+    public let hudCorner: HUDCorner
+    public let extraWineDLLPaths: [String]
     public let syncMode: WineSyncMode
     public let msync: Bool
     public let esync: Bool
@@ -47,6 +50,9 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         userEnv: [String: String] = [:],
         baseEnv: [String: String] = [:],
         hudEnabled: Bool = false,
+        hudMode: HUDDisplayMode = .off,
+        hudCorner: HUDCorner = .topLeft,
+        extraWineDLLPaths: [String] = [],
         syncMode: WineSyncMode = .auto,
         msync: Bool = false,
         esync: Bool = false,
@@ -78,6 +84,9 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         self.userEnv = userEnv
         self.baseEnv = baseEnv
         self.hudEnabled = hudEnabled
+        self.hudMode = hudMode
+        self.hudCorner = hudCorner
+        self.extraWineDLLPaths = extraWineDLLPaths
         self.syncMode = syncMode
         self.msync = msync
         self.esync = esync
@@ -1067,7 +1076,14 @@ public enum WineLaunchEnvironment {
         // Clean backend-specific variables from inherited env first.
         env.removeValue(forKey: "VK_ICD_FILENAMES")
         env.removeValue(forKey: "VK_DRIVER_FILES")
+        env.removeValue(forKey: "VK_ADD_LAYER_PATH")
+        env.removeValue(forKey: "VK_INSTANCE_LAYERS")
+        env.removeValue(forKey: "VK_LAYER_MESA_OVERLAY_CONFIG")
         env.removeValue(forKey: "ACCELVK_WSI_STATS")
+
+        let effectiveHUDMode: HUDDisplayMode = input.hudMode != .off
+            ? input.hudMode
+            : (input.hudEnabled ? .compact : .off)
 
         var defaultOverrides: [(dll: String, mode: String)] = []
         switch input.backend {
@@ -1122,8 +1138,26 @@ public enum WineLaunchEnvironment {
             if let drircDir = resolveAccelVKDrircConfigDir(accelVKDir: input.accelVKDir) {
                 injectDefaultEnvIfUnset(key: "DRIRC_CONFIGDIR", value: drircDir, into: &env, userEnv: input.userEnv)
             }
-            if input.hudEnabled {
-                env["ACCELVK_WSI_STATS"] = "1"
+            if effectiveHUDMode != .off {
+                MesaOverlayHUDBuilder.applyEnvironment(
+                    mode: effectiveHUDMode,
+                    corner: input.hudCorner,
+                    accelVKDir: input.accelVKDir,
+                    to: &env,
+                    userEnv: input.userEnv
+                )
+            }
+            if !input.extraWineDLLPaths.isEmpty {
+                let extra = input.extraWineDLLPaths
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if !extra.isEmpty {
+                    let existingDllPath = (env["WINEDLLPATH"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let joinedExtra = extra.joined(separator: ":")
+                    env["WINEDLLPATH"] = existingDllPath.isEmpty
+                        ? joinedExtra
+                        : "\(joinedExtra):\(existingDllPath)"
+                }
             }
             if input.dxvkFrameRate > 0 {
                 env["DXVK_FRAME_RATE"] = "\(input.dxvkFrameRate)"
@@ -1138,7 +1172,7 @@ public enum WineLaunchEnvironment {
                     ? "\(winDir):\(unixDir)"
                     : "\(winDir):\(unixDir):\(existingDllPath)"
             }
-            if input.hudEnabled {
+            if effectiveHUDMode != .off {
                 env["MTL_HUD_ENABLED"] = "1"
             }
         case .dxvk:

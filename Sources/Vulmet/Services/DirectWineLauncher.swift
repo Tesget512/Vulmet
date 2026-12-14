@@ -326,7 +326,8 @@ extension BackendService {
         detectedLocaleEmulatorHint = false
 
         let effectiveHUD = hudManager.effectiveMode(for: item.hudOverride)
-        let hudActive = effectiveHUD != .off
+        let effectiveHUDCorner = hudManager.corner
+        let baseFSR4Config = globalFSR4Config
 
         let sessionTeeWriter: SessionLogTeeWriter? = {
             let debugEnv = ProcessInfo.processInfo.environment
@@ -377,7 +378,6 @@ extension BackendService {
         activeLogFilterID = itemID
         lastLaunchedItem = item
         store?.markLaunched(id: itemID)
-        hudManager.sessionStarted(id: itemID, override: item.hudOverride)
 
         let standardizedPrefixPath = URL(fileURLWithPath: item.winePrefix, isDirectory: true).standardizedFileURL.path
         let prefixSummary = prefixes.first(where: {
@@ -551,7 +551,6 @@ extension BackendService {
                                 s.endedAt = Date()
                                 self.appSessions[itemID] = s
                             }
-                            self.hudManager.sessionEnded(id: itemID)
                         }
                         return
                     }
@@ -575,7 +574,6 @@ extension BackendService {
                             s.endedAt = Date()
                             self.appSessions[itemID] = s
                         }
-                        self.hudManager.sessionEnded(id: itemID)
                     }
                     return
                 }
@@ -592,7 +590,6 @@ extension BackendService {
                                 s.endedAt = Date()
                                 self.appSessions[itemID] = s
                             }
-                            self.hudManager.sessionEnded(id: itemID)
                         }
                         return
                     }
@@ -620,7 +617,6 @@ extension BackendService {
                                     s.endedAt = Date()
                                     self.appSessions[itemID] = s
                                 }
-                                self.hudManager.sessionEnded(id: itemID)
                             }
                             return
                         }
@@ -849,12 +845,17 @@ extension BackendService {
 
             var effectiveUserEnv = item.customEnv
             var effectiveUserDLLOverrides = item.dllOverrides
+            var fsr4ExtraWineDLLPaths: [String] = []
             if backendKind == .accelvk, !isSteamExe, let accelDir = accelVKDir {
-                let effectiveFSR4Config = item.fsr4Config ?? .defaultEnabled
-                if effectiveFSR4Config.mode != .off,
-                   let fsr4Probe = try? VulkanFSR4CapabilityProbe.probe(accelVKDir: accelDir, allowIGPU: effectiveFSR4Config.allowIGPU),
-                   fsr4Probe.tier.isSupported {
-                    let gameDirForScan = workDir ?? URL(fileURLWithPath: exe).deletingLastPathComponent().path
+                let effectiveFSR4Config = item.fsr4Config ?? baseFSR4Config
+                let gameDirForScan = workDir ?? URL(fileURLWithPath: exe).deletingLastPathComponent().path
+                if effectiveFSR4Config.mode == .off {
+                    // If user disabled FSR 4 on a game where Vulmet previously deployed OptiScaler, restore cleanly.
+                    if OptiScalerDeploymentManager.isDeployed(gameDir: gameDirForScan, exePath: exe) != nil {
+                        _ = try? OptiScalerDeploymentManager.restore(gameDir: gameDirForScan, exePath: exe)
+                    }
+                } else if let fsr4Probe = try? VulkanFSR4CapabilityProbe.probe(accelVKDir: accelDir, allowIGPU: effectiveFSR4Config.allowIGPU),
+                          fsr4Probe.tier.isSupported {
                     let upscalerProfile = GameUpscalerScanner.scan(gameDir: gameDirForScan, exePath: exe)
                     let effMode = GameUpscalerScanner.resolveEffectiveMode(
                         config: effectiveFSR4Config,
@@ -862,21 +863,35 @@ extension BackendService {
                         probe: fsr4Probe
                     )
                     if effMode != .disabled {
-                        // Stage open-source amdxc64.dll into prefix system32 if available
+                        // Stage open-source amdxc64.dll into prefix system32 (keep refreshed if bundled shim updated)
                         if let shimPath = FSR4RuntimeManager.resolvedShimDLLPath(supportDir: supportDir) {
                             let sys32Shim = URL(fileURLWithPath: item.winePrefix)
                                 .appendingPathComponent("drive_c/windows/system32/amdxc64.dll")
-                            if !FileManager.default.fileExists(atPath: sys32Shim.path) {
-                                try? FileManager.default.copyItem(atPath: shimPath, toPath: sys32Shim.path)
-                            }
+                            try? FileManager.default.removeItem(at: sys32Shim)
+                            try? FileManager.default.copyItem(atPath: shimPath, toPath: sys32Shim.path)
+                        }
+                        if effMode == .optiscaler,
+                           FSR4RuntimeManager.resolvedOptiScalerDir(supportDir: supportDir) != nil {
+                            _ = try? OptiScalerDeploymentManager.apply(
+                                gameDir: gameDirForScan,
+                                exePath: exe,
+                                supportDir: supportDir,
+                                config: effectiveFSR4Config,
+                                probe: fsr4Probe
+                            )
                         }
                         let providerPath = effectiveFSR4Config.customAmdxcffx64Path
                             ?? FSR4RuntimeManager.resolvedAmdxcffx64Path(supportDir: supportDir)
+                        let providerSupports412 = (effectiveFSR4Config.customAmdxcffx64Path != nil)
+                            || FSR4RuntimeManager.resolvedAmdxcffx64SupportsRDNA2_412(supportDir: supportDir)
+                        let ffx412Dir = FSR4RuntimeManager.resolvedFFX412Dir(supportDir: supportDir)
                         let injection = FSR4EnvironmentBuilder.build(
                             config: effectiveFSR4Config,
                             probe: fsr4Probe,
                             effectiveMode: effMode,
-                            providerAmdxcffx64Path: providerPath
+                            providerAmdxcffx64Path: providerPath,
+                            providerAmdxcffx64SupportsRDNA2_412: providerSupports412,
+                            ffx412Dir: ffx412Dir
                         )
                         for (k, v) in injection.env where effectiveUserEnv[k] == nil {
                             effectiveUserEnv[k] = v
@@ -884,6 +899,7 @@ extension BackendService {
                         for (k, v) in injection.dllOverrides where effectiveUserDLLOverrides[k] == nil {
                             effectiveUserDLLOverrides[k] = v
                         }
+                        fsr4ExtraWineDLLPaths.append(contentsOf: injection.additionalWineDLLPaths)
                     }
                 }
             }
@@ -903,7 +919,10 @@ extension BackendService {
                 userDLLOverrides: effectiveUserDLLOverrides,
                 userEnv: effectiveUserEnv,
                 baseEnv: baseEnv,
-                hudEnabled: hudActive,
+                hudEnabled: effectiveHUD != .off,
+                hudMode: effectiveHUD,
+                hudCorner: effectiveHUDCorner,
+                extraWineDLLPaths: fsr4ExtraWineDLLPaths,
                 syncMode: item.options.syncMode,
                 msync: item.options.msync,
                 esync: item.options.esync,
@@ -1235,7 +1254,6 @@ extension BackendService {
                                                 self.appSessions[itemID] = s
                                                 store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
                                             }
-                                            self.hudManager.sessionEnded(id: itemID)
                                             await LiveProcessSyncService.shared.reconcileNow()
                                         }
                                     }
@@ -1251,7 +1269,6 @@ extension BackendService {
                                 s.endedAt = endedAt
                                 self.appSessions[itemID] = s
                                 store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
-                                self.hudManager.sessionEnded(id: itemID)
                             }
                             Task { @MainActor in
                                 await LiveProcessSyncService.shared.reconcileNow()
@@ -1301,12 +1318,6 @@ extension BackendService {
                                         itemID: itemID,
                                         text: "[Vulmet Lifecycle] Initial launcher exited (code \(code)); continuing to track live process \(primary.windowsExecutableName) (PID \(primary.pid)).\n"
                                     )
-                                    self.hudManager.updateSessionTarget(
-                                        id: itemID,
-                                        pid: primary.pid,
-                                        prefixPath: prefixPath,
-                                        executableName: primary.windowsExecutableName
-                                    )
                                     LiveProcessSyncService.shared.registerHandoffSession(
                                         item: item,
                                         startedAt: sessionStartedAt,
@@ -1323,7 +1334,6 @@ extension BackendService {
                                     self.appSessions[itemID] = s
                                 }
                                 store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
-                                self.hudManager.sessionEnded(id: itemID)
                                 await LiveProcessSyncService.shared.reconcileNow()
                             }
                             return
@@ -1337,7 +1347,6 @@ extension BackendService {
                             self.appSessions[itemID] = s
                         }
                         store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
-                        self.hudManager.sessionEnded(id: itemID)
                     }
                 }
             }
@@ -1383,8 +1392,6 @@ extension BackendService {
                     seedPID: pid,
                     baselineWindowNumbers: baselineWindowNumbers
                 )
-                let executableName = URL(fileURLWithPath: exe).lastPathComponent
-                let targetPrefix = item.winePrefix.isEmpty ? nil : item.winePrefix
                 if !prefixHadRunningProcesses && !item.winePrefix.isEmpty {
                     // Deterministic post-launch verification: if a first GUI window triggers a late
                     // `win32u.so` display class refresh after `proc.run()`, poll live registry
@@ -1451,13 +1458,7 @@ extension BackendService {
                             onLog: { [weak self] msg in
                                 self?.appendSessionLog(itemID: itemID, text: msg)
                             },
-                            onDetectedGameProcess: { [weak self] gamePID, exeName in
-                                self?.hudManager.updateSessionTarget(
-                                    id: itemID,
-                                    pid: gamePID,
-                                    prefixPath: prefixPath,
-                                    executableName: exeName
-                                )
+                            onDetectedGameProcess: { _, _ in
                                 Task { @MainActor in
                                     await LiveProcessSyncService.shared.reconcileNow()
                                 }
@@ -1473,7 +1474,6 @@ extension BackendService {
                                     store?.addPlayTime(id: itemID, startedAt: sessionStartedAt, endedAt: endedAt)
                                 }
                                 self.sessionLogStore.clearLiveRunningItemID(itemID)
-                                self.hudManager.sessionEnded(id: itemID)
                                 Task { @MainActor in
                                     await LiveProcessSyncService.shared.reconcileNow()
                                 }
@@ -1483,12 +1483,6 @@ extension BackendService {
                         if !processRaceGuard.hasTerminated && proc.isRunning {
                             self.sessionProcesses[itemID] = proc
                         }
-                        self.hudManager.updateSessionTarget(
-                            id: itemID,
-                            pid: pid,
-                            prefixPath: targetPrefix,
-                            executableName: executableName
-                        )
                     }
                 }
             } catch {
@@ -1509,7 +1503,6 @@ extension BackendService {
                         s.endedAt = Date()
                         self.appSessions[itemID] = s
                     }
-                    self.hudManager.sessionEnded(id: itemID)
                 }
             }
         }

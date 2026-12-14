@@ -44,6 +44,8 @@ struct EditLibraryItemSheet: View {
     @State private var fallbackPrefixEngineSlot: ContainerEngineSlotConfig?
     @State private var hasCompletedInitialProbe: Bool = false
     @State private var iconRefreshToken: Int = 0
+    @State private var optiScalerDeployedManifest: OptiScalerDeploymentManifest? = nil
+    @State private var fsr4RestoreStatusText: String? = nil
 
     init(service: BackendService, store: LibraryStore, item: LibraryItem) {
         self.service = service
@@ -292,7 +294,7 @@ struct EditLibraryItemSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
 
                         Picker(
-                            l10n.t("原生性能监控浮层", "Performance HUD Overlay"),
+                            l10n.t("Vulkan 性能监控浮层 (Mesa Overlay)", "Vulkan Performance HUD (Mesa Overlay)"),
                             selection: $draft.hudOverride
                         ) {
                             ForEach(HUDOverride.allCases) { ov in
@@ -368,6 +370,150 @@ struct EditLibraryItemSheet: View {
                             }
                             .padding(8)
                             .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                    }
+
+                    if draft.graphicsBackend == .accelvk && !isSteamClientEntry {
+                        Section(l10n.t("AMD FSR 4 / OptiScaler 超分", "AMD FSR 4 / OptiScaler Upscaling")) {
+                            let useCustomBinding = Binding<Bool>(
+                                get: { draft.fsr4Config != nil },
+                                set: { enabled in
+                                    if enabled {
+                                        if draft.fsr4Config == nil {
+                                            draft.fsr4Config = service.globalFSR4Config
+                                        }
+                                    } else {
+                                        draft.fsr4Config = nil
+                                    }
+                                }
+                            )
+
+                            Toggle(
+                                l10n.t("为此应用单独覆写 FSR 4 设置", "Override Global FSR 4 Settings for This App"),
+                                isOn: useCustomBinding
+                            )
+
+                            if let probe = service.fsr4StackStatus?.probe {
+                                HStack(spacing: 6) {
+                                    Text(l10n.t("探测档位：", "Detected GPU Tier:"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    BadgeChip(
+                                        text: probe.tier.isSupported
+                                            ? "\(probe.tier.rawValue) · \(probe.recommendedModel?.rawValue ?? "auto")"
+                                            : l10n.t("不支持 · 自动安全回退", "Unsupported · Safe Auto-Fallback"),
+                                        tint: probe.tier.isSupported ? .green : .orange
+                                    )
+                                }
+                            }
+
+                            if draft.fsr4Config != nil {
+                                let cfgBinding = Binding<FSR4Config>(
+                                    get: { draft.fsr4Config ?? service.globalFSR4Config },
+                                    set: { draft.fsr4Config = $0 }
+                                )
+
+                                Picker(l10n.t("FSR 4 升级模式", "FSR 4 Upgrade Mode"), selection: cfgBinding.mode) {
+                                    Text(l10n.t("自动 (Auto)", "Auto")).tag(FSR4Mode.auto)
+                                    Text(l10n.t("仅原生接管 (Native)", "Native Only")).tag(FSR4Mode.native)
+                                    Text(l10n.t("OptiScaler 替换", "OptiScaler")).tag(FSR4Mode.optiscaler)
+                                    Text(l10n.t("关闭 (Off)", "Off")).tag(FSR4Mode.off)
+                                }
+
+                                Toggle(
+                                    l10n.t("显示 OptiScaler / FSR 4 信息水印", "Show FSR 4 / OptiScaler Watermark"),
+                                    isOn: cfgBinding.watermark
+                                )
+
+                                Picker(l10n.t("模型档位覆写", "Model Tier Override"), selection: cfgBinding.model) {
+                                    Text(l10n.t("自动探测 (Auto)", "Auto")).tag(FSR4Model.auto)
+                                    Text("fp8 (RDNA 4)").tag(FSR4Model.fp8)
+                                    Text("int8 (RDNA 3)").tag(FSR4Model.int8)
+                                    Text("int8_lite (iGPU)").tag(FSR4Model.int8Lite)
+                                    Text("int8_rdna2 (RDNA 2)").tag(FSR4Model.int8Rdna2)
+                                }
+
+                                Picker(l10n.t("帧生成策略 (MLFG)", "Frame Generation (MLFG)"), selection: cfgBinding.mlfg) {
+                                    Text(l10n.t("自动 (Auto)", "Auto")).tag(FSR4MLFGMode.auto)
+                                    Text(l10n.t("开启 (On)", "On")).tag(FSR4MLFGMode.on)
+                                    Text(l10n.t("关闭 (Off)", "Off")).tag(FSR4MLFGMode.off)
+                                }
+
+                                Picker(l10n.t("OptiScaler 输入源", "OptiScaler Input Source"), selection: cfgBinding.optiScalerInput) {
+                                    Text(l10n.t("自动 (Auto)", "Auto")).tag(OptiScalerInputMode.auto)
+                                    Text("DLSS").tag(OptiScalerInputMode.dlss)
+                                    Text("XeSS").tag(OptiScalerInputMode.xess)
+                                    Text("FSR").tag(OptiScalerInputMode.fsr)
+                                }
+
+                                Toggle(
+                                    l10n.t("OptiScaler 菜单 Overlay (OverlayMenu)", "OptiScaler Menu Overlay (OverlayMenu)"),
+                                    isOn: cfgBinding.optiScalerOverlayMenu
+                                )
+                                Text(l10n.t(
+                                    "默认关闭可避免 OptiInput 钩子干扰手柄/键盘输入；需要按 Insert 呼出菜单时再开启。",
+                                    "Off by default to prevent OptiInput hooks from interfering with gamepad/keyboard input."
+                                ))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+
+                                Picker(l10n.t("OptiScaler DXGI 伪装 (Dxgi)", "OptiScaler DXGI Spoofing (Dxgi)"), selection: cfgBinding.optiScalerDxgiSpoof) {
+                                    Text(l10n.t("自动 (Auto)", "Auto")).tag(OptiScalerDxgiSpoofMode.auto)
+                                    Text(l10n.t("强制开启 (On)", "On")).tag(OptiScalerDxgiSpoofMode.on)
+                                    Text(l10n.t("关闭 (Off)", "Off")).tag(OptiScalerDxgiSpoofMode.off)
+                                }
+                                Text(l10n.t(
+                                    "如遇贴图或阴影异常，可将 DXGI 伪装设为「关闭」。",
+                                    "Set to Off if this game exhibits texture or shadow artifacts."
+                                ))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            } else {
+                                Text(l10n.t(
+                                    "当前跟随全局默认：模式=\(service.globalFSR4Config.mode.rawValue) · 模型=\(service.globalFSR4Config.model.rawValue) · 水印=\(service.globalFSR4Config.watermark ? "开" : "关")",
+                                    "Inheriting global default: mode=\(service.globalFSR4Config.mode.rawValue), model=\(service.globalFSR4Config.model.rawValue), watermark=\(service.globalFSR4Config.watermark ? "on" : "off")"
+                                ))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            }
+
+                            if optiScalerDeployedManifest != nil {
+                                HStack(spacing: 8) {
+                                    StatusPill(label: l10n.t("已部署 OptiScaler（可无损还原）", "OptiScaler Deployed (Reversible)"), ok: true)
+                                    Spacer()
+                                    Button(l10n.t("一键还原原目录", "Restore Game Files")) {
+                                        let exe = draft.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let rawCwd = draft.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let gameDir = rawCwd.isEmpty ? URL(fileURLWithPath: exe).deletingLastPathComponent().path : rawCwd
+                                        Task {
+                                            if let rep = await service.restoreOptiScaler(gameDir: gameDir, exePath: exe.isEmpty ? nil : exe) {
+                                                optiScalerDeployedManifest = nil
+                                                fsr4RestoreStatusText = l10n.t(
+                                                    "已无损还原（移除 \(rep.removedFiles.count) 项，恢复 \(rep.restoredFiles.count) 项，SHA-256 校验通过）",
+                                                    "Restored cleanly (removed \(rep.removedFiles.count), restored \(rep.restoredFiles.count), SHA-256 verified)"
+                                                )
+                                            }
+                                        }
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                            if let msg = fsr4RestoreStatusText {
+                                Text(msg)
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        .task(id: draft.exePath) {
+                            await service.refreshFSR4Status()
+                            let exe = draft.exePath.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let rawCwd = draft.workingDir.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let gameDir = rawCwd.isEmpty ? URL(fileURLWithPath: exe).deletingLastPathComponent().path : rawCwd
+                            if !gameDir.isEmpty {
+                                optiScalerDeployedManifest = await Task.detached(priority: .utility) {
+                                    OptiScalerDeploymentManager.isDeployed(gameDir: gameDir, exePath: exe.isEmpty ? nil : exe)
+                                }.value
+                            }
                         }
                     }
 
@@ -858,7 +1004,8 @@ struct EditLibraryItemSheet: View {
         let resolution = service.backendResolution(for: draft)
         let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? draft.graphicsBackend
         let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
-        let effectiveHUD = service.hudManager.effectiveMode(for: draft.hudOverride) != .off
+        let effectiveHUDMode = service.hudManager.effectiveMode(for: draft.hudOverride)
+        let effectiveHUDCorner = service.hudManager.corner
 
         let baseEngine: WineEngineInfo?
         if let summary = service.prefixSummary(forPath: draft.winePrefix) {
@@ -905,7 +1052,9 @@ struct EditLibraryItemSheet: View {
             userDLLOverrides: draft.dllOverrides,
             userEnv: draft.customEnv,
             baseEnv: [:],
-            hudEnabled: effectiveHUD,
+            hudEnabled: effectiveHUDMode != .off,
+            hudMode: effectiveHUDMode,
+            hudCorner: effectiveHUDCorner,
             syncMode: draft.options.syncMode,
             msync: draft.options.msync,
             esync: draft.options.esync,

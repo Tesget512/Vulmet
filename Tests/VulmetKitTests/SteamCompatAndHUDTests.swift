@@ -133,14 +133,13 @@ final class SteamCompatAndHUDTests: XCTestCase {
     }
 
     func testHUDModeAndCornerCycleAndColdStartReadiness() {
-        XCTAssertEqual(HUDDisplayMode.off.nextMode, .minimalFPS)
-        XCTAssertEqual(HUDDisplayMode.minimalFPS.nextMode, .topBar)
-        XCTAssertEqual(HUDDisplayMode.topBar.nextMode, .fullCard)
-        XCTAssertEqual(HUDDisplayMode.fullCard.nextMode, .off)
+        XCTAssertEqual(HUDDisplayMode.off.nextMode, .compact)
+        XCTAssertEqual(HUDDisplayMode.compact.nextMode, .detailed)
+        XCTAssertEqual(HUDDisplayMode.detailed.nextMode, .off)
 
         XCTAssertEqual(HUDCorner.topLeft.nextCorner, .topRight)
-        XCTAssertEqual(HUDOverride.inherit.resolved(global: .topBar), .topBar)
-        XCTAssertEqual(HUDOverride.fullCard.resolved(global: .off), .fullCard)
+        XCTAssertEqual(HUDOverride.inherit.resolved(global: .compact), .compact)
+        XCTAssertEqual(HUDOverride.detailed.resolved(global: .off), .detailed)
 
         // Cold start must show Library immediately when cached snapshot or items exist
         XCTAssertEqual(

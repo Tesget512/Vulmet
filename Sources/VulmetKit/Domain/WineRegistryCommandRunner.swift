@@ -464,6 +464,9 @@ public enum WineRegistryCommandRunner {
     private static let strippedGraphicsEnvKeys: [String] = [
         "VK_ICD_FILENAMES",
         "VK_DRIVER_FILES",
+        "VK_ADD_LAYER_PATH",
+        "VK_INSTANCE_LAYERS",
+        "VK_LAYER_MESA_OVERLAY_CONFIG",
         "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS",
         "ACCELVK_WSI_STATS",
         "ACCELVK_INFO_LOG",

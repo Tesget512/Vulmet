@@ -343,6 +343,14 @@ final class BackendService: ObservableObject {
 
     var steamClientConfigCacheLoaded: Bool = false
     var cachedSteamClientConfig: SteamClientConfig? = nil
+    @Published var globalFSR4Config: FSR4Config = FSR4GlobalConfigStore.load() {
+        didSet {
+            FSR4GlobalConfigStore.save(globalFSR4Config)
+        }
+    }
+    @Published private(set) var fsr4StackStatus: FSR4StackStatus?
+    @Published var isPreparingFSR4: Bool = false
+
     let sessionLogStore = SessionLogStore()
     let operations = OperationCenter()
     let hudManager = PerformanceHUDManager()
@@ -365,7 +373,78 @@ final class BackendService: ObservableObject {
             || isFetchingReleases
             || isFetchingLayerReleases
             || isSteamBusy
+            || isPreparingFSR4
             || appUpdateInstallState.isBusy
+    }
+
+    func refreshFSR4Status() async {
+        let supportDir = vulmetSupportDir
+        let accelDir = installedLayerPath(for: .accelvk)
+        let status = await Task.detached(priority: .utility) {
+            FSR4RuntimeManager.status(supportDir: supportDir, accelVKDir: accelDir)
+        }.value
+        self.fsr4StackStatus = status
+    }
+
+    func prepareFSR4Runtime(force: Bool = false) async -> Bool {
+        guard !isPreparingFSR4 else { return false }
+        isPreparingFSR4 = true
+        lastError = nil
+        let opID = operations.start(
+            kind: .graphicsLayer,
+            title: "准备 AMD FSR 4.1.2 运行时",
+            phase: "下载并校验 OptiScaler / FFX 2.4.0 / amdxc64 垫片…",
+            detail: "GPUOpen FFX 2.4.0 + OptiScaler v0.9.5"
+        )
+        defer { isPreparingFSR4 = false }
+        let supportDir = vulmetSupportDir
+        let accelDir = installedLayerPath(for: .accelvk)
+        let proxyInfo = await resolvePreferredProxyAsync()
+        let proxyURL = proxyInfo?.url
+        let customPath = globalFSR4Config.customAmdxcffx64Path
+        let result: Result<FSR4StackStatus, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let st = try FSR4RuntimeManager.prepare(
+                    supportDir: supportDir,
+                    accelVKDir: accelDir,
+                    proxyURL: proxyURL,
+                    customAmdxcffxPath: customPath,
+                    force: force
+                )
+                return .success(st)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success(let st):
+            fsr4StackStatus = st
+            completeOperationWithAutoDismiss(id: opID)
+            return true
+        case .failure(let err):
+            let msg = "准备 FSR 4 运行时失败：\(err.localizedDescription)"
+            lastError = msg
+            operations.fail(id: opID, error: msg)
+            return false
+        }
+    }
+
+    func restoreOptiScaler(gameDir: String, exePath: String? = nil) async -> OptiScalerRestoreReport? {
+        let result: Result<OptiScalerRestoreReport, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                return .success(try OptiScalerDeploymentManager.restore(gameDir: gameDir, exePath: exePath))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(let rep):
+            return rep
+        case .failure(let err):
+            lastError = "还原 OptiScaler 失败：\(err.localizedDescription)"
+            return nil
+        }
     }
 
     var activeOperation: OperationRecord? {

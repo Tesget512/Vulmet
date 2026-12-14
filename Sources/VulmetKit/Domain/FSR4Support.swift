@@ -52,6 +52,21 @@ public enum OptiScalerInputMode: String, Codable, CaseIterable, Sendable {
     case fsr
 }
 
+public enum OptiScalerDxgiSpoofMode: String, Codable, CaseIterable, Sendable {
+    case auto
+    case on
+    case off
+
+    public static func parse(_ raw: String) -> OptiScalerDxgiSpoofMode? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "auto": return .auto
+        case "on", "true", "1", "yes": return .on
+        case "off", "false", "0", "no": return .off
+        default: return nil
+        }
+    }
+}
+
 public enum OptiScalerProxyDLL: String, Codable, CaseIterable, Sendable {
     case dxgi = "dxgi.dll"
     case winmm = "winmm.dll"
@@ -81,6 +96,8 @@ public struct FSR4Config: Codable, Equatable, Sendable {
     public var watermark: Bool
     public var optiScalerInput: OptiScalerInputMode
     public var optiScalerProxy: OptiScalerProxyDLL
+    public var optiScalerOverlayMenu: Bool
+    public var optiScalerDxgiSpoof: OptiScalerDxgiSpoofMode
     public var customAmdxcffx64Path: String?
     public var allowIGPU: Bool
 
@@ -91,6 +108,8 @@ public struct FSR4Config: Codable, Equatable, Sendable {
         watermark: Bool = false,
         optiScalerInput: OptiScalerInputMode = .auto,
         optiScalerProxy: OptiScalerProxyDLL = .dxgi,
+        optiScalerOverlayMenu: Bool = false,
+        optiScalerDxgiSpoof: OptiScalerDxgiSpoofMode = .auto,
         customAmdxcffx64Path: String? = nil,
         allowIGPU: Bool = false
     ) {
@@ -100,8 +119,31 @@ public struct FSR4Config: Codable, Equatable, Sendable {
         self.watermark = watermark
         self.optiScalerInput = optiScalerInput
         self.optiScalerProxy = optiScalerProxy
+        self.optiScalerOverlayMenu = optiScalerOverlayMenu
+        self.optiScalerDxgiSpoof = optiScalerDxgiSpoof
         self.customAmdxcffx64Path = customAmdxcffx64Path
         self.allowIGPU = allowIGPU
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case mode, model, mlfg, watermark
+        case optiScalerInput, optiScalerProxy
+        case optiScalerOverlayMenu, optiScalerDxgiSpoof
+        case customAmdxcffx64Path, allowIGPU
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(FSR4Mode.self, forKey: .mode) ?? .auto
+        model = try c.decodeIfPresent(FSR4Model.self, forKey: .model) ?? .auto
+        mlfg = try c.decodeIfPresent(FSR4MLFGMode.self, forKey: .mlfg) ?? .auto
+        watermark = try c.decodeIfPresent(Bool.self, forKey: .watermark) ?? false
+        optiScalerInput = try c.decodeIfPresent(OptiScalerInputMode.self, forKey: .optiScalerInput) ?? .auto
+        optiScalerProxy = try c.decodeIfPresent(OptiScalerProxyDLL.self, forKey: .optiScalerProxy) ?? .dxgi
+        optiScalerOverlayMenu = try c.decodeIfPresent(Bool.self, forKey: .optiScalerOverlayMenu) ?? false
+        optiScalerDxgiSpoof = try c.decodeIfPresent(OptiScalerDxgiSpoofMode.self, forKey: .optiScalerDxgiSpoof) ?? .auto
+        customAmdxcffx64Path = try c.decodeIfPresent(String.self, forKey: .customAmdxcffx64Path)
+        allowIGPU = try c.decodeIfPresent(Bool.self, forKey: .allowIGPU) ?? false
     }
 
     public static let defaultEnabled = FSR4Config(mode: .auto, model: .auto, mlfg: .auto, watermark: false)
@@ -115,9 +157,28 @@ public struct FSR4Config: Codable, Equatable, Sendable {
             watermark: watermark || base.watermark,
             optiScalerInput: optiScalerInput == .auto ? base.optiScalerInput : optiScalerInput,
             optiScalerProxy: optiScalerProxy,
+            optiScalerOverlayMenu: optiScalerOverlayMenu || base.optiScalerOverlayMenu,
+            optiScalerDxgiSpoof: optiScalerDxgiSpoof == .auto ? base.optiScalerDxgiSpoof : optiScalerDxgiSpoof,
             customAmdxcffx64Path: customAmdxcffx64Path ?? base.customAmdxcffx64Path,
             allowIGPU: allowIGPU || base.allowIGPU
         )
+    }
+}
+
+/// Shared persistence for global default FSR 4 / OptiScaler configuration (used by both GUI & vulmet-cli).
+public enum FSR4GlobalConfigStore {
+    public static func load(from defaults: UserDefaults = .standard) -> FSR4Config {
+        guard let data = defaults.data(forKey: VulmetDefaults.Keys.fsr4GlobalConfig),
+              let decoded = try? JSONDecoder().decode(FSR4Config.self, from: data) else {
+            return .defaultEnabled
+        }
+        return decoded
+    }
+
+    public static func save(_ config: FSR4Config, to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(config) {
+            defaults.set(data, forKey: VulmetDefaults.Keys.fsr4GlobalConfig)
+        }
     }
 }
 
@@ -565,6 +626,8 @@ public struct FSR4LaunchInjection: Codable, Equatable, Sendable {
     public let effectiveModel: FSR4Model?
     public let env: [String: String]
     public let dllOverrides: [String: String]
+    public let additionalWineDLLPaths: [String]
+    public let providerStrategy: String
     public let reason: String
 
     public init(
@@ -572,12 +635,16 @@ public struct FSR4LaunchInjection: Codable, Equatable, Sendable {
         effectiveModel: FSR4Model?,
         env: [String: String],
         dllOverrides: [String: String],
+        additionalWineDLLPaths: [String] = [],
+        providerStrategy: String = "none",
         reason: String
     ) {
         self.effectiveMode = effectiveMode
         self.effectiveModel = effectiveModel
         self.env = env
         self.dllOverrides = dllOverrides
+        self.additionalWineDLLPaths = additionalWineDLLPaths
+        self.providerStrategy = providerStrategy
         self.reason = reason
     }
 }
@@ -588,6 +655,8 @@ public enum FSR4EnvironmentBuilder {
         probe: FSR4ProbeDecision,
         effectiveMode: FSR4EffectiveMode,
         providerAmdxcffx64Path: String? = nil,
+        providerAmdxcffx64SupportsRDNA2_412: Bool = false,
+        ffx412Dir: String? = nil,
         proxyDLL: OptiScalerProxyDLL? = nil
     ) -> FSR4LaunchInjection {
         guard effectiveMode != .disabled, probe.tier.isSupported else {
@@ -596,6 +665,8 @@ public enum FSR4EnvironmentBuilder {
                 effectiveModel: nil,
                 env: [:],
                 dllOverrides: [:],
+                additionalWineDLLPaths: [],
+                providerStrategy: "disabled",
                 reason: probe.tier.isSupported ? "FSR 4 disabled by configuration." : probe.reason
             )
         }
@@ -609,6 +680,8 @@ public enum FSR4EnvironmentBuilder {
 
         var env: [String: String] = [:]
         var overrides: [String: String] = [:]
+        var extraDLLPaths: [String] = []
+        let providerStrategy: String
 
         env["FSR4_UPGRADE"] = "1"
         env["FSR4_MODEL"] = resolvedModel.rawValue
@@ -628,10 +701,52 @@ public enum FSR4EnvironmentBuilder {
             env["MLSR-WATERMARK"] = "1"
         }
 
+        // Provider priority alignment:
+        // 1. User-specified custom amdxcffx64.dll ALWAYS wins.
+        // 2. For RDNA 2 (`int8_rdna2`), prioritize a 4.1.2+ amdxcffx64.dll (FSR4-i8-2) if available;
+        //    otherwise prioritize official GPUOpen FFX SDK v2.4.0 (`amd_fidelityfx_upscaler_dx12.dll`
+        //    with `ffxProvider_FSR4_Int8_Navi2` / `FSR4-i8-2`) and prevent falling back to an older
+        //    4.1.1 amdxcffx64.dll (`FSR4-i8` only) that would downgrade RDNA 2.
+        // 3. For RDNA 3/4 (`fp8` / `int8` / `int8_lite`), managed amdxcffx64.dll is directly usable.
         if let custom = config.customAmdxcffx64Path, !custom.isEmpty {
             env["VULMET_AMDXCFFX64_PATH"] = custom
-        } else if let providerAmdxcffx64Path, !providerAmdxcffx64Path.isEmpty {
-            env["VULMET_AMDXCFFX64_PATH"] = providerAmdxcffx64Path
+            providerStrategy = "custom_amdxcffx64"
+        } else if resolvedModel == .int8Rdna2 {
+            if let prov = providerAmdxcffx64Path, !prov.isEmpty, providerAmdxcffx64SupportsRDNA2_412 {
+                env["VULMET_AMDXCFFX64_PATH"] = prov
+                providerStrategy = "managed_amdxcffx64_412"
+            } else if let ffxDir = ffx412Dir, !ffxDir.isEmpty {
+                env["VULMET_FSR4_PREFER_FFX_240"] = "1"
+                env["VULMET_FFX_UPSCALER_412_DIR"] = ffxDir
+                if effectiveMode == .native {
+                    extraDLLPaths.append(ffxDir)
+                    overrides["amd_fidelityfx_dx12"] = "n,b"
+                    overrides["amd_fidelityfx_upscaler_dx12"] = "n,b"
+                }
+                providerStrategy = "gpuopen_ffx_240_fsr412"
+            } else if let prov = providerAmdxcffx64Path, !prov.isEmpty {
+                env["VULMET_AMDXCFFX64_PATH"] = prov
+                providerStrategy = "managed_amdxcffx64_fallback"
+            } else {
+                env["VULMET_FSR4_PREFER_FFX_240"] = "1"
+                providerStrategy = "builtin_game_ffx"
+            }
+        } else {
+            if let prov = providerAmdxcffx64Path, !prov.isEmpty {
+                env["VULMET_AMDXCFFX64_PATH"] = prov
+                providerStrategy = providerAmdxcffx64SupportsRDNA2_412 ? "managed_amdxcffx64_412" : "managed_amdxcffx64"
+            } else if let ffxDir = ffx412Dir, !ffxDir.isEmpty {
+                env["VULMET_FSR4_PREFER_FFX_240"] = "1"
+                env["VULMET_FFX_UPSCALER_412_DIR"] = ffxDir
+                if effectiveMode == .native {
+                    extraDLLPaths.append(ffxDir)
+                    overrides["amd_fidelityfx_dx12"] = "n,b"
+                    overrides["amd_fidelityfx_upscaler_dx12"] = "n,b"
+                }
+                providerStrategy = "gpuopen_ffx_240_fsr412"
+            } else {
+                providerStrategy = "builtin_game_ffx"
+            }
         }
 
         overrides["amdxc64"] = "n,b"
@@ -649,7 +764,9 @@ public enum FSR4EnvironmentBuilder {
             effectiveModel: resolvedModel,
             env: env,
             dllOverrides: overrides,
-            reason: "tier=\(probe.tier.rawValue) mode=\(effectiveMode.rawValue) model=\(resolvedModel.rawValue) mlfg=\(enableMLFG ? "1" : "0")"
+            additionalWineDLLPaths: extraDLLPaths,
+            providerStrategy: providerStrategy,
+            reason: "tier=\(probe.tier.rawValue) mode=\(effectiveMode.rawValue) model=\(resolvedModel.rawValue) mlfg=\(enableMLFG ? "1" : "0") provider=\(providerStrategy)"
         )
     }
 }
@@ -931,6 +1048,25 @@ public enum FSR4RuntimeManager {
             if fm.fileExists(atPath: p) { return p }
         }
         return nil
+    }
+
+    public static func resolvedAmdxcffx64SupportsRDNA2_412(supportDir: URL) -> Bool {
+        if let meta = readMeta(at: providerLayerRoot(supportDir: supportDir), fileName: "amdxcffx64.json"),
+           let markers = meta.markers, !markers.isEmpty {
+            if markers.contains("4.1.2") || markers.contains("FSR4-i8-2") || markers.contains("ffxProvider_FSR4_Int8_Navi2") {
+                return true
+            }
+            return false
+        }
+        guard let path = resolvedAmdxcffx64Path(supportDir: supportDir),
+              let info = try? FSR4PEVerifier.verifyPE64(
+                  at: path,
+                  requiredExports: [],
+                  probeMarkers: ["4.1.2", "FSR4-i8-2", "ffxProvider_FSR4_Int8_Navi2"]
+              ) else {
+            return false
+        }
+        return !info.matchedMarkers.isEmpty
     }
 
     public static func resolvedFFX412Dir(supportDir: URL) -> String? {
@@ -1326,11 +1462,20 @@ public enum OptiScalerDeploymentManager {
     public static let manifestFileName = ".vulmet-optiscaler-manifest.json"
     public static let backupDirName = ".vulmet-optiscaler-backup"
 
+    public static func isDeployed(gameDir: String, exePath: String? = nil) -> OptiScalerDeploymentManifest? {
+        let rootURL = URL(fileURLWithPath: gameDir, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
+        let binDir = GameUpscalerScanner.resolveBinaryDirectory(gameRoot: rootURL, exePath: exePath)
+        let manifestURL = binDir.appendingPathComponent(manifestFileName)
+        guard let mData = try? Data(contentsOf: manifestURL) else { return nil }
+        return try? JSONDecoder().decode(OptiScalerDeploymentManifest.self, from: mData)
+    }
+
     public static func generateOptiScalerINI(
         model: FSR4Model,
         watermark: Bool,
         inputMode: OptiScalerInputMode,
-        overlayMenu: Bool = false
+        overlayMenu: Bool = false,
+        dxgiSpoof: OptiScalerDxgiSpoofMode = .auto
     ) -> String {
         let enableDLSSInputs: String
         let enableXeSSInputs: String
@@ -1352,6 +1497,13 @@ public enum OptiScalerDeploymentManager {
             enableDLSSInputs = "false"
             enableXeSSInputs = "false"
             enableFfxInputs = "true"
+        }
+
+        let dxgiValue: String
+        switch dxgiSpoof {
+        case .on: dxgiValue = "true"
+        case .off: dxgiValue = "false"
+        case .auto: dxgiValue = (inputMode == .dlss ? "true" : "auto")
         }
 
         let forceInt8 = model.optiScalerForceInt8Value
@@ -1377,7 +1529,7 @@ public enum OptiScalerDeploymentManager {
         UseFfxInputs=\(enableFfxInputs)
 
         [Spoofing]
-        Dxgi=\(inputMode == .dlss ? "true" : "auto")
+        Dxgi=\(dxgiValue)
 
         [Menu]
         OverlayMenu=\(overlayMenu ? "true" : "false")
@@ -1501,7 +1653,9 @@ public enum OptiScalerDeploymentManager {
         let iniText = generateOptiScalerINI(
             model: model,
             watermark: config.watermark,
-            inputMode: config.optiScalerInput
+            inputMode: config.optiScalerInput,
+            overlayMenu: config.optiScalerOverlayMenu,
+            dxgiSpoof: config.optiScalerDxgiSpoof
         )
         try iniText.write(to: iniDst, atomically: true, encoding: .utf8)
         // Also track runtime logs generated by OptiScaler & fakenvapi for clean zero-residual restore

@@ -414,12 +414,15 @@ struct VulmetCLI {
         let isSteamExe = SteamCompat.isSteamExecutable(resolvedExe)
 
         // Capability-driven FSR 4 injection (auto / native / optiscaler / off)
+        let globalFSR4 = FSR4GlobalConfigStore.load()
         let mergedFSR4Config: FSR4Config?
-        if let cliCfg = opts.fsr4, let recCfg = record?.fsr4Config {
-            mergedFSR4Config = cliCfg.merged(over: recCfg)
+        if let cliCfg = opts.fsr4 {
+            let base = record?.fsr4Config ?? globalFSR4
+            mergedFSR4Config = cliCfg.merged(over: base)
         } else {
-            mergedFSR4Config = opts.fsr4 ?? record?.fsr4Config
+            mergedFSR4Config = record?.fsr4Config
         }
+        var fsr4ExtraWineDLLPaths: [String] = []
         if !isSteamExe, let fsr4Cfg = mergedFSR4Config, fsr4Cfg.mode != .off {
             if let probe = try? VulkanFSR4CapabilityProbe.probe(accelVKDir: accelvkDir, allowIGPU: fsr4Cfg.allowIGPU),
                probe.tier.isSupported {
@@ -434,17 +437,21 @@ struct VulmetCLI {
                     if let shimPath = FSR4RuntimeManager.resolvedShimDLLPath(supportDir: supportDir) {
                         let sys32Shim = URL(fileURLWithPath: resolvedPrefix)
                             .appendingPathComponent("drive_c/windows/system32/amdxc64.dll")
-                        if !fm.fileExists(atPath: sys32Shim.path) {
-                            try? fm.copyItem(atPath: shimPath, toPath: sys32Shim.path)
-                        }
+                        try? fm.removeItem(at: sys32Shim)
+                        try? fm.copyItem(atPath: shimPath, toPath: sys32Shim.path)
                     }
                     let provPath = fsr4Cfg.customAmdxcffx64Path
                         ?? FSR4RuntimeManager.resolvedAmdxcffx64Path(supportDir: supportDir)
+                    let provSupports412 = (fsr4Cfg.customAmdxcffx64Path != nil)
+                        || FSR4RuntimeManager.resolvedAmdxcffx64SupportsRDNA2_412(supportDir: supportDir)
+                    let ffx412Dir = FSR4RuntimeManager.resolvedFFX412Dir(supportDir: supportDir)
                     let inj = FSR4EnvironmentBuilder.build(
                         config: fsr4Cfg,
                         probe: probe,
                         effectiveMode: effMode,
-                        providerAmdxcffx64Path: provPath
+                        providerAmdxcffx64Path: provPath,
+                        providerAmdxcffx64SupportsRDNA2_412: provSupports412,
+                        ffx412Dir: ffx412Dir
                     )
                     for (k, v) in inj.env where userEnv[k] == nil {
                         userEnv[k] = v
@@ -452,9 +459,17 @@ struct VulmetCLI {
                     for (k, v) in inj.dllOverrides where userDLLOverrides[k] == nil {
                         userDLLOverrides[k] = v
                     }
+                    fsr4ExtraWineDLLPaths.append(contentsOf: inj.additionalWineDLLPaths)
                 }
             }
         }
+
+        let effectiveHUDMode: HUDDisplayMode = {
+            if let explicit = opts.hudMode { return explicit }
+            if let recHUD = record?.options.hud, recHUD { return .compact }
+            return .off
+        }()
+        let effectiveHUDCorner = opts.hudCorner ?? HUDGlobalSettingsStore.loadCorner()
 
         let containerEmulateTiled = ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: resolvedPrefix)
         let built = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
@@ -469,7 +484,10 @@ struct VulmetCLI {
             userDLLOverrides: userDLLOverrides,
             userEnv: userEnv,
             baseEnv: ProcessInfo.processInfo.environment,
-            hudEnabled: record?.options.hud ?? false,
+            hudEnabled: effectiveHUDMode != .off,
+            hudMode: effectiveHUDMode,
+            hudCorner: effectiveHUDCorner,
+            extraWineDLLPaths: fsr4ExtraWineDLLPaths,
             syncMode: syncMode,
             msync: msync,
             esync: esync,

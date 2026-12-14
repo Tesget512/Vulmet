@@ -89,8 +89,8 @@ final class AppUpdateAndMenuBarTests: XCTestCase {
             MenuBarItemInput(id: UUID(), title: "Recent 6 (Should Drop)", lastLaunchedAt: base.addingTimeInterval(100), isRunning: false),
         ]
 
-        let snap = MenuBarStateBuilder.buildSnapshot(items: inputs, hudMode: .topBar, recentLimit: 5)
-        XCTAssertEqual(snap.hudMode, .topBar)
+        let snap = MenuBarStateBuilder.buildSnapshot(items: inputs, hudMode: .compact, recentLimit: 5)
+        XCTAssertEqual(snap.hudMode, .compact)
         XCTAssertEqual(snap.runningItems.map(\.fullTitle), ["Running Game"])
         XCTAssertEqual(snap.recentItems.count, 5)
         XCTAssertEqual(snap.recentItems[0].fullTitle, longTitle)

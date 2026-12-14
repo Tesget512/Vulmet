@@ -1,11 +1,11 @@
-import CoreGraphics
 import Foundation
 
+/// Standard Vulkan HUD presets backed by upstream Mesa `VK_LAYER_MESA_overlay`
+/// (zero Metal.framework linkage, zero runtime overhead when `.off`).
 public enum HUDDisplayMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case off
-    case minimalFPS
-    case topBar
-    case fullCard
+    case compact
+    case detailed
 
     public var id: String { rawValue }
 
@@ -13,6 +13,25 @@ public enum HUDDisplayMode: String, Codable, CaseIterable, Identifiable, Sendabl
         let all = Self.allCases
         guard let idx = all.firstIndex(of: self) else { return .off }
         return all[(idx + 1) % all.count]
+    }
+
+    public static func fromPersisted(_ raw: String) -> HUDDisplayMode? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "off", "0", "false", "none":
+            return .off
+        case "compact", "minimal", "minimalfps", "topbar", "simple":
+            return .compact
+        case "detailed", "full", "fullcard", "advanced":
+            return .detailed
+        default:
+            return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = try c.decode(String.self)
+        self = Self.fromPersisted(raw) ?? .off
     }
 }
 
@@ -29,14 +48,32 @@ public enum HUDCorner: String, Codable, CaseIterable, Identifiable, Sendable {
         guard let idx = all.firstIndex(of: self) else { return .topLeft }
         return all[(idx + 1) % all.count]
     }
+
+    public var mesaOverlayPosition: String {
+        switch self {
+        case .topLeft: return "top-left"
+        case .topRight: return "top-right"
+        case .bottomRight: return "bottom-right"
+        case .bottomLeft: return "bottom-left"
+        }
+    }
+
+    public static func fromCLI(_ raw: String) -> HUDCorner? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "top-left", "topleft", "tl": return .topLeft
+        case "top-right", "topright", "tr": return .topRight
+        case "bottom-right", "bottomright", "br": return .bottomRight
+        case "bottom-left", "bottomleft", "bl": return .bottomLeft
+        default: return nil
+        }
+    }
 }
 
 public enum HUDOverride: String, Codable, CaseIterable, Identifiable, Sendable {
     case inherit
     case off
-    case minimalFPS
-    case topBar
-    case fullCard
+    case compact
+    case detailed
 
     public var id: String { rawValue }
 
@@ -44,10 +81,140 @@ public enum HUDOverride: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .inherit: return global
         case .off: return .off
-        case .minimalFPS: return .minimalFPS
-        case .topBar: return .topBar
-        case .fullCard: return .fullCard
+        case .compact: return .compact
+        case .detailed: return .detailed
         }
+    }
+
+    public static func fromPersisted(_ raw: String) -> HUDOverride? {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if low == "inherit" { return .inherit }
+        if let mode = HUDDisplayMode.fromPersisted(low) {
+            switch mode {
+            case .off: return .off
+            case .compact: return .compact
+            case .detailed: return .detailed
+            }
+        }
+        return nil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = try c.decode(String.self)
+        self = Self.fromPersisted(raw) ?? .inherit
+    }
+}
+
+/// Shared persistence for global Vulkan HUD preset & corner (used by both GUI & vulmet-cli).
+public enum HUDGlobalSettingsStore {
+    public static func loadMode(from defaults: UserDefaults = .standard) -> HUDDisplayMode {
+        guard let raw = VulmetDefaults.string(
+            forKey: VulmetDefaults.Keys.hudGlobalMode,
+            legacyKey: VulmetDefaults.Keys.legacyHUDGlobalMode,
+            in: defaults
+        ) else {
+            return .off
+        }
+        return HUDDisplayMode.fromPersisted(raw) ?? .off
+    }
+
+    public static func loadCorner(from defaults: UserDefaults = .standard) -> HUDCorner {
+        guard let raw = VulmetDefaults.string(
+            forKey: VulmetDefaults.Keys.hudCorner,
+            legacyKey: VulmetDefaults.Keys.legacyHUDCorner,
+            in: defaults
+        ) else {
+            return .topLeft
+        }
+        return HUDCorner(rawValue: raw) ?? HUDCorner.fromCLI(raw) ?? .topLeft
+    }
+
+    public static func save(mode: HUDDisplayMode, corner: HUDCorner, to defaults: UserDefaults = .standard) {
+        defaults.set(mode.rawValue, forKey: VulmetDefaults.Keys.hudGlobalMode)
+        defaults.set(corner.rawValue, forKey: VulmetDefaults.Keys.hudCorner)
+    }
+}
+
+/// Configures official upstream Mesa `VK_LAYER_MESA_overlay` environment variables.
+/// Zero Metal linkage, covers DX12 (`vkd3d-proton`), DX9-11 (`DXVK`), and native Vulkan;
+/// injects nothing (zero overhead) when `mode == .off`.
+public enum MesaOverlayHUDBuilder {
+    public static let layerName = "VK_LAYER_MESA_overlay"
+    public static let manifestFileName = "VkLayer_MESA_overlay.json"
+
+    public static func resolveLayerManifestDirectory(accelVKDir: String?) -> String? {
+        guard let accelVKDir, !accelVKDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: accelVKDir, isDirectory: true)
+        let explicitDir = root.appendingPathComponent("explicit_layer.d", isDirectory: true)
+        if fm.fileExists(atPath: explicitDir.appendingPathComponent(manifestFileName).path) {
+            return explicitDir.path
+        }
+        if fm.fileExists(atPath: root.appendingPathComponent(manifestFileName).path) {
+            return root.path
+        }
+        return nil
+    }
+
+    public static func overlayConfigString(mode: HUDDisplayMode, corner: HUDCorner) -> String? {
+        let pos = corner.mesaOverlayPosition
+        switch mode {
+        case .off:
+            return nil
+        case .compact:
+            return "fps=1,frame_timing=1,device=0,format=0,position=\(pos),width=280,height=110,fps_sampling_period=500"
+        case .detailed:
+            return "fps=1,frame_timing=1,device=1,format=1,submit=1,draw=1,gpu_timing=1,position=\(pos),width=420,height=260,fps_sampling_period=500"
+        }
+    }
+
+    /// Applies `VK_ADD_LAYER_PATH`, `VK_INSTANCE_LAYERS`, and `VK_LAYER_MESA_OVERLAY_CONFIG`
+    /// when `mode != .off`. Returns `true` if overlay env was activated.
+    @discardableResult
+    public static func applyEnvironment(
+        mode: HUDDisplayMode,
+        corner: HUDCorner,
+        accelVKDir: String?,
+        to env: inout [String: String],
+        userEnv: [String: String] = [:]
+    ) -> Bool {
+        guard mode != .off, let configStr = overlayConfigString(mode: mode, corner: corner) else {
+            return false
+        }
+
+        if let manifestDir = resolveLayerManifestDirectory(accelVKDir: accelVKDir) {
+            let existingPath = (userEnv["VK_ADD_LAYER_PATH"] ?? env["VK_ADD_LAYER_PATH"] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if existingPath.isEmpty {
+                env["VK_ADD_LAYER_PATH"] = manifestDir
+            } else {
+                let parts = existingPath.split(separator: ":").map(String.init)
+                if !parts.contains(manifestDir) {
+                    env["VK_ADD_LAYER_PATH"] = "\(manifestDir):\(existingPath)"
+                }
+            }
+        }
+
+        let existingLayers = (userEnv["VK_INSTANCE_LAYERS"] ?? env["VK_INSTANCE_LAYERS"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if existingLayers.isEmpty {
+            env["VK_INSTANCE_LAYERS"] = layerName
+        } else {
+            let parts = existingLayers.split(separator: ":").map(String.init)
+            if !parts.contains(layerName) {
+                env["VK_INSTANCE_LAYERS"] = "\(existingLayers):\(layerName)"
+            }
+        }
+
+        let userCustomConfig = userEnv["VK_LAYER_MESA_OVERLAY_CONFIG"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if userCustomConfig.isEmpty {
+            env["VK_LAYER_MESA_OVERLAY_CONFIG"] = configStr
+        }
+        return true
     }
 }
 
@@ -70,46 +237,6 @@ public struct AccelVKWSIStatsSample: Equatable, Sendable {
         self.frameTimeMs = frameTimeMs
         self.width = width
         self.height = height
-    }
-}
-
-public struct PerformanceTelemetrySample: Equatable, Sendable {
-    public var timestamp: Date
-    public var gpuName: String
-    public var gpuUtilizationPercent: Double
-    public var vramUsedBytes: UInt64
-    public var vramTotalBytes: UInt64
-    public var gpuTempCelsius: Double?
-    public var gpuClockMHz: Int?
-    public var gpuPowerWatts: Double?
-    public var cpuUtilizationPercent: Double
-    public var fps: Double?
-    public var frameTimeMs: Double?
-
-    public init(
-        timestamp: Date = Date(),
-        gpuName: String = "",
-        gpuUtilizationPercent: Double = 0,
-        vramUsedBytes: UInt64 = 0,
-        vramTotalBytes: UInt64 = 0,
-        gpuTempCelsius: Double? = nil,
-        gpuClockMHz: Int? = nil,
-        gpuPowerWatts: Double? = nil,
-        cpuUtilizationPercent: Double = 0,
-        fps: Double? = nil,
-        frameTimeMs: Double? = nil
-    ) {
-        self.timestamp = timestamp
-        self.gpuName = gpuName
-        self.gpuUtilizationPercent = gpuUtilizationPercent
-        self.vramUsedBytes = vramUsedBytes
-        self.vramTotalBytes = vramTotalBytes
-        self.gpuTempCelsius = gpuTempCelsius
-        self.gpuClockMHz = gpuClockMHz
-        self.gpuPowerWatts = gpuPowerWatts
-        self.cpuUtilizationPercent = cpuUtilizationPercent
-        self.fps = fps
-        self.frameTimeMs = frameTimeMs
     }
 }
 
@@ -138,7 +265,7 @@ public enum AccelVKWSIStatsParser {
            openParen < closeParen {
             let inner = String(trimmed[trimmed.index(after: openParen)..<closeParen])
             let dims = inner.split(separator: "x")
-            if dims.count == 2, let w = Int(dims[0]), let h = Int(dims[1]) {
+            if dims.count == 2, let w = Int(dims[0]), let h = Int(dims[1]), w > 0, h > 0 {
                 width = w
                 height = h
             }
@@ -153,413 +280,38 @@ public enum AccelVKWSIStatsParser {
         )
     }
 
-    private static func extractDouble(after prefix: String, in text: String) -> Double? {
-        guard let range = text.range(of: prefix) else { return nil }
-        let rest = text[range.upperBound...]
-        var num = ""
-        for ch in rest {
-            if ch.isNumber || ch == "." || (num.isEmpty && ch == "-") {
-                num.append(ch)
+    private static func extractDouble(after key: String, in line: String) -> Double? {
+        guard let range = line.range(of: key) else { return nil }
+        let suffix = line[range.upperBound...]
+        var token = ""
+        for ch in suffix {
+            if ch.isNumber || ch == "." || (token.isEmpty && ch == "-") {
+                token.append(ch)
             } else {
                 break
             }
         }
-        return Double(num)
+        return Double(token)
     }
 
-    private static func extractUInt64(after prefix: String, in text: String) -> UInt64? {
-        guard let range = text.range(of: prefix) else { return nil }
-        let rest = text[range.upperBound...]
-        var num = ""
-        for ch in rest {
+    private static func extractUInt64(after key: String, in line: String) -> UInt64? {
+        guard let range = line.range(of: key) else { return nil }
+        let suffix = line[range.upperBound...]
+        var token = ""
+        for ch in suffix {
             if ch.isNumber {
-                num.append(ch)
+                token.append(ch)
             } else {
                 break
             }
         }
-        return UInt64(num)
+        return UInt64(token)
     }
 }
 
-public struct HUDWindowAnchorMetrics: Equatable, Sendable {
-    public let titleBarHeight: CGFloat
-    public let innerInset: CGFloat
-    public let fullscreenTolerance: CGFloat
-    public let minimumWindowWidth: CGFloat
-    public let minimumWindowHeight: CGFloat
-    public let minimumWidthMultiplier: CGFloat
-    public let minimumHeightMultiplier: CGFloat
-    public let maximumPanelAreaRatio: CGFloat
-
-    public init(
-        titleBarHeight: CGFloat = 28,
-        innerInset: CGFloat = 12,
-        fullscreenTolerance: CGFloat = 4,
-        minimumWindowWidth: CGFloat = 480,
-        minimumWindowHeight: CGFloat = 320,
-        minimumWidthMultiplier: CGFloat = 1.8,
-        minimumHeightMultiplier: CGFloat = 1.8,
-        maximumPanelAreaRatio: CGFloat = 0.20
-    ) {
-        self.titleBarHeight = titleBarHeight
-        self.innerInset = innerInset
-        self.fullscreenTolerance = fullscreenTolerance
-        self.minimumWindowWidth = minimumWindowWidth
-        self.minimumWindowHeight = minimumWindowHeight
-        self.minimumWidthMultiplier = minimumWidthMultiplier
-        self.minimumHeightMultiplier = minimumHeightMultiplier
-        self.maximumPanelAreaRatio = maximumPanelAreaRatio
-    }
-}
-
-public struct HUDWindowCandidate: Equatable, Sendable {
-    public let windowNumber: Int
-    public let ownerPID: Int32
-    public let ownerName: String
-    public let title: String
-    public let boundsCG: CGRect
-    public let layer: Int
-    public let alpha: Double
-    public let isOnScreen: Bool
-    public let zOrderIndex: Int
-
-    public init(
-        windowNumber: Int,
-        ownerPID: Int32,
-        ownerName: String,
-        title: String,
-        boundsCG: CGRect,
-        layer: Int,
-        alpha: Double,
-        isOnScreen: Bool,
-        zOrderIndex: Int
-    ) {
-        self.windowNumber = windowNumber
-        self.ownerPID = ownerPID
-        self.ownerName = ownerName
-        self.title = title
-        self.boundsCG = boundsCG
-        self.layer = layer
-        self.alpha = alpha
-        self.isOnScreen = isOnScreen
-        self.zOrderIndex = zOrderIndex
-    }
-}
-
-public enum HUDWindowAnchorCalculator {
-    /// Converts CoreGraphics top-left display coordinates (`kCGWindowBounds`)
-    /// into AppKit bottom-left screen coordinates (`NSPanel.setFrame`).
-    public static func convertCGWindowBoundsToAppKit(
-        _ cgBounds: CGRect,
-        primaryScreenMaxY: CGFloat
-    ) -> CGRect {
-        CGRect(
-            x: cgBounds.origin.x,
-            y: primaryScreenMaxY - cgBounds.origin.y - cgBounds.size.height,
-            width: cgBounds.size.width,
-            height: cgBounds.size.height
-        )
-    }
-
-    /// Returns `true` when `windowFrameAppKit` matches `screenFrameAppKit` within `tolerance`.
-    public static func isWindowFullscreen(
-        _ windowFrameAppKit: CGRect,
-        screenFrameAppKit: CGRect,
-        tolerance: CGFloat = 4
-    ) -> Bool {
-        guard screenFrameAppKit.width > 0, screenFrameAppKit.height > 0 else {
-            return false
-        }
-        let tol = max(0, tolerance)
-        return abs(windowFrameAppKit.origin.x - screenFrameAppKit.origin.x) <= tol
-            && abs(windowFrameAppKit.origin.y - screenFrameAppKit.origin.y) <= tol
-            && abs(windowFrameAppKit.width - screenFrameAppKit.width) <= tol
-            && abs(windowFrameAppKit.height - screenFrameAppKit.height) <= tol
-    }
-
-    /// Computes the inner content rect of a window in AppKit coordinates,
-    /// deducting `titleBarHeight` from the top when not fullscreen.
-    public static func contentRect(
-        forWindowFrame windowFrameAppKit: CGRect,
-        isFullscreen: Bool,
-        titleBarHeight: CGFloat = 28
-    ) -> CGRect {
-        let safeWidth = max(0, windowFrameAppKit.width)
-        let safeHeight = max(0, windowFrameAppKit.height)
-        if isFullscreen {
-            return CGRect(
-                x: windowFrameAppKit.origin.x,
-                y: windowFrameAppKit.origin.y,
-                width: safeWidth,
-                height: safeHeight
-            )
-        }
-        let deduction = max(0, titleBarHeight)
-        return CGRect(
-            x: windowFrameAppKit.origin.x,
-            y: windowFrameAppKit.origin.y,
-            width: safeWidth,
-            height: max(0, safeHeight - deduction)
-        )
-    }
-
-    /// Computes the Metal-HUD-style anchored panel frame inside a window's content area.
-    public static func panelFrame(
-        forWindowFrame windowFrameAppKit: CGRect,
-        isFullscreen: Bool,
-        panelSize: CGSize,
-        corner: HUDCorner,
-        metrics: HUDWindowAnchorMetrics = .init(),
-        clampBounds: CGRect? = nil
-    ) -> CGRect {
-        let content = contentRect(
-            forWindowFrame: windowFrameAppKit,
-            isFullscreen: isFullscreen,
-            titleBarHeight: metrics.titleBarHeight
-        )
-        let inset = max(0, metrics.innerInset)
-        let width = max(0, panelSize.width)
-        let height = max(0, panelSize.height)
-
-        var x: CGFloat
-        var y: CGFloat
-        switch corner {
-        case .topLeft:
-            x = content.minX + inset
-            y = content.maxY - height - inset
-        case .topRight:
-            x = content.maxX - width - inset
-            y = content.maxY - height - inset
-        case .bottomLeft:
-            x = content.minX + inset
-            y = content.minY + inset
-        case .bottomRight:
-            x = content.maxX - width - inset
-            y = content.minY + inset
-        }
-
-        // Keep the panel cleanly positioned inside contentRect when space is tight.
-        if content.width >= width + inset * 2 {
-            x = min(max(x, content.minX + inset), content.maxX - width - inset)
-        } else {
-            x = content.minX + (content.width - width) / 2
-        }
-
-        if content.height >= height + inset * 2 {
-            y = min(max(y, content.minY + inset), content.maxY - height - inset)
-        } else {
-            y = content.minY + (content.height - height) / 2
-        }
-
-        // Prevent off-screen overflow when clampBounds (e.g. display frame) is provided.
-        if let bounds = clampBounds, bounds.width > 0, bounds.height > 0 {
-            if bounds.width >= width {
-                x = min(max(x, bounds.minX), bounds.maxX - width)
-            } else {
-                x = bounds.minX
-            }
-            if bounds.height >= height {
-                y = min(max(y, bounds.minY), bounds.maxY - height)
-            } else {
-                y = bounds.minY
-            }
-        }
-
-        return CGRect(x: x, y: y, width: width, height: height)
-    }
-
-    /// Fallback panel frame for desktop live preview when no game session is active.
-    public static func screenPreviewPanelFrame(
-        visibleScreenFrame: CGRect,
-        panelSize: CGSize,
-        corner: HUDCorner,
-        inset: CGFloat = 14
-    ) -> CGRect {
-        panelFrame(
-            forWindowFrame: visibleScreenFrame,
-            isFullscreen: true,
-            panelSize: panelSize,
-            corner: corner,
-            metrics: HUDWindowAnchorMetrics(titleBarHeight: 0, innerInset: inset),
-            clampBounds: visibleScreenFrame
-        )
-    }
-
-    /// Returns `true` when `windowBounds` is large enough to host a HUD panel of `panelSize`
-    /// without occluding small utility dialogs, updaters, or splash bars.
-    public static func shouldDisplayHUD(
-        forWindowBounds windowBounds: CGRect,
-        panelSize: CGSize,
-        metrics: HUDWindowAnchorMetrics = HUDWindowAnchorMetrics()
-    ) -> Bool {
-        guard windowBounds.width.isFinite,
-              windowBounds.height.isFinite,
-              panelSize.width.isFinite,
-              panelSize.height.isFinite,
-              windowBounds.width > 0,
-              windowBounds.height > 0,
-              panelSize.width > 0,
-              panelSize.height > 0 else {
-            return false
-        }
-
-        let requiredWidth = max(metrics.minimumWindowWidth, panelSize.width * metrics.minimumWidthMultiplier)
-        let requiredHeight = max(metrics.minimumWindowHeight, panelSize.height * metrics.minimumHeightMultiplier)
-        guard windowBounds.width >= requiredWidth, windowBounds.height >= requiredHeight else {
-            return false
-        }
-
-        let windowArea = windowBounds.width * windowBounds.height
-        let panelArea = panelSize.width * panelSize.height
-        guard windowArea > 0 else { return false }
-        return (panelArea / windowArea) <= metrics.maximumPanelAreaRatio
-    }
-
-    /// Selects the primary game window from on-screen window candidates.
-    public static func selectBestGameWindow(
-        from candidates: [HUDWindowCandidate],
-        matchingPIDs: Set<Int32>,
-        executableHint: String?,
-        ownPID: Int32
-    ) -> HUDWindowCandidate? {
-        let eligible = candidates.filter { candidate in
-            candidate.layer == 0
-                && candidate.alpha > 0.01
-                && candidate.isOnScreen
-                && candidate.ownerPID != ownPID
-                && candidate.boundsCG.width >= 120
-                && candidate.boundsCG.height >= 80
-        }
-        guard !eligible.isEmpty else { return nil }
-
-        let normalizedHint = normalizeExecutableHint(executableHint)
-        let pidMatches = eligible.filter { matchingPIDs.contains($0.ownerPID) }
-
-        let pool: [HUDWindowCandidate]
-        if !pidMatches.isEmpty {
-            pool = pidMatches
-        } else if let hint = normalizedHint {
-            pool = eligible.filter { candidateMatchesHint($0, normalizedHint: hint) }
-        } else {
-            pool = []
-        }
-        guard !pool.isEmpty else { return nil }
-
-        return pool.min { lhs, rhs in
-            let lhsArea = lhs.boundsCG.width * lhs.boundsCG.height
-            let rhsArea = rhs.boundsCG.width * rhs.boundsCG.height
-            let larger = max(lhsArea, rhsArea)
-            let smaller = min(lhsArea, rhsArea)
-
-            // Prefer clearly larger game viewport over smaller helper/launcher windows.
-            if larger > smaller * 1.05 {
-                return lhsArea > rhsArea
-            }
-
-            // For similar-sized windows, prefer an executable hint match, then frontmost z-order.
-            if let hint = normalizedHint {
-                let lhsHint = candidateMatchesHint(lhs, normalizedHint: hint)
-                let rhsHint = candidateMatchesHint(rhs, normalizedHint: hint)
-                if lhsHint != rhsHint {
-                    return lhsHint
-                }
-            }
-
-            if lhs.zOrderIndex != rhs.zOrderIndex {
-                return lhs.zOrderIndex < rhs.zOrderIndex
-            }
-            if lhsArea != rhsArea {
-                return lhsArea > rhsArea
-            }
-            return lhs.windowNumber < rhs.windowNumber
-        }
-    }
-
-    /// Returns `true` when `target` belongs to the foreground app (or its Wine process group)
-    /// and is not fully occluded by an unrelated normal-layer window in front of it.
-    public static func isTargetWindowForeground(
-        target: HUDWindowCandidate,
-        allCandidates: [HUDWindowCandidate],
-        frontmostAppPID: Int32?,
-        matchingPIDs: Set<Int32> = [],
-        ownPID: Int32
-    ) -> Bool {
-        guard target.isOnScreen, target.alpha > 0.01, target.layer == 0 else {
-            return false
-        }
-        guard let frontPID = frontmostAppPID else {
-            return false
-        }
-        let allowedPIDs = matchingPIDs.union([target.ownerPID])
-        guard allowedPIDs.contains(frontPID) else {
-            return false
-        }
-
-        let targetArea = target.boundsCG.width * target.boundsCG.height
-        guard targetArea > 0 else { return false }
-
-        for other in allCandidates {
-            guard other.zOrderIndex < target.zOrderIndex else { continue }
-            guard other.windowNumber != target.windowNumber else { continue }
-            guard other.ownerPID != ownPID else { continue }
-            guard !allowedPIDs.contains(other.ownerPID) else { continue }
-            guard other.layer == 0, other.isOnScreen, other.alpha > 0.01 else { continue }
-            guard other.boundsCG.width >= 120, other.boundsCG.height >= 80 else { continue }
-
-            let intersection = target.boundsCG.intersection(other.boundsCG)
-            if !intersection.isNull {
-                let overlapArea = intersection.width * intersection.height
-                if overlapArea >= targetArea * 0.90 {
-                    return false
-                }
-            }
-        }
-        return true
-    }
-
-    private static func normalizeExecutableHint(_ hint: String?) -> String? {
-        guard let raw = hint?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return nil
-        }
-        let lastSlash = raw.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? raw
-        var lower = lastSlash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.hasSuffix(".exe") {
-            lower.removeLast(4)
-        }
-        return lower.count >= 2 ? lower : nil
-    }
-
-    private static func isWineOwnerName(_ ownerName: String) -> Bool {
-        let lower = ownerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return lower.contains("wine") || lower.contains("crossover") || lower.hasSuffix(".exe")
-    }
-
-    private static func candidateMatchesHint(
-        _ candidate: HUDWindowCandidate,
-        normalizedHint: String
-    ) -> Bool {
-        var owner = candidate.ownerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if owner.hasSuffix(".exe") {
-            owner.removeLast(4)
-        }
-        if owner == normalizedHint || (normalizedHint.count >= 3 && owner.contains(normalizedHint)) {
-            return true
-        }
-        if isWineOwnerName(candidate.ownerName),
-           candidate.title.lowercased().contains(normalizedHint) {
-            return true
-        }
-        return false
-    }
-}
-
-// MARK: - Process Negative Cache, HUD Target Dedup & Generation Guards
+// MARK: - Process Negative Cache & Generation Guards (shared with ContainerProcessMonitor)
 
 /// Process incarnation fingerprint used to safely negative-cache non-Wine host processes.
-/// Including `startTimeSec`, `startTimeUsec`, and `comm` ensures PID reuse and in-place
-/// `execve` transitions (which preserve PID and start time while changing `p_comm`)
-/// automatically invalidate stale entries.
 public struct ProcessIncarnationKey: Hashable, Sendable {
     public let pid: Int32
     public let startTimeSec: Int64
@@ -584,8 +336,6 @@ public struct ProcessIncarnationKey: Hashable, Sendable {
 }
 
 /// Bounded negative cache of confirmed non-Wine host processes keyed by PID + incarnation metadata.
-/// Automatically invalidates on PID reuse (different start time) or `execve` (different `comm`),
-/// prunes exited PIDs, and enforces a hard capacity cap.
 public struct ProcessPIDNegativeCache: Equatable, Sendable {
     public struct Incarnation: Equatable, Sendable {
         public let startTimeSec: Int64
@@ -637,7 +387,6 @@ public struct ProcessPIDNegativeCache: Equatable, Sendable {
         }
     }
 
-    /// Prunes any cached PIDs not present in `livePIDs`, keeping memory bounded to live host processes.
     public mutating func prune(retaining livePIDs: Set<Int32>) {
         guard !entriesByPID.isEmpty else { return }
         var removedAny = false
@@ -666,39 +415,6 @@ public struct ProcessPIDNegativeCache: Equatable, Sendable {
                 entriesByPID.removeValue(forKey: pid)
             }
         }
-    }
-}
-
-/// Canonical identity of a HUD tracking target used to deduplicate redundant `updateSessionTarget` calls.
-public struct HUDSessionTargetKey: Equatable, Sendable {
-    public let pid: Int32
-    public let prefixPath: String
-    public let executableName: String
-
-    public init(pid: Int32, prefixPath: String?, executableName: String?) {
-        self.pid = pid
-        self.prefixPath = Self.normalizePrefix(prefixPath)
-        self.executableName = executableName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    }
-
-    private static func normalizePrefix(_ raw: String?) -> String {
-        guard var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return ""
-        }
-        while trimmed.count > 1 && trimmed.hasSuffix("/") {
-            trimmed.removeLast()
-        }
-        return trimmed
-    }
-}
-
-/// Pure-Swift scheduling policy governing whether the high-frequency HUD window tracker may run.
-public enum HUDTrackingPolicy {
-    public static func shouldRunWindowTracking(
-        activeSessionCount: Int,
-        effectiveMode: HUDDisplayMode
-    ) -> Bool {
-        activeSessionCount > 0 && effectiveMode != .off
     }
 }
 

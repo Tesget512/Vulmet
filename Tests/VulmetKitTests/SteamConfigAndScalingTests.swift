@@ -17,7 +17,7 @@ final class SteamConfigAndScalingTests: XCTestCase {
             uiScaleMode: .scale1_25,
             arguments: "-nobigpicture -language english",
             locale: "en_US.UTF-8",
-            hudOverride: .topBar,
+            hudOverride: .compact,
             steamAntiFlicker: false,
             wineRoot: "/opt/port86/wine-staging",
             dllOverrides: ["winmm": "n,b", "dinput8": "n,b"],

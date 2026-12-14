@@ -367,14 +367,118 @@ final class FSR4SupportTests: XCTestCase {
 
         let ex = try VulmetCLICommand.parse([
             "exec", "--prefix", "DailyApps", "--exe", "/tmp/g.exe",
-            "--fsr4-mode", "optiscaler", "--fsr4-model", "int8_rdna2", "--fsr4-watermark"
+            "--fsr4-mode", "optiscaler", "--fsr4-model", "int8_rdna2", "--fsr4-watermark",
+            "--optiscaler-overlay-menu", "--optiscaler-dxgi", "off",
+            "--hud", "detailed", "--hud-corner", "top-right"
         ])
         if case let .exec(opts, _) = ex {
             XCTAssertEqual(opts.fsr4?.mode, .optiscaler)
             XCTAssertEqual(opts.fsr4?.model, .int8Rdna2)
             XCTAssertEqual(opts.fsr4?.watermark, true)
+            XCTAssertEqual(opts.fsr4?.optiScalerOverlayMenu, true)
+            XCTAssertEqual(opts.fsr4?.optiScalerDxgiSpoof, .off)
+            XCTAssertEqual(opts.hudMode, .detailed)
+            XCTAssertEqual(opts.hudCorner, .topRight)
         } else {
             XCTFail("Expected exec")
         }
+    }
+
+    // MARK: - 6. RDNA 2 Native FSR 3.1 4.1.2 Provider Alignment & Advanced OptiScaler Switches
+
+    func testRDNA2NativePrefersGPUOpenFFX240OverLegacy411AndHonorsCustomOverride() {
+        let rdna2 = VulkanFSR4CapabilityProbe.classify(VulkanFSR4Capabilities(
+            vendorID: 0x1002, deviceType: 2, deviceName: "RX 6750 GRE",
+            minSubgroupSize: 32, maxSubgroupSize: 64,
+            hasFragmentShadingRate: true, hasShaderIntegerDotProduct: true,
+            dot4x8SignedAccelerated: true, dot4x8UnsignedAccelerated: true,
+            hasShaderFloat16: true, hasShaderInt8: true, has8BitStorage: true, has16BitStorage: true,
+            hasCooperativeMatrix: false, hasShaderFloat8: false, hasShaderFloat8CooperativeMatrix: false
+        ))
+
+        // Case A: Managed amdxcffx64 is only 4.1.1 (providerSupportsRDNA2_412 == false), GPUOpen FFX 2.4.0 installed
+        let nativeAuto = FSR4EnvironmentBuilder.build(
+            config: FSR4Config(mode: .native, model: .auto, mlfg: .auto, watermark: false),
+            probe: rdna2,
+            effectiveMode: .native,
+            providerAmdxcffx64Path: "/tmp/Layers/FSR4Provider/amdxcffx64-4.1.1/amdxcffx64.dll",
+            providerAmdxcffx64SupportsRDNA2_412: false,
+            ffx412Dir: "/tmp/Layers/FSR4Provider/v2.4.0-fsr4.1.2"
+        )
+        XCTAssertEqual(nativeAuto.providerStrategy, "gpuopen_ffx_240_fsr412")
+        XCTAssertNil(nativeAuto.env["VULMET_AMDXCFFX64_PATH"], "Must NOT inject 4.1.1 amdxcffx64.dll on RDNA 2 when FFX 2.4.0 is available")
+        XCTAssertEqual(nativeAuto.env["VULMET_FSR4_PREFER_FFX_240"], "1")
+        XCTAssertEqual(nativeAuto.env["VULMET_FFX_UPSCALER_412_DIR"], "/tmp/Layers/FSR4Provider/v2.4.0-fsr4.1.2")
+        XCTAssertEqual(nativeAuto.additionalWineDLLPaths, ["/tmp/Layers/FSR4Provider/v2.4.0-fsr4.1.2"])
+        XCTAssertEqual(nativeAuto.dllOverrides["amd_fidelityfx_upscaler_dx12"], "n,b")
+        XCTAssertEqual(nativeAuto.dllOverrides["amd_fidelityfx_dx12"], "n,b")
+
+        // Case B: Managed amdxcffx64 IS 4.1.2+ (e.g. imported from Adrenalin 26.10.1+)
+        let native412 = FSR4EnvironmentBuilder.build(
+            config: FSR4Config(mode: .native, model: .auto),
+            probe: rdna2,
+            effectiveMode: .native,
+            providerAmdxcffx64Path: "/tmp/Layers/FSR4Provider/amdxcffx64-4.1.2/amdxcffx64.dll",
+            providerAmdxcffx64SupportsRDNA2_412: true,
+            ffx412Dir: "/tmp/Layers/FSR4Provider/v2.4.0-fsr4.1.2"
+        )
+        XCTAssertEqual(native412.providerStrategy, "managed_amdxcffx64_412")
+        XCTAssertEqual(native412.env["VULMET_AMDXCFFX64_PATH"], "/tmp/Layers/FSR4Provider/amdxcffx64-4.1.2/amdxcffx64.dll")
+        XCTAssertNil(native412.env["VULMET_FSR4_PREFER_FFX_240"])
+
+        // Case C: User custom DLL override ALWAYS takes top priority
+        let nativeCustom = FSR4EnvironmentBuilder.build(
+            config: FSR4Config(mode: .native, customAmdxcffx64Path: "/custom/my_amdxcffx64.dll"),
+            probe: rdna2,
+            effectiveMode: .native,
+            providerAmdxcffx64Path: "/tmp/Layers/FSR4Provider/amdxcffx64-4.1.1/amdxcffx64.dll",
+            providerAmdxcffx64SupportsRDNA2_412: false,
+            ffx412Dir: "/tmp/Layers/FSR4Provider/v2.4.0-fsr4.1.2"
+        )
+        XCTAssertEqual(nativeCustom.providerStrategy, "custom_amdxcffx64")
+        XCTAssertEqual(nativeCustom.env["VULMET_AMDXCFFX64_PATH"], "/custom/my_amdxcffx64.dll")
+    }
+
+    func testOptiScalerINIOverlayMenuAndDxgiSpoofSwitchesAndConfigBackcompat() throws {
+        let iniDefaultOff = OptiScalerDeploymentManager.generateOptiScalerINI(
+            model: .int8Rdna2,
+            watermark: false,
+            inputMode: .auto,
+            overlayMenu: false,
+            dxgiSpoof: .off
+        )
+        XCTAssertTrue(iniDefaultOff.contains("OverlayMenu=false"))
+        XCTAssertTrue(iniDefaultOff.contains("Dxgi=false"))
+        XCTAssertTrue(iniDefaultOff.contains("Fsr4EnableWatermark=false"))
+
+        let iniMenuOn = OptiScalerDeploymentManager.generateOptiScalerINI(
+            model: .int8,
+            watermark: true,
+            inputMode: .fsr,
+            overlayMenu: true,
+            dxgiSpoof: .on
+        )
+        XCTAssertTrue(iniMenuOn.contains("OverlayMenu=true"))
+        XCTAssertTrue(iniMenuOn.contains("Dxgi=true"))
+        XCTAssertTrue(iniMenuOn.contains("Fsr4EnableWatermark=true"))
+
+        // Backwards-compatible decoding of legacy FSR4Config JSON missing new advanced keys
+        let legacyJSON = #"{"mode":"optiscaler","model":"int8_rdna2","mlfg":"off","watermark":true,"optiScalerInput":"fsr","optiScalerProxy":"dxgi.dll","allowIGPU":false}"#
+        let decoded = try JSONDecoder().decode(FSR4Config.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.mode, .optiscaler)
+        XCTAssertEqual(decoded.model, .int8Rdna2)
+        XCTAssertFalse(decoded.optiScalerOverlayMenu)
+        XCTAssertEqual(decoded.optiScalerDxgiSpoof, .auto)
+
+        // Global store persistence round-trip
+        let suiteName = "org.vulmet.tests.fsr4.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        var saved = FSR4Config.defaultEnabled
+        saved.watermark = true
+        saved.optiScalerOverlayMenu = true
+        saved.optiScalerDxgiSpoof = .off
+        FSR4GlobalConfigStore.save(saved, to: defaults)
+        XCTAssertEqual(FSR4GlobalConfigStore.load(from: defaults), saved)
     }
 }

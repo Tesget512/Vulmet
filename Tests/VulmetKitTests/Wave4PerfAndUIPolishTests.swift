@@ -409,16 +409,10 @@ final class Wave4PerfAndUIPolishTests: XCTestCase {
         XCTAssertEqual(inspectedCountByPID[500], 2)
     }
 
-    func testHUDTargetKeyDeduplicationAndZeroIdleTrackingPolicy() {
-        let a = HUDSessionTargetKey(pid: 42, prefixPath: "/tmp/Prefix///", executableName: " game.exe ")
-        let b = HUDSessionTargetKey(pid: 42, prefixPath: " /tmp/Prefix ", executableName: "game.exe")
-        let c = HUDSessionTargetKey(pid: 43, prefixPath: "/tmp/Prefix", executableName: "game.exe")
-        XCTAssertEqual(a, b)
-        XCTAssertNotEqual(a, c)
-
-        XCTAssertFalse(HUDTrackingPolicy.shouldRunWindowTracking(activeSessionCount: 0, effectiveMode: .fullCard))
-        XCTAssertFalse(HUDTrackingPolicy.shouldRunWindowTracking(activeSessionCount: 1, effectiveMode: .off))
-        XCTAssertTrue(HUDTrackingPolicy.shouldRunWindowTracking(activeSessionCount: 1, effectiveMode: .minimalFPS))
+    func testHUDZeroOverheadWhenOffAndOverlayActivationWhenEnabled() {
+        XCTAssertNil(MesaOverlayHUDBuilder.overlayConfigString(mode: .off, corner: .topLeft))
+        XCTAssertNotNil(MesaOverlayHUDBuilder.overlayConfigString(mode: .compact, corner: .topLeft))
+        XCTAssertNotNil(MesaOverlayHUDBuilder.overlayConfigString(mode: .detailed, corner: .bottomRight))
     }
 
     func testLiveProcessPollingBackoffProgressionAndImmediateReset() {

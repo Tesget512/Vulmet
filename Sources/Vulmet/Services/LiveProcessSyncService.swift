@@ -312,15 +312,9 @@ final class LiveProcessSyncService {
         let trackedIDs = Array(handoffSessions.keys)
         for itemID in trackedIDs {
             guard var session = handoffSessions[itemID] else { continue }
-            if let primary = matchedPrimaryByItem[itemID] {
+            if matchedPrimaryByItem[itemID] != nil {
                 session.consecutiveEmptyPolls = 0
                 handoffSessions[itemID] = session
-                service.hudManager.updateSessionTarget(
-                    id: itemID,
-                    pid: primary.pid,
-                    prefixPath: session.item.winePrefix,
-                    executableName: primary.windowsExecutableName
-                )
             } else {
                 session.consecutiveEmptyPolls += 1
                 if session.consecutiveEmptyPolls >= 2 {
@@ -333,7 +327,6 @@ final class LiveProcessSyncService {
                         service.appSessions[itemID] = appSession
                     }
                     session.store?.addPlayTime(id: itemID, startedAt: session.startedAt, endedAt: endedAt)
-                    service.hudManager.sessionEnded(id: itemID)
                 } else {
                     handoffSessions[itemID] = session
                 }

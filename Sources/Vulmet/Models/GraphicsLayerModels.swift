@@ -160,9 +160,17 @@ extension HUDDisplayMode {
     func title(_ l10n: L10n) -> String {
         switch self {
         case .off: return l10n.t("关闭", "Off")
-        case .minimalFPS: return l10n.t("极简 FPS", "Minimal FPS")
-        case .topBar: return l10n.t("顶部单行条", "Top Strip")
-        case .fullCard: return l10n.t("完整卡片", "Full Card")
+        case .compact: return l10n.t("精简 (FPS + 帧时间)", "Compact (FPS + Frame Time)")
+        case .detailed: return l10n.t("详细 (含曲线与统计)", "Detailed (Graphs & Stats)")
+        }
+    }
+
+    @MainActor
+    func shortTitle(_ l10n: L10n) -> String {
+        switch self {
+        case .off: return l10n.t("关闭", "Off")
+        case .compact: return l10n.t("精简", "Compact")
+        case .detailed: return l10n.t("详细", "Detailed")
         }
     }
 }
@@ -185,9 +193,8 @@ extension HUDOverride {
         switch self {
         case .inherit: return l10n.t("跟随全局", "Follow Global")
         case .off: return l10n.t("关闭", "Off")
-        case .minimalFPS: return l10n.t("极简 FPS", "Minimal FPS")
-        case .topBar: return l10n.t("顶部单行条", "Top Strip")
-        case .fullCard: return l10n.t("完整卡片", "Full Card")
+        case .compact: return l10n.t("精简 (FPS + 帧时间)", "Compact (FPS + Frame Time)")
+        case .detailed: return l10n.t("详细 (含曲线与统计)", "Detailed (Graphs & Stats)")
         }
     }
 }

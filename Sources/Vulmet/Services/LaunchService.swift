@@ -61,9 +61,6 @@ extension BackendService {
         if !batch.detectedRuntimes.isEmpty {
             mergeDetectedMissingRuntimes(batch.detectedRuntimes)
         }
-        for line in batch.hudLines {
-            hudManager.ingestLogLine(line)
-        }
     }
 
     func flushSessionLogDecoder(itemID: UUID) {
@@ -269,7 +266,6 @@ extension BackendService {
             if let targetID {
                 sessionProcesses.removeValue(forKey: targetID)
                 sessionLogStore.finishSession(id: targetID)
-                hudManager.sessionEnded(id: targetID)
             }
             if killWineserver {
                 await launchPrefixTool(prefixPath: item.winePrefix, wineRoot: resolvedRoot, tool: "kill")
@@ -290,12 +286,10 @@ extension BackendService {
             sessionLogStore.finishSession(id: targetID)
             sessionLogStore.clearLiveRunningItemID(targetID)
             sessionProcesses.removeValue(forKey: targetID)
-            hudManager.sessionEnded(id: targetID)
         } else if let targetID, SteamGameSessionTracker.shared.isTracking(itemID: targetID) {
             await SteamGameSessionTracker.shared.stopTracking(itemID: targetID, terminateProcesses: true)
             sessionLogStore.finishSession(id: targetID)
             sessionLogStore.clearLiveRunningItemID(targetID)
-            hudManager.sessionEnded(id: targetID)
         } else if item == nil {
             await SteamGameSessionTracker.shared.stopAll(terminateProcesses: true)
             for (sid, proc) in sessionProcesses {
@@ -305,7 +299,6 @@ extension BackendService {
                 }
                 proc.terminate()
                 sessionLogStore.finishSession(id: sid)
-                hudManager.sessionEnded(id: sid)
             }
             sessionProcesses.removeAll()
         }
@@ -348,7 +341,6 @@ extension BackendService {
             }
             if let targetID {
                 sessionLogStore.finishSession(id: targetID)
-                hudManager.sessionEnded(id: targetID)
             }
         }
 
@@ -388,7 +380,8 @@ extension BackendService {
         let resolution = backendResolution(for: item)
         let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? item.graphicsBackend
         let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
-        let effectiveHUD = hudManager.effectiveMode(for: item.hudOverride) != .off
+        let effectiveHUDMode = hudManager.effectiveMode(for: item.hudOverride)
+        let effectiveHUDCorner = hudManager.corner
         let splitArgs = splitShellArgs(item.arguments)
         let prefixSummary = prefixes.first(where: { $0.path == item.winePrefix })
         let isSteamExe = SteamCompat.isSteamExecutable(exe)
@@ -482,7 +475,9 @@ extension BackendService {
                         userDLLOverrides: item.dllOverrides,
                         userEnv: item.customEnv,
                         baseEnv: [:],
-                        hudEnabled: effectiveHUD,
+                        hudEnabled: effectiveHUDMode != .off,
+                        hudMode: effectiveHUDMode,
+                        hudCorner: effectiveHUDCorner,
                         msync: item.options.msync,
                         esync: item.options.esync,
                         dxvkDisableMetalArgBuffers: item.dxvkDisableMetalArgBuffers,

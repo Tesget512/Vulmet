@@ -38,6 +38,8 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
     public var waitSwapchainSeconds: Double?
     public var profile: AutomationProfileConfig
     public var fsr4: FSR4Config?
+    public var hudMode: HUDDisplayMode?
+    public var hudCorner: HUDCorner?
 
     public init(
         target: String? = nil,
@@ -62,7 +64,9 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         timeoutSeconds: Double? = nil,
         waitSwapchainSeconds: Double? = nil,
         profile: AutomationProfileConfig = AutomationProfileConfig(),
-        fsr4: FSR4Config? = nil
+        fsr4: FSR4Config? = nil,
+        hudMode: HUDDisplayMode? = nil,
+        hudCorner: HUDCorner? = nil
     ) {
         self.target = target
         self.prefix = prefix
@@ -87,6 +91,8 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         self.waitSwapchainSeconds = waitSwapchainSeconds
         self.profile = profile
         self.fsr4 = fsr4
+        self.hudMode = hudMode
+        self.hudCorner = hudCorner
     }
 }
 
@@ -134,7 +140,7 @@ public enum VulmetCLICommand: Equatable, Sendable {
       vulmet-cli fsr4 prepare [--accelvk-dir <dir>] [--proxy <url>] [--amdxcffx-url <url>] [--amdxcffx-file <path>] [--force] [--json]
       vulmet-cli fsr4 import-ffx <path-to-amdxcffx64.dll> [--json]
       vulmet-cli fsr4 scan <game-dir-or-exe> [--accelvk-dir <dir>] [--json]
-      vulmet-cli fsr4 apply <game-dir-or-exe> [--fsr4-model <auto|fp8|int8|int8_lite|int8_rdna2>] [--fsr4-watermark] [--optiscaler-input <auto|dlss|xess|fsr>] [--optiscaler-proxy <dxgi|winmm|version|dbghelp>] [--amdxcffx-file <path>] [--accelvk-dir <dir>] [--json]
+      vulmet-cli fsr4 apply <game-dir-or-exe> [--fsr4-model <auto|fp8|int8|int8_lite|int8_rdna2>] [--fsr4-watermark|--no-fsr4-watermark] [--optiscaler-input <auto|dlss|xess|fsr>] [--optiscaler-proxy <dxgi|winmm|version|dbghelp>] [--optiscaler-overlay-menu|--no-optiscaler-overlay-menu] [--optiscaler-dxgi <auto|on|off>] [--amdxcffx-file <path>] [--accelvk-dir <dir>] [--json]
       vulmet-cli fsr4 restore <game-dir-or-exe> [--json]
       vulmet-cli env <query-or-prefix> [launch/profile options] [--format shell|json]
       vulmet-cli launch <query> [launch/profile options] [--json]
@@ -153,8 +159,11 @@ public enum VulmetCLICommand: Equatable, Sendable {
       --radv-debug <flags>       --vkd3d-debug <level>      --winedebug <flags>
       --disable-rt               --sw-rt                    --env K=V
       --fsr4-mode <auto|native|optiscaler|off>              --fsr4-model <auto|fp8|int8|int8_lite|int8_rdna2>
-      --fsr4-mlfg <auto|on|off>  --fsr4-watermark           --optiscaler-input <auto|dlss|xess|fsr>
-      --optiscaler-proxy <dxgi|winmm|version|dbghelp>       --amdxcffx-file <path>
+      --fsr4-mlfg <auto|on|off>  --fsr4-watermark           --no-fsr4-watermark
+      --optiscaler-input <auto|dlss|xess|fsr>               --optiscaler-proxy <dxgi|winmm|version|dbghelp>
+      --optiscaler-overlay-menu  --no-optiscaler-overlay-menu --optiscaler-dxgi <auto|on|off>
+      --amdxcffx-file <path>
+      --hud <off|compact|detailed>                          --hud-corner <top-left|top-right|bottom-right|bottom-left>
       --telemetry-csv <path>     --telemetry-interval <s>   --circuit-breaker
       --no-sync-gpu-reg          --no-cold-warmup           --ensure-steam-host
       --wait-swapchain <sec>     --timeout <sec>            --detach
@@ -562,6 +571,41 @@ public enum VulmetCLICommand: Equatable, Sendable {
                 cfg.watermark = true
                 opts.fsr4 = cfg
                 i += 1
+            case "--no-fsr4-watermark":
+                var cfg = opts.fsr4 ?? FSR4Config()
+                cfg.watermark = false
+                opts.fsr4 = cfg
+                i += 1
+            case "--optiscaler-overlay-menu":
+                var cfg = opts.fsr4 ?? FSR4Config()
+                cfg.optiScalerOverlayMenu = true
+                opts.fsr4 = cfg
+                i += 1
+            case "--no-optiscaler-overlay-menu":
+                var cfg = opts.fsr4 ?? FSR4Config()
+                cfg.optiScalerOverlayMenu = false
+                opts.fsr4 = cfg
+                i += 1
+            case "--optiscaler-dxgi":
+                guard i + 1 < args.count, let m = OptiScalerDxgiSpoofMode.parse(args[i + 1]) else {
+                    throw VulmetCLICommandError.usage("Invalid value for --optiscaler-dxgi (expected: auto|on|off)")
+                }
+                var cfg = opts.fsr4 ?? FSR4Config()
+                cfg.optiScalerDxgiSpoof = m
+                opts.fsr4 = cfg
+                i += 2
+            case "--hud":
+                guard i + 1 < args.count, let m = HUDDisplayMode.fromPersisted(args[i + 1]) else {
+                    throw VulmetCLICommandError.usage("Invalid value for --hud (expected: off|compact|detailed)")
+                }
+                opts.hudMode = m
+                i += 2
+            case "--hud-corner":
+                guard i + 1 < args.count, let c = HUDCorner.fromCLI(args[i + 1]) else {
+                    throw VulmetCLICommandError.usage("Invalid value for --hud-corner (expected: top-left|top-right|bottom-right|bottom-left)")
+                }
+                opts.hudCorner = c
+                i += 2
             case "--optiscaler-input":
                 guard i + 1 < args.count, let m = OptiScalerInputMode(rawValue: args[i + 1].lowercased()) else {
                     throw VulmetCLICommandError.usage("Invalid value for --optiscaler-input (expected: auto|dlss|xess|fsr)")
@@ -848,6 +892,14 @@ public enum VulmetCLICommand: Equatable, Sendable {
                 switch a {
                 case "--json": json = true; i += 1
                 case "--fsr4-watermark": cfg.watermark = true; i += 1
+                case "--no-fsr4-watermark": cfg.watermark = false; i += 1
+                case "--optiscaler-overlay-menu": cfg.optiScalerOverlayMenu = true; i += 1
+                case "--no-optiscaler-overlay-menu": cfg.optiScalerOverlayMenu = false; i += 1
+                case "--optiscaler-dxgi":
+                    guard i + 1 < rest.count, let m = OptiScalerDxgiSpoofMode.parse(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid value for --optiscaler-dxgi (expected: auto|on|off)")
+                    }
+                    cfg.optiScalerDxgiSpoof = m; i += 2
                 case "--allow-igpu": cfg.allowIGPU = true; i += 1
                 case "--accelvk-dir":
                     guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing value for --accelvk-dir") }

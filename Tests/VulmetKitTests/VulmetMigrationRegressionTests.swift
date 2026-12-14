@@ -25,7 +25,7 @@ final class VulmetMigrationRegressionTests: XCTestCase {
         defaults.set(false, forKey: VulmetDefaults.Keys.legacyGlobalSteamAntiFlicker)
         defaults.set(SteamUIScaleMode.scale1_5.rawValue, forKey: VulmetDefaults.Keys.legacyGlobalSteamUIScale)
         defaults.set("/tmp/LegacySteamPrefix", forKey: VulmetDefaults.Keys.legacyManagedSteamPrefixPath)
-        defaults.set(HUDDisplayMode.topBar.rawValue, forKey: VulmetDefaults.Keys.legacyHUDGlobalMode)
+        defaults.set(HUDDisplayMode.compact.rawValue, forKey: VulmetDefaults.Keys.legacyHUDGlobalMode)
         defaults.set(HUDCorner.bottomRight.rawValue, forKey: VulmetDefaults.Keys.legacyHUDCorner)
         defaults.set(false, forKey: VulmetDefaults.Keys.legacyMenuBarEnabled)
 
@@ -55,7 +55,7 @@ final class VulmetMigrationRegressionTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: VulmetDefaults.Keys.managedSteamPrefixPath), "/tmp/LegacySteamPrefix")
 
         VulmetDefaults.migrateAllLegacyKeys(in: defaults)
-        XCTAssertEqual(defaults.string(forKey: VulmetDefaults.Keys.hudGlobalMode), HUDDisplayMode.topBar.rawValue)
+        XCTAssertEqual(defaults.string(forKey: VulmetDefaults.Keys.hudGlobalMode), HUDDisplayMode.compact.rawValue)
         XCTAssertEqual(defaults.string(forKey: VulmetDefaults.Keys.hudCorner), HUDCorner.bottomRight.rawValue)
         XCTAssertEqual(defaults.object(forKey: VulmetDefaults.Keys.menuBarEnabled) as? Bool, false)
 

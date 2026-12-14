@@ -91,7 +91,9 @@ final class WineLaunchEnvironmentTests: XCTestCase {
         }
         XCTAssertEqual(env["VK_ICD_FILENAMES"], "/tmp/Layers/AccelVK/v0.1.0/accelvk_icd.json")
         XCTAssertEqual(env["VKD3D_SHADER_CACHE_PATH"], "/tmp/cache/vkd3d")
-        XCTAssertEqual(env["ACCELVK_WSI_STATS"], "1")
+        XCTAssertEqual(env["VK_INSTANCE_LAYERS"], "VK_LAYER_MESA_overlay")
+        XCTAssertTrue((env["VK_LAYER_MESA_OVERLAY_CONFIG"] ?? "").contains("fps=1"))
+        XCTAssertNil(env["ACCELVK_WSI_STATS"])
 
         let dyld = env["DYLD_FALLBACK_LIBRARY_PATH"] ?? ""
         XCTAssertTrue(dyld.hasPrefix("/tmp/Layers/AccelVK/v0.1.0:"))

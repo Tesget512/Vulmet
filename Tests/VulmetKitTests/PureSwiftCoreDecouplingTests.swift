@@ -391,7 +391,8 @@ final class PureSwiftCoreDecouplingTests: XCTestCase {
         XCTAssertTrue(script.hasPrefix("#!/bin/zsh\n"))
         XCTAssertFalse(script.contains("gptk-x86"), "Desktop shortcut must not reference gptk-x86 CLI")
         XCTAssertTrue(script.contains("VK_ICD_FILENAMES"))
-        XCTAssertTrue(script.contains("ACCELVK_WSI_STATS='1'"))
+        XCTAssertTrue(script.contains("VK_INSTANCE_LAYERS='VK_LAYER_MESA_overlay'"))
+        XCTAssertTrue(script.contains("VK_LAYER_MESA_OVERLAY_CONFIG="))
         XCTAssertTrue(script.contains("exec \"$WINE_BIN\" 'C:\\Games\\Demo\\Demo.exe' '-windowed'"))
 
         // Pure-Swift TerminalLaunchScript (cliPath == "") must also have zero gptk-x86 references.

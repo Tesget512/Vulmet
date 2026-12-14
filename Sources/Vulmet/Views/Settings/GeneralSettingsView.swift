@@ -166,10 +166,17 @@ struct GeneralSettingsView: View {
                 }
 
                 ContainerSectionCard(
-                    title: l10n.t("原生性能监控浮层", "Native Performance HUD"),
+                    title: l10n.t("Vulkan 性能监控浮层", "Vulkan Performance HUD"),
                     systemImage: "gauge.with.dots.needle.67percent"
                 ) {
                     HUDSettingsSectionContent(hudManager: service.hudManager)
+                }
+
+                ContainerSectionCard(
+                    title: l10n.t("AMD FSR 4 能力驱动超分", "AMD FSR 4 Capability-Driven Upscaling"),
+                    systemImage: "sparkles"
+                ) {
+                    FSR4SettingsSectionContent(service: service)
                 }
 
                 ContainerSectionCard(
@@ -519,20 +526,32 @@ private struct HUDSettingsSectionContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ContainerLabeledRow(l10n.t("显示档位", "Display Mode")) {
+            ContainerLabeledRow(
+                l10n.t("显示档位", "HUD Preset"),
+                subtitle: l10n.t(
+                    "由 AccelVK 内置官方 Mesa VK_LAYER_MESA_overlay 渲染，零 Metal、覆盖 DX12 / DX9–11 / 原生 Vulkan，关闭时零开销。",
+                    "Rendered natively via official Mesa VK_LAYER_MESA_overlay (zero Metal, covers DX12 / DX9–11 / native Vulkan, zero overhead when off)."
+                )
+            ) {
                 Picker("", selection: $hudManager.globalMode) {
                     ForEach(HUDDisplayMode.allCases) { mode in
-                        Text(mode.title(l10n)).tag(mode)
+                        Text(mode.shortTitle(l10n)).tag(mode)
                     }
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 320)
+                .frame(maxWidth: 280)
             }
 
             Divider()
 
-            ContainerLabeledRow(l10n.t("停靠位置", "Screen Corner")) {
+            ContainerLabeledRow(
+                l10n.t("停靠位置", "Screen Corner"),
+                subtitle: l10n.t(
+                    "修改后于下次启动游戏生效；快捷键 ⇧⌘O 切换档位 · ⌥⇧⌘O 切换角落。",
+                    "Applies on next launch; shortcuts ⇧⌘O cycle preset · ⌥⇧⌘O cycle corner."
+                )
+            ) {
                 Picker("", selection: $hudManager.corner) {
                     ForEach(HUDCorner.allCases) { corner in
                         Text(corner.title(l10n)).tag(corner)
@@ -542,21 +561,236 @@ private struct HUDSettingsSectionContent: View {
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 320)
             }
+        }
+    }
+}
+
+private struct FSR4SettingsSectionContent: View {
+    @ObservedObject var service: BackendService
+    @EnvironmentObject private var l10n: L10n
+
+    private var probeDecision: FSR4ProbeDecision? {
+        service.fsr4StackStatus?.probe
+    }
+
+    private var tierBadgeText: String {
+        guard let probe = probeDecision else {
+            return service.isAccelVKInstalled
+                ? l10n.t("正在探测 GPU 能力…", "Probing GPU capabilities…")
+                : l10n.t("需先安装 AccelVK", "Install AccelVK first")
+        }
+        switch probe.tier {
+        case .tier4FP8:
+            return "RDNA 4 · fp8 + MLFG"
+        case .tier3INT8:
+            let m = probe.recommendedModel?.rawValue ?? "int8"
+            return "RDNA 3 · \(m)"
+        case .tier2INT8RDNA2:
+            return l10n.t("RDNA 2 · int8_rdna2（沿用 FSR 3.1 帧生成）", "RDNA 2 · int8_rdna2 (FSR 3.1 FG)")
+        case .tier0Unsupported:
+            return l10n.t("不支持 · 自动安全回退", "Unsupported · Safe Auto-Fallback")
+        }
+    }
+
+    private var tierBadgeTint: Color {
+        guard let probe = probeDecision else { return .secondary }
+        return probe.tier.isSupported ? .green : .orange
+    }
+
+    private var componentsReadySummary: String {
+        guard let st = service.fsr4StackStatus else {
+            return l10n.t("尚未检查 FSR 4 运行时组件", "FSR 4 runtime components not inspected yet")
+        }
+        let shimOK = st.shimAmdxc64.installed ? "amdxc64 ✓" : "amdxc64 ✗"
+        let ffxOK = st.ffx412Upscaler.installed ? "FFX 2.4.0 (4.1.2) ✓" : "FFX 2.4.0 ✗"
+        let optiOK = st.optiScaler.installed ? "OptiScaler \(st.optiScaler.version ?? "✓") ✓" : "OptiScaler ✗"
+        return "\(shimOK) · \(ffxOK) · \(optiOK)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ContainerLabeledRow(
+                l10n.t("GPU 能力档位探测", "GPU Capability Tier"),
+                subtitle: probeDecision?.capabilities.deviceName
+                    ?? service.fsr4StackStatus?.probeError
+                    ?? l10n.t("基于 Vulkan 运行时扩展自动分级（零 device_id 硬编码）。", "Auto-classified from live Vulkan capabilities (zero device_id hardcoding).")
+            ) {
+                HStack(spacing: 8) {
+                    BadgeChip(text: tierBadgeText, tint: tierBadgeTint)
+                    Button {
+                        Task { await service.refreshFSR4Status() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+                    .help(l10n.t("重新探测 GPU 能力与组件状态", "Re-probe GPU capabilities & runtime status"))
+                }
+            }
+
+            if let probe = probeDecision, !probe.tier.isSupported {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "shield.checkmark.fill")
+                        .foregroundStyle(.orange)
+                    Text(l10n.t(
+                        "当前显卡为 Tier 0（RDNA 1 / Vega / Polaris 或非 AMD GPU），缺少 FSR 4 必需的硬件能力。Vulmet 默认绝不触发 FSR 4 / OptiScaler 注入，自动零崩溃回退至游戏原生 FSR 3.1 / 抗锯齿。",
+                        "Current GPU is Tier 0 (RDNA 1 / Vega / Polaris or non-AMD) without required FSR 4 capabilities. Vulmet never injects FSR 4 / OptiScaler by default and safely falls back to native upscaling."
+                    ))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
 
             Divider()
 
             ContainerLabeledRow(
-                l10n.t("在桌面上实时预览性能浮层", "Live Preview Overlay on Desktop"),
+                l10n.t("运行时组件就绪状态", "Runtime Components"),
+                subtitle: componentsReadySummary
+            ) {
+                Button {
+                    Task { _ = await service.prepareFSR4Runtime(force: false) }
+                } label: {
+                    if service.isPreparingFSR4 {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label(l10n.t("一键准备组件", "Prepare Runtime"), systemImage: "arrow.down.circle")
+                    }
+                }
+                .controlSize(.small)
+                .disabled(service.isPreparingFSR4)
+            }
+
+            Divider()
+
+            ContainerLabeledRow(
+                l10n.t("默认 FSR 4 升级模式", "Default FSR 4 Upgrade Mode"),
                 subtitle: l10n.t(
-                    "1 Hz 轮询，点击穿透；快捷键 ⇧⌘O 切换档位 · ⌥⇧⌘O 切换角落",
-                    "1 Hz polling, click-through; shortcuts ⇧⌘O cycle mode · ⌥⇧⌘O cycle corner"
+                    "自动：模块化 FSR 3.1 走零注入原生接管，旧版 FSR / DLSS / XeSS 自动走可逆 OptiScaler 替换。",
+                    "Auto: zero-injection native upgrade for modular FSR 3.1; reversible OptiScaler for legacy FSR / DLSS / XeSS."
                 )
             ) {
-                Toggle("", isOn: $hudManager.isPreviewEnabled)
+                Picker("", selection: $service.globalFSR4Config.mode) {
+                    Text(l10n.t("自动 (Auto)", "Auto")).tag(FSR4Mode.auto)
+                    Text(l10n.t("仅原生接管 (Native)", "Native Only")).tag(FSR4Mode.native)
+                    Text(l10n.t("OptiScaler 替换", "OptiScaler")).tag(FSR4Mode.optiscaler)
+                    Text(l10n.t("关闭 (Off)", "Off")).tag(FSR4Mode.off)
+                }
+                .labelsHidden()
+                .frame(width: 210)
+            }
+
+            Divider()
+
+            ContainerLabeledRow(
+                l10n.t("OptiScaler / FSR 4 信息水印", "FSR 4 / OptiScaler Watermark"),
+                subtitle: l10n.t(
+                    "默认关闭；开启后在游戏画面显示 FSR4 / FSR4-i8-2 模型与缩放核验水印。",
+                    "Off by default; enable to show the FSR4 / FSR4-i8-2 verification watermark on screen."
+                )
+            ) {
+                Toggle("", isOn: $service.globalFSR4Config.watermark)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
             }
+
+            Divider()
+
+            ContainerLabeledRow(
+                l10n.t("模型档位覆写", "Model Tier Override"),
+                subtitle: l10n.t(
+                    "推荐保持自动探测（按 GPU 能力自动选择 fp8 / int8 / int8_rdna2）。",
+                    "Auto recommended (selects fp8 / int8 / int8_rdna2 based on Vulkan capabilities)."
+                )
+            ) {
+                Picker("", selection: $service.globalFSR4Config.model) {
+                    Text(l10n.t("自动探测 (Auto)", "Auto")).tag(FSR4Model.auto)
+                    Text("fp8 (RDNA 4)").tag(FSR4Model.fp8)
+                    Text("int8 (RDNA 3)").tag(FSR4Model.int8)
+                    Text("int8_lite (iGPU)").tag(FSR4Model.int8Lite)
+                    Text("int8_rdna2 (RDNA 2)").tag(FSR4Model.int8Rdna2)
+                }
+                .labelsHidden()
+                .frame(width: 210)
+            }
+
+            Divider()
+
+            ContainerLabeledRow(
+                l10n.t("帧生成策略 (MLFG)", "Frame Generation (MLFG)"),
+                subtitle: l10n.t(
+                    "自动：仅在 RDNA 4 FP8 开启 MLFG，RDNA 2/3 自动关闭并沿用原生 FSR 3.1 帧生成。",
+                    "Auto: enables MLFG on RDNA 4 FP8 only; keeps native FSR 3.1 FG on RDNA 2/3."
+                )
+            ) {
+                Picker("", selection: $service.globalFSR4Config.mlfg) {
+                    Text(l10n.t("自动 (Auto)", "Auto")).tag(FSR4MLFGMode.auto)
+                    Text(l10n.t("开启 (On)", "On")).tag(FSR4MLFGMode.on)
+                    Text(l10n.t("关闭 (Off)", "Off")).tag(FSR4MLFGMode.off)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 240)
+            }
+
+            Divider()
+
+            ContainerLabeledRow(
+                l10n.t("OptiScaler 接管输入源", "OptiScaler Input Source"),
+                subtitle: l10n.t(
+                    "控制 OptiScaler 优先截获的游戏中超分接口（自动 / DLSS / XeSS / FSR）。",
+                    "Selects which upscaler inputs OptiScaler hooks (Auto / DLSS / XeSS / FSR)."
+                )
+            ) {
+                Picker("", selection: $service.globalFSR4Config.optiScalerInput) {
+                    Text(l10n.t("自动 (Auto)", "Auto")).tag(OptiScalerInputMode.auto)
+                    Text("DLSS").tag(OptiScalerInputMode.dlss)
+                    Text("XeSS").tag(OptiScalerInputMode.xess)
+                    Text("FSR").tag(OptiScalerInputMode.fsr)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 260)
+            }
+
+            Divider()
+
+            ContainerLabeledRow(
+                l10n.t("OptiScaler 菜单 Overlay (OverlayMenu)", "OptiScaler Menu Overlay (OverlayMenu)"),
+                subtitle: l10n.t(
+                    "高级：默认关闭以避免 OptiInput 钩子干扰部分游戏的手柄或键盘输入；需要按 Insert 调出菜单时再开启。",
+                    "Advanced: off by default so OptiInput hooks do not interfere with gamepad/keyboard input; enable to use Insert menu."
+                )
+            ) {
+                Toggle("", isOn: $service.globalFSR4Config.optiScalerOverlayMenu)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+            }
+
+            Divider()
+
+            ContainerLabeledRow(
+                l10n.t("OptiScaler DXGI 伪装 (Dxgi)", "OptiScaler DXGI Spoofing (Dxgi)"),
+                subtitle: l10n.t(
+                    "高级：部分游戏（如虚幻 5 标题）遇贴图或阴影异常时，可在此切换为「关闭」禁用 DXGI 伪装。",
+                    "Advanced: set to Off if a title shows texture or shadow artifacts under DXGI adapter spoofing."
+                )
+            ) {
+                Picker("", selection: $service.globalFSR4Config.optiScalerDxgiSpoof) {
+                    Text(l10n.t("自动 (Auto)", "Auto")).tag(OptiScalerDxgiSpoofMode.auto)
+                    Text(l10n.t("强制开启 (On)", "On")).tag(OptiScalerDxgiSpoofMode.on)
+                    Text(l10n.t("关闭 (Off)", "Off")).tag(OptiScalerDxgiSpoofMode.off)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 240)
+            }
+        }
+        .task {
+            await service.refreshFSR4Status()
         }
     }
 }
