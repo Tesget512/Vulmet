@@ -18,6 +18,8 @@ private struct RuntimePrepareOutput: Codable {
     let radeonLibSha256: String?
     let radeonLibSize: UInt64?
     let overlayWineRoot: String?
+    let fsr4Status: FSR4StackStatus?
+    let fsr4Warning: String?
 }
 
 private struct PrefixProcessInfo: Codable {
@@ -381,7 +383,7 @@ struct VulmetCLI {
                 profile.wsiDumpTrigger = logDirURL.appendingPathComponent("dump.trigger").path
             }
             if profile.wsiDumpCount == nil {
-                profile.wsiDumpCount = 40
+                profile.wsiDumpCount = 500
             }
             if profile.wsiDumpStride == nil {
                 profile.wsiDumpStride = 1
@@ -410,6 +412,50 @@ struct VulmetCLI {
             prefixPath: resolvedPrefix
         )
         let isSteamExe = SteamCompat.isSteamExecutable(resolvedExe)
+
+        // Capability-driven FSR 4 injection (auto / native / optiscaler / off)
+        let mergedFSR4Config: FSR4Config?
+        if let cliCfg = opts.fsr4, let recCfg = record?.fsr4Config {
+            mergedFSR4Config = cliCfg.merged(over: recCfg)
+        } else {
+            mergedFSR4Config = opts.fsr4 ?? record?.fsr4Config
+        }
+        if !isSteamExe, let fsr4Cfg = mergedFSR4Config, fsr4Cfg.mode != .off {
+            if let probe = try? VulkanFSR4CapabilityProbe.probe(accelVKDir: accelvkDir, allowIGPU: fsr4Cfg.allowIGPU),
+               probe.tier.isSupported {
+                let scanRoot = workDir ?? URL(fileURLWithPath: resolvedExe).deletingLastPathComponent().path
+                let upscalerProfile = GameUpscalerScanner.scan(gameDir: scanRoot, exePath: resolvedExe)
+                let effMode = GameUpscalerScanner.resolveEffectiveMode(
+                    config: fsr4Cfg,
+                    gameProfile: upscalerProfile,
+                    probe: probe
+                )
+                if effMode != .disabled {
+                    if let shimPath = FSR4RuntimeManager.resolvedShimDLLPath(supportDir: supportDir) {
+                        let sys32Shim = URL(fileURLWithPath: resolvedPrefix)
+                            .appendingPathComponent("drive_c/windows/system32/amdxc64.dll")
+                        if !fm.fileExists(atPath: sys32Shim.path) {
+                            try? fm.copyItem(atPath: shimPath, toPath: sys32Shim.path)
+                        }
+                    }
+                    let provPath = fsr4Cfg.customAmdxcffx64Path
+                        ?? FSR4RuntimeManager.resolvedAmdxcffx64Path(supportDir: supportDir)
+                    let inj = FSR4EnvironmentBuilder.build(
+                        config: fsr4Cfg,
+                        probe: probe,
+                        effectiveMode: effMode,
+                        providerAmdxcffx64Path: provPath
+                    )
+                    for (k, v) in inj.env where userEnv[k] == nil {
+                        userEnv[k] = v
+                    }
+                    for (k, v) in inj.dllOverrides where userDLLOverrides[k] == nil {
+                        userDLLOverrides[k] = v
+                    }
+                }
+            }
+        }
+
         let containerEmulateTiled = ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: resolvedPrefix)
         let built = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
             backend: .accelvk,
@@ -679,7 +725,7 @@ struct VulmetCLI {
                 }
                 return .ok
 
-            case let .runtimePrepare(accelvkDirArg, dllOverlayDir, overlayOutDir, json):
+            case let .runtimePrepare(accelvkDirArg, dllOverlayDir, overlayOutDir, skipFSR4, proxyURL, json):
                 guard let engine = VulmetWorkspaceInspector.resolveDefaultEngine(supportDir: supportDir) else {
                     throw NSError(domain: "VulmetCLI", code: 26, userInfo: [
                         NSLocalizedDescriptionKey: "No Wine engine found"
@@ -707,6 +753,20 @@ struct VulmetCLI {
                     finalWineRoot = targetOut
                     finalWineBin = URL(fileURLWithPath: targetOut).appendingPathComponent("bin/wine").path
                 }
+                var fsr4St: FSR4StackStatus? = nil
+                var fsr4Warn: String? = nil
+                if !skipFSR4 {
+                    do {
+                        fsr4St = try FSR4RuntimeManager.prepare(
+                            supportDir: supportDir,
+                            accelVKDir: accelvkDir,
+                            proxyURL: proxyURL
+                        )
+                    } catch {
+                        fsr4Warn = error.localizedDescription
+                        fsr4St = FSR4RuntimeManager.status(supportDir: supportDir, accelVKDir: accelvkDir)
+                    }
+                }
                 let radeonURL = URL(fileURLWithPath: accelvkDir).appendingPathComponent("libvulkan_radeon.dylib")
                 let shaInfo = try? AccelVKPrefixDeployment.computeSHA256AndSize(at: radeonURL)
                 let out = RuntimePrepareOutput(
@@ -717,7 +777,9 @@ struct VulmetCLI {
                     accelvkDir: accelvkDir,
                     radeonLibSha256: shaInfo?.sha256,
                     radeonLibSize: shaInfo?.size,
-                    overlayWineRoot: overlayWineRoot
+                    overlayWineRoot: overlayWineRoot,
+                    fsr4Status: fsr4St,
+                    fsr4Warning: fsr4Warn
                 )
                 if json {
                     try printJSON(out)
@@ -725,6 +787,12 @@ struct VulmetCLI {
                     print("wineBinary=\(out.wineBinary)")
                     print("wineRoot=\(out.wineRoot)")
                     print("accelvkDir=\(out.accelvkDir) (radeon sha256=\(out.radeonLibSha256 ?? "-"))")
+                    if let st = fsr4St {
+                        print("fsr4 tier=\(st.probe?.tier.rawValue ?? "unknown") shim=\(st.shimAmdxc64.installed) ffx412=\(st.ffx412Upscaler.installed) optiscaler=\(st.optiScaler.installed) amdxcffx64=\(st.amdxcffx64Provider.installed)")
+                    }
+                    if let w = fsr4Warn {
+                        fputs("vulmet: warning: FSR4 auto-prepare incomplete: \(w)\n", stderr)
+                    }
                 }
                 return .ok
 
@@ -847,6 +915,122 @@ struct VulmetCLI {
                     for f in report.matchedFiles.prefix(50) {
                         print("  \(f)")
                     }
+                }
+                return .ok
+
+            case let .probeFSR4(accelvkDirArg, allowIGPU, json):
+                let accelvkDir = try resolveAccelVKDir(explicit: accelvkDirArg, supportDir: supportDir)
+                let decision = try VulkanFSR4CapabilityProbe.probe(accelVKDir: accelvkDir, allowIGPU: allowIGPU)
+                if json {
+                    try printJSON(decision)
+                } else {
+                    print("GPU: \(decision.capabilities.deviceName) (\(decision.capabilities.driverInfo))")
+                    print("Tier: \(decision.tier.rawValue) | Model: \(decision.recommendedModel?.rawValue ?? "none") | MLFG: \(decision.mlfgSupported) | DefaultInject: \(decision.shouldInjectByDefault)")
+                    print("Reason: \(decision.reason)")
+                }
+                return .ok
+
+            case let .fsr4Status(accelvkDirArg, json):
+                let accelvkDir = try? resolveAccelVKDir(explicit: accelvkDirArg, supportDir: supportDir)
+                let st = FSR4RuntimeManager.status(supportDir: supportDir, accelVKDir: accelvkDir)
+                if json {
+                    try printJSON(st)
+                } else {
+                    print("Tier: \(st.probe?.tier.rawValue ?? "unavailable") (\(st.probe?.recommendedModel?.rawValue ?? "-"))")
+                    print("amdxc64 shim     : \(st.shimAmdxc64.installed ? "INSTALLED (\(st.shimAmdxc64.version ?? "-"))" : "MISSING")")
+                    print("FFX 4.1.2 SDK    : \(st.ffx412Upscaler.installed ? "INSTALLED (\(st.ffx412Upscaler.version ?? "-"))" : "MISSING")")
+                    print("amdxcffx64 drv   : \(st.amdxcffx64Provider.installed ? "INSTALLED (\(st.amdxcffx64Provider.version ?? "-"))" : "MISSING")")
+                    print("OptiScaler       : \(st.optiScaler.installed ? "INSTALLED (\(st.optiScaler.version ?? "-"))" : "MISSING")")
+                }
+                return .ok
+
+            case let .fsr4Prepare(accelvkDirArg, proxyURL, customURL, customFile, force, json):
+                let accelvkDir = try? resolveAccelVKDir(explicit: accelvkDirArg, supportDir: supportDir)
+                let st = try FSR4RuntimeManager.prepare(
+                    supportDir: supportDir,
+                    accelVKDir: accelvkDir,
+                    proxyURL: proxyURL,
+                    customAmdxcffxURL: customURL,
+                    customAmdxcffxPath: customFile,
+                    force: force
+                )
+                if json {
+                    try printJSON(st)
+                } else {
+                    print("FSR 4 runtime ready: shim=\(st.shimAmdxc64.installed) ffx412=\(st.ffx412Upscaler.installed) amdxcffx64=\(st.amdxcffx64Provider.installed) optiscaler=\(st.optiScaler.installed)")
+                }
+                return .ok
+
+            case let .fsr4ImportFFX(path, json):
+                let st = try FSR4RuntimeManager.importAmdxcffx64(from: path, supportDir: supportDir)
+                if json {
+                    try printJSON(st)
+                } else {
+                    print("Imported amdxcffx64.dll (\(st.version ?? "custom")) sha256=\(st.sha256 ?? "-") markers=\(st.markers.joined(separator: ","))")
+                }
+                return .ok
+
+            case let .fsr4Scan(targetPath, accelvkDirArg, json):
+                let fm = FileManager.default
+                var isDir: ObjCBool = false
+                let url = URL(fileURLWithPath: targetPath).standardizedFileURL
+                let exists = fm.fileExists(atPath: url.path, isDirectory: &isDir)
+                let gameDir = (exists && !isDir.boolValue) ? url.deletingLastPathComponent().path : url.path
+                let exeArg = (exists && !isDir.boolValue) ? url.path : nil
+                let profile = GameUpscalerScanner.scan(gameDir: gameDir, exePath: exeArg)
+                let accelvkDir = try? resolveAccelVKDir(explicit: accelvkDirArg, supportDir: supportDir)
+                let probe = accelvkDir.flatMap { try? VulkanFSR4CapabilityProbe.probe(accelVKDir: $0) }
+                let effMode = probe.map { GameUpscalerScanner.resolveEffectiveMode(config: .defaultEnabled, gameProfile: profile, probe: $0) } ?? .disabled
+                struct ScanOut: Codable {
+                    let profile: GameUpscalerProfile
+                    let probe: FSR4ProbeDecision?
+                    let recommendedMode: FSR4EffectiveMode
+                }
+                let out = ScanOut(profile: profile, probe: probe, recommendedMode: effMode)
+                if json {
+                    try printJSON(out)
+                } else {
+                    print("GameDir: \(profile.gameRootDir)")
+                    print("BinaryDir: \(profile.binaryDir) (UE=\(profile.isUnrealEngineLayout))")
+                    print("UpscalerKind: \(profile.kind.rawValue) -> RecommendedMode: \(effMode.rawValue)")
+                }
+                return .ok
+
+            case let .fsr4Apply(targetPath, cfg, accelvkDirArg, json):
+                let accelvkDir = try resolveAccelVKDir(explicit: accelvkDirArg, supportDir: supportDir)
+                let probe = try VulkanFSR4CapabilityProbe.probe(accelVKDir: accelvkDir, allowIGPU: cfg.allowIGPU)
+                let fm = FileManager.default
+                var isDir: ObjCBool = false
+                let url = URL(fileURLWithPath: targetPath).standardizedFileURL
+                let exists = fm.fileExists(atPath: url.path, isDirectory: &isDir)
+                let gameDir = (exists && !isDir.boolValue) ? url.deletingLastPathComponent().path : url.path
+                let exeArg = (exists && !isDir.boolValue) ? url.path : nil
+                let manifest = try OptiScalerDeploymentManager.apply(
+                    gameDir: gameDir,
+                    exePath: exeArg,
+                    supportDir: supportDir,
+                    config: cfg,
+                    probe: probe
+                )
+                if json {
+                    try printJSON(manifest)
+                } else {
+                    print("Applied OptiScaler FSR 4 (\(manifest.effectiveModel), proxy=\(manifest.proxyDLL), watermark=\(manifest.watermarkEnabled)) to \(manifest.binaryDir)")
+                }
+                return .ok
+
+            case let .fsr4Restore(targetPath, json):
+                let fm = FileManager.default
+                var isDir: ObjCBool = false
+                let url = URL(fileURLWithPath: targetPath).standardizedFileURL
+                let exists = fm.fileExists(atPath: url.path, isDirectory: &isDir)
+                let gameDir = (exists && !isDir.boolValue) ? url.deletingLastPathComponent().path : url.path
+                let exeArg = (exists && !isDir.boolValue) ? url.path : nil
+                let report = try OptiScalerDeploymentManager.restore(gameDir: gameDir, exePath: exeArg)
+                if json {
+                    try printJSON(report)
+                } else {
+                    print("Restored \(report.binaryDir): wasDeployed=\(report.wasDeployed), removed=\(report.removedFiles.count), restored=\(report.restoredFiles.count), sha256Verified=\(report.sha256Verified)")
                 }
                 return .ok
             }

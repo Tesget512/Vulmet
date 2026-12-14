@@ -214,6 +214,14 @@ if [ -f "$BUNDLED_VKD3D_ARCHIVE" ]; then
   cp -p "$BUNDLED_VKD3D_ARCHIVE" "$APP_BUNDLE/Contents/Resources/layers/"
   [ -f "${BUNDLED_VKD3D_ARCHIVE}.sha256" ] && cp -p "${BUNDLED_VKD3D_ARCHIVE}.sha256" "$APP_BUNDLE/Contents/Resources/layers/"
 fi
+# Bundle open-source LGPL-2.1 amdxc64.dll FSR 4 shim if build script & llvm-mingw are available (never committed to Git).
+if [ -x "$REPO_ROOT/scripts/fsr4-amdxc64/build-amdxc64.sh" ]; then
+  FSR4_SHIM_OUT="$STAGE_DIR/fsr4-shim"
+  if "$REPO_ROOT/scripts/fsr4-amdxc64/build-amdxc64.sh" --out-dir "$FSR4_SHIM_OUT" >/dev/null 2>&1 && [ -f "$FSR4_SHIM_OUT/amdxc64.dll" ]; then
+    mkdir -p "$APP_BUNDLE/Contents/Resources/FSR4Shim/x64"
+    cp -p "$FSR4_SHIM_OUT/amdxc64.dll" "$APP_BUNDLE/Contents/Resources/FSR4Shim/x64/amdxc64.dll"
+  fi
+fi
 cp -p "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/share/Vulmet-LICENSE"
 cp -p "$REPO_ROOT/README.md" "$APP_BUNDLE/Contents/Resources/share/Vulmet-README.md"
 

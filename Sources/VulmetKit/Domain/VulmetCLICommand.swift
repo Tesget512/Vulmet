@@ -37,6 +37,7 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
     public var timeoutSeconds: Double?
     public var waitSwapchainSeconds: Double?
     public var profile: AutomationProfileConfig
+    public var fsr4: FSR4Config?
 
     public init(
         target: String? = nil,
@@ -60,7 +61,8 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         detach: Bool = false,
         timeoutSeconds: Double? = nil,
         waitSwapchainSeconds: Double? = nil,
-        profile: AutomationProfileConfig = AutomationProfileConfig()
+        profile: AutomationProfileConfig = AutomationProfileConfig(),
+        fsr4: FSR4Config? = nil
     ) {
         self.target = target
         self.prefix = prefix
@@ -84,6 +86,7 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         self.timeoutSeconds = timeoutSeconds
         self.waitSwapchainSeconds = waitSwapchainSeconds
         self.profile = profile
+        self.fsr4 = fsr4
     }
 }
 
@@ -97,7 +100,7 @@ public enum VulmetCLICommand: Equatable, Sendable {
     case prefixPS(prefix: String, json: Bool)
     case prefixKill(prefix: String, force: Bool, json: Bool)
     case prefixSyncGPU(prefix: String, json: Bool)
-    case runtimePrepare(accelvkDir: String?, dllOverlayDir: String?, overlayOutDir: String?, json: Bool)
+    case runtimePrepare(accelvkDir: String?, dllOverlayDir: String?, overlayOutDir: String?, skipFSR4: Bool, proxyURL: String?, json: Bool)
     case env(options: VulmetLaunchOptions, formatJSON: Bool)
     case launch(options: VulmetLaunchOptions, json: Bool)
     case exec(options: VulmetLaunchOptions, json: Bool)
@@ -105,6 +108,13 @@ public enum VulmetCLICommand: Equatable, Sendable {
     case capture(dumpDir: String, triggerFile: String, outputPNG: String, is10Bit: Bool, timeoutSec: Double, keepRaw: Bool, json: Bool)
     case cacheInspect(json: Bool)
     case cachePruneCorrupt(sinceEpoch: TimeInterval?, untilEpoch: TimeInterval?, dryRun: Bool, json: Bool)
+    case probeFSR4(accelvkDir: String?, allowIGPU: Bool, json: Bool)
+    case fsr4Status(accelvkDir: String?, json: Bool)
+    case fsr4Prepare(accelvkDir: String?, proxyURL: String?, customAmdxcffxURL: String?, customAmdxcffxPath: String?, force: Bool, json: Bool)
+    case fsr4ImportFFX(path: String, json: Bool)
+    case fsr4Scan(targetPath: String, accelvkDir: String?, json: Bool)
+    case fsr4Apply(targetPath: String, config: FSR4Config, accelvkDir: String?, json: Bool)
+    case fsr4Restore(targetPath: String, json: Bool)
 
     public static let usageText = """
     Vulmet CLI (Automation & Debugging Controller)
@@ -118,7 +128,14 @@ public enum VulmetCLICommand: Equatable, Sendable {
       vulmet-cli prefix ps <prefix> [--json]
       vulmet-cli prefix kill <prefix> [--force] [--json]
       vulmet-cli prefix sync-gpu <prefix> [--json]
-      vulmet-cli runtime prepare [--accelvk-dir <dir>] [--dll-overlay-dir <dir>] [--overlay-out <dir>] [--json]
+      vulmet-cli runtime prepare [--accelvk-dir <dir>] [--dll-overlay-dir <dir>] [--overlay-out <dir>] [--skip-fsr4] [--proxy <url>] [--json]
+      vulmet-cli probe-fsr4 [--accelvk-dir <dir>] [--allow-igpu] [--json]
+      vulmet-cli fsr4 status [--accelvk-dir <dir>] [--json]
+      vulmet-cli fsr4 prepare [--accelvk-dir <dir>] [--proxy <url>] [--amdxcffx-url <url>] [--amdxcffx-file <path>] [--force] [--json]
+      vulmet-cli fsr4 import-ffx <path-to-amdxcffx64.dll> [--json]
+      vulmet-cli fsr4 scan <game-dir-or-exe> [--accelvk-dir <dir>] [--json]
+      vulmet-cli fsr4 apply <game-dir-or-exe> [--fsr4-model <auto|fp8|int8|int8_lite|int8_rdna2>] [--fsr4-watermark] [--optiscaler-input <auto|dlss|xess|fsr>] [--optiscaler-proxy <dxgi|winmm|version|dbghelp>] [--amdxcffx-file <path>] [--accelvk-dir <dir>] [--json]
+      vulmet-cli fsr4 restore <game-dir-or-exe> [--json]
       vulmet-cli env <query-or-prefix> [launch/profile options] [--format shell|json]
       vulmet-cli launch <query> [launch/profile options] [--json]
       vulmet-cli exec --prefix <name-or-path> --exe <path> [launch/profile options] [-- args...]
@@ -135,6 +152,9 @@ public enum VulmetCLICommand: Equatable, Sendable {
       --wsi-dump-trigger <path>  --wsi-dump-count <n>       --wsi-dump-stride <n>
       --radv-debug <flags>       --vkd3d-debug <level>      --winedebug <flags>
       --disable-rt               --sw-rt                    --env K=V
+      --fsr4-mode <auto|native|optiscaler|off>              --fsr4-model <auto|fp8|int8|int8_lite|int8_rdna2>
+      --fsr4-mlfg <auto|on|off>  --fsr4-watermark           --optiscaler-input <auto|dlss|xess|fsr>
+      --optiscaler-proxy <dxgi|winmm|version|dbghelp>       --amdxcffx-file <path>
       --telemetry-csv <path>     --telemetry-interval <s>   --circuit-breaker
       --no-sync-gpu-reg          --no-cold-warmup           --ensure-steam-host
       --wait-swapchain <sec>     --timeout <sec>            --detach
@@ -180,6 +200,10 @@ public enum VulmetCLICommand: Equatable, Sendable {
             return try parseCapture(rest)
         case "cache":
             return try parseCache(rest)
+        case "probe-fsr4":
+            return try parseProbeFSR4(rest)
+        case "fsr4":
+            return try parseFSR4(rest)
         default:
             throw VulmetCLICommandError.usage("Unknown subcommand: \(args[0])")
         }
@@ -288,6 +312,8 @@ public enum VulmetCLICommand: Equatable, Sendable {
         var accelvkDir: String?
         var dllOverlayDir: String?
         var overlayOutDir: String?
+        var skipFSR4 = false
+        var proxyURL: String?
         var json = false
         var i = 0
         while i < rest.count {
@@ -296,6 +322,13 @@ public enum VulmetCLICommand: Equatable, Sendable {
             case "--json":
                 json = true
                 i += 1
+            case "--skip-fsr4":
+                skipFSR4 = true
+                i += 1
+            case "--proxy":
+                guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing value for --proxy") }
+                proxyURL = rest[i + 1]
+                i += 2
             case "--accelvk-dir":
                 guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing value for --accelvk-dir") }
                 accelvkDir = rest[i + 1]
@@ -312,7 +345,7 @@ public enum VulmetCLICommand: Equatable, Sendable {
                 throw VulmetCLICommandError.usage("Unknown option for runtime prepare: \(a)")
             }
         }
-        return .runtimePrepare(accelvkDir: accelvkDir, dllOverlayDir: dllOverlayDir, overlayOutDir: overlayOutDir, json: json)
+        return .runtimePrepare(accelvkDir: accelvkDir, dllOverlayDir: dllOverlayDir, overlayOutDir: overlayOutDir, skipFSR4: skipFSR4, proxyURL: proxyURL, json: json)
     }
 
     private static func parseEnv(_ args: [String]) throws -> VulmetCLICommand {
@@ -500,6 +533,57 @@ public enum VulmetCLICommand: Equatable, Sendable {
                 }
                 opts.waitSwapchainSeconds = v
                 i += 2
+            case "--fsr4-mode":
+                guard i + 1 < args.count, let m = FSR4Mode(rawValue: args[i + 1].lowercased()) else {
+                    throw VulmetCLICommandError.usage("Invalid value for --fsr4-mode (expected: auto|native|optiscaler|off)")
+                }
+                var cfg = opts.fsr4 ?? FSR4Config()
+                cfg.mode = m
+                opts.fsr4 = cfg
+                i += 2
+            case "--fsr4-model":
+                guard i + 1 < args.count, let m = FSR4Model(rawValue: args[i + 1].lowercased()) else {
+                    throw VulmetCLICommandError.usage("Invalid value for --fsr4-model (expected: auto|fp8|int8|int8_lite|int8_rdna2)")
+                }
+                var cfg = opts.fsr4 ?? FSR4Config()
+                cfg.model = m
+                opts.fsr4 = cfg
+                i += 2
+            case "--fsr4-mlfg":
+                guard i + 1 < args.count, let m = FSR4MLFGMode(rawValue: args[i + 1].lowercased()) else {
+                    throw VulmetCLICommandError.usage("Invalid value for --fsr4-mlfg (expected: auto|on|off)")
+                }
+                var cfg = opts.fsr4 ?? FSR4Config()
+                cfg.mlfg = m
+                opts.fsr4 = cfg
+                i += 2
+            case "--fsr4-watermark":
+                var cfg = opts.fsr4 ?? FSR4Config()
+                cfg.watermark = true
+                opts.fsr4 = cfg
+                i += 1
+            case "--optiscaler-input":
+                guard i + 1 < args.count, let m = OptiScalerInputMode(rawValue: args[i + 1].lowercased()) else {
+                    throw VulmetCLICommandError.usage("Invalid value for --optiscaler-input (expected: auto|dlss|xess|fsr)")
+                }
+                var cfg = opts.fsr4 ?? FSR4Config()
+                cfg.optiScalerInput = m
+                opts.fsr4 = cfg
+                i += 2
+            case "--optiscaler-proxy":
+                guard i + 1 < args.count, let p = OptiScalerProxyDLL.parse(args[i + 1]) else {
+                    throw VulmetCLICommandError.usage("Invalid value for --optiscaler-proxy (expected: dxgi|winmm|version|dbghelp)")
+                }
+                var cfg = opts.fsr4 ?? FSR4Config()
+                cfg.optiScalerProxy = p
+                opts.fsr4 = cfg
+                i += 2
+            case "--amdxcffx-file":
+                guard i + 1 < args.count else { throw VulmetCLICommandError.usage("Missing path for --amdxcffx-file") }
+                var cfg = opts.fsr4 ?? FSR4Config()
+                cfg.customAmdxcffx64Path = args[i + 1]
+                opts.fsr4 = cfg
+                i += 2
             default:
                 if a.hasPrefix("-") {
                     throw VulmetCLICommandError.usage("Unknown option: \(a)")
@@ -651,6 +735,162 @@ public enum VulmetCLICommand: Equatable, Sendable {
             return .cachePruneCorrupt(sinceEpoch: since, untilEpoch: until, dryRun: dryRun, json: json)
         default:
             throw VulmetCLICommandError.usage("Unknown cache subcommand: \(sub)")
+        }
+    }
+
+    private static func parseProbeFSR4(_ args: [String]) throws -> VulmetCLICommand {
+        var accelvkDir: String?
+        var allowIGPU = false
+        var json = false
+        var i = 0
+        while i < args.count {
+            let a = args[i]
+            switch a {
+            case "--json": json = true; i += 1
+            case "--allow-igpu": allowIGPU = true; i += 1
+            case "--accelvk-dir":
+                guard i + 1 < args.count else { throw VulmetCLICommandError.usage("Missing value for --accelvk-dir") }
+                accelvkDir = args[i + 1]; i += 2
+            default:
+                throw VulmetCLICommandError.usage("Unknown option for probe-fsr4: \(a)")
+            }
+        }
+        return .probeFSR4(accelvkDir: accelvkDir, allowIGPU: allowIGPU, json: json)
+    }
+
+    private static func parseFSR4(_ args: [String]) throws -> VulmetCLICommand {
+        guard let sub = args.first else {
+            throw VulmetCLICommandError.usage("Missing fsr4 subcommand (status|prepare|import-ffx|scan|apply|restore)")
+        }
+        let rest = Array(args.dropFirst())
+        switch sub.lowercased() {
+        case "status":
+            var accelvkDir: String?
+            var json = false
+            var i = 0
+            while i < rest.count {
+                switch rest[i] {
+                case "--json": json = true; i += 1
+                case "--accelvk-dir":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing value for --accelvk-dir") }
+                    accelvkDir = rest[i + 1]; i += 2
+                default: throw VulmetCLICommandError.usage("Unknown option for fsr4 status: \(rest[i])")
+                }
+            }
+            return .fsr4Status(accelvkDir: accelvkDir, json: json)
+        case "prepare":
+            var accelvkDir: String?
+            var proxyURL: String?
+            var customURL: String?
+            var customFile: String?
+            var force = false
+            var json = false
+            var i = 0
+            while i < rest.count {
+                switch rest[i] {
+                case "--json": json = true; i += 1
+                case "--force": force = true; i += 1
+                case "--accelvk-dir":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing value for --accelvk-dir") }
+                    accelvkDir = rest[i + 1]; i += 2
+                case "--proxy":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing value for --proxy") }
+                    proxyURL = rest[i + 1]; i += 2
+                case "--amdxcffx-url":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing value for --amdxcffx-url") }
+                    customURL = rest[i + 1]; i += 2
+                case "--amdxcffx-file":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing value for --amdxcffx-file") }
+                    customFile = rest[i + 1]; i += 2
+                default: throw VulmetCLICommandError.usage("Unknown option for fsr4 prepare: \(rest[i])")
+                }
+            }
+            return .fsr4Prepare(accelvkDir: accelvkDir, proxyURL: proxyURL, customAmdxcffxURL: customURL, customAmdxcffxPath: customFile, force: force, json: json)
+        case "import-ffx":
+            var path: String?
+            var json = false
+            for a in rest {
+                if a == "--json" { json = true }
+                else if a.hasPrefix("-") { throw VulmetCLICommandError.usage("Unknown option for fsr4 import-ffx: \(a)") }
+                else if path == nil { path = a }
+                else { throw VulmetCLICommandError.usage("Unexpected argument: \(a)") }
+            }
+            guard let p = path, !p.isEmpty else { throw VulmetCLICommandError.usage("Missing <path> for fsr4 import-ffx") }
+            return .fsr4ImportFFX(path: p, json: json)
+        case "scan":
+            var target: String?
+            var accelvkDir: String?
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let a = rest[i]
+                switch a {
+                case "--json": json = true; i += 1
+                case "--accelvk-dir":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing value for --accelvk-dir") }
+                    accelvkDir = rest[i + 1]; i += 2
+                default:
+                    if a.hasPrefix("-") { throw VulmetCLICommandError.usage("Unknown option for fsr4 scan: \(a)") }
+                    else if target == nil { target = a; i += 1 }
+                    else { throw VulmetCLICommandError.usage("Unexpected argument: \(a)") }
+                }
+            }
+            guard let t = target, !t.isEmpty else { throw VulmetCLICommandError.usage("Missing <game-dir-or-exe> for fsr4 scan") }
+            return .fsr4Scan(targetPath: t, accelvkDir: accelvkDir, json: json)
+        case "apply":
+            var target: String?
+            var accelvkDir: String?
+            var cfg = FSR4Config(mode: .optiscaler)
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let a = rest[i]
+                switch a {
+                case "--json": json = true; i += 1
+                case "--fsr4-watermark": cfg.watermark = true; i += 1
+                case "--allow-igpu": cfg.allowIGPU = true; i += 1
+                case "--accelvk-dir":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing value for --accelvk-dir") }
+                    accelvkDir = rest[i + 1]; i += 2
+                case "--fsr4-model":
+                    guard i + 1 < rest.count, let m = FSR4Model(rawValue: rest[i + 1].lowercased()) else {
+                        throw VulmetCLICommandError.usage("Invalid value for --fsr4-model")
+                    }
+                    cfg.model = m; i += 2
+                case "--optiscaler-input":
+                    guard i + 1 < rest.count, let m = OptiScalerInputMode(rawValue: rest[i + 1].lowercased()) else {
+                        throw VulmetCLICommandError.usage("Invalid value for --optiscaler-input")
+                    }
+                    cfg.optiScalerInput = m; i += 2
+                case "--optiscaler-proxy":
+                    guard i + 1 < rest.count, let p = OptiScalerProxyDLL.parse(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid value for --optiscaler-proxy")
+                    }
+                    cfg.optiScalerProxy = p; i += 2
+                case "--amdxcffx-file":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing path for --amdxcffx-file") }
+                    cfg.customAmdxcffx64Path = rest[i + 1]; i += 2
+                default:
+                    if a.hasPrefix("-") { throw VulmetCLICommandError.usage("Unknown option for fsr4 apply: \(a)") }
+                    else if target == nil { target = a; i += 1 }
+                    else { throw VulmetCLICommandError.usage("Unexpected argument: \(a)") }
+                }
+            }
+            guard let t = target, !t.isEmpty else { throw VulmetCLICommandError.usage("Missing <game-dir-or-exe> for fsr4 apply") }
+            return .fsr4Apply(targetPath: t, config: cfg, accelvkDir: accelvkDir, json: json)
+        case "restore":
+            var target: String?
+            var json = false
+            for a in rest {
+                if a == "--json" { json = true }
+                else if a.hasPrefix("-") { throw VulmetCLICommandError.usage("Unknown option for fsr4 restore: \(a)") }
+                else if target == nil { target = a }
+                else { throw VulmetCLICommandError.usage("Unexpected argument: \(a)") }
+            }
+            guard let t = target, !t.isEmpty else { throw VulmetCLICommandError.usage("Missing <game-dir-or-exe> for fsr4 restore") }
+            return .fsr4Restore(targetPath: t, json: json)
+        default:
+            throw VulmetCLICommandError.usage("Unknown fsr4 subcommand: \(sub)")
         }
     }
 }

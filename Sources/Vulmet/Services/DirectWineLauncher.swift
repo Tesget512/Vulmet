@@ -847,6 +847,47 @@ extension BackendService {
                 }
             }
 
+            var effectiveUserEnv = item.customEnv
+            var effectiveUserDLLOverrides = item.dllOverrides
+            if backendKind == .accelvk, !isSteamExe, let accelDir = accelVKDir {
+                let effectiveFSR4Config = item.fsr4Config ?? .defaultEnabled
+                if effectiveFSR4Config.mode != .off,
+                   let fsr4Probe = try? VulkanFSR4CapabilityProbe.probe(accelVKDir: accelDir, allowIGPU: effectiveFSR4Config.allowIGPU),
+                   fsr4Probe.tier.isSupported {
+                    let gameDirForScan = workDir ?? URL(fileURLWithPath: exe).deletingLastPathComponent().path
+                    let upscalerProfile = GameUpscalerScanner.scan(gameDir: gameDirForScan, exePath: exe)
+                    let effMode = GameUpscalerScanner.resolveEffectiveMode(
+                        config: effectiveFSR4Config,
+                        gameProfile: upscalerProfile,
+                        probe: fsr4Probe
+                    )
+                    if effMode != .disabled {
+                        // Stage open-source amdxc64.dll into prefix system32 if available
+                        if let shimPath = FSR4RuntimeManager.resolvedShimDLLPath(supportDir: supportDir) {
+                            let sys32Shim = URL(fileURLWithPath: item.winePrefix)
+                                .appendingPathComponent("drive_c/windows/system32/amdxc64.dll")
+                            if !FileManager.default.fileExists(atPath: sys32Shim.path) {
+                                try? FileManager.default.copyItem(atPath: shimPath, toPath: sys32Shim.path)
+                            }
+                        }
+                        let providerPath = effectiveFSR4Config.customAmdxcffx64Path
+                            ?? FSR4RuntimeManager.resolvedAmdxcffx64Path(supportDir: supportDir)
+                        let injection = FSR4EnvironmentBuilder.build(
+                            config: effectiveFSR4Config,
+                            probe: fsr4Probe,
+                            effectiveMode: effMode,
+                            providerAmdxcffx64Path: providerPath
+                        )
+                        for (k, v) in injection.env where effectiveUserEnv[k] == nil {
+                            effectiveUserEnv[k] = v
+                        }
+                        for (k, v) in injection.dllOverrides where effectiveUserDLLOverrides[k] == nil {
+                            effectiveUserDLLOverrides[k] = v
+                        }
+                    }
+                }
+            }
+
             let containerEmulateTiled = ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: item.winePrefix)
             let effectiveEmulateTiled = item.options.emulateTiledResources || containerEmulateTiled
             let builtLaunch = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
@@ -859,8 +900,8 @@ extension BackendService {
                 mesaShaderCacheDir: mesaCache.path,
                 d3dMetalRuntimeDir: d3dMetalRT.isEmpty ? nil : d3dMetalRT,
                 locale: item.locale,
-                userDLLOverrides: item.dllOverrides,
-                userEnv: item.customEnv,
+                userDLLOverrides: effectiveUserDLLOverrides,
+                userEnv: effectiveUserEnv,
                 baseEnv: baseEnv,
                 hudEnabled: hudActive,
                 syncMode: item.options.syncMode,

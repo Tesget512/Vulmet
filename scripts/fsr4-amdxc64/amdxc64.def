@@ -1,0 +1,6 @@
+EXPORTS
+    AmdExtD3DCreateInterface
+    AmdGetDxcModuleHandle
+    GetSettingsBlobsAll
+    OpenAdapter12
+    OpenShimInterface

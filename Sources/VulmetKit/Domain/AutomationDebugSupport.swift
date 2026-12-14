@@ -552,9 +552,47 @@ public enum WSIDumpCaptureClient {
             throw WSIDumpCaptureError.timeout(triggerFile: triggerFile.path, dumpDir: dumpDir.path)
         }
         Thread.sleep(forTimeInterval: 0.15)
-        let allNow = listBGRA()
-        guard let target = allNow.last,
-              let dims = parseDimensions(fromFilename: target.lastPathComponent) else {
+
+        func findNewestCompleteFrame(in files: [URL]) -> (url: URL, dims: (width: Int, height: Int, strideBytes: Int))? {
+            for candidate in files.reversed() {
+                guard let dims = parseDimensions(fromFilename: candidate.lastPathComponent),
+                      let attrs = try? fm.attributesOfItem(atPath: candidate.path),
+                      let fileSize = attrs[.size] as? Int else {
+                    continue
+                }
+                let tightNeeded = dims.width * 4 * dims.height
+                let strideNeeded = dims.strideBytes * dims.height
+                if fileSize >= min(tightNeeded, strideNeeded) && fileSize >= tightNeeded {
+                    return (candidate, dims)
+                }
+            }
+            return nil
+        }
+
+        var allNow = listBGRA()
+        var chosen = findNewestCompleteFrame(in: allNow)
+        if chosen == nil {
+            let flushDeadline = Date().addingTimeInterval(0.6)
+            while Date() < flushDeadline {
+                Thread.sleep(forTimeInterval: 0.05)
+                allNow = listBGRA()
+                if let ready = findNewestCompleteFrame(in: allNow) {
+                    chosen = ready
+                    break
+                }
+            }
+        }
+
+        let target: URL
+        let dims: (width: Int, height: Int, strideBytes: Int)
+        if let chosen {
+            target = chosen.url
+            dims = chosen.dims
+        } else if let last = allNow.last,
+                  let parsed = parseDimensions(fromFilename: last.lastPathComponent) {
+            target = last
+            dims = parsed
+        } else {
             throw WSIDumpCaptureError.invalidFrameFilename(allNow.last?.lastPathComponent ?? "")
         }
 
@@ -650,6 +688,7 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
     public var chromiumCompatMode: String
     public var isSteamClient: Bool?
     public var options: Options
+    public var fsr4Config: FSR4Config?
 
     public var isGenericSteamClient: Bool {
         let trimmedAppID = steamAppID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -682,7 +721,8 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
         steamAntiFlicker: Bool = true,
         chromiumCompatMode: String = "off",
         isSteamClient: Bool? = nil,
-        options: Options = Options()
+        options: Options = Options(),
+        fsr4Config: FSR4Config? = nil
     ) {
         self.id = id
         self.title = title
@@ -707,6 +747,7 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
         self.chromiumCompatMode = chromiumCompatMode
         self.isSteamClient = isSteamClient
         self.options = options
+        self.fsr4Config = fsr4Config
     }
 
     public init(from decoder: Decoder) throws {
@@ -734,6 +775,7 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
         chromiumCompatMode = try c.decodeIfPresent(String.self, forKey: .chromiumCompatMode) ?? "off"
         isSteamClient = try c.decodeIfPresent(Bool.self, forKey: .isSteamClient)
         options = try c.decodeIfPresent(Options.self, forKey: .options) ?? Options()
+        fsr4Config = try c.decodeIfPresent(FSR4Config.self, forKey: .fsr4Config)
     }
 }
 

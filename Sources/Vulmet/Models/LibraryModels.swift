@@ -146,6 +146,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var totalPlayTimeSeconds: Double = 0
     var customCoverPath: String = ""
     var steamAppID: String = ""
+    var fsr4Config: FSR4Config? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, category, exePath, workingDir, arguments, iconPath
@@ -159,7 +160,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         case customEnv, options, noCache, profile
         case dxvkHud, dxvkFrameRate, dxvkDisableMetalArgBuffers, dxmtHud, preLaunchCommand
         case linkedSourceFolder, createdAt, lastLaunchedAt
-        case isFavorite, totalPlayTimeSeconds, customCoverPath, steamAppID
+        case isFavorite, totalPlayTimeSeconds, customCoverPath, steamAppID, fsr4Config
     }
 
     init(
@@ -204,7 +205,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         isFavorite: Bool = false,
         totalPlayTimeSeconds: Double = 0,
         customCoverPath: String = "",
-        steamAppID: String = ""
+        steamAppID: String = "",
+        fsr4Config: FSR4Config? = nil
     ) {
         self.id = id
         self.title = title
@@ -248,6 +250,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         self.totalPlayTimeSeconds = totalPlayTimeSeconds
         self.customCoverPath = customCoverPath
         self.steamAppID = steamAppID
+        self.fsr4Config = fsr4Config
     }
 
     init(from decoder: Decoder) throws {
@@ -313,6 +316,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         totalPlayTimeSeconds = max(0, try c.decodeIfPresent(Double.self, forKey: .totalPlayTimeSeconds) ?? 0)
         customCoverPath = try c.decodeIfPresent(String.self, forKey: .customCoverPath) ?? ""
         steamAppID = try c.decodeIfPresent(String.self, forKey: .steamAppID) ?? ""
+        fsr4Config = try c.decodeIfPresent(FSR4Config.self, forKey: .fsr4Config)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -358,6 +362,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         try c.encode(totalPlayTimeSeconds, forKey: .totalPlayTimeSeconds)
         try c.encode(customCoverPath, forKey: .customCoverPath)
         try c.encode(steamAppID, forKey: .steamAppID)
+        try c.encodeIfPresent(fsr4Config, forKey: .fsr4Config)
     }
 
     var resolvedProductID: String {

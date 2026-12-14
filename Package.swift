@@ -12,7 +12,13 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CVulkanProbe",
+            path: "Sources/CVulkanProbe",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "VulmetKit",
+            dependencies: ["CVulkanProbe"],
             path: "Sources/VulmetKit"
         ),
         .executableTarget(
