@@ -222,6 +222,21 @@ if [ -x "$REPO_ROOT/scripts/fsr4-amdxc64/build-amdxc64.sh" ]; then
     cp -p "$FSR4_SHIM_OUT/amdxc64.dll" "$APP_BUNDLE/Contents/Resources/FSR4Shim/x64/amdxc64.dll"
   fi
 fi
+# Bundle virtual XInput gamepad DLLs for automated testing if build script & llvm-mingw are available (never committed to Git).
+if [ -x "$REPO_ROOT/scripts/virtual-gamepad/build-virtual-gamepad.sh" ]; then
+  VGP_OUT="$STAGE_DIR/virtual-gamepad"
+  if "$REPO_ROOT/scripts/virtual-gamepad/build-virtual-gamepad.sh" --out-dir "$VGP_OUT" >/dev/null 2>&1 \
+     && [ -f "$VGP_OUT/x86_64-windows/xinput1_3.dll" ] \
+     && [ -f "$VGP_OUT/x86_64-windows/xinput1_4.dll" ] \
+     && [ -f "$VGP_OUT/x86_64-windows/xinput9_1_0.dll" ]; then
+    mkdir -p "$APP_BUNDLE/Contents/Resources/tools/virtual-gamepad/x86_64-windows"
+    cp -p "$VGP_OUT/x86_64-windows/xinput1_3.dll" \
+          "$VGP_OUT/x86_64-windows/xinput1_4.dll" \
+          "$VGP_OUT/x86_64-windows/xinput9_1_0.dll" \
+          "$APP_BUNDLE/Contents/Resources/tools/virtual-gamepad/x86_64-windows/"
+    echo "  Bundled virtual-gamepad XInput DLLs (xinput1_3, xinput1_4, xinput9_1_0)."
+  fi
+fi
 cp -p "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/share/Vulmet-LICENSE"
 cp -p "$REPO_ROOT/README.md" "$APP_BUNDLE/Contents/Resources/share/Vulmet-README.md"
 

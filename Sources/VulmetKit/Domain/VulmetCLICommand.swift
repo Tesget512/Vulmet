@@ -40,6 +40,10 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
     public var fsr4: FSR4Config?
     public var hudMode: HUDDisplayMode?
     public var hudCorner: HUDCorner?
+    public var virtualGamepadMode: VirtualGamepadMode?
+    public var virtualGamepadStatePath: String?
+    public var virtualGamepadTracePath: String?
+    public var virtualGamepadDir: String?
 
     public init(
         target: String? = nil,
@@ -66,7 +70,11 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         profile: AutomationProfileConfig = AutomationProfileConfig(),
         fsr4: FSR4Config? = nil,
         hudMode: HUDDisplayMode? = nil,
-        hudCorner: HUDCorner? = nil
+        hudCorner: HUDCorner? = nil,
+        virtualGamepadMode: VirtualGamepadMode? = nil,
+        virtualGamepadStatePath: String? = nil,
+        virtualGamepadTracePath: String? = nil,
+        virtualGamepadDir: String? = nil
     ) {
         self.target = target
         self.prefix = prefix
@@ -93,6 +101,10 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         self.fsr4 = fsr4
         self.hudMode = hudMode
         self.hudCorner = hudCorner
+        self.virtualGamepadMode = virtualGamepadMode
+        self.virtualGamepadStatePath = virtualGamepadStatePath
+        self.virtualGamepadTracePath = virtualGamepadTracePath
+        self.virtualGamepadDir = virtualGamepadDir
     }
 }
 
@@ -121,6 +133,11 @@ public enum VulmetCLICommand: Equatable, Sendable {
     case fsr4Scan(targetPath: String, accelvkDir: String?, json: Bool)
     case fsr4Apply(targetPath: String, config: FSR4Config, accelvkDir: String?, json: Bool)
     case fsr4Restore(targetPath: String, json: Bool)
+    case gamepadStatus(statePath: String, dllDir: String?, json: Bool)
+    case gamepadReset(statePath: String, disconnected: Bool, json: Bool)
+    case gamepadPress(tokens: [String], statePath: String, holdMs: Int, gapMs: Int, json: Bool)
+    case gamepadHold(buttons: [String], statePath: String, lt: Double?, rt: Double?, lx: Double?, ly: Double?, rx: Double?, ry: Double?, json: Bool)
+    case gamepadStick(statePath: String, lx: Double?, ly: Double?, rx: Double?, ry: Double?, lt: Double?, rt: Double?, holdMs: Int?, json: Bool)
 
     public static let usageText = """
     Vulmet CLI (Automation & Debugging Controller)
@@ -142,6 +159,11 @@ public enum VulmetCLICommand: Equatable, Sendable {
       vulmet-cli fsr4 scan <game-dir-or-exe> [--accelvk-dir <dir>] [--json]
       vulmet-cli fsr4 apply <game-dir-or-exe> [--fsr4-model <auto|fp8|int8|int8_lite|int8_rdna2>] [--fsr4-watermark|--no-fsr4-watermark] [--optiscaler-input <auto|dlss|xess|fsr>] [--optiscaler-proxy <dxgi|winmm|version|dbghelp>] [--optiscaler-overlay-menu|--no-optiscaler-overlay-menu] [--optiscaler-dxgi <auto|on|off>] [--amdxcffx-file <path>] [--accelvk-dir <dir>] [--json]
       vulmet-cli fsr4 restore <game-dir-or-exe> [--json]
+      vulmet-cli gamepad status [--state <path>] [--virtual-gamepad-dir <dir>] [--json]
+      vulmet-cli gamepad reset [--state <path>] [--disconnected] [--json]
+      vulmet-cli gamepad press <BTN|WAIT:ms...> [--state <path>] [--hold-ms <ms>] [--gap-ms <ms>] [--json]
+      vulmet-cli gamepad hold [BTN...] [--state <path>] [--lt <0..1>] [--rt <0..1>] [--lx <-1..1>] [--ly <-1..1>] [--rx <-1..1>] [--ry <-1..1>] [--json]
+      vulmet-cli gamepad stick [--state <path>] [--lx <-1..1>] [--ly <-1..1>] [--rx <-1..1>] [--ry <-1..1>] [--lt <0..1>] [--rt <0..1>] [--hold-ms <ms>] [--json]
       vulmet-cli env <query-or-prefix> [launch/profile options] [--format shell|json]
       vulmet-cli launch <query> [launch/profile options] [--json]
       vulmet-cli exec --prefix <name-or-path> --exe <path> [launch/profile options] [-- args...]
@@ -153,6 +175,8 @@ public enum VulmetCLICommand: Equatable, Sendable {
     Launch & Profile Options:
       --override-exe <path>      --override-args <str>      --append-args <str>
       --steam-app-id <id>        --accelvk-dir <dir>        --dll-overlay-dir <dir>
+      --virtual-gamepad <off|all|xinput13|xinput14>
+      --virtual-gamepad-state <path>  --virtual-gamepad-trace <path>  --virtual-gamepad-dir <dir>
       --log-dir <dir>            --frame-prof <path>        --perf-stats
       --wsi-stats                --info-log                 --wsi-dump-dir <dir>
       --wsi-dump-trigger <path>  --wsi-dump-count <n>       --wsi-dump-stride <n>
@@ -213,6 +237,8 @@ public enum VulmetCLICommand: Equatable, Sendable {
             return try parseProbeFSR4(rest)
         case "fsr4":
             return try parseFSR4(rest)
+        case "gamepad":
+            return try parseGamepad(rest)
         default:
             throw VulmetCLICommandError.usage("Unknown subcommand: \(args[0])")
         }
@@ -420,6 +446,24 @@ public enum VulmetCLICommand: Equatable, Sendable {
             case "--dll-overlay-dir":
                 guard i + 1 < args.count else { throw VulmetCLICommandError.usage("Missing value for --dll-overlay-dir") }
                 opts.dllOverlayDir = args[i + 1]
+                i += 2
+            case "--virtual-gamepad":
+                guard i + 1 < args.count, let m = VirtualGamepadMode.parse(args[i + 1]) else {
+                    throw VulmetCLICommandError.usage("Invalid value for --virtual-gamepad (expected: off|all|xinput13|xinput14)")
+                }
+                opts.virtualGamepadMode = m
+                i += 2
+            case "--virtual-gamepad-state":
+                guard i + 1 < args.count else { throw VulmetCLICommandError.usage("Missing path for --virtual-gamepad-state") }
+                opts.virtualGamepadStatePath = args[i + 1]
+                i += 2
+            case "--virtual-gamepad-trace":
+                guard i + 1 < args.count else { throw VulmetCLICommandError.usage("Missing path for --virtual-gamepad-trace") }
+                opts.virtualGamepadTracePath = args[i + 1]
+                i += 2
+            case "--virtual-gamepad-dir":
+                guard i + 1 < args.count else { throw VulmetCLICommandError.usage("Missing dir for --virtual-gamepad-dir") }
+                opts.virtualGamepadDir = args[i + 1]
                 i += 2
             case "--override-args":
                 guard i + 1 < args.count else { throw VulmetCLICommandError.usage("Missing value for --override-args") }
@@ -943,6 +987,212 @@ public enum VulmetCLICommand: Equatable, Sendable {
             return .fsr4Restore(targetPath: t, json: json)
         default:
             throw VulmetCLICommandError.usage("Unknown fsr4 subcommand: \(sub)")
+        }
+    }
+
+    private static func parseGamepad(_ args: [String]) throws -> VulmetCLICommand {
+        guard let sub = args.first else {
+            throw VulmetCLICommandError.usage("Missing gamepad subcommand (status|reset|press|hold|stick)")
+        }
+        let rest = Array(args.dropFirst())
+        var statePath = VirtualGamepadStateStore.defaultStatePath
+        var json = false
+
+        switch sub.lowercased() {
+        case "status":
+            var dllDir: String? = nil
+            var i = 0
+            while i < rest.count {
+                let a = rest[i]
+                switch a {
+                case "--json": json = true; i += 1
+                case "--state":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing path for --state") }
+                    statePath = rest[i + 1]; i += 2
+                case "--virtual-gamepad-dir":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing dir for --virtual-gamepad-dir") }
+                    dllDir = rest[i + 1]; i += 2
+                default:
+                    throw VulmetCLICommandError.usage("Unknown option for gamepad status: \(a)")
+                }
+            }
+            return .gamepadStatus(statePath: statePath, dllDir: dllDir, json: json)
+
+        case "reset":
+            var disconnected = false
+            var i = 0
+            while i < rest.count {
+                let a = rest[i]
+                switch a {
+                case "--json": json = true; i += 1
+                case "--disconnected": disconnected = true; i += 1
+                case "--state":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing path for --state") }
+                    statePath = rest[i + 1]; i += 2
+                default:
+                    throw VulmetCLICommandError.usage("Unknown option for gamepad reset: \(a)")
+                }
+            }
+            return .gamepadReset(statePath: statePath, disconnected: disconnected, json: json)
+
+        case "press":
+            var holdMs = 180
+            var gapMs = 450
+            var tokens: [String] = []
+            var i = 0
+            while i < rest.count {
+                let a = rest[i]
+                switch a {
+                case "--json": json = true; i += 1
+                case "--state":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing path for --state") }
+                    statePath = rest[i + 1]; i += 2
+                case "--hold-ms":
+                    guard i + 1 < rest.count, let v = Int(rest[i + 1]), v > 0 else {
+                        throw VulmetCLICommandError.usage("Invalid integer for --hold-ms")
+                    }
+                    holdMs = v; i += 2
+                case "--gap-ms":
+                    guard i + 1 < rest.count, let v = Int(rest[i + 1]), v >= 0 else {
+                        throw VulmetCLICommandError.usage("Invalid integer for --gap-ms")
+                    }
+                    gapMs = v; i += 2
+                default:
+                    if a.hasPrefix("-") {
+                        throw VulmetCLICommandError.usage("Unknown option for gamepad press: \(a)")
+                    }
+                    tokens.append(a)
+                    i += 1
+                }
+            }
+            guard !tokens.isEmpty else {
+                throw VulmetCLICommandError.usage("gamepad press requires at least one button or WAIT:<ms> token")
+            }
+            _ = try VirtualGamepadStep.parseSteps(tokens)
+            return .gamepadPress(tokens: tokens, statePath: statePath, holdMs: holdMs, gapMs: gapMs, json: json)
+
+        case "hold":
+            var buttons: [String] = []
+            var lt: Double? = nil
+            var rt: Double? = nil
+            var lx: Double? = nil
+            var ly: Double? = nil
+            var rx: Double? = nil
+            var ry: Double? = nil
+            var i = 0
+            while i < rest.count {
+                let a = rest[i]
+                switch a {
+                case "--json": json = true; i += 1
+                case "--state":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing path for --state") }
+                    statePath = rest[i + 1]; i += 2
+                case "--lt":
+                    guard i + 1 < rest.count, let v = Double(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid number for --lt")
+                    }
+                    lt = v; i += 2
+                case "--rt":
+                    guard i + 1 < rest.count, let v = Double(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid number for --rt")
+                    }
+                    rt = v; i += 2
+                case "--lx":
+                    guard i + 1 < rest.count, let v = Double(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid number for --lx")
+                    }
+                    lx = v; i += 2
+                case "--ly":
+                    guard i + 1 < rest.count, let v = Double(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid number for --ly")
+                    }
+                    ly = v; i += 2
+                case "--rx":
+                    guard i + 1 < rest.count, let v = Double(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid number for --rx")
+                    }
+                    rx = v; i += 2
+                case "--ry":
+                    guard i + 1 < rest.count, let v = Double(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid number for --ry")
+                    }
+                    ry = v; i += 2
+                default:
+                    if a.hasPrefix("-") {
+                        throw VulmetCLICommandError.usage("Unknown option for gamepad hold: \(a)")
+                    }
+                    _ = try VirtualGamepadButton.parseMask(a)
+                    buttons.append(a)
+                    i += 1
+                }
+            }
+            if buttons.isEmpty && lt == nil && rt == nil && lx == nil && ly == nil && rx == nil && ry == nil {
+                throw VulmetCLICommandError.usage("gamepad hold requires buttons and/or axis options")
+            }
+            return .gamepadHold(buttons: buttons, statePath: statePath, lt: lt, rt: rt, lx: lx, ly: ly, rx: rx, ry: ry, json: json)
+
+        case "stick":
+            var lt: Double? = nil
+            var rt: Double? = nil
+            var lx: Double? = nil
+            var ly: Double? = nil
+            var rx: Double? = nil
+            var ry: Double? = nil
+            var holdMs: Int? = nil
+            var i = 0
+            while i < rest.count {
+                let a = rest[i]
+                switch a {
+                case "--json": json = true; i += 1
+                case "--state":
+                    guard i + 1 < rest.count else { throw VulmetCLICommandError.usage("Missing path for --state") }
+                    statePath = rest[i + 1]; i += 2
+                case "--hold-ms":
+                    guard i + 1 < rest.count, let v = Int(rest[i + 1]), v > 0 else {
+                        throw VulmetCLICommandError.usage("Invalid integer for --hold-ms")
+                    }
+                    holdMs = v; i += 2
+                case "--lt":
+                    guard i + 1 < rest.count, let v = Double(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid number for --lt")
+                    }
+                    lt = v; i += 2
+                case "--rt":
+                    guard i + 1 < rest.count, let v = Double(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid number for --rt")
+                    }
+                    rt = v; i += 2
+                case "--lx":
+                    guard i + 1 < rest.count, let v = Double(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid number for --lx")
+                    }
+                    lx = v; i += 2
+                case "--ly":
+                    guard i + 1 < rest.count, let v = Double(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid number for --ly")
+                    }
+                    ly = v; i += 2
+                case "--rx":
+                    guard i + 1 < rest.count, let v = Double(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid number for --rx")
+                    }
+                    rx = v; i += 2
+                case "--ry":
+                    guard i + 1 < rest.count, let v = Double(rest[i + 1]) else {
+                        throw VulmetCLICommandError.usage("Invalid number for --ry")
+                    }
+                    ry = v; i += 2
+                default:
+                    throw VulmetCLICommandError.usage("Unknown option for gamepad stick: \(a)")
+                }
+            }
+            if lt == nil && rt == nil && lx == nil && ly == nil && rx == nil && ry == nil {
+                throw VulmetCLICommandError.usage("gamepad stick requires at least one of --lx/--ly/--rx/--ry/--lt/--rt")
+            }
+            return .gamepadStick(statePath: statePath, lx: lx, ly: ly, rx: rx, ry: ry, lt: lt, rt: rt, holdMs: holdMs, json: json)
+
+        default:
+            throw VulmetCLICommandError.usage("Unknown gamepad subcommand: \(sub)")
         }
     }
 }

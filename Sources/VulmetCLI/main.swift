@@ -73,6 +73,8 @@ private struct LaunchSessionSummary: Codable {
     let telemetryCSV: String?
     let wsiDumpDir: String?
     let wsiDumpTrigger: String?
+    let virtualGamepadMode: String?
+    let gamepadStateFile: String?
 }
 
 @main
@@ -106,21 +108,24 @@ struct VulmetCLI {
 
     private static func buildRuntimeOverlay(
         sourceRuntime: IsolatedAccelVKRuntimeResult,
-        dllOverlayDir: String,
+        dllOverlayDir: String?,
+        explicitOverlayDLLs: [String: URL] = [:],
         outputDir: String
     ) throws -> String {
         let fm = FileManager.default
         let dstRoot = URL(fileURLWithPath: outputDir, isDirectory: true).standardizedFileURL
         let srcRoot = URL(fileURLWithPath: sourceRuntime.wineRoot, isDirectory: true).standardizedFileURL
-        let overlaySrc = URL(fileURLWithPath: dllOverlayDir, isDirectory: true).standardizedFileURL
-        let overlayWin64 = fm.fileExists(atPath: overlaySrc.appendingPathComponent("x86_64-windows").path)
-            ? overlaySrc.appendingPathComponent("x86_64-windows", isDirectory: true)
-            : overlaySrc
 
-        var overlayDLLs: [String: URL] = [:]
-        if let entries = try? fm.contentsOfDirectory(at: overlayWin64, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            for e in entries where e.pathExtension.lowercased() == "dll" {
-                overlayDLLs[e.lastPathComponent.lowercased()] = e
+        var overlayDLLs: [String: URL] = explicitOverlayDLLs
+        if let dllOverlayDir {
+            let overlaySrc = URL(fileURLWithPath: dllOverlayDir, isDirectory: true).standardizedFileURL
+            let overlayWin64 = fm.fileExists(atPath: overlaySrc.appendingPathComponent("x86_64-windows").path)
+                ? overlaySrc.appendingPathComponent("x86_64-windows", isDirectory: true)
+                : overlaySrc
+            if let entries = try? fm.contentsOfDirectory(at: overlayWin64, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for e in entries where e.pathExtension.lowercased() == "dll" {
+                    overlayDLLs[e.lastPathComponent.lowercased()] = e
+                }
             }
         }
 
@@ -243,6 +248,8 @@ struct VulmetCLI {
         let effectiveFrameworksDir: String?
         let accelvkDir: String
         let overlayDir: String?
+        let virtualGamepadMode: String?
+        let gamepadStateFile: String?
         let environment: [String: String]
         let resolvedProfile: AutomationProfileConfig
     }
@@ -250,7 +257,8 @@ struct VulmetCLI {
     private static func resolveLaunchSpec(
         opts: VulmetLaunchOptions,
         isExec: Bool,
-        supportDir: URL
+        supportDir: URL,
+        initializeGamepadState: Bool = false
     ) throws -> ResolvedLaunchSpec {
         let fm = FileManager.default
         let cachesDir = VulmetPaths.cachesDirectory()
@@ -342,7 +350,60 @@ struct VulmetCLI {
         let effectiveFrameworks = iso.frameworksDir
         var overlayOutPath: String? = nil
 
-        if let dllOverlay = opts.dllOverlayDir {
+        var explicitOverlayDLLs: [String: URL] = [:]
+        var resolvedGamepadMode: String? = nil
+        var resolvedGamepadStatePath: String? = nil
+        if let vgMode = opts.virtualGamepadMode, vgMode != .off {
+            guard let vgDir = VirtualGamepadRuntime.resolveDLLDirectory(
+                explicit: opts.virtualGamepadDir,
+                supportDir: supportDir
+            ) else {
+                throw VirtualGamepadError.runtimeMissing(
+                    "Run scripts/virtual-gamepad/build-virtual-gamepad.sh --install-tools or pass --virtual-gamepad-dir <dir>."
+                )
+            }
+            for dllName in vgMode.requiredDLLNames {
+                let dllURL = vgDir.appendingPathComponent(dllName)
+                guard fm.fileExists(atPath: dllURL.path) else {
+                    throw VirtualGamepadError.runtimeMissing(
+                        "Missing \(dllName) in \(vgDir.path). Rebuild with scripts/virtual-gamepad/build-virtual-gamepad.sh."
+                    )
+                }
+                explicitOverlayDLLs[dllName.lowercased()] = dllURL
+            }
+            let statePath = opts.virtualGamepadStatePath
+                ?? opts.logDir.map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent("gamepad_state.bin").path }
+                ?? VirtualGamepadStateStore.defaultStatePath
+            if initializeGamepadState {
+                try VirtualGamepadStateStore.reset(at: statePath)
+            }
+            resolvedGamepadMode = vgMode.rawValue
+            resolvedGamepadStatePath = statePath
+            userEnv["VULMET_GAMEPAD_STATE_FILE"] = statePath
+            if let tracePath = opts.virtualGamepadTracePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !tracePath.isEmpty {
+                userEnv["VULMET_GAMEPAD_TRACE_FILE"] = tracePath
+            }
+            let explicitEnvOverrideKeys: Set<String> = {
+                guard let raw = opts.profile.extraEnv["WINEDLLOVERRIDES"], !raw.isEmpty else {
+                    return []
+                }
+                var out = Set<String>()
+                for item in raw.split(separator: ";") {
+                    let head = item.split(separator: "=", maxSplits: 1).first ?? ""
+                    for name in head.split(separator: ",") {
+                        let key = WineLaunchEnvironment.normalizeDLLOverrideKey(String(name))
+                        if !key.isEmpty { out.insert(key) }
+                    }
+                }
+                return out
+            }()
+            for (k, v) in vgMode.dllOverrides where !explicitEnvOverrideKeys.contains(k) {
+                userDLLOverrides[k] = v
+            }
+        }
+
+        if opts.dllOverlayDir != nil || !explicitOverlayDLLs.isEmpty {
             let baseOverlayDir: URL
             if let logDir = opts.logDir {
                 baseOverlayDir = URL(fileURLWithPath: logDir, isDirectory: true).appendingPathComponent("wine_rt", isDirectory: true)
@@ -352,18 +413,21 @@ struct VulmetCLI {
             }
             overlayOutPath = try buildRuntimeOverlay(
                 sourceRuntime: iso,
-                dllOverlayDir: dllOverlay,
+                dllOverlayDir: opts.dllOverlayDir,
+                explicitOverlayDLLs: explicitOverlayDLLs,
                 outputDir: baseOverlayDir.path
             )
             effectiveWineRoot = baseOverlayDir.path
             effectiveWineBin = baseOverlayDir.appendingPathComponent("bin/wine").path
-            let win64Dir = URL(fileURLWithPath: dllOverlay).appendingPathComponent("x86_64-windows")
-            let scanDir = fm.fileExists(atPath: win64Dir.path) ? win64Dir : URL(fileURLWithPath: dllOverlay)
-            if let entries = try? fm.contentsOfDirectory(at: scanDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                for e in entries where e.pathExtension.lowercased() == "dll" {
-                    let key = WineLaunchEnvironment.normalizeDLLOverrideKey(e.lastPathComponent)
-                    if userDLLOverrides[key] == nil {
-                        userDLLOverrides[key] = "b"
+            if let dllOverlay = opts.dllOverlayDir {
+                let win64Dir = URL(fileURLWithPath: dllOverlay).appendingPathComponent("x86_64-windows")
+                let scanDir = fm.fileExists(atPath: win64Dir.path) ? win64Dir : URL(fileURLWithPath: dllOverlay)
+                if let entries = try? fm.contentsOfDirectory(at: scanDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                    for e in entries where e.pathExtension.lowercased() == "dll" {
+                        let key = WineLaunchEnvironment.normalizeDLLOverrideKey(e.lastPathComponent)
+                        if userDLLOverrides[key] == nil {
+                            userDLLOverrides[key] = "b"
+                        }
                     }
                 }
             }
@@ -500,7 +564,7 @@ struct VulmetCLI {
             emulateTiledResources: emulateTiled || containerEmulateTiled
         ))
         var finalEnv = built.env
-        for (k, v) in profile.toEnvironment() {
+        for (k, v) in profile.toEnvironment() where k != "WINEDLLOVERRIDES" {
             finalEnv[k] = v
         }
 
@@ -542,6 +606,8 @@ struct VulmetCLI {
             effectiveFrameworksDir: effectiveFrameworks,
             accelvkDir: accelvkDir,
             overlayDir: overlayOutPath,
+            virtualGamepadMode: resolvedGamepadMode,
+            gamepadStateFile: resolvedGamepadStatePath,
             environment: finalEnv,
             resolvedProfile: profile
         )
@@ -815,7 +881,7 @@ struct VulmetCLI {
                 return .ok
 
             case let .env(opts, formatJSON):
-                let spec = try resolveLaunchSpec(opts: opts, isExec: false, supportDir: supportDir)
+                let spec = try resolveLaunchSpec(opts: opts, isExec: false, supportDir: supportDir, initializeGamepadState: false)
                 if formatJSON {
                     struct EnvOut: Codable {
                         let prefixPath: String
@@ -1051,6 +1117,105 @@ struct VulmetCLI {
                     print("Restored \(report.binaryDir): wasDeployed=\(report.wasDeployed), removed=\(report.removedFiles.count), restored=\(report.restoredFiles.count), sha256Verified=\(report.sha256Verified)")
                 }
                 return .ok
+
+            case let .gamepadStatus(statePath, dllDir, json):
+                let report = VirtualGamepadRuntime.inspectStatus(
+                    statePath: statePath,
+                    explicitDir: dllDir,
+                    supportDir: supportDir
+                )
+                if json {
+                    try printJSON(report)
+                } else {
+                    print("installed=\(report.installed) dllDir=\(report.dllDirectory ?? "none")")
+                    for d in report.dlls {
+                        print("  - \(d.name) (\(d.sizeBytes) B, builtin=\(d.hasWineBuiltinMarker), sha256=\(d.sha256))")
+                    }
+                    if let st = report.state {
+                        let btnStr = report.activeButtons.isEmpty ? "NONE" : report.activeButtons.joined(separator: "+")
+                        print("stateFile=\(report.stateFile) seq=\(st.seq) connected=\(st.connected) buttons=\(btnStr) lt=\(st.leftTrigger) rt=\(st.rightTrigger) lx=\(st.thumbLX) ly=\(st.thumbLY) rx=\(st.thumbRX) ry=\(st.thumbRY)")
+                    } else {
+                        print("stateFile=\(report.stateFile) (not initialized)")
+                    }
+                }
+                return .ok
+
+            case let .gamepadReset(statePath, disconnected, json):
+                let st = try VirtualGamepadStateStore.reset(at: statePath, connected: !disconnected)
+                if json {
+                    try printJSON(st)
+                } else {
+                    print("gamepad reset: stateFile=\(statePath) seq=\(st.seq) connected=\(st.connected)")
+                }
+                return .ok
+
+            case let .gamepadPress(tokens, statePath, holdMs, gapMs, json):
+                let steps = try VirtualGamepadStep.parseSteps(tokens)
+                let st = try VirtualGamepadStateStore.executePressSequence(
+                    steps,
+                    statePath: statePath,
+                    holdMs: holdMs,
+                    gapMs: gapMs
+                )
+                if json {
+                    try printJSON(st)
+                } else {
+                    print("gamepad press done: steps=\(steps.count) seq=\(st.seq) stateFile=\(statePath)")
+                }
+                return .ok
+
+            case let .gamepadHold(buttons, statePath, lt, rt, lx, ly, rx, ry, json):
+                var combinedMask: UInt16 = 0
+                for b in buttons {
+                    combinedMask |= try VirtualGamepadButton.parseMask(b)
+                }
+                let st = try VirtualGamepadStateStore.update(at: statePath) { state in
+                    if !buttons.isEmpty { state.buttons = combinedMask }
+                    if let lt { state.leftTrigger = VirtualGamepadState.clampedTrigger(lt) }
+                    if let rt { state.rightTrigger = VirtualGamepadState.clampedTrigger(rt) }
+                    if let lx { state.thumbLX = VirtualGamepadState.clampedStick(lx) }
+                    if let ly { state.thumbLY = VirtualGamepadState.clampedStick(ly) }
+                    if let rx { state.thumbRX = VirtualGamepadState.clampedStick(rx) }
+                    if let ry { state.thumbRY = VirtualGamepadState.clampedStick(ry) }
+                    state.connected = true
+                }
+                if json {
+                    try printJSON(st)
+                } else {
+                    let active = VirtualGamepadButton.activeButtonNames(for: st.buttons)
+                    let btnLabel = active.isEmpty ? "NONE" : active.joined(separator: "+")
+                    print("gamepad hold: seq=\(st.seq) buttons=\(btnLabel) lt=\(st.leftTrigger) rt=\(st.rightTrigger) lx=\(st.thumbLX) ly=\(st.thumbLY) rx=\(st.thumbRX) ry=\(st.thumbRY)")
+                }
+                return .ok
+
+            case let .gamepadStick(statePath, lx, ly, rx, ry, lt, rt, holdMs, json):
+                var st = try VirtualGamepadStateStore.update(at: statePath) { state in
+                    if let lx { state.thumbLX = VirtualGamepadState.clampedStick(lx) }
+                    if let ly { state.thumbLY = VirtualGamepadState.clampedStick(ly) }
+                    if let rx { state.thumbRX = VirtualGamepadState.clampedStick(rx) }
+                    if let ry { state.thumbRY = VirtualGamepadState.clampedStick(ry) }
+                    if let lt { state.leftTrigger = VirtualGamepadState.clampedTrigger(lt) }
+                    if let rt { state.rightTrigger = VirtualGamepadState.clampedTrigger(rt) }
+                    state.connected = true
+                }
+                if let holdMs {
+                    try await Task.sleep(nanoseconds: UInt64(max(20, min(10_000, holdMs))) * 1_000_000)
+                    st = try VirtualGamepadStateStore.update(at: statePath) { state in
+                        if lx != nil { state.thumbLX = 0 }
+                        if ly != nil { state.thumbLY = 0 }
+                        if rx != nil { state.thumbRX = 0 }
+                        if ry != nil { state.thumbRY = 0 }
+                        if lt != nil { state.leftTrigger = 0 }
+                        if rt != nil { state.rightTrigger = 0 }
+                        state.connected = true
+                    }
+                }
+                if json {
+                    try printJSON(st)
+                } else {
+                    print("gamepad stick: seq=\(st.seq) lt=\(st.leftTrigger) rt=\(st.rightTrigger) lx=\(st.thumbLX) ly=\(st.thumbLY) rx=\(st.thumbRX) ry=\(st.thumbRY)")
+                }
+                return .ok
             }
         } catch VulmetCLICommandError.helpRequested {
             print(VulmetCLICommand.usageText)
@@ -1112,7 +1277,7 @@ struct VulmetCLI {
         supportDir: URL,
         json: Bool
     ) async throws -> CLIExitCode {
-        let spec = try resolveLaunchSpec(opts: opts, isExec: isExec, supportDir: supportDir)
+        let spec = try resolveLaunchSpec(opts: opts, isExec: isExec, supportDir: supportDir, initializeGamepadState: true)
         let baselineSnap = IOAcceleratorTelemetrySampler.sample(elapsedSec: 0)
 
         let baseWineserver = URL(fileURLWithPath: spec.baseWineRoot).appendingPathComponent("bin/wineserver").path
@@ -1246,7 +1411,9 @@ struct VulmetCLI {
                 frameProfLog: spec.resolvedProfile.frameProfPath,
                 telemetryCSV: telemetryPath,
                 wsiDumpDir: spec.resolvedProfile.wsiDumpDir,
-                wsiDumpTrigger: spec.resolvedProfile.wsiDumpTrigger
+                wsiDumpTrigger: spec.resolvedProfile.wsiDumpTrigger,
+                virtualGamepadMode: spec.virtualGamepadMode,
+                gamepadStateFile: spec.gamepadStateFile
             )
             if json {
                 try printJSON(summary)
@@ -1332,7 +1499,9 @@ struct VulmetCLI {
             frameProfLog: spec.resolvedProfile.frameProfPath,
             telemetryCSV: telemetryPath,
             wsiDumpDir: spec.resolvedProfile.wsiDumpDir,
-            wsiDumpTrigger: spec.resolvedProfile.wsiDumpTrigger
+            wsiDumpTrigger: spec.resolvedProfile.wsiDumpTrigger,
+            virtualGamepadMode: spec.virtualGamepadMode,
+            gamepadStateFile: spec.gamepadStateFile
         )
         if let logDir = opts.logDir {
             let enc = JSONEncoder()
