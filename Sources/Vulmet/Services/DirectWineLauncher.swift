@@ -939,6 +939,19 @@ extension BackendService {
             var env = builtLaunch.env
             let engineAdaptation = builtLaunch.adaptation
 
+            if steamIPCHandoff,
+               SteamHostEnvironmentFingerprint.needsRefresh(
+                   recordedFingerprint: SteamHostEnvironmentFingerprint.read(prefixPath: item.winePrefix),
+                   environment: env
+               ) {
+                let message = "Wine Steam is already running with a different or unrecorded graphics/HUD environment. Quit Steam in this Wine container, then launch it again before starting this game."
+                await MainActor.run {
+                    self.lastError = message
+                    self.appendSessionLog(itemID: itemID, text: "[Vulmet Steam] \(message)\n")
+                }
+                return
+            }
+
             if backendKind == .accelvk {
                 for cacheKey in ["MESA_SHADER_CACHE_DIR", "VKD3D_SHADER_CACHE_PATH"] {
                     if let dirPath = env[cacheKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1380,6 +1393,10 @@ extension BackendService {
                 }
                 let baselineWindowNumbers = InteractiveWindowActivator.snapshotOnScreenWindowNumbers()
                 try proc.run()
+                if isSteamExe && !steamIPCHandoff {
+                    // Save the environment of the Wine Steam host, not the later IPC caller.
+                    _ = SteamHostEnvironmentFingerprint.record(environment: env, prefixPath: item.winePrefix)
+                }
                 try? outPipe?.fileHandleForWriting.close()
                 try? errPipe?.fileHandleForWriting.close()
                 try? electronErrWriteHandle?.close()

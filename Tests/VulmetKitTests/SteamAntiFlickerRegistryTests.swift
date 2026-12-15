@@ -25,6 +25,60 @@ final class SteamAntiFlickerRegistryTests: XCTestCase {
         return fakePE
     }
 
+    func testSteamHostEnvironmentFingerprintTracksGraphicsAndOverlayEnvironment() throws {
+        let original: [String: String] = [
+            "VKD3D_CONFIG": "allow_fl_without_sparse",
+            "VK_ADD_LAYER_PATH": "/layers/base",
+            "MANGOHUD": "0",
+            "PATH": "/usr/bin"
+        ]
+        var changed = original
+        changed["VKD3D_CONFIG"] = "allow_fl_without_sparse,emulate_tiled_resources"
+
+        let initialFingerprint = SteamHostEnvironmentFingerprint.make(environment: original)
+        XCTAssertNotEqual(initialFingerprint, SteamHostEnvironmentFingerprint.make(environment: changed))
+        var changedDiagnostics = original
+        changedDiagnostics["VKD3D_DEBUG"] = "warn"
+        XCTAssertNotEqual(initialFingerprint, SteamHostEnvironmentFingerprint.make(environment: changedDiagnostics))
+        changedDiagnostics = original
+        changedDiagnostics["WINEDEBUG"] = "+seh,+err"
+        XCTAssertNotEqual(initialFingerprint, SteamHostEnvironmentFingerprint.make(environment: changedDiagnostics))
+        XCTAssertFalse(SteamHostEnvironmentFingerprint.needsRefresh(
+            recordedFingerprint: initialFingerprint,
+            environment: original
+        ))
+        XCTAssertTrue(SteamHostEnvironmentFingerprint.needsRefresh(
+            recordedFingerprint: initialFingerprint,
+            environment: changed
+        ))
+        XCTAssertTrue(SteamHostEnvironmentFingerprint.needsRefresh(
+            recordedFingerprint: nil,
+            environment: original
+        ), "An existing host without a Vulmet record cannot be assumed to have the current environment.")
+    }
+
+    func testSteamHostEnvironmentFingerprintPersistsOnlyTheDigest() throws {
+        let prefix = tempRoot.appendingPathComponent("SteamFingerprintPfx", isDirectory: true)
+        try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
+        let environment = [
+            "VKD3D_CONFIG": "allow_fl_without_sparse,emulate_tiled_resources",
+            "MANGOHUD_CONFIG": "fps,frametime",
+            "UNRELATED_SECRET": "must-not-be-written"
+        ]
+
+        XCTAssertTrue(SteamHostEnvironmentFingerprint.record(environment: environment, prefixPath: prefix.path))
+        XCTAssertEqual(
+            SteamHostEnvironmentFingerprint.read(prefixPath: prefix.path),
+            SteamHostEnvironmentFingerprint.make(environment: environment)
+        )
+        let marker = try String(
+            contentsOf: SteamHostEnvironmentFingerprint.markerURL(prefixPath: prefix.path),
+            encoding: .utf8
+        )
+        XCTAssertFalse(marker.contains("allow_fl_without_sparse"))
+        XCTAssertFalse(marker.contains("must-not-be-written"))
+    }
+
     func testApplyGPUAccelWebViewsPolicyWritesAndTogglesWhilePreservingExistingKeys() throws {
         let prefix = tempRoot.appendingPathComponent("SteamRegPfx", isDirectory: true)
         try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)

@@ -35,6 +35,74 @@ public struct SteamIsolationResult: Equatable, Sendable {
     }
 }
 
+/// Tracks only graphics and overlay variables that must be inherited by Wine Steam itself
+/// before it forwards a game's `-applaunch` request through its IPC endpoint.
+public enum SteamHostEnvironmentFingerprint {
+    public static let trackedKeys: [String] = [
+        "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_LAYER_PATH", "VK_INSTANCE_LAYERS",
+        "VK_LAYER_MESA_OVERLAY_CONFIG", "VK_LOADER_DEBUG",
+        "MANGOHUD", "MANGOHUD_CONFIG", "MANGOHUD_CONFIGFILE",
+        "FSR4_UPGRADE", "FSR4_MODEL", "MLFG_UPGRADE", "PROTON_FSR4_INDICATOR",
+        "VULMET_FSR4_PREFER_FFX_240", "VULMET_AMDXCFFX64_PATH",
+        "MESA_SHADER_CACHE_DIR", "MESA_SHADER_CACHE_MAX_SIZE", "VKD3D_SHADER_CACHE_PATH",
+        "VKD3D_CONFIG", "VKD3D_DEBUG", "RADV_DEBUG", "WINEDEBUG", "ACCELVK_INFO_LOG",
+        "DRIRC_CONFIGDIR", "DXVK_FRAME_RATE", "DXVK_HUD", "DXMT_HUD",
+        "MTL_HUD_ENABLED", "ACCELVK_WSI_STATS", "WINE_D3D_CONFIG",
+    ]
+
+    private static let markerName = "steam-host-environment.json"
+
+    public static func make(environment: [String: String]) -> String {
+        let canonical = trackedKeys.sorted().map { key in
+            "\(key)=\(environment[key] ?? "<unset>")"
+        }.joined(separator: "\n")
+        let digest = SHA256.hash(data: Data(canonical.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func markerURL(prefixPath: String) -> URL {
+        URL(fileURLWithPath: prefixPath, isDirectory: true)
+            .appendingPathComponent("drive_c/Vulmet", isDirectory: true)
+            .appendingPathComponent(markerName)
+    }
+
+    public static func read(prefixPath: String) -> String? {
+        guard let data = try? Data(contentsOf: markerURL(prefixPath: prefixPath)),
+              let value = try? JSONDecoder().decode(Marker.self, from: data),
+              value.schemaVersion == 1 else {
+            return nil
+        }
+        return value.fingerprint
+    }
+
+    @discardableResult
+    public static func record(environment: [String: String], prefixPath: String) -> Bool {
+        let marker = markerURL(prefixPath: prefixPath)
+        do {
+            try FileManager.default.createDirectory(
+                at: marker.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let data = try JSONEncoder().encode(Marker(schemaVersion: 1, fingerprint: make(environment: environment)))
+            try data.write(to: marker, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// `nil` means no trustworthy record exists (for example, Steam was started outside Vulmet).
+    public static func needsRefresh(recordedFingerprint: String?, environment: [String: String]) -> Bool {
+        guard let recordedFingerprint else { return true }
+        return recordedFingerprint != make(environment: environment)
+    }
+
+    private struct Marker: Codable {
+        let schemaVersion: Int
+        let fingerprint: String
+    }
+}
+
 public enum SteamIsolationError: LocalizedError, Equatable {
     case steamNotInstalled(String)
     case missingCEFDirectory(String)

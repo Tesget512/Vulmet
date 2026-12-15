@@ -1238,32 +1238,44 @@ struct VulmetCLI {
     private static func ensureCleanSteamHostIfNeeded(spec: ResolvedLaunchSpec) async throws {
         let live = ContainerProcessMonitor.runningProcesses(forPrefix: spec.prefixPath)
         if live.contains(where: { $0.isSteamProcess }) {
+            let recorded = SteamHostEnvironmentFingerprint.read(prefixPath: spec.prefixPath)
+            guard !SteamHostEnvironmentFingerprint.needsRefresh(
+                recordedFingerprint: recorded,
+                environment: spec.environment
+            ) else {
+                throw NSError(
+                    domain: "VulmetCLI.SteamHostEnvironment",
+                    code: 1,
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "Wine Steam in this prefix was started with a different or unrecorded graphics/HUD environment. Quit Wine Steam from this container, then retry with --ensure-steam-host so the host inherits the current launch settings."
+                    ]
+                )
+            }
             return
         }
         let steamExe = URL(fileURLWithPath: spec.prefixPath)
             .appendingPathComponent("drive_c/Program Files (x86)/Steam/Steam.exe").path
         guard FileManager.default.fileExists(atPath: steamExe) else { return }
 
-        let built = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
-            backend: .accelvk,
-            wineRoot: spec.effectiveWineRoot,
-            frameworksDir: spec.effectiveFrameworksDir,
-            prefixPath: spec.prefixPath,
-            accelVKDir: spec.accelvkDir,
-            vkd3dCacheDir: VulmetPaths.cachesDirectory().appendingPathComponent("vkd3d-proton").path,
-            mesaShaderCacheDir: VulmetPaths.cachesDirectory().appendingPathComponent("mesa-shader-cache").path,
-            isElectronOrChromium: false,
-            workingDir: URL(fileURLWithPath: steamExe).deletingLastPathComponent().path
-        ))
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: spec.effectiveWineBinary)
         proc.arguments = [steamExe, "-cef-disable-hevc", "-silent"]
-        proc.environment = built.env
+        // Use the resolved game-launch environment so Steam and the game it forwards inherit
+        // the same AccelVK, VKD3D, HUD, FSR4, and diagnostic settings.
+        proc.environment = spec.environment
         proc.currentDirectoryURL = URL(fileURLWithPath: steamExe).deletingLastPathComponent()
         proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.standardOutput
+        proc.standardError = FileHandle.standardError
         try proc.run()
+        guard SteamHostEnvironmentFingerprint.record(environment: spec.environment, prefixPath: spec.prefixPath) else {
+            throw NSError(
+                domain: "VulmetCLI.SteamHostEnvironment",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Could not save the Wine Steam launch environment fingerprint."]
+            )
+        }
 
         let deadline = Date().addingTimeInterval(15.0)
         while Date() < deadline {
@@ -1322,7 +1334,9 @@ struct VulmetCLI {
             }
         }
 
-        if opts.ensureSteamHost && !SteamCompat.isSteamExecutable(spec.exePath) {
+        let steamAppLaunchRequested = spec.environment["VULMET_STEAM_APPID"]?.isEmpty == false
+            || spec.wineArguments.contains(where: { $0.lowercased() == "-applaunch" })
+        if opts.ensureSteamHost && steamAppLaunchRequested {
             try await ensureCleanSteamHostIfNeeded(spec: spec)
         }
 
