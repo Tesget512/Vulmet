@@ -14,6 +14,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
     public let userDLLOverrides: [String: String]
     public let userEnv: [String: String]
     public let baseEnv: [String: String]
+    public let hudSettings: HUDLaunchSettings?
     public let hudEnabled: Bool
     public let hudMode: HUDDisplayMode
     public let hudCorner: HUDCorner
@@ -49,6 +50,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         userDLLOverrides: [String: String] = [:],
         userEnv: [String: String] = [:],
         baseEnv: [String: String] = [:],
+        hudSettings: HUDLaunchSettings? = nil,
         hudEnabled: Bool = false,
         hudMode: HUDDisplayMode = .off,
         hudCorner: HUDCorner = .topLeft,
@@ -83,6 +85,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         self.userDLLOverrides = userDLLOverrides
         self.userEnv = userEnv
         self.baseEnv = baseEnv
+        self.hudSettings = hudSettings
         self.hudEnabled = hudEnabled
         self.hudMode = hudMode
         self.hudCorner = hudCorner
@@ -1076,8 +1079,20 @@ public enum WineLaunchEnvironment {
         // Clean backend-specific variables from inherited env first.
         env.removeValue(forKey: "VK_ICD_FILENAMES")
         env.removeValue(forKey: "VK_DRIVER_FILES")
-        env.removeValue(forKey: "VK_ADD_LAYER_PATH")
-        env.removeValue(forKey: "VK_INSTANCE_LAYERS")
+        // Keep independent explicit layers on AccelVK, but never inherit a stale
+        // managed HUD from a parent launch when the current game disables it.
+        if input.backend == .accelvk {
+            let managed = [MangoHUDComponent.layerName, MesaOverlayHUDBuilder.layerName]
+            let otherLayers = env["VK_INSTANCE_LAYERS", default: ""].split(separator: ":")
+                .filter { !managed.contains(String($0)) }.joined(separator: ":")
+            env["VK_INSTANCE_LAYERS"] = HUDLayerEnvironment.merge(otherLayers)
+        } else {
+            env.removeValue(forKey: "VK_ADD_LAYER_PATH")
+            env.removeValue(forKey: "VK_INSTANCE_LAYERS")
+        }
+        env.removeValue(forKey: "MANGOHUD")
+        env.removeValue(forKey: "MANGOHUD_CONFIG")
+        env.removeValue(forKey: "MANGOHUD_CONFIGFILE")
         env.removeValue(forKey: "VK_LAYER_MESA_OVERLAY_CONFIG")
         env.removeValue(forKey: "ACCELVK_WSI_STATS")
 
@@ -1138,15 +1153,6 @@ public enum WineLaunchEnvironment {
             if let drircDir = resolveAccelVKDrircConfigDir(accelVKDir: input.accelVKDir) {
                 injectDefaultEnvIfUnset(key: "DRIRC_CONFIGDIR", value: drircDir, into: &env, userEnv: input.userEnv)
             }
-            if effectiveHUDMode != .off {
-                MesaOverlayHUDBuilder.applyEnvironment(
-                    mode: effectiveHUDMode,
-                    corner: input.hudCorner,
-                    accelVKDir: input.accelVKDir,
-                    to: &env,
-                    userEnv: input.userEnv
-                )
-            }
             if !input.extraWineDLLPaths.isEmpty {
                 let extra = input.extraWineDLLPaths
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1172,7 +1178,7 @@ public enum WineLaunchEnvironment {
                     ? "\(winDir):\(unixDir)"
                     : "\(winDir):\(unixDir):\(existingDllPath)"
             }
-            if effectiveHUDMode != .off {
+            if (input.hudSettings.map { $0.backend != .off } ?? (effectiveHUDMode != .off)) {
                 env["MTL_HUD_ENABLED"] = "1"
             }
         case .dxvk:
@@ -1202,11 +1208,22 @@ public enum WineLaunchEnvironment {
         // Per-app `userEnv` has highest priority: setting a proxy key to empty string explicitly disables it.
         let proxyKeySet = Set(SteamCompat.proxyEnvironmentKeys)
         for (k, v) in input.userEnv where k != "WINEDLLOVERRIDES" && !k.isEmpty {
-            if proxyKeySet.contains(k) && v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if input.backend == .accelvk && HUDLayerEnvironment.listKeys.contains(k) {
+                env[k] = HUDLayerEnvironment.merge(env[k], v)
+            } else if proxyKeySet.contains(k) && v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 env.removeValue(forKey: k)
             } else {
                 env[k] = v
             }
+        }
+
+        // Last writer for HUD lists: per-app variables must not replace the layer
+        // selected above them in the GUI. Legacy callers retain the Mesa backend.
+        if input.backend == .accelvk {
+            let settings = input.hudSettings ?? HUDLaunchSettings(
+                backend: effectiveHUDMode == .off ? .off : .mesa, mode: effectiveHUDMode, corner: input.hudCorner
+            )
+            HUDLayerEnvironment.apply(settings, accelVKDir: input.accelVKDir, to: &env)
         }
 
         if input.backend == .wine {

@@ -101,7 +101,7 @@ final class MesaOverlayHUDTests: XCTestCase {
             userEnv: userEnv
         ))
         XCTAssertEqual(env["VK_INSTANCE_LAYERS"], "VK_LAYER_CUSTOM_test:VK_LAYER_MESA_overlay")
-        XCTAssertEqual(env["VK_ADD_LAYER_PATH"], "\(explicitDir.path):/opt/custom/layers")
+        XCTAssertEqual(env["VK_ADD_LAYER_PATH"], "/opt/custom/layers:\(explicitDir.path)")
         XCTAssertNil(env["VK_LAYER_MESA_OVERLAY_CONFIG"], "User custom config must not be overwritten")
     }
 

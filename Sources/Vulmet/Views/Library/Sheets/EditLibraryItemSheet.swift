@@ -294,7 +294,7 @@ struct EditLibraryItemSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
 
                         Picker(
-                            l10n.t("Vulkan 性能监控浮层 (Mesa Overlay)", "Vulkan Performance HUD (Mesa Overlay)"),
+                            l10n.t("Vulkan 性能监控浮层", "Vulkan Performance HUD"),
                             selection: $draft.hudOverride
                         ) {
                             ForEach(HUDOverride.allCases) { ov in
@@ -1004,8 +1004,7 @@ struct EditLibraryItemSheet: View {
         let resolution = service.backendResolution(for: draft)
         let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? draft.graphicsBackend
         let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
-        let effectiveHUDMode = service.hudManager.effectiveMode(for: draft.hudOverride)
-        let effectiveHUDCorner = service.hudManager.corner
+        let hudSettings = service.hudManager.effectiveSettings(for: draft.hudOverride)
 
         let baseEngine: WineEngineInfo?
         if let summary = service.prefixSummary(forPath: draft.winePrefix) {
@@ -1052,9 +1051,7 @@ struct EditLibraryItemSheet: View {
             userDLLOverrides: draft.dllOverrides,
             userEnv: draft.customEnv,
             baseEnv: [:],
-            hudEnabled: effectiveHUDMode != .off,
-            hudMode: effectiveHUDMode,
-            hudCorner: effectiveHUDCorner,
+            hudSettings: hudSettings,
             syncMode: draft.options.syncMode,
             msync: draft.options.msync,
             esync: draft.options.esync,

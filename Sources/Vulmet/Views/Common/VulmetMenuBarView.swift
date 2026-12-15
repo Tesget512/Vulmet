@@ -91,17 +91,22 @@ struct VulmetMenuBarView: View {
 
         Divider()
 
-        Menu(l10n.t("性能浮层：\(hudManager.globalMode.title(l10n))", "HUD: \(hudManager.globalMode.title(l10n))")) {
-            ForEach(HUDDisplayMode.allCases) { mode in
-                Button {
-                    hudManager.globalMode = mode
-                } label: {
-                    if hudManager.globalMode == mode {
-                        Label(mode.title(l10n), systemImage: "checkmark")
-                    } else {
-                        Text(mode.title(l10n))
+        let backend = hudManager.backend.hudTitle(l10n)
+        Menu(l10n.t("性能浮层：\(backend)", "HUD: \(backend)")) {
+            Picker(l10n.t("后端", "Backend"), selection: $hudManager.backend) {
+                ForEach(HUDBackend.allCases, id: \.self) { backend in
+                    Text(backend.hudTitle(l10n)).tag(backend)
+                }
+            }
+            .pickerStyle(.inline)
+
+            if hudManager.backend == .mesa {
+                Picker("Mesa Overlay", selection: $hudManager.globalMode) {
+                    ForEach([HUDDisplayMode.compact, .detailed]) { mode in
+                        Text(mode.shortTitle(l10n)).tag(mode)
                     }
                 }
+                .pickerStyle(.inline)
             }
         }
 

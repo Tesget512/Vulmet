@@ -1,37 +1,55 @@
 import Foundation
 import VulmetKit
 
-/// Lightweight Vulkan HUD preferences manager backed by official upstream Mesa
-/// `VK_LAYER_MESA_overlay` (configured at launch via `VK_INSTANCE_LAYERS` and
-/// `VK_LAYER_MESA_OVERLAY_CONFIG` with zero runtime overhead when `.off`).
+/// Store the backend independently so switching away from MangoHud preserves the editor.
 @MainActor
 final class PerformanceHUDManager: ObservableObject {
-    @Published var globalMode: HUDDisplayMode {
+    @Published var backend: HUDBackend {
         didSet {
-            HUDGlobalSettingsStore.save(mode: globalMode, corner: corner)
+            if backend == .mesa && globalMode == .off { globalMode = .compact }
+            persist()
         }
     }
-
-    @Published var corner: HUDCorner {
-        didSet {
-            HUDGlobalSettingsStore.save(mode: globalMode, corner: corner)
-        }
-    }
+    @Published var globalMode: HUDDisplayMode { didSet { persist() } }
+    @Published var corner: HUDCorner { didSet { persist() } }
+    @Published var mango: MangoHUDConfiguration { didSet { persist() } }
 
     init() {
-        self.globalMode = HUDGlobalSettingsStore.loadMode()
-        self.corner = HUDGlobalSettingsStore.loadCorner()
+        let settings = HUDGlobalSettingsStore.load()
+        backend = settings.backend
+        globalMode = settings.mode
+        corner = settings.corner
+        mango = settings.mango
     }
 
-    func effectiveMode(for override: HUDOverride) -> HUDDisplayMode {
-        override.resolved(global: globalMode)
+    private var settings: HUDLaunchSettings {
+        HUDLaunchSettings(backend: backend, mode: globalMode, corner: corner, mango: mango)
+    }
+
+    private func persist() {
+        HUDGlobalSettingsStore.save(settings)
+    }
+
+    func effectiveSettings(for override: HUDOverride) -> HUDLaunchSettings {
+        settings.resolved(for: override)
     }
 
     func cycleMode() {
-        globalMode = globalMode.nextMode
+        switch backend {
+        case .off: backend = .mangohud
+        case .mangohud: backend = .mesa
+        case .mesa: backend = .off
+        }
     }
 
     func cycleCorner() {
-        corner = corner.nextCorner
+        if backend == .mangohud {
+            let positions = MangoHUDPosition.allCases
+            if let index = positions.firstIndex(of: mango.position) {
+                mango.position = positions[(index + 1) % positions.count]
+            }
+        } else {
+            corner = corner.nextCorner
+        }
     }
 }

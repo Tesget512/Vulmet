@@ -1,7 +1,7 @@
 #!/bin/sh
 # Standalone Vulmet bundler (zero dependency on GPTK_For_x86 parent repo).
 # Supports both:
-#   1) UI-only Vulmet.app (discovers gptk-x86 & D3DMetal-x86 at runtime)
+#   1) Vulmet.app with built-in MangoHud (discovers graphics runtimes at launch)
 #   2) All-in-one Vulmet.app via --d3dmetal-dir <extracted-D3DMetal-x86-dir>
 set -eu
 
@@ -11,6 +11,8 @@ D3DMETAL_DIR="${D3DMETAL_DIR:-}"
 # Legacy compatibility: read-only fallback to PORT86_* env vars when VULMET_* is unset.
 RUNTIME_DIR="${VULMET_RUNTIME_DIR:-${PORT86_RUNTIME_DIR:-}}"
 CLI_DIR="${VULMET_CLI_DIR:-${PORT86_CLI_DIR:-}}"
+MANGOHUD_LAYER_DIR="${MANGOHUD_LAYER_DIR:-$REPO_ROOT/../MangoHud-macOS/dist/MangoHud-macos-layer/explicit_layer.d}"
+MANGOHUD_LICENSE="${MANGOHUD_LICENSE:-$REPO_ROOT/../MangoHud-macOS/LICENSE}"
 CANDIDATE=""
 INSTALL_APP=0
 INSTALL_DIR="/Applications"
@@ -27,6 +29,9 @@ Options:
   --install              Atomically install signed .app to /Applications (or --install-dir) and refresh Launch Services
   --install-dir <dir>    Target directory for --install (default: /Applications)
   -h, --help             Show this help
+Environment:
+  MANGOHUD_LAYER_DIR     MangoHud-macOS layer package or its explicit_layer.d directory
+  MANGOHUD_LICENSE       Corresponding MIT notice (default: ../MangoHud-macOS/LICENSE)
 EOF
   exit 2
 }
@@ -101,6 +106,25 @@ fi
 
 # Never allow MinGW/Wine toolchains on PATH when building native macOS binaries.
 SYS_PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+# MangoHud is a required release input, never a binary in the Vulmet checkout.
+# Reject bare library names: the loader must resolve the dylib beside the manifest.
+if [ -d "$MANGOHUD_LAYER_DIR/explicit_layer.d" ]; then
+  MANGOHUD_LAYER_DIR="$MANGOHUD_LAYER_DIR/explicit_layer.d"
+fi
+MANGOHUD_MANIFEST="$MANGOHUD_LAYER_DIR/MangoHud.x86_64.json"
+MANGOHUD_LIBRARY="$MANGOHUD_LAYER_DIR/libMangoHud.dylib"
+for input in "$MANGOHUD_MANIFEST" "$MANGOHUD_LIBRARY" "$MANGOHUD_LICENSE"; do
+  if [ ! -f "$input" ] || [ ! -s "$input" ] || [ -L "$input" ]; then
+    echo "build-app: missing or invalid MangoHud input: $input (set MANGOHUD_LAYER_DIR and MANGOHUD_LICENSE)" >&2
+    exit 1
+  fi
+done
+if [ "$(/usr/bin/plutil -extract layer.name raw -o - "$MANGOHUD_MANIFEST")" != "VK_LAYER_MANGOHUD_overlay_x86_64" ] ||
+   [ "$(/usr/bin/plutil -extract layer.library_path raw -o - "$MANGOHUD_MANIFEST")" != "./libMangoHud.dylib" ]; then
+  echo "build-app: invalid layer name or non-portable library_path in $MANGOHUD_MANIFEST" >&2
+  exit 1
+fi
+PATH="$SYS_PATH" lipo "$MANGOHUD_LIBRARY" -verify_arch x86_64
 SHORT_SHA=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
 COMMIT_COUNT=$(git -C "$REPO_ROOT" rev-list --count HEAD 2>/dev/null || echo "1")
 if [ -n "${RELEASE_VERSION:-}" ]; then
@@ -203,6 +227,11 @@ if [ "$(stat -f %i "$APP_BUNDLE/Contents/MacOS/$APP_NAME")" = "$(stat -f %i "$AP
   exit 1
 fi
 cp -p "$TMP_ICON/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+MANGOHUD_DEST="$APP_BUNDLE/Contents/Resources/layers/mangohud/explicit_layer.d"
+mkdir -p "$MANGOHUD_DEST"
+cp "$MANGOHUD_MANIFEST" "$MANGOHUD_LIBRARY" "$MANGOHUD_DEST/"
+cp "$MANGOHUD_LICENSE" "$APP_BUNDLE/Contents/Resources/share/MangoHud-LICENSE"
+echo "  Bundled MangoHud from $MANGOHUD_LAYER_DIR"
 cp -p "$BUNDLED_WINETRICKS" "$APP_BUNDLE/Contents/Resources/tools/winetricks"
 chmod 755 "$APP_BUNDLE/Contents/Resources/tools/winetricks"
 if [ -f "$BUNDLED_GFX_PROBE" ]; then
@@ -340,6 +369,8 @@ cat >> "$APP_BUNDLE/Contents/Info.plist" <<'EOF'
 EOF
 
 echo "[4/5] Ad-hoc signing bundle (inside-out)..."
+# Resources are sealed as data, so verify the embedded Mach-O explicitly too.
+PATH="$SYS_PATH" codesign --force -s - "$MANGOHUD_DEST/libMangoHud.dylib"
 [ -n "$EMBED_DOCTOR" ] && PATH="$SYS_PATH" codesign --force -s - "$EMBED_DOCTOR"
 [ -n "$EMBED_WINEMETAL" ] && PATH="$SYS_PATH" codesign --force -s - "$EMBED_WINEMETAL"
 PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE/Contents/MacOS/vulmet-cli"
@@ -348,6 +379,7 @@ PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE"
 [ -n "$EMBED_DOCTOR" ] && PATH="$SYS_PATH" codesign --verify --strict "$EMBED_DOCTOR"
 [ -n "$EMBED_WINEMETAL" ] && PATH="$SYS_PATH" codesign --verify --strict "$EMBED_WINEMETAL"
 PATH="$SYS_PATH" codesign --verify --strict "$APP_BUNDLE/Contents/MacOS/vulmet-cli"
+PATH="$SYS_PATH" codesign --verify --strict --verbose=2 "$MANGOHUD_DEST/libMangoHud.dylib"
 PATH="$SYS_PATH" codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "[5/5] Packaging $ZIP_PATH..."

@@ -380,8 +380,7 @@ extension BackendService {
         let resolution = backendResolution(for: item)
         let effectiveBackend = GraphicsBackend(rawValue: resolution.effective.rawValue) ?? item.graphicsBackend
         let backendKind = GraphicsBackendKind(rawValue: effectiveBackend.rawValue) ?? .wine
-        let effectiveHUDMode = hudManager.effectiveMode(for: item.hudOverride)
-        let effectiveHUDCorner = hudManager.corner
+        let hudSettings = hudManager.effectiveSettings(for: item.hudOverride)
         let splitArgs = splitShellArgs(item.arguments)
         let prefixSummary = prefixes.first(where: { $0.path == item.winePrefix })
         let isSteamExe = SteamCompat.isSteamExecutable(exe)
@@ -475,9 +474,7 @@ extension BackendService {
                         userDLLOverrides: item.dllOverrides,
                         userEnv: item.customEnv,
                         baseEnv: [:],
-                        hudEnabled: effectiveHUDMode != .off,
-                        hudMode: effectiveHUDMode,
-                        hudCorner: effectiveHUDCorner,
+                        hudSettings: hudSettings,
                         msync: item.options.msync,
                         esync: item.options.esync,
                         dxvkDisableMetalArgBuffers: item.dxvkDisableMetalArgBuffers,

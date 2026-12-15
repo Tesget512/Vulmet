@@ -325,8 +325,7 @@ extension BackendService {
         detectedMissingVerbs = []
         detectedLocaleEmulatorHint = false
 
-        let effectiveHUD = hudManager.effectiveMode(for: item.hudOverride)
-        let effectiveHUDCorner = hudManager.corner
+        let hudSettings = hudManager.effectiveSettings(for: item.hudOverride)
         let baseFSR4Config = globalFSR4Config
 
         let sessionTeeWriter: SessionLogTeeWriter? = {
@@ -919,9 +918,7 @@ extension BackendService {
                 userDLLOverrides: effectiveUserDLLOverrides,
                 userEnv: effectiveUserEnv,
                 baseEnv: baseEnv,
-                hudEnabled: effectiveHUD != .off,
-                hudMode: effectiveHUD,
-                hudCorner: effectiveHUDCorner,
+                hudSettings: hudSettings,
                 extraWineDLLPaths: fsr4ExtraWineDLLPaths,
                 syncMode: item.options.syncMode,
                 msync: item.options.msync,

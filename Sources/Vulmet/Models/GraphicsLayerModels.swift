@@ -193,8 +193,12 @@ extension HUDOverride {
         switch self {
         case .inherit: return l10n.t("跟随全局", "Follow Global")
         case .off: return l10n.t("关闭", "Off")
-        case .compact: return l10n.t("精简 (FPS + 帧时间)", "Compact (FPS + Frame Time)")
-        case .detailed: return l10n.t("详细 (含曲线与统计)", "Detailed (Graphs & Stats)")
+        case .mangoMinimal: return l10n.t("MangoHud · 极简 FPS", "MangoHud · Minimal FPS")
+        case .mangoHorizontal: return l10n.t("MangoHud · 横向顶栏", "MangoHud · Top Bar")
+        case .mangoDetailed: return l10n.t("MangoHud · 详细监控卡片", "MangoHud · Detailed Card")
+        case .mangoCustom: return l10n.t("MangoHud · 使用全局样式", "MangoHud · Global Style")
+        case .compact: return l10n.t("Mesa · 精简", "Mesa · Compact")
+        case .detailed: return l10n.t("Mesa · 详细", "Mesa · Detailed")
         }
     }
 }

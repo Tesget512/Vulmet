@@ -520,51 +520,6 @@ private struct AppUpdateInstallProgressView: View {
     }
 }
 
-private struct HUDSettingsSectionContent: View {
-    @ObservedObject var hudManager: PerformanceHUDManager
-    @EnvironmentObject private var l10n: L10n
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ContainerLabeledRow(
-                l10n.t("显示档位", "HUD Preset"),
-                subtitle: l10n.t(
-                    "由 AccelVK 内置官方 Mesa VK_LAYER_MESA_overlay 渲染，零 Metal、覆盖 DX12 / DX9–11 / 原生 Vulkan，关闭时零开销。",
-                    "Rendered natively via official Mesa VK_LAYER_MESA_overlay (zero Metal, covers DX12 / DX9–11 / native Vulkan, zero overhead when off)."
-                )
-            ) {
-                Picker("", selection: $hudManager.globalMode) {
-                    ForEach(HUDDisplayMode.allCases) { mode in
-                        Text(mode.shortTitle(l10n)).tag(mode)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 280)
-            }
-
-            Divider()
-
-            ContainerLabeledRow(
-                l10n.t("停靠位置", "Screen Corner"),
-                subtitle: l10n.t(
-                    "修改后于下次启动游戏生效；快捷键 ⇧⌘O 切换档位 · ⌥⇧⌘O 切换角落。",
-                    "Applies on next launch; shortcuts ⇧⌘O cycle preset · ⌥⇧⌘O cycle corner."
-                )
-            ) {
-                Picker("", selection: $hudManager.corner) {
-                    ForEach(HUDCorner.allCases) { corner in
-                        Text(corner.title(l10n)).tag(corner)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 320)
-            }
-        }
-    }
-}
-
 private struct FSR4SettingsSectionContent: View {
     @ObservedObject var service: BackendService
     @EnvironmentObject private var l10n: L10n

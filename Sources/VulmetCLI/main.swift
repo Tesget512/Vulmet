@@ -457,7 +457,7 @@ struct VulmetCLI {
             try fm.createDirectory(at: URL(fileURLWithPath: dumpDir, isDirectory: true), withIntermediateDirectories: true)
         }
         for (k, v) in profile.toEnvironment() {
-            userEnv[k] = v
+            userEnv[k] = HUDLayerEnvironment.listKeys.contains(k) ? HUDLayerEnvironment.merge(userEnv[k], v) : v
         }
         if let appID = steamAppID, !appID.isEmpty {
             userEnv["SteamAppId"] = appID
@@ -528,12 +528,10 @@ struct VulmetCLI {
             }
         }
 
-        let effectiveHUDMode: HUDDisplayMode = {
-            if let explicit = opts.hudMode { return explicit }
-            if let recHUD = record?.options.hud, recHUD { return .compact }
-            return .off
-        }()
-        let effectiveHUDCorner = opts.hudCorner ?? HUDGlobalSettingsStore.loadCorner()
+        // A standalone CLI has a different defaults domain from the GUI executable.
+        let preferences = UserDefaults.standard
+        let global = HUDGlobalSettingsStore.load(from: preferences)
+        let hud = opts.resolvedHUD(global: global, record: record)
 
         let containerEmulateTiled = ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: resolvedPrefix)
         let built = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
@@ -548,9 +546,7 @@ struct VulmetCLI {
             userDLLOverrides: userDLLOverrides,
             userEnv: userEnv,
             baseEnv: ProcessInfo.processInfo.environment,
-            hudEnabled: effectiveHUDMode != .off,
-            hudMode: effectiveHUDMode,
-            hudCorner: effectiveHUDCorner,
+            hudSettings: hud,
             extraWineDLLPaths: fsr4ExtraWineDLLPaths,
             syncMode: syncMode,
             msync: msync,
@@ -564,7 +560,7 @@ struct VulmetCLI {
             emulateTiledResources: emulateTiled || containerEmulateTiled
         ))
         var finalEnv = built.env
-        for (k, v) in profile.toEnvironment() where k != "WINEDLLOVERRIDES" {
+        for (k, v) in profile.toEnvironment() where k != "WINEDLLOVERRIDES" && !HUDLayerEnvironment.listKeys.contains(k) {
             finalEnv[k] = v
         }
 
@@ -637,6 +633,15 @@ struct VulmetCLI {
                 }
                 return .ok
 
+            case let .hudStatus(json):
+                let status = MangoHUDComponent().status()
+                if json {
+                    try printJSON(status)
+                } else {
+                    print("MangoHud: \(status.source)  \(status.directory ?? "-")")
+                    if status.invalidOverride { print("Invalid user override ignored") }
+                }
+                return .ok
             case let .status(json), let .doctor(json):
                 let status = VulmetWorkspaceInspector.inspect(supportDir: supportDir)
                 if json {

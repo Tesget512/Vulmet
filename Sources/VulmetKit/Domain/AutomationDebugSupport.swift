@@ -688,6 +688,7 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
     public var chromiumCompatMode: String
     public var isSteamClient: Bool?
     public var options: Options
+    public var hudOverride: HUDOverride?
     public var fsr4Config: FSR4Config?
 
     public var isGenericSteamClient: Bool {
@@ -775,6 +776,7 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
         chromiumCompatMode = try c.decodeIfPresent(String.self, forKey: .chromiumCompatMode) ?? "off"
         isSteamClient = try c.decodeIfPresent(Bool.self, forKey: .isSteamClient)
         options = try c.decodeIfPresent(Options.self, forKey: .options) ?? Options()
+        hudOverride = try c.decodeIfPresent(HUDOverride.self, forKey: .hudOverride)
         fsr4Config = try c.decodeIfPresent(FSR4Config.self, forKey: .fsr4Config)
     }
 }

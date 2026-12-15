@@ -71,6 +71,7 @@ public enum HUDCorner: String, Codable, CaseIterable, Identifiable, Sendable {
 
 public enum HUDOverride: String, Codable, CaseIterable, Identifiable, Sendable {
     case inherit
+    case mangoMinimal, mangoHorizontal, mangoDetailed, mangoCustom
     case off
     case compact
     case detailed
@@ -81,13 +82,14 @@ public enum HUDOverride: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .inherit: return global
         case .off: return .off
-        case .compact: return .compact
-        case .detailed: return .detailed
+        case .compact, .mangoMinimal, .mangoHorizontal, .mangoCustom: return .compact
+        case .detailed, .mangoDetailed: return .detailed
         }
     }
 
     public static func fromPersisted(_ raw: String) -> HUDOverride? {
         let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let exact = HUDOverride(rawValue: raw) { return exact }
         if low == "inherit" { return .inherit }
         if let mode = HUDDisplayMode.fromPersisted(low) {
             switch mode {
@@ -186,28 +188,13 @@ public enum MesaOverlayHUDBuilder {
         }
 
         if let manifestDir = resolveLayerManifestDirectory(accelVKDir: accelVKDir) {
-            let existingPath = (userEnv["VK_ADD_LAYER_PATH"] ?? env["VK_ADD_LAYER_PATH"] ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if existingPath.isEmpty {
-                env["VK_ADD_LAYER_PATH"] = manifestDir
-            } else {
-                let parts = existingPath.split(separator: ":").map(String.init)
-                if !parts.contains(manifestDir) {
-                    env["VK_ADD_LAYER_PATH"] = "\(manifestDir):\(existingPath)"
-                }
-            }
+            env["VK_ADD_LAYER_PATH"] = HUDLayerEnvironment.merge(
+                env["VK_ADD_LAYER_PATH"], userEnv["VK_ADD_LAYER_PATH"], manifestDir
+            )
         }
-
-        let existingLayers = (userEnv["VK_INSTANCE_LAYERS"] ?? env["VK_INSTANCE_LAYERS"] ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if existingLayers.isEmpty {
-            env["VK_INSTANCE_LAYERS"] = layerName
-        } else {
-            let parts = existingLayers.split(separator: ":").map(String.init)
-            if !parts.contains(layerName) {
-                env["VK_INSTANCE_LAYERS"] = "\(existingLayers):\(layerName)"
-            }
-        }
+        env["VK_INSTANCE_LAYERS"] = HUDLayerEnvironment.merge(
+            env["VK_INSTANCE_LAYERS"], userEnv["VK_INSTANCE_LAYERS"], layerName
+        )
 
         let userCustomConfig = userEnv["VK_LAYER_MESA_OVERLAY_CONFIG"]?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

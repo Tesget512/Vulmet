@@ -38,6 +38,8 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
     public var waitSwapchainSeconds: Double?
     public var profile: AutomationProfileConfig
     public var fsr4: FSR4Config?
+    public var hudBackend: HUDBackend?
+    public var hudPreset: MangoHUDPreset?
     public var hudMode: HUDDisplayMode?
     public var hudCorner: HUDCorner?
     public var virtualGamepadMode: VirtualGamepadMode?
@@ -69,6 +71,8 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         waitSwapchainSeconds: Double? = nil,
         profile: AutomationProfileConfig = AutomationProfileConfig(),
         fsr4: FSR4Config? = nil,
+        hudBackend: HUDBackend? = nil,
+        hudPreset: MangoHUDPreset? = nil,
         hudMode: HUDDisplayMode? = nil,
         hudCorner: HUDCorner? = nil,
         virtualGamepadMode: VirtualGamepadMode? = nil,
@@ -99,6 +103,8 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         self.waitSwapchainSeconds = waitSwapchainSeconds
         self.profile = profile
         self.fsr4 = fsr4
+        self.hudBackend = hudBackend
+        self.hudPreset = hudPreset
         self.hudMode = hudMode
         self.hudCorner = hudCorner
         self.virtualGamepadMode = virtualGamepadMode
@@ -110,6 +116,7 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
 
 public enum VulmetCLICommand: Equatable, Sendable {
     case version(json: Bool)
+    case hudStatus(json: Bool)
     case status(json: Bool)
     case doctor(json: Bool)
     case libraryList(json: Bool)
@@ -159,6 +166,7 @@ public enum VulmetCLICommand: Equatable, Sendable {
       vulmet-cli fsr4 scan <game-dir-or-exe> [--accelvk-dir <dir>] [--json]
       vulmet-cli fsr4 apply <game-dir-or-exe> [--fsr4-model <auto|fp8|int8|int8_lite|int8_rdna2>] [--fsr4-watermark|--no-fsr4-watermark] [--optiscaler-input <auto|dlss|xess|fsr>] [--optiscaler-proxy <dxgi|winmm|version|dbghelp>] [--optiscaler-overlay-menu|--no-optiscaler-overlay-menu] [--optiscaler-dxgi <auto|on|off>] [--amdxcffx-file <path>] [--accelvk-dir <dir>] [--json]
       vulmet-cli fsr4 restore <game-dir-or-exe> [--json]
+      vulmet-cli hud status [--json]
       vulmet-cli gamepad status [--state <path>] [--virtual-gamepad-dir <dir>] [--json]
       vulmet-cli gamepad reset [--state <path>] [--disconnected] [--json]
       vulmet-cli gamepad press <BTN|WAIT:ms...> [--state <path>] [--hold-ms <ms>] [--gap-ms <ms>] [--json]
@@ -187,6 +195,7 @@ public enum VulmetCLICommand: Equatable, Sendable {
       --optiscaler-input <auto|dlss|xess|fsr>               --optiscaler-proxy <dxgi|winmm|version|dbghelp>
       --optiscaler-overlay-menu  --no-optiscaler-overlay-menu --optiscaler-dxgi <auto|on|off>
       --amdxcffx-file <path>
+      --hud-backend <off|mangohud|mesa>                     --hud-preset <minimal|horizontal|detailed|custom>
       --hud <off|compact|detailed>                          --hud-corner <top-left|top-right|bottom-right|bottom-left>
       --telemetry-csv <path>     --telemetry-interval <s>   --circuit-breaker
       --no-sync-gpu-reg          --no-cold-warmup           --ensure-steam-host
@@ -211,6 +220,9 @@ public enum VulmetCLICommand: Equatable, Sendable {
             return .version(json: try parseFlagOnly(rest, flag: "--json"))
         case "status":
             return .status(json: try parseFlagOnly(rest, flag: "--json"))
+        case "hud":
+            guard rest.first == "status" else { throw VulmetCLICommandError.usage("Expected hud status [--json]") }
+            return .hudStatus(json: try parseFlagOnly(Array(rest.dropFirst()), flag: "--json"))
         case "doctor":
             return .doctor(json: try parseFlagOnly(rest, flag: "--json"))
         case "library":
@@ -638,6 +650,18 @@ public enum VulmetCLICommand: Equatable, Sendable {
                 cfg.optiScalerDxgiSpoof = m
                 opts.fsr4 = cfg
                 i += 2
+            case "--hud-backend":
+                guard i + 1 < args.count, let value = HUDBackend(rawValue: args[i + 1].lowercased()) else {
+                    throw VulmetCLICommandError.usage("Expected --hud-backend off|mangohud|mesa")
+                }
+                opts.hudBackend = value
+                i += 2
+            case "--hud-preset":
+                guard i + 1 < args.count, let value = MangoHUDPreset(rawValue: args[i + 1].lowercased()) else {
+                    throw VulmetCLICommandError.usage("Expected --hud-preset minimal|horizontal|detailed|custom")
+                }
+                opts.hudPreset = value
+                i += 2
             case "--hud":
                 guard i + 1 < args.count, let m = HUDDisplayMode.fromPersisted(args[i + 1]) else {
                     throw VulmetCLICommandError.usage("Invalid value for --hud (expected: off|compact|detailed)")
@@ -689,6 +713,12 @@ public enum VulmetCLICommand: Equatable, Sendable {
             }
         } else if opts.target == nil {
             throw VulmetCLICommandError.usage("Missing <query> target")
+        }
+        if opts.hudPreset != nil && (opts.hudBackend ?? .mangohud) != .mangohud {
+            throw VulmetCLICommandError.usage("--hud-preset requires MangoHud")
+        }
+        if opts.hudMode != nil && (opts.hudPreset != nil || opts.hudBackend != nil) {
+            throw VulmetCLICommandError.usage("Use either legacy --hud or --hud-backend/--hud-preset")
         }
         return (opts, json)
     }

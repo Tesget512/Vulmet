@@ -22,6 +22,8 @@ public enum VulmetDefaults {
         // Safe to remove once pre-Vulmet preferences are no longer supported.
         public static let legacyManagedSteamPrefixPath = "port86.managedSteamPrefixPath"
 
+        public static let hudBackend = "vulmet.hud.backend"
+        public static let mangoHUD = "vulmet.hud.mangohud"
         public static let hudGlobalMode = "vulmet.hud.globalMode"
         // Legacy compatibility: preserves Performance HUD mode across Port86 -> Vulmet upgrade.
         // Safe to remove once pre-Vulmet preferences are no longer supported.

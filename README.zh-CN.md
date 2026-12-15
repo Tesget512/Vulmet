@@ -72,6 +72,14 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
 
 如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.3.0`。
 
+### MangoHud Vulkan 性能浮层
+
+Vulmet 在打包时内置可选的 x86_64 MangoHud Layer；上游 dylib 不存入本仓库。默认从 `../MangoHud-macOS/dist/MangoHud-macos-layer/explicit_layer.d/` 读取。构建时可用 `MANGOHUD_LAYER_DIR` 指定其他可信组件包或 `explicit_layer.d` 目录，并用 `MANGOHUD_LICENSE` 指定对应许可文件。
+
+设置 > 性能浮层可选择关闭、MangoHud（推荐）或 Mesa Overlay。MangoHud 样式由应用与 CLI 共用。`vulmet-cli hud status --json` 可查看当前使用内置组件还是用户覆盖版本；启动支持 `--hud-backend off|mangohud|mesa` 与 `--hud-preset minimal|horizontal|detailed|custom`，旧版 `--hud` 参数仍用于 Mesa Overlay。用户覆盖组件位于 `~/Library/Application Support/Vulmet/Layers/MangoHud/override/explicit_layer.d/`，可在高级组件区域恢复内置版本。
+
+界面仅提供 macOS MangoHud 采集器支持的指标；当前硬件未上报的值会保持隐藏。
+
 ### CLI 控制与自动化测试调试接口
 
 `Vulmet.app` 内置签名命令行控制器 `/Applications/Vulmet.app/Contents/MacOS/vulmet-cli`，同时为 GUI 提供自动化调试环境变量钩子：
