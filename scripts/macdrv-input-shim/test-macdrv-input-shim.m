@@ -12,9 +12,26 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+typedef BOOL (*scale_devmode_fn)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, BOOL);
+typedef BOOL (*scale_rcwork_fn)(int32_t[4], uint32_t, uint32_t, uint32_t, uint32_t, BOOL);
+typedef uint32_t (*adj_logpixels_fn)(uint32_t, int, int, BOOL);
+
+#define DEVMODEW_SIZE 220u
+#define DEVMODEW_OFF_DMSIZE 0x44u
+#define DEVMODEW_OFF_POS_X 0x4cu
+#define DEVMODEW_OFF_POS_Y 0x50u
+#define DEVMODEW_OFF_WIDTH 0xacu
+#define DEVMODEW_OFF_HEIGHT 0xb0u
+#define COMPACT_DEVMODEW_SIZE 0x74u
+#define COMPACT_DEVMODEW_OFF_WIDTH 0x64u
+#define COMPACT_DEVMODEW_OFF_HEIGHT 0x68u
 
 /* Mock NSEvent carrying deterministic CGEventRef, deltaX/Y, timestamp, and button info. */
 @interface MockMouseEvent : NSObject {
@@ -253,6 +270,84 @@ int main(void) {
         [ctrl handleMouseMove:(NSEvent *)eUnpin2];
         check_cond(approx(ctrl.lastDeliveredLocation.x, 920.0, 0.05) && approx(ctrl.lastDeliveredLocation.y, 510.0, 0.05),
                    "coherent_unpin_exits_smoothly", "two coherent OS pointer moves did not cleanly exit pinned mode");
+
+        /* 10. Per-process RetinaMode DEVMODEW / rc_work / LogPixels scaling helpers */
+        scale_devmode_fn scaleDevMode = (scale_devmode_fn)dlsym(RTLD_DEFAULT, "vulmet_scale_devmode_if_retina_oversized");
+        scale_rcwork_fn scaleRcWork = (scale_rcwork_fn)dlsym(RTLD_DEFAULT, "vulmet_scale_rcwork_if_retina_oversized");
+        adj_logpixels_fn adjLogPixels = (adj_logpixels_fn)dlsym(RTLD_DEFAULT, "vulmet_adjusted_logpixels_for_override");
+        check_cond(scaleDevMode != NULL && scaleRcWork != NULL && adjLogPixels != NULL,
+                   "retina_override_helpers_exported", "expected helper symbols from libvulmet_macdrv_input.dylib");
+
+        if (scaleDevMode && scaleRcWork && adjLogPixels) {
+            uint8_t dm[DEVMODEW_SIZE];
+            memset(dm, 0, sizeof(dm));
+            uint16_t dmSize = DEVMODEW_SIZE;
+            uint32_t w = 3360, h = 1890;
+            int32_t px = 0, py = 0;
+            memcpy(dm + DEVMODEW_OFF_DMSIZE, &dmSize, 2);
+            memcpy(dm + DEVMODEW_OFF_WIDTH, &w, 4);
+            memcpy(dm + DEVMODEW_OFF_HEIGHT, &h, 4);
+            memcpy(dm + DEVMODEW_OFF_POS_X, &px, 4);
+            memcpy(dm + DEVMODEW_OFF_POS_Y, &py, 4);
+
+            BOOL didScale = scaleDevMode(dm, DEVMODEW_SIZE, 1680, 945, 3360, 1890, NO);
+            memcpy(&w, dm + DEVMODEW_OFF_WIDTH, 4);
+            memcpy(&h, dm + DEVMODEW_OFF_HEIGHT, 4);
+            check_cond(didScale && w == 1680 && h == 945,
+                       "devmode_retina_3360x1890_halved_to_1680x945", "expected 3360x1890 -> 1680x945");
+
+            /* Compact 116-byte Wine registry Current/Physical/Registry DEVMODEW slice. */
+            uint8_t compactDm[COMPACT_DEVMODEW_SIZE];
+            memset(compactDm, 0, sizeof(compactDm));
+            w = 3360; h = 1890;
+            memcpy(compactDm + COMPACT_DEVMODEW_OFF_WIDTH, &w, 4);
+            memcpy(compactDm + COMPACT_DEVMODEW_OFF_HEIGHT, &h, 4);
+            BOOL didScaleCompact = scaleDevMode(compactDm, COMPACT_DEVMODEW_SIZE, 1680, 945, 3360, 1890, NO);
+            memcpy(&w, compactDm + COMPACT_DEVMODEW_OFF_WIDTH, 4);
+            memcpy(&h, compactDm + COMPACT_DEVMODEW_OFF_HEIGHT, 4);
+            check_cond(didScaleCompact && w == 1680 && h == 945,
+                       "compact_devmode_retina_3360x1890_halved_to_1680x945", "expected compact 3360x1890 -> 1680x945");
+
+            /* Compact 148-byte (0x94) Wine registry DEVMODEW slice (full tail starting at dmFields). */
+            uint8_t compactDm148[0x94];
+            memset(compactDm148, 0, sizeof(compactDm148));
+            w = 3360; h = 1890;
+            memcpy(compactDm148 + COMPACT_DEVMODEW_OFF_WIDTH, &w, 4);
+            memcpy(compactDm148 + COMPACT_DEVMODEW_OFF_HEIGHT, &h, 4);
+            BOOL didScaleCompact148 = scaleDevMode(compactDm148, sizeof(compactDm148), 1680, 945, 3360, 1890, NO);
+            memcpy(&w, compactDm148 + COMPACT_DEVMODEW_OFF_WIDTH, 4);
+            memcpy(&h, compactDm148 + COMPACT_DEVMODEW_OFF_HEIGHT, 4);
+            check_cond(didScaleCompact148 && w == 1680 && h == 945,
+                       "compact_devmode_148b_retina_3360x1890_halved_to_1680x945", "expected 148b compact 3360x1890 -> 1680x945");
+
+            /* Already logical 1680x945 must NOT be double-halved. */
+            BOOL didScaleAgain = scaleDevMode(dm, DEVMODEW_SIZE, 1680, 945, 3360, 1890, NO);
+            memcpy(&w, dm + DEVMODEW_OFF_WIDTH, 4);
+            memcpy(&h, dm + DEVMODEW_OFF_HEIGHT, 4);
+            check_cond(!didScaleAgain && w == 1680 && h == 945,
+                       "devmode_logical_1680x945_not_double_halved", "1680x945 must stay 1680x945");
+
+            /* Non-HiDPI 1x display (1920x1080 logical & pixel) must be untouched. */
+            w = 1920; h = 1080;
+            memcpy(dm + DEVMODEW_OFF_WIDTH, &w, 4);
+            memcpy(dm + DEVMODEW_OFF_HEIGHT, &h, 4);
+            BOOL didScale1x = scaleDevMode(dm, DEVMODEW_SIZE, 1920, 1080, 1920, 1080, YES);
+            check_cond(!didScale1x, "devmode_1x_display_untouched", "1x display must not be halved");
+
+            /* rc_work (0, 50)-(3360, 1890) scales to (0, 25)-(1680, 945). */
+            int32_t rc[4] = {0, 50, 3360, 1890};
+            BOOL didScaleRc = scaleRcWork(rc, 1680, 945, 3360, 1890, YES);
+            check_cond(didScaleRc && rc[0] == 0 && rc[1] == 25 && rc[2] == 1680 && rc[3] == 945,
+                       "rcwork_retina_halved_cleanly", "expected (0,25)-(1680,945)");
+
+            /* LogPixels drops >=144 -> 96 only when per-process override switches Retina Y -> N. */
+            check_cond(adjLogPixels(144, 1, 0, YES) == 96 &&
+                       adjLogPixels(192, 1, 0, YES) == 96 &&
+                       adjLogPixels(120, 1, 0, YES) == 120 &&
+                       adjLogPixels(144, 1, 1, NO) == 144 &&
+                       adjLogPixels(144, 0, 0, NO) == 144,
+                       "logpixels_per_process_override_semantics", "unexpected LogPixels adjustment");
+        }
 
         printf("Total failures: %d\n", g_failures);
         return g_failures == 0 ? 0 : 1;

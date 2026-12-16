@@ -267,6 +267,10 @@ if [ -x "$REPO_ROOT/scripts/macdrv-input-shim/build-macdrv-input-shim.sh" ]; the
      && [ -f "$MACDRV_SHIM_OUT/libvulmet_macdrv_input.dylib" ]; then
     mkdir -p "$APP_BUNDLE/Contents/Resources/MacDrvInputShim"
     cp -p "$MACDRV_SHIM_OUT/libvulmet_macdrv_input.dylib" "$APP_BUNDLE/Contents/Resources/MacDrvInputShim/libvulmet_macdrv_input.dylib"
+    SHIM_VER="$(sed -n 's/^BUILD_VERSION="\([^"]*\)"/\1/p' "$REPO_ROOT/scripts/macdrv-input-shim/build-macdrv-input-shim.sh" | head -n 1)"
+    if [ -n "$SHIM_VER" ]; then
+      printf '%s\n' "$SHIM_VER" > "$APP_BUNDLE/Contents/Resources/MacDrvInputShim/version.txt"
+    fi
   fi
 fi
 # Bundle virtual XInput gamepad DLLs for automated testing if build script & llvm-mingw are available (never committed to Git).

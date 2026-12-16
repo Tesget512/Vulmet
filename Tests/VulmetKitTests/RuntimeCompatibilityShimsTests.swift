@@ -64,6 +64,18 @@ final class RuntimeCompatibilityShimsTests: XCTestCase {
             canonical(dylibURL.path)
         )
 
+        // When the active app bundle ships a strictly newer version, prefer it over a stale managed layer.
+        let newerBundle = tempRoot.appendingPathComponent("Newer.app", isDirectory: true)
+        let bundledDir = newerBundle.appendingPathComponent("Contents/Resources/\(MacDrvInputShim.layerFolderName)", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundledDir, withIntermediateDirectories: true)
+        let bundledDylib = bundledDir.appendingPathComponent(MacDrvInputShim.dylibFileName)
+        try Data("dylib-v1.2.0".utf8).write(to: bundledDylib)
+        try Data("v1.2.0\n".utf8).write(to: bundledDir.appendingPathComponent("version.txt"))
+        XCTAssertEqual(
+            canonical(MacDrvInputShim.resolveDylibPath(supportDir: supportDir, bundleURL: newerBundle)),
+            canonical(bundledDylib.path)
+        )
+
         XCTAssertEqual(
             MacDrvInputShim.mergeDYLDInsertLibraries(existing: nil, dylibPath: dylibURL.path),
             dylibURL.path

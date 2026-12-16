@@ -93,6 +93,25 @@ public enum MacDrvInputShim {
 
     private struct LayerCurrentPointer: Decodable {
         let path: String
+        let version: String?
+    }
+
+    private static func compareVersions(_ lhs: String, _ rhs: String) -> Int {
+        func components(_ raw: String) -> [Int] {
+            raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+                .split(separator: ".")
+                .map { Int($0) ?? 0 }
+        }
+        let a = components(lhs)
+        let b = components(rhs)
+        let count = max(a.count, b.count)
+        for i in 0..<count {
+            let av = i < a.count ? a[i] : 0
+            let bv = i < b.count ? b[i] : 0
+            if av != bv { return av < bv ? -1 : 1 }
+        }
+        return 0
     }
 
     public static func isDisabled(baseEnv: [String: String], userEnv: [String: String]) -> Bool {
@@ -113,6 +132,15 @@ public enum MacDrvInputShim {
             return fileManager.fileExists(atPath: p) ? p : nil
         }
 
+        let activeBundleDir = bundleURL.appendingPathComponent("Contents/Resources/\(layerFolderName)", isDirectory: true)
+        var activeBundleHit: (path: String, version: String?)? = nil
+        if let hit = candidateIn(activeBundleDir) {
+            let verURL = activeBundleDir.appendingPathComponent("version.txt")
+            let ver = (try? String(contentsOf: verURL, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            activeBundleHit = (hit, ver?.isEmpty == false ? ver : nil)
+        }
+
         let layerRoot = supportDir
             .appendingPathComponent("Layers", isDirectory: true)
             .appendingPathComponent(layerFolderName, isDirectory: true)
@@ -120,6 +148,12 @@ public enum MacDrvInputShim {
         if let data = try? Data(contentsOf: currentJSON),
            let pointer = try? JSONDecoder().decode(LayerCurrentPointer.self, from: data),
            let hit = candidateIn(URL(fileURLWithPath: pointer.path, isDirectory: true)) {
+            if let activeBundleHit,
+               let bundledVer = activeBundleHit.version,
+               let managedVer = pointer.version,
+               compareVersions(bundledVer, managedVer) > 0 {
+                return activeBundleHit.path
+            }
             return hit
         }
 
@@ -130,19 +164,22 @@ public enum MacDrvInputShim {
         ) {
             for entry in entries.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
                 if let hit = candidateIn(entry) {
+                    if let activeBundleHit,
+                       let bundledVer = activeBundleHit.version,
+                       compareVersions(bundledVer, entry.lastPathComponent) > 0 {
+                        return activeBundleHit.path
+                    }
                     return hit
                 }
             }
         }
 
-        let bundledCandidates = [
-            bundleURL.appendingPathComponent("Contents/Resources/\(layerFolderName)", isDirectory: true),
-            URL(fileURLWithPath: "/Applications/Vulmet.app/Contents/Resources/\(layerFolderName)", isDirectory: true),
-        ]
-        for candidate in bundledCandidates {
-            if let hit = candidateIn(candidate) {
-                return hit
-            }
+        if let activeBundleHit {
+            return activeBundleHit.path
+        }
+        let installedBundleDir = URL(fileURLWithPath: "/Applications/Vulmet.app/Contents/Resources/\(layerFolderName)", isDirectory: true)
+        if let fallbackHit = candidateIn(installedBundleDir) {
+            return fallbackHit
         }
         return nil
     }

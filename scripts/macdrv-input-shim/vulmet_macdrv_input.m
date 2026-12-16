@@ -1,5 +1,5 @@
 /*
- * Vulmet macOS Wine Input Compatibility Shim (libvulmet_macdrv_input.dylib)
+ * Vulmet macOS Wine Input & Per-Process Retina Compatibility Shim (libvulmet_macdrv_input.dylib)
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  *
@@ -18,20 +18,37 @@
  *   virtual pointer never snaps back to rawPt near window edges.
  * - Keeps clamped virtual coordinates strictly inside both CG clip rects and AppKit
  *   non-flipped contentRect hit-tests (NSMouseInRect) for RetinaMode=Y and RetinaMode=N.
+ *
+ * Per-process RetinaMode support (AppDefaults\<exe>\Mac Driver\RetinaMode):
+ * - Upstream winemac.drv reads RetinaMode only from global HKCU\Software\Wine\Mac Driver.
+ * - Rebinds winemac.so and win32u.so GOT entries for NtOpenKeyEx / NtQueryValueKey so
+ *   HKCU\Software\Wine\AppDefaults\<exe>\Mac Driver\RetinaMode overrides RetinaMode per
+ *   process (including games spawned via Steam.exe -applaunch inside a RetinaMode=Y prefix).
+ * - When a process overrides RetinaMode to N inside a RetinaMode=Y desktop, scales only
+ *   that process's win32u.so display cache reads (Current/Physical/Registry/Modes/rc_work)
+ *   and >=144 LogPixels down to logical 1x / 96 DPI so the window fills the HiDPI display
+ *   cleanly via native macOS 2x upscaling without shifting cursor coordinates or clipping.
  */
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <ctype.h>
 #include <dlfcn.h>
 #include <math.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 static BOOL g_hooksInstalled = NO;
@@ -640,9 +657,758 @@ static void try_install_hooks(void) {
     pthread_mutex_unlock(&g_installLock);
 }
 
+/* ============================================================================
+ * Per-Process AppDefaults\<exe>\Mac Driver\RetinaMode & Display Cache Scaling
+ * ============================================================================ */
+
+typedef struct {
+    uint16_t Length;
+    uint16_t MaximumLength;
+    uint32_t _pad;
+    uint16_t *Buffer;
+} vulmet_unicode_string_t;
+
+typedef struct {
+    uint32_t Length;
+    uint32_t _pad;
+    void *RootDirectory;
+    vulmet_unicode_string_t *ObjectName;
+    uint32_t Attributes;
+    uint32_t _pad2;
+    void *SecurityDescriptor;
+    void *SecurityQualityOfService;
+} vulmet_object_attributes_t;
+
+typedef struct {
+    uint32_t TitleIndex;
+    uint32_t Type;
+    uint32_t DataLength;
+    uint8_t Data[1];
+} vulmet_kv_partial_t;
+
+typedef int32_t (*nt_open_key_ex_fn)(void **key_handle, uint32_t access,
+                                     const vulmet_object_attributes_t *attr, uint32_t options);
+typedef int32_t (*nt_query_value_key_fn)(void *key_handle, const vulmet_unicode_string_t *value_name,
+                                         uint32_t info_class, void *info, uint32_t length,
+                                         uint32_t *result_length);
+typedef int32_t (*nt_close_fn)(void *handle);
+typedef void *(*rtl_get_current_peb_fn)(void);
+
+#define VULMET_STATUS_SUCCESS ((int32_t)0)
+#define VULMET_KEY_VALUE_PARTIAL_INFO 2u
+#define VULMET_REG_SZ 1u
+#define VULMET_REG_BINARY 3u
+#define VULMET_REG_DWORD 4u
+#define VULMET_KEY_READ 0x02000000u
+#define VULMET_DEVMODEW_SIZE 220u
+#define VULMET_DEVMODEW_OFF_DMSIZE 0x44u
+#define VULMET_DEVMODEW_OFF_POS_X 0x4cu
+#define VULMET_DEVMODEW_OFF_POS_Y 0x50u
+#define VULMET_DEVMODEW_OFF_WIDTH 0xacu
+#define VULMET_DEVMODEW_OFF_HEIGHT 0xb0u
+/* Wine stores Current/Physical/Registry as a compact 116-byte slice starting at dmFields (+0x48). */
+#define VULMET_COMPACT_DEVMODEW_SIZE 0x74u
+#define VULMET_COMPACT_DEVMODEW_OFF_POS_X 0x04u
+#define VULMET_COMPACT_DEVMODEW_OFF_POS_Y 0x08u
+#define VULMET_COMPACT_DEVMODEW_OFF_WIDTH 0x64u
+#define VULMET_COMPACT_DEVMODEW_OFF_HEIGHT 0x68u
+
+static pthread_mutex_t g_retinaLock = PTHREAD_MUTEX_INITIALIZER;
+static nt_open_key_ex_fn g_origNtOpenKeyEx = NULL;
+static nt_query_value_key_fn g_origNtQueryValueKey = NULL;
+static nt_close_fn g_ntClose = NULL;
+static rtl_get_current_peb_fn g_rtlGetCurrentPeb = NULL;
+
+static BOOL g_winemacRebound = NO;
+static BOOL g_win32uRebound = NO;
+
+static void *g_macdrvAppKey = NULL;
+static char g_macdrvAppExe[260] = {0};
+static void *g_hkcuRootHandle = NULL;
+
+#define VULMET_RCWORK_RING_SIZE 32
+static void *g_rcworkHandles[VULMET_RCWORK_RING_SIZE];
+static unsigned int g_rcworkNextSlot = 0;
+
+static BOOL g_retinaResolved = NO;
+static int g_containerRetina = 0;   /* 0 or 1 */
+static int g_effectiveRetina = 0;   /* 0 or 1 */
+static BOOL g_retinaOverrideActive = NO;
+static BOOL g_explorerPublishedRetina = NO;
+
+static BOOL utf16_equals_ascii_ci(const uint16_t *w, size_t wlen, const char *ascii) {
+    if (!w || !ascii) return NO;
+    size_t alen = strlen(ascii);
+    if (wlen != alen) return NO;
+    for (size_t i = 0; i < alen; i++) {
+        uint16_t wc = w[i];
+        if (wc > 0x7f) return NO;
+        if (tolower((unsigned char)wc) != tolower((unsigned char)ascii[i])) return NO;
+    }
+    return YES;
+}
+
+static BOOL utf16_ends_with_ascii_ci(const uint16_t *w, size_t wlen, const char *suffix) {
+    if (!w || !suffix) return NO;
+    size_t slen = strlen(suffix);
+    if (wlen < slen) return NO;
+    return utf16_equals_ascii_ci(w + (wlen - slen), slen, suffix);
+}
+
+static BOOL utf16_contains_ascii_ci(const uint16_t *w, size_t wlen, const char *needle) {
+    if (!w || !needle) return NO;
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || wlen < nlen) return NO;
+    for (size_t i = 0; i + nlen <= wlen; i++) {
+        if (utf16_equals_ascii_ci(w + i, nlen, needle)) return YES;
+    }
+    return NO;
+}
+
+static BOOL parse_retina_bool_utf16(const uint16_t *w, size_t wlen, int *outVal) {
+    if (!w || wlen == 0 || !outVal) return NO;
+    uint16_t c = w[0];
+    if (c == 'Y' || c == 'y' || c == 'T' || c == 't' || c == '1') {
+        *outVal = 1;
+        return YES;
+    }
+    if (c == 'N' || c == 'n' || c == 'F' || c == 'f' || c == '0') {
+        *outVal = 0;
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL query_host_display_geometry(uint32_t *outLogicalW, uint32_t *outLogicalH,
+                                        uint32_t *outPixelW, uint32_t *outPixelH) {
+    CGDirectDisplayID mainID = CGMainDisplayID();
+    CGRect bounds = CGDisplayBounds(mainID);
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return NO;
+    uint32_t lw = (uint32_t)llround(bounds.size.width);
+    uint32_t lh = (uint32_t)llround(bounds.size.height);
+    uint32_t pw = lw;
+    uint32_t ph = lh;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(mainID);
+    if (mode) {
+        size_t mpw = CGDisplayModeGetPixelWidth(mode);
+        size_t mph = CGDisplayModeGetPixelHeight(mode);
+        if (mpw > 0 && mph > 0) {
+            pw = (uint32_t)mpw;
+            ph = (uint32_t)mph;
+        }
+        CGDisplayModeRelease(mode);
+    }
+    if (outLogicalW) *outLogicalW = lw;
+    if (outLogicalH) *outLogicalH = lh;
+    if (outPixelW) *outPixelW = pw;
+    if (outPixelH) *outPixelH = ph;
+    return YES;
+}
+
+static BOOL extract_current_exe_basename(uint16_t *outBuf, size_t outCap, size_t *outLen) {
+    if (!outBuf || outCap < 2 || !outLen) return NO;
+    if (!g_rtlGetCurrentPeb) {
+        g_rtlGetCurrentPeb = (rtl_get_current_peb_fn)dlsym(RTLD_DEFAULT, "RtlGetCurrentPeb");
+    }
+    if (!g_rtlGetCurrentPeb) return NO;
+    uint8_t *peb = (uint8_t *)g_rtlGetCurrentPeb();
+    if (!peb) return NO;
+    /* Match winemac.so _macdrv_init: peb->ProcessParameters (+0x20)->ImagePathName.Buffer (+0x68). */
+    uint8_t *params = *(uint8_t **)(peb + 0x20);
+    if (!params) return NO;
+    const uint16_t *imgPath = *(const uint16_t **)(params + 0x68);
+    if (!imgPath) return NO;
+
+    const uint16_t *base = imgPath;
+    for (const uint16_t *p = imgPath; *p != 0; p++) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+    size_t len = 0;
+    while (base[len] != 0 && len + 1 < outCap) {
+        outBuf[len] = base[len];
+        len++;
+    }
+    outBuf[len] = 0;
+    *outLen = len;
+    return len > 0;
+}
+
+static BOOL query_retina_value_from_key(void *keyHandle, int *outRetina) {
+    if (!keyHandle || !outRetina || !g_origNtQueryValueKey) return NO;
+    static uint16_t kRetinaModeW[] = {'R','e','t','i','n','a','M','o','d','e',0};
+    vulmet_unicode_string_t name = {
+        .Length = 20,
+        .MaximumLength = 22,
+        ._pad = 0,
+        .Buffer = kRetinaModeW
+    };
+    uint8_t buf[256];
+    uint32_t resLen = 0;
+    int32_t st = g_origNtQueryValueKey(keyHandle, &name, VULMET_KEY_VALUE_PARTIAL_INFO,
+                                       buf, sizeof(buf), &resLen);
+    if (st != VULMET_STATUS_SUCCESS || resLen <= 12) return NO;
+    const vulmet_kv_partial_t *kv = (const vulmet_kv_partial_t *)buf;
+    if (kv->DataLength < 2) return NO;
+    return parse_retina_bool_utf16((const uint16_t *)kv->Data, kv->DataLength / 2, outRetina);
+}
+
+static void resolve_retina_from_hkcu_if_needed(void) {
+    if (g_retinaResolved) return;
+    if (!g_hkcuRootHandle || !g_origNtOpenKeyEx || !g_origNtQueryValueKey) return;
+    if (!g_ntClose) {
+        g_ntClose = (nt_close_fn)dlsym(RTLD_DEFAULT, "NtClose");
+    }
+
+    uint16_t exeW[260];
+    size_t exeLen = 0;
+    BOOL hasExe = extract_current_exe_basename(exeW, 260, &exeLen);
+
+    /* Query global HKCU\Software\Wine\Mac Driver\RetinaMode */
+    int containerVal = 0;
+    {
+        const char *globalSub = "Software\\Wine\\Mac Driver";
+        uint16_t subW[64];
+        size_t slen = strlen(globalSub);
+        for (size_t i = 0; i <= slen; i++) subW[i] = (uint16_t)(unsigned char)globalSub[i];
+        vulmet_unicode_string_t ustr = { (uint16_t)(slen * 2), (uint16_t)((slen + 1) * 2), 0, subW };
+        vulmet_object_attributes_t oa;
+        memset(&oa, 0, sizeof(oa));
+        oa.Length = sizeof(oa);
+        oa.RootDirectory = g_hkcuRootHandle;
+        oa.ObjectName = &ustr;
+        void *hGlobal = NULL;
+        if (g_origNtOpenKeyEx(&hGlobal, VULMET_KEY_READ, &oa, 0) == VULMET_STATUS_SUCCESS && hGlobal) {
+            (void)query_retina_value_from_key(hGlobal, &containerVal);
+            if (g_ntClose) g_ntClose(hGlobal);
+        }
+    }
+
+    int effectiveVal = containerVal;
+    BOOL overrideActive = NO;
+    if (hasExe) {
+        const char *prefix = "Software\\Wine\\AppDefaults\\";
+        const char *suffix = "\\Mac Driver";
+        size_t plen = strlen(prefix);
+        size_t sfxlen = strlen(suffix);
+        if (plen + exeLen + sfxlen + 1 < 512) {
+            uint16_t appSubW[512];
+            size_t pos = 0;
+            for (size_t i = 0; i < plen; i++) appSubW[pos++] = (uint16_t)(unsigned char)prefix[i];
+            for (size_t i = 0; i < exeLen; i++) appSubW[pos++] = exeW[i];
+            for (size_t i = 0; i < sfxlen; i++) appSubW[pos++] = (uint16_t)(unsigned char)suffix[i];
+            appSubW[pos] = 0;
+            vulmet_unicode_string_t ustr = { (uint16_t)(pos * 2), (uint16_t)((pos + 1) * 2), 0, appSubW };
+            vulmet_object_attributes_t oa;
+            memset(&oa, 0, sizeof(oa));
+            oa.Length = sizeof(oa);
+            oa.RootDirectory = g_hkcuRootHandle;
+            oa.ObjectName = &ustr;
+            void *hApp = NULL;
+            if (g_origNtOpenKeyEx(&hApp, VULMET_KEY_READ, &oa, 0) == VULMET_STATUS_SUCCESS && hApp) {
+                int appVal = 0;
+                if (query_retina_value_from_key(hApp, &appVal)) {
+                    effectiveVal = appVal;
+                    overrideActive = YES;
+                }
+                if (g_ntClose) g_ntClose(hApp);
+            }
+        }
+    }
+
+    g_containerRetina = containerVal;
+    g_effectiveRetina = effectiveVal;
+    g_retinaOverrideActive = overrideActive;
+    g_retinaResolved = YES;
+    if (overrideActive) {
+        char exeA[260];
+        size_t n = exeLen < 259 ? exeLen : 259;
+        for (size_t i = 0; i < n; i++) exeA[i] = (exeW[i] < 128) ? (char)exeW[i] : '?';
+        exeA[n] = '\0';
+        shim_log("resolved AppDefaults RetinaMode early via HKCU for %s: container=%c effective=%c",
+                 exeA, containerVal ? 'Y' : 'N', effectiveVal ? 'Y' : 'N');
+    }
+}
+
+static void record_rcwork_handle(void *h) {
+    if (!h) return;
+    pthread_mutex_lock(&g_retinaLock);
+    g_rcworkHandles[g_rcworkNextSlot % VULMET_RCWORK_RING_SIZE] = h;
+    g_rcworkNextSlot++;
+    pthread_mutex_unlock(&g_retinaLock);
+}
+
+static BOOL is_rcwork_handle(void *h) {
+    if (!h) return NO;
+    BOOL found = NO;
+    pthread_mutex_lock(&g_retinaLock);
+    for (unsigned int i = 0; i < VULMET_RCWORK_RING_SIZE; i++) {
+        if (g_rcworkHandles[i] == h) {
+            found = YES;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_retinaLock);
+    return found;
+}
+
+/* Exposed helpers for deterministic unit tests (also used internally by win32u NtQueryValueKey hook). */
+__attribute__((visibility("default")))
+BOOL vulmet_scale_devmode_if_retina_oversized(uint8_t *dm, uint32_t dmLen,
+                                              uint32_t logicalW, uint32_t logicalH,
+                                              uint32_t pixelW, uint32_t pixelH,
+                                              BOOL forceHalve) {
+    if (!dm || dmLen < VULMET_COMPACT_DEVMODEW_SIZE || logicalW == 0 || logicalH == 0) return NO;
+    if (pixelW < logicalW * 2u - 4u || pixelH < logicalH * 2u - 4u) return NO;
+
+    uint32_t offPosX = 0, offPosY = 0, offW = 0, offH = 0;
+    if (dmLen >= VULMET_DEVMODEW_SIZE) {
+        uint16_t dmSize = 0;
+        memcpy(&dmSize, dm + VULMET_DEVMODEW_OFF_DMSIZE, sizeof(dmSize));
+        if (dmSize != VULMET_DEVMODEW_SIZE) return NO;
+        offPosX = VULMET_DEVMODEW_OFF_POS_X;
+        offPosY = VULMET_DEVMODEW_OFF_POS_Y;
+        offW = VULMET_DEVMODEW_OFF_WIDTH;
+        offH = VULMET_DEVMODEW_OFF_HEIGHT;
+    } else if (dmLen >= VULMET_COMPACT_DEVMODEW_SIZE && dmLen < VULMET_DEVMODEW_SIZE) {
+        offPosX = VULMET_COMPACT_DEVMODEW_OFF_POS_X;
+        offPosY = VULMET_COMPACT_DEVMODEW_OFF_POS_Y;
+        offW = VULMET_COMPACT_DEVMODEW_OFF_WIDTH;
+        offH = VULMET_COMPACT_DEVMODEW_OFF_HEIGHT;
+    } else {
+        return NO;
+    }
+
+    uint32_t w = 0, h = 0;
+    int32_t px = 0, py = 0;
+    memcpy(&w, dm + offW, sizeof(w));
+    memcpy(&h, dm + offH, sizeof(h));
+    memcpy(&px, dm + offPosX, sizeof(px));
+    memcpy(&py, dm + offPosY, sizeof(py));
+
+    BOOL matchesPhysical = (w >= logicalW * 2u - 4u && w <= pixelW + 4u &&
+                            h >= logicalH * 2u - 4u && h <= pixelH + 4u);
+    BOOL oversizedEven = (w > logicalW && h > logicalH && (w % 2u) == 0u && (h % 2u) == 0u &&
+                          (w / 2u) <= logicalW && (h / 2u) <= logicalH);
+    if (!matchesPhysical && !(forceHalve && oversizedEven)) {
+        return NO;
+    }
+
+    w /= 2u;
+    h /= 2u;
+    px /= 2;
+    py /= 2;
+    memcpy(dm + offW, &w, sizeof(w));
+    memcpy(dm + offH, &h, sizeof(h));
+    memcpy(dm + offPosX, &px, sizeof(px));
+    memcpy(dm + offPosY, &py, sizeof(py));
+    return YES;
+}
+
+__attribute__((visibility("default")))
+BOOL vulmet_scale_rcwork_if_retina_oversized(int32_t rect[4],
+                                             uint32_t logicalW, uint32_t logicalH,
+                                             uint32_t pixelW, uint32_t pixelH,
+                                             BOOL explorerPublishedRetina) {
+    if (!rect || logicalW == 0 || logicalH == 0) return NO;
+    if (pixelW < logicalW * 2u - 4u || pixelH < logicalH * 2u - 4u) return NO;
+    int32_t w = rect[2] - rect[0];
+    int32_t h = rect[3] - rect[1];
+    if (!explorerPublishedRetina && (w <= (int32_t)logicalW && h <= (int32_t)logicalH)) {
+        return NO;
+    }
+    if (w <= 0 || h <= 0) return NO;
+    rect[0] /= 2;
+    rect[1] /= 2;
+    rect[2] /= 2;
+    rect[3] /= 2;
+    return YES;
+}
+
+__attribute__((visibility("default")))
+uint32_t vulmet_adjusted_logpixels_for_override(uint32_t rawDpi,
+                                                int containerRetina,
+                                                int effectiveRetina,
+                                                BOOL overrideActive) {
+    if (overrideActive && containerRetina == 1 && effectiveRetina == 0 && rawDpi >= 144u) {
+        return 96u;
+    }
+    return rawDpi;
+}
+
+static int32_t hooked_winemac_NtOpenKeyEx(void **key_handle, uint32_t access,
+                                          const vulmet_object_attributes_t *attr,
+                                          uint32_t options) {
+    int32_t st = g_origNtOpenKeyEx(key_handle, access, attr, options);
+    if (st == VULMET_STATUS_SUCCESS && key_handle && *key_handle && attr && attr->ObjectName &&
+        attr->ObjectName->Buffer && attr->ObjectName->Length > 0) {
+        size_t wlen = attr->ObjectName->Length / 2;
+        const uint16_t *wbuf = attr->ObjectName->Buffer;
+        if (attr->RootDirectory != NULL && utf16_ends_with_ascii_ci(wbuf, wlen, "\\Mac Driver")) {
+            pthread_mutex_lock(&g_retinaLock);
+            g_macdrvAppKey = *key_handle;
+            size_t exeChars = wlen - strlen("\\Mac Driver");
+            size_t n = exeChars < (sizeof(g_macdrvAppExe) - 1) ? exeChars : (sizeof(g_macdrvAppExe) - 1);
+            for (size_t i = 0; i < n; i++) {
+                g_macdrvAppExe[i] = (wbuf[i] < 128) ? (char)wbuf[i] : '?';
+            }
+            g_macdrvAppExe[n] = '\0';
+            pthread_mutex_unlock(&g_retinaLock);
+        }
+    }
+    return st;
+}
+
+static int32_t hooked_winemac_NtQueryValueKey(void *key_handle,
+                                              const vulmet_unicode_string_t *value_name,
+                                              uint32_t info_class, void *info,
+                                              uint32_t length, uint32_t *result_length) {
+    if (info_class == VULMET_KEY_VALUE_PARTIAL_INFO && value_name && value_name->Buffer &&
+        utf16_equals_ascii_ci(value_name->Buffer, value_name->Length / 2, "RetinaMode")) {
+        int32_t origStatus = g_origNtQueryValueKey(key_handle, value_name, info_class,
+                                                   info, length, result_length);
+        int containerVal = 0;
+        if (origStatus == VULMET_STATUS_SUCCESS && info && result_length && *result_length > 12) {
+            const vulmet_kv_partial_t *kv = (const vulmet_kv_partial_t *)info;
+            if (kv->DataLength >= 2) {
+                (void)parse_retina_bool_utf16((const uint16_t *)kv->Data, kv->DataLength / 2, &containerVal);
+            }
+        }
+
+        void *appKey = NULL;
+        char exeCopy[260] = {0};
+        pthread_mutex_lock(&g_retinaLock);
+        appKey = g_macdrvAppKey;
+        g_macdrvAppKey = NULL; /* Consume once during _macdrv_init */
+        strlcpy(exeCopy, g_macdrvAppExe, sizeof(exeCopy));
+        pthread_mutex_unlock(&g_retinaLock);
+
+        int appVal = containerVal;
+        BOOL hasOverride = NO;
+        if (appKey != NULL && appKey != key_handle) {
+            if (query_retina_value_from_key(appKey, &appVal)) {
+                hasOverride = YES;
+            }
+        }
+
+        pthread_mutex_lock(&g_retinaLock);
+        g_containerRetina = containerVal;
+        g_effectiveRetina = hasOverride ? appVal : containerVal;
+        g_retinaOverrideActive = hasOverride;
+        g_retinaResolved = YES;
+        pthread_mutex_unlock(&g_retinaLock);
+
+        if (hasOverride && info && length >= 16) {
+            vulmet_kv_partial_t *kv = (vulmet_kv_partial_t *)info;
+            kv->TitleIndex = 0;
+            kv->Type = VULMET_REG_SZ;
+            kv->DataLength = 4;
+            uint16_t ch = appVal ? (uint16_t)'Y' : (uint16_t)'N';
+            uint16_t nul = 0;
+            memcpy(kv->Data, &ch, 2);
+            memcpy(kv->Data + 2, &nul, 2);
+            if (result_length) *result_length = 16;
+            shim_log("AppDefaults RetinaMode override for %s: container=%c -> effective=%c",
+                     exeCopy[0] ? exeCopy : "<unknown>",
+                     containerVal ? 'Y' : 'N',
+                     appVal ? 'Y' : 'N');
+            return VULMET_STATUS_SUCCESS;
+        }
+        return origStatus;
+    }
+    return g_origNtQueryValueKey(key_handle, value_name, info_class, info, length, result_length);
+}
+
+static int32_t hooked_win32u_NtOpenKeyEx(void **key_handle, uint32_t access,
+                                         const vulmet_object_attributes_t *attr,
+                                         uint32_t options) {
+    int32_t st = g_origNtOpenKeyEx(key_handle, access, attr, options);
+    if (st == VULMET_STATUS_SUCCESS && key_handle && *key_handle && attr && attr->ObjectName &&
+        attr->ObjectName->Buffer && attr->ObjectName->Length > 0) {
+        size_t wlen = attr->ObjectName->Length / 2;
+        const uint16_t *wbuf = attr->ObjectName->Buffer;
+        /* Capture root HKCU handle (\Registry\User\S-1-5-...) for order-independent lookup. */
+        if (attr->RootDirectory == NULL && g_hkcuRootHandle == NULL &&
+            wlen > 17 && utf16_equals_ascii_ci(wbuf, 17, "\\Registry\\User\\S-")) {
+            BOOL hasSubkey = NO;
+            for (size_t i = 17; i < wlen; i++) {
+                if (wbuf[i] == '\\') { hasSubkey = YES; break; }
+            }
+            if (!hasSubkey) {
+                g_hkcuRootHandle = *key_handle;
+            }
+        }
+        /* Capture Wine monitor rc_work property key handles. */
+        if (utf16_contains_ascii_ci(wbuf, wlen, "{233a9ef3-afc4-4abd-b564-c32f21f1535b}\\0004")) {
+            record_rcwork_handle(*key_handle);
+        }
+    }
+    return st;
+}
+
+static int32_t hooked_win32u_NtQueryValueKey(void *key_handle,
+                                             const vulmet_unicode_string_t *value_name,
+                                             uint32_t info_class, void *info,
+                                             uint32_t length, uint32_t *result_length) {
+    int32_t st = g_origNtQueryValueKey(key_handle, value_name, info_class, info, length, result_length);
+    if (st != VULMET_STATUS_SUCCESS || info_class != VULMET_KEY_VALUE_PARTIAL_INFO || !info) {
+        return st;
+    }
+
+    const uint16_t *vbuf = (value_name && value_name->Buffer) ? value_name->Buffer : NULL;
+    size_t vlen = value_name ? (value_name->Length / 2) : 0;
+
+    BOOL isLogPixels = (vbuf && utf16_equals_ascii_ci(vbuf, vlen, "LogPixels"));
+    BOOL isSingleDevMode = (vbuf && (utf16_equals_ascii_ci(vbuf, vlen, "Current") ||
+                                     utf16_equals_ascii_ci(vbuf, vlen, "Physical") ||
+                                     utf16_equals_ascii_ci(vbuf, vlen, "Registry")));
+    BOOL isModesArray = (vbuf && utf16_equals_ascii_ci(vbuf, vlen, "Modes"));
+    BOOL isRcWork = (vlen == 0 && is_rcwork_handle(key_handle));
+
+    if (!isLogPixels && !isSingleDevMode && !isModesArray && !isRcWork) {
+        return st;
+    }
+
+    if (!g_retinaResolved) {
+        resolve_retina_from_hkcu_if_needed();
+    }
+    if (!g_retinaResolved || g_effectiveRetina != 0) {
+        return st;
+    }
+
+    vulmet_kv_partial_t *kv = (vulmet_kv_partial_t *)info;
+
+    if (isLogPixels && kv->Type == VULMET_REG_DWORD && kv->DataLength == 4) {
+        uint32_t dpi = 0;
+        memcpy(&dpi, kv->Data, 4);
+        uint32_t adj = vulmet_adjusted_logpixels_for_override(dpi, g_containerRetina,
+                                                              g_effectiveRetina, g_retinaOverrideActive);
+        if (adj != dpi) {
+            memcpy(kv->Data, &adj, 4);
+            shim_log("per-process logicalScale LogPixels adjusted %u -> %u", dpi, adj);
+        }
+        return st;
+    }
+
+    uint32_t logicalW = 0, logicalH = 0, pixelW = 0, pixelH = 0;
+    if (!query_host_display_geometry(&logicalW, &logicalH, &pixelW, &pixelH)) {
+        return st;
+    }
+    if (pixelW < logicalW * 2u - 4u || pixelH < logicalH * 2u - 4u) {
+        return st;
+    }
+
+    if (isSingleDevMode && kv->Type == VULMET_REG_BINARY && kv->DataLength >= VULMET_COMPACT_DEVMODEW_SIZE) {
+        if (vulmet_scale_devmode_if_retina_oversized(kv->Data, kv->DataLength,
+                                                     logicalW, logicalH, pixelW, pixelH, NO)) {
+            g_explorerPublishedRetina = YES;
+            uint32_t offW = (kv->DataLength < VULMET_DEVMODEW_SIZE)
+                ? VULMET_COMPACT_DEVMODEW_OFF_WIDTH : VULMET_DEVMODEW_OFF_WIDTH;
+            uint32_t offH = (kv->DataLength < VULMET_DEVMODEW_SIZE)
+                ? VULMET_COMPACT_DEVMODEW_OFF_HEIGHT : VULMET_DEVMODEW_OFF_HEIGHT;
+            uint32_t nw = 0, nh = 0;
+            memcpy(&nw, kv->Data + offW, 4);
+            memcpy(&nh, kv->Data + offH, 4);
+            shim_log("per-process logicalScale scaled DEVMODE(len=%u) -> %ux%u (logical=%ux%u pixel=%ux%u)",
+                     kv->DataLength, nw, nh, logicalW, logicalH, pixelW, pixelH);
+        }
+        return st;
+    }
+
+    if (isModesArray && kv->Type == VULMET_REG_BINARY && kv->DataLength >= VULMET_DEVMODEW_SIZE) {
+        uint32_t count = kv->DataLength / VULMET_DEVMODEW_SIZE;
+        BOOL anyPhysical = g_explorerPublishedRetina;
+        if (!anyPhysical) {
+            for (uint32_t i = 0; i < count; i++) {
+                uint8_t *dm = kv->Data + (size_t)i * VULMET_DEVMODEW_SIZE;
+                uint32_t w = 0, h = 0;
+                memcpy(&w, dm + VULMET_DEVMODEW_OFF_WIDTH, 4);
+                memcpy(&h, dm + VULMET_DEVMODEW_OFF_HEIGHT, 4);
+                if (w >= logicalW * 2u - 4u && w <= pixelW + 4u &&
+                    h >= logicalH * 2u - 4u && h <= pixelH + 4u) {
+                    anyPhysical = YES;
+                    break;
+                }
+            }
+        }
+        if (anyPhysical) {
+            uint32_t scaledCount = 0;
+            for (uint32_t i = 0; i < count; i++) {
+                uint8_t *dm = kv->Data + (size_t)i * VULMET_DEVMODEW_SIZE;
+                if (vulmet_scale_devmode_if_retina_oversized(dm, VULMET_DEVMODEW_SIZE,
+                                                             logicalW, logicalH, pixelW, pixelH, YES)) {
+                    scaledCount++;
+                }
+            }
+            if (scaledCount > 0) {
+                g_explorerPublishedRetina = YES;
+                shim_log("per-process logicalScale scaled %u/%u Retina mode(s) in Modes array",
+                         scaledCount, count);
+            }
+        }
+        return st;
+    }
+
+    if (isRcWork && kv->DataLength == 16) {
+        int32_t rect[4];
+        memcpy(rect, kv->Data, 16);
+        if (vulmet_scale_rcwork_if_retina_oversized(rect, logicalW, logicalH, pixelW, pixelH,
+                                                    g_explorerPublishedRetina)) {
+            memcpy(kv->Data, rect, 16);
+            shim_log("per-process logicalScale scaled rc_work (type=0x%x) -> (%d,%d)-(%d,%d)",
+                     kv->Type, rect[0], rect[1], rect[2], rect[3]);
+        }
+        return st;
+    }
+
+    return st;
+}
+
+typedef struct {
+    const char *symbolName;
+    void *replacement;
+    void **originalOut;
+} vulmet_rebind_entry_t;
+
+static void rebind_section_ptrs(const struct section_64 *sect, intptr_t slide,
+                                const struct nlist_64 *symtab, const char *strtab,
+                                const uint32_t *indirectSymtab,
+                                BOOL restoreReadOnly,
+                                const vulmet_rebind_entry_t *rebinds, size_t rebindCount) {
+    uint32_t *indirectIndices = (uint32_t *)(indirectSymtab + sect->reserved1);
+    void **ptrs = (void **)((uintptr_t)sect->addr + (uintptr_t)slide);
+    size_t ptrCount = (size_t)(sect->size / sizeof(void *));
+    size_t pageSize = (size_t)getpagesize();
+
+    for (size_t i = 0; i < ptrCount; i++) {
+        uint32_t symIndex = indirectIndices[i];
+        if (symIndex == INDIRECT_SYMBOL_ABS || symIndex == INDIRECT_SYMBOL_LOCAL ||
+            symIndex == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) {
+            continue;
+        }
+        uint32_t strOffset = symtab[symIndex].n_un.n_strx;
+        const char *symName = strtab + strOffset;
+        if (!symName || symName[0] == '\0') continue;
+
+        for (size_t r = 0; r < rebindCount; r++) {
+            if (strcmp(symName, rebinds[r].symbolName) == 0) {
+                if (rebinds[r].originalOut && *rebinds[r].originalOut == NULL) {
+                    *rebinds[r].originalOut = ptrs[i];
+                }
+                uintptr_t slotAddr = (uintptr_t)&ptrs[i];
+                uintptr_t pageAddr = slotAddr & ~(pageSize - 1);
+                kern_return_t kr = mach_vm_protect(mach_task_self(),
+                                                   (mach_vm_address_t)pageAddr,
+                                                   (mach_vm_size_t)pageSize,
+                                                   FALSE,
+                                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                if (kr == KERN_SUCCESS) {
+                    ptrs[i] = rebinds[r].replacement;
+                    if (restoreReadOnly) {
+                        (void)mach_vm_protect(mach_task_self(),
+                                              (mach_vm_address_t)pageAddr,
+                                              (mach_vm_size_t)pageSize,
+                                              FALSE,
+                                              VM_PROT_READ);
+                    }
+                } else {
+                    shim_log("mach_vm_protect failed for %s at %p (kr=%d)", symName, (void *)slotAddr, (int)kr);
+                }
+                break;
+            }
+        }
+    }
+}
+
+static void rebind_image_got(const struct mach_header *mh, intptr_t slide,
+                             const vulmet_rebind_entry_t *rebinds, size_t rebindCount) {
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+
+    const struct segment_command_64 *linkeditSeg = NULL;
+    const struct symtab_command *symtabCmd = NULL;
+    const struct dysymtab_command *dysymtabCmd = NULL;
+
+    uintptr_t cur = (uintptr_t)(mh64 + 1);
+    for (uint32_t i = 0; i < mh64->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, SEG_LINKEDIT) == 0) {
+                linkeditSeg = seg;
+            }
+        } else if (lc->cmd == LC_SYMTAB) {
+            symtabCmd = (const struct symtab_command *)lc;
+        } else if (lc->cmd == LC_DYSYMTAB) {
+            dysymtabCmd = (const struct dysymtab_command *)lc;
+        }
+        cur += lc->cmdsize;
+    }
+    if (!linkeditSeg || !symtabCmd || !dysymtabCmd || dysymtabCmd->nindirectsyms == 0) return;
+
+    uintptr_t linkeditBase = (uintptr_t)slide + (uintptr_t)linkeditSeg->vmaddr - (uintptr_t)linkeditSeg->fileoff;
+    const struct nlist_64 *symtab = (const struct nlist_64 *)(linkeditBase + symtabCmd->symoff);
+    const char *strtab = (const char *)(linkeditBase + symtabCmd->stroff);
+    const uint32_t *indirectSymtab = (const uint32_t *)(linkeditBase + dysymtabCmd->indirectsymoff);
+
+    cur = (uintptr_t)(mh64 + 1);
+    for (uint32_t i = 0; i < mh64->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            BOOL isDataConst = (strcmp(seg->segname, "__DATA_CONST") == 0);
+            if (strcmp(seg->segname, SEG_DATA) == 0 || isDataConst) {
+                const struct section_64 *sects = (const struct section_64 *)(seg + 1);
+                for (uint32_t j = 0; j < seg->nsects; j++) {
+                    uint32_t type = sects[j].flags & SECTION_TYPE;
+                    if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS) {
+                        rebind_section_ptrs(&sects[j], slide, symtab, strtab, indirectSymtab,
+                                            isDataConst,
+                                            rebinds, rebindCount);
+                    }
+                }
+            }
+        }
+        cur += lc->cmdsize;
+    }
+}
+
+static BOOL path_has_suffix(const char *path, const char *suffix) {
+    if (!path || !suffix) return NO;
+    size_t plen = strlen(path);
+    size_t slen = strlen(suffix);
+    if (plen < slen) return NO;
+    return strcmp(path + (plen - slen), suffix) == 0;
+}
+
+static void try_rebind_wine_image(const struct mach_header *mh, intptr_t slide) {
+    Dl_info dli;
+    if (dladdr(mh, &dli) == 0 || !dli.dli_fname) return;
+
+    if (!g_winemacRebound && path_has_suffix(dli.dli_fname, "/winemac.so")) {
+        vulmet_rebind_entry_t rebinds[] = {
+            { "_NtOpenKeyEx", (void *)hooked_winemac_NtOpenKeyEx, (void **)&g_origNtOpenKeyEx },
+            { "_NtQueryValueKey", (void *)hooked_winemac_NtQueryValueKey, (void **)&g_origNtQueryValueKey },
+        };
+        rebind_image_got(mh, slide, rebinds, 2);
+        g_winemacRebound = YES;
+        shim_log("rebound winemac.so GOT for per-process RetinaMode (origOpen=%p origQuery=%p)",
+                 (void *)g_origNtOpenKeyEx, (void *)g_origNtQueryValueKey);
+    } else if (!g_win32uRebound && path_has_suffix(dli.dli_fname, "/win32u.so")) {
+        vulmet_rebind_entry_t rebinds[] = {
+            { "_NtOpenKeyEx", (void *)hooked_win32u_NtOpenKeyEx, (void **)&g_origNtOpenKeyEx },
+            { "_NtQueryValueKey", (void *)hooked_win32u_NtQueryValueKey, (void **)&g_origNtQueryValueKey },
+        };
+        rebind_image_got(mh, slide, rebinds, 2);
+        g_win32uRebound = YES;
+        shim_log("rebound win32u.so GOT for per-process display cache scaling (origOpen=%p origQuery=%p)",
+                 (void *)g_origNtOpenKeyEx, (void *)g_origNtQueryValueKey);
+    }
+}
+
 static void on_image_added(const struct mach_header *mh, intptr_t vmaddr_slide) {
-    (void)mh;
-    (void)vmaddr_slide;
+    try_rebind_wine_image(mh, vmaddr_slide);
     if (g_hooksInstalled) return;
     if (objc_getClass("WineApplicationController") != Nil) {
         try_install_hooks();
