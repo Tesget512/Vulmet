@@ -463,4 +463,101 @@ final class WineLaunchEnvironmentTests: XCTestCase {
         )
         XCTAssertEqual(merged, "*winhttp=b;custom=n;version.dll=b;d3d11=b;dxgi=b;dwmapi=n,b")
     }
+
+    func testResolvePreferredToolLocaleFollowsAppAndSystemLanguages() {
+        // Maps common BCP-47 language tags to POSIX UTF-8 locales.
+        XCTAssertEqual(WineLaunchEnvironment.posixUTF8Locale(forLanguageTag: "zh-Hans-CN"), "zh_CN.UTF-8")
+        XCTAssertEqual(WineLaunchEnvironment.posixUTF8Locale(forLanguageTag: "zh-Hans"), "zh_CN.UTF-8")
+        XCTAssertEqual(WineLaunchEnvironment.posixUTF8Locale(forLanguageTag: "zh-Hant-TW"), "zh_TW.UTF-8")
+        XCTAssertEqual(WineLaunchEnvironment.posixUTF8Locale(forLanguageTag: "zh-Hant"), "zh_TW.UTF-8")
+        XCTAssertEqual(WineLaunchEnvironment.posixUTF8Locale(forLanguageTag: "zh-Hant-HK"), "zh_HK.UTF-8")
+        XCTAssertEqual(WineLaunchEnvironment.posixUTF8Locale(forLanguageTag: "ja-JP"), "ja_JP.UTF-8")
+        XCTAssertEqual(WineLaunchEnvironment.posixUTF8Locale(forLanguageTag: "ko-KR"), "ko_KR.UTF-8")
+        XCTAssertEqual(WineLaunchEnvironment.posixUTF8Locale(forLanguageTag: "en-US"), "en_US.UTF-8")
+        XCTAssertEqual(WineLaunchEnvironment.posixUTF8Locale(forLanguageTag: "en-GB"), "en_GB.UTF-8")
+        XCTAssertEqual(WineLaunchEnvironment.posixUTF8Locale(forLanguageTag: "de-DE"), "de_DE.UTF-8")
+        XCTAssertEqual(WineLaunchEnvironment.posixUTF8Locale(forLanguageTag: "fr-FR"), "fr_FR.UTF-8")
+        XCTAssertEqual(WineLaunchEnvironment.posixUTF8Locale(forLanguageTag: "pt-BR"), "pt_BR.UTF-8")
+
+        // macOS .app process environment without LANG/LC_ALL resolves from preferredLanguages when appLanguage is unset.
+        XCTAssertEqual(
+            WineLaunchEnvironment.resolvePreferredToolLocale(
+                baseEnv: [:],
+                appLanguage: nil,
+                preferredLanguages: ["zh-Hans-CN", "en-US"]
+            ),
+            "zh_CN.UTF-8"
+        )
+        XCTAssertEqual(
+            WineLaunchEnvironment.resolvePreferredToolLocale(
+                baseEnv: ["LANG": "C", "LC_ALL": "POSIX"],
+                appLanguage: nil,
+                preferredLanguages: ["ja-JP", "en-US"]
+            ),
+            "ja_JP.UTF-8"
+        )
+
+        // Explicit Vulmet appLanguage overrides system preferredLanguages when env has no explicit locale.
+        XCTAssertEqual(
+            WineLaunchEnvironment.resolvePreferredToolLocale(
+                baseEnv: [:],
+                appLanguage: "en",
+                preferredLanguages: ["zh-Hans-CN"]
+            ),
+            "en_US.UTF-8"
+        )
+        XCTAssertEqual(
+            WineLaunchEnvironment.resolvePreferredToolLocale(
+                baseEnv: [:],
+                appLanguage: "zh-Hans",
+                preferredLanguages: ["en-US"]
+            ),
+            "zh_CN.UTF-8"
+        )
+
+        // Explicit non-POSIX LANG/LC_ALL in baseEnv or userEnv is preserved.
+        XCTAssertEqual(
+            WineLaunchEnvironment.resolvePreferredToolLocale(
+                baseEnv: ["LANG": "ko_KR.UTF-8"],
+                appLanguage: "zh-Hans",
+                preferredLanguages: ["zh-Hans-CN"]
+            ),
+            "ko_KR.UTF-8"
+        )
+        XCTAssertEqual(
+            WineLaunchEnvironment.resolvePreferredToolLocale(
+                baseEnv: ["LANG": "zh_CN.UTF-8"],
+                userEnv: ["LC_ALL": "ja_JP.UTF-8"],
+                appLanguage: "en",
+                preferredLanguages: ["en-US"]
+            ),
+            "ja_JP.UTF-8"
+        )
+
+        // Explicit locale parameter takes highest precedence.
+        XCTAssertEqual(
+            WineLaunchEnvironment.resolvePreferredToolLocale(
+                explicitLocale: "zh_TW.UTF-8",
+                baseEnv: ["LANG": "en_US.UTF-8"],
+                appLanguage: "en",
+                preferredLanguages: ["en-US"]
+            ),
+            "zh_TW.UTF-8"
+        )
+
+        // Built environment injects both LANG and LC_ALL from resolved locale.
+        let resolved = WineLaunchEnvironment.resolvePreferredToolLocale(
+            baseEnv: [:],
+            appLanguage: nil,
+            preferredLanguages: ["zh-Hans-CN"]
+        )
+        let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .wine,
+            wineRoot: "/opt/winecx",
+            prefixPath: "/tmp/prefix",
+            locale: resolved
+        ))
+        XCTAssertEqual(env["LANG"], "zh_CN.UTF-8")
+        XCTAssertEqual(env["LC_ALL"], "zh_CN.UTF-8")
+    }
 }

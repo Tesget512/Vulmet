@@ -997,7 +997,7 @@ extension BackendService {
         engine: WineEngineInfo,
         prefixPath: String,
         supportDir: URL,
-        locale: String = "zh_CN.UTF-8",
+        locale: String? = nil,
         userDLLOverrides: [String: String] = [:],
         userEnv: [String: String] = [:],
         baseEnv: [String: String] = ProcessInfo.processInfo.environment
@@ -1006,12 +1006,18 @@ extension BackendService {
             sourceFrameworksDir: engine.frameworksDir,
             supportDir: supportDir
         )
+        let resolvedLocale = WineLaunchEnvironment.resolvePreferredToolLocale(
+            explicitLocale: locale,
+            baseEnv: baseEnv,
+            userEnv: userEnv,
+            appLanguage: UserDefaults.standard.string(forKey: "appLanguage")
+        )
         return WineLaunchEnvironment.build(WineDirectLaunchInput(
             backend: .wine,
             wineRoot: engine.wineRoot,
             frameworksDir: cleanFW,
             prefixPath: prefixPath,
-            locale: locale,
+            locale: resolvedLocale,
             userDLLOverrides: userDLLOverrides,
             userEnv: userEnv,
             baseEnv: baseEnv

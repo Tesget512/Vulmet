@@ -1002,6 +1002,145 @@ public enum WineLaunchEnvironment {
         return parts.joined(separator: ":")
     }
 
+    /// Maps a BCP-47 language tag (e.g. `"zh-Hans-CN"`, `"zh-Hant-TW"`, `"ja-JP"`, `"en-US"`)
+    /// to a UTF-8 POSIX locale identifier understood by Wine (`LANG` / `LC_ALL`).
+    public static func posixUTF8Locale(forLanguageTag rawTag: String) -> String? {
+        let normalized = rawTag
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "-")
+            .lowercased()
+        guard !normalized.isEmpty else { return nil }
+
+        if let dotIdx = normalized.firstIndex(of: ".") {
+            let base = String(normalized[..<dotIdx])
+            let parts = base.split(separator: "-").map(String.init)
+            if parts.count == 2,
+               parts[0].count == 2,
+               parts[1].count == 2,
+               parts[0].allSatisfy(\.isLetter),
+               parts[1].allSatisfy(\.isLetter) {
+                return "\(parts[0])_\(parts[1].uppercased()).UTF-8"
+            }
+        }
+
+        let parts = normalized.split(separator: "-").map(String.init)
+        guard let lang = parts.first else { return nil }
+
+        switch lang {
+        case "zh":
+            if parts.contains("hk") {
+                return "zh_HK.UTF-8"
+            }
+            if parts.contains("hant") || parts.contains("tw") || parts.contains("mo") {
+                return "zh_TW.UTF-8"
+            }
+            return "zh_CN.UTF-8"
+        case "ja":
+            return "ja_JP.UTF-8"
+        case "ko":
+            return "ko_KR.UTF-8"
+        case "en":
+            if parts.contains("gb") || parts.contains("uk") { return "en_GB.UTF-8" }
+            if parts.contains("au") { return "en_AU.UTF-8" }
+            if parts.contains("ca") { return "en_CA.UTF-8" }
+            return "en_US.UTF-8"
+        case "de":
+            return "de_DE.UTF-8"
+        case "fr":
+            if parts.contains("ca") { return "fr_CA.UTF-8" }
+            return "fr_FR.UTF-8"
+        case "es":
+            if parts.contains("mx") || parts.contains("419") { return "es_MX.UTF-8" }
+            return "es_ES.UTF-8"
+        case "pt":
+            if parts.contains("br") { return "pt_BR.UTF-8" }
+            return "pt_PT.UTF-8"
+        case "it":
+            return "it_IT.UTF-8"
+        case "ru":
+            return "ru_RU.UTF-8"
+        case "pl":
+            return "pl_PL.UTF-8"
+        case "nl":
+            return "nl_NL.UTF-8"
+        case "tr":
+            return "tr_TR.UTF-8"
+        case "uk":
+            return "uk_UA.UTF-8"
+        case "vi":
+            return "vi_VN.UTF-8"
+        case "th":
+            return "th_TH.UTF-8"
+        case "sv":
+            return "sv_SE.UTF-8"
+        case "cs":
+            return "cs_CZ.UTF-8"
+        case "hu":
+            return "hu_HU.UTF-8"
+        case "el":
+            return "el_GR.UTF-8"
+        case "he", "iw":
+            return "he_IL.UTF-8"
+        case "ar":
+            return "ar_SA.UTF-8"
+        case "id":
+            return "id_ID.UTF-8"
+        default:
+            if lang.count == 2,
+               lang.allSatisfy(\.isLetter),
+               let region = parts.dropFirst().first(where: { $0.count == 2 && $0.allSatisfy(\.isLetter) }) {
+                return "\(lang)_\(region.uppercased()).UTF-8"
+            }
+            return nil
+        }
+    }
+
+    /// Resolves the effective UTF-8 POSIX locale for Wine prefix tools (`winecfg`, `regedit`, `uninstaller`, etc.)
+    /// when neither `explicitLocale` nor `userEnv`/`baseEnv` (`LC_ALL`/`LANG`) already specifies a non-POSIX locale.
+    public static func resolvePreferredToolLocale(
+        explicitLocale: String? = nil,
+        baseEnv: [String: String] = [:],
+        userEnv: [String: String] = [:],
+        appLanguage: String? = nil,
+        preferredLanguages: [String] = Locale.preferredLanguages
+    ) -> String {
+        if let explicit = explicitLocale?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+
+        let envCandidates = [
+            userEnv["LC_ALL"],
+            userEnv["LANG"],
+            baseEnv["LC_ALL"],
+            baseEnv["LANG"],
+        ]
+        for candidate in envCandidates {
+            guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                continue
+            }
+            let upper = trimmed.uppercased()
+            if upper == "C" || upper == "POSIX" || upper == "C.UTF-8" || upper == "C.UTF8" {
+                continue
+            }
+            return trimmed
+        }
+
+        if let appLanguage,
+           let mapped = posixUTF8Locale(forLanguageTag: appLanguage) {
+            return mapped
+        }
+
+        for tag in preferredLanguages {
+            if let mapped = posixUTF8Locale(forLanguageTag: tag) {
+                return mapped
+            }
+        }
+
+        return "en_US.UTF-8"
+    }
+
     public static func build(_ input: WineDirectLaunchInput) -> [String: String] {
         buildWithAdaptation(input).env
     }

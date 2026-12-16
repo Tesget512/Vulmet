@@ -395,13 +395,19 @@ extension BackendService {
             return
         }
         let supportDir = vulmetSupportDir
-        appendConsole("[prefix tool] \(engine.runner) \(tool) (WINEPREFIX=\(prefixPath))")
+        let hostEnv = Self.buildHostEnvironmentSync()
+        let resolvedLocale = WineLaunchEnvironment.resolvePreferredToolLocale(
+            baseEnv: hostEnv,
+            appLanguage: UserDefaults.standard.string(forKey: "appLanguage")
+        )
+        appendConsole("[prefix tool] \(engine.runner) \(tool) (WINEPREFIX=\(prefixPath), LANG=\(resolvedLocale))")
         let res = await Task.detached(priority: .userInitiated) {
             let env = Self.prepareMoltenVKFreeWineEnvironmentSync(
                 engine: engine,
                 prefixPath: prefixPath,
                 supportDir: supportDir,
-                baseEnv: Self.buildHostEnvironmentSync()
+                locale: resolvedLocale,
+                baseEnv: hostEnv
             )
             return Self.runProcessSync(
                 executable: engine.runner,
