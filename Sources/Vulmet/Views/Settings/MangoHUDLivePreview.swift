@@ -262,7 +262,9 @@ final class MangoHUDLivePreviewModel: ObservableObject {
         guard frameTask == nil else { return }
         frameTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 60_000_000)
+                // Matches MangoHud's ~500 ms sampling cadence while keeping the scrolling curve smooth
+                // and avoiding SwiftUI List layout / Accessibility churn.
+                try? await Task.sleep(nanoseconds: 350_000_000)
                 guard !Task.isCancelled, let self else { break }
                 self.stepFrameSimulation()
             }
@@ -275,16 +277,20 @@ final class MangoHUDLivePreviewModel: ObservableObject {
                     reader.read()
                 }.value
                 guard !Task.isCancelled else { break }
-                self.snapshot.gpuLoad = hw.gpuLoad
-                self.snapshot.gpuTemp = hw.gpuTemp
-                self.snapshot.gpuCoreClock = hw.gpuCoreClock
-                self.snapshot.gpuPower = hw.gpuPower
-                self.snapshot.vramUsedGiB = hw.vramUsedGiB
-                self.snapshot.gpuMemClock = hw.gpuMemClock
-                self.snapshot.cpuLoad = hw.cpuLoad
-                self.snapshot.ramUsedGiB = hw.ramUsedGiB
-                self.snapshot.hasRealGPU = hw.hasRealGPU
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                var next = self.snapshot
+                next.gpuLoad = hw.gpuLoad
+                next.gpuTemp = hw.gpuTemp
+                next.gpuCoreClock = hw.gpuCoreClock
+                next.gpuPower = hw.gpuPower
+                next.vramUsedGiB = hw.vramUsedGiB
+                next.gpuMemClock = hw.gpuMemClock
+                next.cpuLoad = hw.cpuLoad
+                next.ramUsedGiB = hw.ramUsedGiB
+                next.hasRealGPU = hw.hasRealGPU
+                if next != self.snapshot {
+                    self.snapshot = next
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
     }
@@ -297,19 +303,28 @@ final class MangoHUDLivePreviewModel: ObservableObject {
     }
 
     private func stepFrameSimulation() {
-        tickCount += 1
-        phase += 0.16
-        // Smooth gameplay frametime oscillation (~60-78 FPS) with occasional realistic micro-spike.
-        let wave = 14.6 + sin(phase * 0.65) * 1.7 + cos(phase * 1.9) * 0.8 + sin(phase * 4.3) * 0.35
-        let hitch: Double = (tickCount % 47 == 0) ? Double.random(in: 5.5...10.5) : 0.0
-        let jitter = Double.random(in: -0.45...0.45)
-        let nextMs = min(46.0, max(6.5, wave + hitch + jitter))
-        if samples.count >= 120 {
-            samples.removeFirst()
+        // Advance 3 frame points per 350 ms tick so the 120-sample curve scrolls crisply at low CPU cost.
+        for _ in 0..<3 {
+            tickCount += 1
+            phase += 0.16
+            let wave = 14.6 + sin(phase * 0.65) * 1.7 + cos(phase * 1.9) * 0.8 + sin(phase * 4.3) * 0.35
+            let hitch: Double = (tickCount % 47 == 0) ? Double.random(in: 5.5...10.5) : 0.0
+            let jitter = Double.random(in: -0.45...0.45)
+            let nextMs = min(46.0, max(6.5, wave + hitch + jitter))
+            if samples.count >= 120 {
+                samples.removeFirst()
+            }
+            samples.append(nextMs)
         }
-        samples.append(nextMs)
-        snapshot.frametimeSamples = samples
-        updateDerivedFrameMetrics()
+        var next = snapshot
+        next.frametimeSamples = samples
+        let recentWindow = samples.suffix(12)
+        let avgMs = recentWindow.reduce(0, +) / Double(max(1, recentWindow.count))
+        next.frametimeMs = avgMs
+        next.fps = max(1.0, 1000.0 / avgMs)
+        next.minFrametimeMs = samples.min() ?? avgMs
+        next.maxFrametimeMs = samples.max() ?? avgMs
+        snapshot = next
     }
 
     private func updateDerivedFrameMetrics() {
@@ -428,12 +443,14 @@ struct MangoHUDLivePreviewView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(minHeight: config.layout == .horizontal ? 116 : 210)
+            .frame(height: config.layout == .horizontal ? 128 : 236)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
                     .stroke(Color.primary.opacity(0.12), lineWidth: 1)
             )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(l10n.t("MangoHud 实时模拟预览", "MangoHud Live Preview"))
         }
         .onAppear { model.start() }
         .onDisappear { model.stop() }
@@ -510,6 +527,7 @@ struct MangoHUDLivePreviewView: View {
             RoundedRectangle(cornerRadius: cornerRadius)
                 .fill(MangoHUDPalette.background.opacity(backgroundAlpha))
         )
+        .drawingGroup(opaque: false)
     }
 
     // MARK: - Horizontal Bar Layout (`horizontal=1`)
@@ -821,16 +839,14 @@ struct MangoHUDLivePreviewView: View {
         Text(string)
             .font(.system(size: effectiveFontSize, weight: .regular, design: .default).monospacedDigit())
             .foregroundStyle(color)
-            .shadow(color: .black.opacity(0.95), radius: 0.7, x: 0.8, y: 0.8)
-            .shadow(color: .black.opacity(0.8), radius: 0.5, x: -0.6, y: -0.6)
+            .shadow(color: .black, radius: 0, x: 1, y: 1)
     }
 
     private func outlinedSmallText(_ string: String, color: Color) -> some View {
         Text(string)
             .font(.system(size: smallFontSize, weight: .regular, design: .default).monospacedDigit())
             .foregroundStyle(color)
-            .shadow(color: .black.opacity(0.95), radius: 0.6, x: 0.6, y: 0.6)
-            .shadow(color: .black.opacity(0.75), radius: 0.4, x: -0.5, y: -0.5)
+            .shadow(color: .black, radius: 0, x: 0.8, y: 0.8)
     }
 
     private func frametimeGraph(width: CGFloat, height: CGFloat) -> some View {
