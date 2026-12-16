@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT_DIR="/tmp/vulmet_macdrv_input_build"
-BUILD_VERSION="v1.0.0"
+BUILD_VERSION="v1.1.0"
 INSTALL_LAYER=0
 SUPPORT_DIR="$HOME/Library/Application Support/Vulmet"
 
