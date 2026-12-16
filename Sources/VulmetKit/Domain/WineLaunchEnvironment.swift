@@ -35,6 +35,8 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
     public let sdlGameControllerConfig: String
     public let systemProxy: SystemProxyConfiguration?
     public let emulateTiledResources: Bool
+    public let amdShimDir: String?
+    public let macDrvInputShimPath: String?
 
     public init(
         backend: GraphicsBackendKind,
@@ -70,7 +72,9 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         gamepadMode: GamepadInputMode? = nil,
         sdlGameControllerConfig: String = "",
         systemProxy: SystemProxyConfiguration? = nil,
-        emulateTiledResources: Bool = false
+        emulateTiledResources: Bool = false,
+        amdShimDir: String? = nil,
+        macDrvInputShimPath: String? = nil
     ) {
         self.backend = backend
         self.wineRoot = wineRoot
@@ -106,6 +110,8 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         self.sdlGameControllerConfig = sdlGameControllerConfig
         self.systemProxy = systemProxy
         self.emulateTiledResources = emulateTiledResources
+        self.amdShimDir = amdShimDir
+        self.macDrvInputShimPath = macDrvInputShimPath
     }
 }
 
@@ -1165,6 +1171,26 @@ public enum WineLaunchEnvironment {
                         : "\(joinedExtra):\(existingDllPath)"
                 }
             }
+            if let amdShimDir = input.amdShimDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !amdShimDir.isEmpty,
+               !AMDCompatibilityShim.isDisabled(baseEnv: input.baseEnv, userEnv: input.userEnv) {
+                let shimPaths = AMDCompatibilityShim.wineDLLPaths(layerRoot: amdShimDir)
+                if !shimPaths.isEmpty {
+                    let existingDllPath = (env["WINEDLLPATH"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    var mergedPaths = existingDllPath.isEmpty
+                        ? []
+                        : existingDllPath.split(separator: ":").map(String.init)
+                    for p in shimPaths where !mergedPaths.contains(p) {
+                        mergedPaths.append(p)
+                    }
+                    env["WINEDLLPATH"] = mergedPaths.joined(separator: ":")
+                }
+                for item in AMDCompatibilityShim.defaultDLLOverrides {
+                    if !defaultOverrides.contains(where: { $0.dll.caseInsensitiveCompare(item.dll) == .orderedSame }) {
+                        defaultOverrides.append(item)
+                    }
+                }
+            }
             if input.dxvkFrameRate > 0 {
                 env["DXVK_FRAME_RATE"] = "\(input.dxvkFrameRate)"
             }
@@ -1257,6 +1283,18 @@ public enum WineLaunchEnvironment {
             d3dMetalRuntimeDir: input.d3dMetalRuntimeDir,
             existingFallback: env["DYLD_FALLBACK_LIBRARY_PATH"]
         )
+
+        if let macDrvInputShimPath = input.macDrvInputShimPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !macDrvInputShimPath.isEmpty,
+           !MacDrvInputShim.isDisabled(baseEnv: input.baseEnv, userEnv: input.userEnv) {
+            let merged = MacDrvInputShim.mergeDYLDInsertLibraries(
+                existing: env["DYLD_INSERT_LIBRARIES"],
+                dylibPath: macDrvInputShimPath
+            )
+            if !merged.isEmpty {
+                env["DYLD_INSERT_LIBRARIES"] = merged
+            }
+        }
 
         // Ensure loopback & system ExceptionsList always bypass HTTP proxies whenever any proxy is active,
         // and leave NO_PROXY clean if userEnv disabled all proxies and did not specify NO_PROXY explicitly.

@@ -190,6 +190,23 @@ struct VulmetCLI {
         return dstRoot.path
     }
 
+    private static func parseDLLOverrideModes(_ raw: String?) -> [String: String] {
+        guard let raw, !raw.isEmpty else { return [:] }
+        var modes: [String: String] = [:]
+        for entry in raw.split(separator: ";") {
+            let fields = entry.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let names = fields.first else { continue }
+            let mode = fields.count > 1 ? String(fields[1]) : "n"
+            for name in names.split(separator: ",") {
+                let key = WineLaunchEnvironment.normalizeDLLOverrideKey(String(name))
+                if !key.isEmpty {
+                    modes[key] = mode
+                }
+            }
+        }
+        return modes
+    }
+
     private static func splitShellArgs(_ raw: String) -> [String] {
         var result: [String] = []
         var current = ""
@@ -330,6 +347,13 @@ struct VulmetCLI {
                 NSLocalizedDescriptionKey: "Executable path is missing (specify --exe or target library item)"
             ])
         }
+        var explicitDLLOverrideModes = Self.parseDLLOverrideModes(userEnv["WINEDLLOVERRIDES"])
+        for (key, mode) in Self.parseDLLOverrideModes(opts.profile.extraEnv["WINEDLLOVERRIDES"]) {
+            explicitDLLOverrideModes[key] = mode
+        }
+        for (key, mode) in explicitDLLOverrideModes {
+            userDLLOverrides[key] = mode
+        }
         guard let engine = VulmetWorkspaceInspector.resolveDefaultEngine(supportDir: supportDir) else {
             throw NSError(domain: "VulmetCLI", code: 14, userInfo: [
                 NSLocalizedDescriptionKey: "No Wine engine found in \(supportDir.path)/Engines"
@@ -384,20 +408,7 @@ struct VulmetCLI {
                !tracePath.isEmpty {
                 userEnv["VULMET_GAMEPAD_TRACE_FILE"] = tracePath
             }
-            let explicitEnvOverrideKeys: Set<String> = {
-                guard let raw = opts.profile.extraEnv["WINEDLLOVERRIDES"], !raw.isEmpty else {
-                    return []
-                }
-                var out = Set<String>()
-                for item in raw.split(separator: ";") {
-                    let head = item.split(separator: "=", maxSplits: 1).first ?? ""
-                    for name in head.split(separator: ",") {
-                        let key = WineLaunchEnvironment.normalizeDLLOverrideKey(String(name))
-                        if !key.isEmpty { out.insert(key) }
-                    }
-                }
-                return out
-            }()
+            let explicitEnvOverrideKeys = Set(explicitDLLOverrideModes.keys)
             for (k, v) in vgMode.dllOverrides where !explicitEnvOverrideKeys.contains(k) {
                 userDLLOverrides[k] = v
             }
@@ -534,6 +545,8 @@ struct VulmetCLI {
         let hud = opts.resolvedHUD(global: global, record: record)
 
         let containerEmulateTiled = ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: resolvedPrefix)
+        let amdShimDir = AMDCompatibilityShim.resolveLayerRoot(supportDir: supportDir)
+        let macDrvInputShimPath = MacDrvInputShim.resolveDylibPath(supportDir: supportDir)
         let built = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
             backend: .accelvk,
             wineRoot: effectiveWineRoot,
@@ -557,7 +570,9 @@ struct VulmetCLI {
             dxmtHud: dxmtHud,
             isElectronOrChromium: isElectron,
             workingDir: workDir,
-            emulateTiledResources: emulateTiled || containerEmulateTiled
+            emulateTiledResources: emulateTiled || containerEmulateTiled,
+            amdShimDir: amdShimDir,
+            macDrvInputShimPath: macDrvInputShimPath
         ))
         var finalEnv = built.env
         for (k, v) in profile.toEnvironment() where k != "WINEDLLOVERRIDES" && !HUDLayerEnvironment.listKeys.contains(k) {

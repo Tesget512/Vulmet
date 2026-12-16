@@ -461,6 +461,10 @@ extension BackendService {
                     let vkd3dCache = ShaderCacheManager.defaultVKD3DCacheRoot().path
                     let effectiveEmulateTiled = item.options.emulateTiledResources
                         || ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: item.winePrefix)
+                    let amdShimDir = backendKind == .accelvk
+                        ? AMDCompatibilityShim.resolveLayerRoot(supportDir: supportDir)
+                        : nil
+                    let macDrvInputShimPath = MacDrvInputShim.resolveDylibPath(supportDir: supportDir)
                     let fullEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
                         backend: backendKind,
                         wineRoot: launchWineRoot,
@@ -488,7 +492,9 @@ extension BackendService {
                         ),
                         appLocalProxyOverrides: proxyDiscovery.overrides,
                         workingDir: workDir,
-                        emulateTiledResources: effectiveEmulateTiled
+                        emulateTiledResources: effectiveEmulateTiled,
+                        amdShimDir: amdShimDir,
+                        macDrvInputShimPath: macDrvInputShimPath
                     ))
                     let exportedEnv = DesktopAppShortcutBuilder.selectExportedEnvironment(
                         from: fullEnv,

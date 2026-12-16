@@ -905,6 +905,10 @@ extension BackendService {
 
             let containerEmulateTiled = ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: item.winePrefix)
             let effectiveEmulateTiled = item.options.emulateTiledResources || containerEmulateTiled
+            let amdShimDir = backendKind == .accelvk
+                ? AMDCompatibilityShim.resolveLayerRoot(supportDir: supportDir)
+                : nil
+            let macDrvInputShimPath = MacDrvInputShim.resolveDylibPath(supportDir: supportDir)
             let builtLaunch = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
                 backend: backendKind,
                 wineRoot: launchWineRoot,
@@ -934,7 +938,9 @@ extension BackendService {
                 gamepadMode: item.gamepadMode,
                 sdlGameControllerConfig: item.sdlGameControllerConfig,
                 systemProxy: effectiveAppProxy,
-                emulateTiledResources: effectiveEmulateTiled
+                emulateTiledResources: effectiveEmulateTiled,
+                amdShimDir: amdShimDir,
+                macDrvInputShimPath: macDrvInputShimPath
             ))
             var env = builtLaunch.env
             let engineAdaptation = builtLaunch.adaptation

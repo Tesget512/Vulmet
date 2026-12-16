@@ -251,6 +251,24 @@ if [ -x "$REPO_ROOT/scripts/fsr4-amdxc64/build-amdxc64.sh" ]; then
     cp -p "$FSR4_SHIM_OUT/amdxc64.dll" "$APP_BUNDLE/Contents/Resources/FSR4Shim/x64/amdxc64.dll"
   fi
 fi
+# Bundle open-source LGPL-2.1 AMD AGS/ADL compatibility shims if build script & llvm-mingw are available.
+if [ -x "$REPO_ROOT/scripts/amd-ags-adl/build-amd-ags-adl.sh" ]; then
+  AMD_SHIM_OUT="$STAGE_DIR/amd-ags-adl"
+  if "$REPO_ROOT/scripts/amd-ags-adl/build-amd-ags-adl.sh" --out-dir "$AMD_SHIM_OUT" >/dev/null 2>&1 \
+     && [ -f "$AMD_SHIM_OUT/x86_64-windows/amd_ags_x64.dll" ]; then
+    mkdir -p "$APP_BUNDLE/Contents/Resources/AMDShim/x86_64-windows"
+    cp -p "$AMD_SHIM_OUT/x86_64-windows/"*.dll "$APP_BUNDLE/Contents/Resources/AMDShim/x86_64-windows/"
+  fi
+fi
+# Bundle open-source LGPL-2.1 macOS winemac.drv pinned-cursor input shim.
+if [ -x "$REPO_ROOT/scripts/macdrv-input-shim/build-macdrv-input-shim.sh" ]; then
+  MACDRV_SHIM_OUT="$STAGE_DIR/macdrv-input-shim"
+  if "$REPO_ROOT/scripts/macdrv-input-shim/build-macdrv-input-shim.sh" --out-dir "$MACDRV_SHIM_OUT" >/dev/null 2>&1 \
+     && [ -f "$MACDRV_SHIM_OUT/libvulmet_macdrv_input.dylib" ]; then
+    mkdir -p "$APP_BUNDLE/Contents/Resources/MacDrvInputShim"
+    cp -p "$MACDRV_SHIM_OUT/libvulmet_macdrv_input.dylib" "$APP_BUNDLE/Contents/Resources/MacDrvInputShim/libvulmet_macdrv_input.dylib"
+  fi
+fi
 # Bundle virtual XInput gamepad DLLs for automated testing if build script & llvm-mingw are available (never committed to Git).
 if [ -x "$REPO_ROOT/scripts/virtual-gamepad/build-virtual-gamepad.sh" ]; then
   VGP_OUT="$STAGE_DIR/virtual-gamepad"
