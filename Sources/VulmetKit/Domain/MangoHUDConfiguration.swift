@@ -61,8 +61,13 @@ public struct MangoHUDConfiguration: Codable, Equatable, Sendable {
     public var opacity = 65
     public var rounding = 10
     public var startHidden = false
+    public var showCPUModel = false
     public var toggleHUD = "Shift_R+F12"
     public var extra = ""
+
+    enum CodingKeys: String, CodingKey {
+        case preset, metrics, layout, position, fontSize, opacity, rounding, startHidden, showCPUModel, toggleHUD, extra
+    }
 
     public init(preset: MangoHUDPreset = .horizontal) {
         self.preset = preset
@@ -79,6 +84,23 @@ public struct MangoHUDConfiguration: Codable, Equatable, Sendable {
         case .custom:
             metrics = [.fps, .frametime, .frameTiming, .gpuStats, .cpuStats]
         }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedPreset = try c.decodeIfPresent(MangoHUDPreset.self, forKey: .preset) ?? .horizontal
+        let defaults = MangoHUDConfiguration(preset: decodedPreset)
+        preset = decodedPreset
+        metrics = try c.decodeIfPresent(Set<MangoHUDMetric>.self, forKey: .metrics) ?? defaults.metrics
+        layout = try c.decodeIfPresent(MangoHUDLayout.self, forKey: .layout) ?? defaults.layout
+        position = try c.decodeIfPresent(MangoHUDPosition.self, forKey: .position) ?? defaults.position
+        fontSize = try c.decodeIfPresent(Int.self, forKey: .fontSize) ?? defaults.fontSize
+        opacity = try c.decodeIfPresent(Int.self, forKey: .opacity) ?? defaults.opacity
+        rounding = try c.decodeIfPresent(Int.self, forKey: .rounding) ?? defaults.rounding
+        startHidden = try c.decodeIfPresent(Bool.self, forKey: .startHidden) ?? defaults.startHidden
+        showCPUModel = try c.decodeIfPresent(Bool.self, forKey: .showCPUModel) ?? false
+        toggleHUD = try c.decodeIfPresent(String.self, forKey: .toggleHUD) ?? defaults.toggleHUD
+        extra = try c.decodeIfPresent(String.self, forKey: .extra) ?? defaults.extra
     }
 
     public var effectiveMetrics: Set<MangoHUDMetric> {
@@ -112,6 +134,10 @@ public struct MangoHUDConfiguration: Codable, Equatable, Sendable {
             "fps_only=\(enabled == [.fps] ? 1 : 0)",
         ]
         fields += MangoHUDMetric.allCases.map { "\($0.rawValue)=\(enabled.contains($0) ? 1 : 0)" }
+        // Default to concise "CPU" label unless full processor model name is explicitly enabled.
+        if !showCPUModel {
+            fields.append("cpu_text=CPU")
+        }
         let key = toggleHUD.trimmingCharacters(in: .whitespacesAndNewlines)
         if !key.isEmpty, key.rangeOfCharacter(from: CharacterSet(charactersIn: ",:;=\n\r\0")) == nil {
             fields.append("toggle_hud=\(key)")

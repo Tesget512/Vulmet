@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import IOKit
@@ -19,6 +20,7 @@ struct MangoHUDTelemetrySnapshot: Equatable, Sendable {
     var vramUsedGiB: Double?
     var gpuMemClock: Int?
     var cpuLoad: Int = 0
+    var cpuModelName: String = ""
     var ramUsedGiB: Double = 0.0
     var hasRealGPU: Bool = false
 }
@@ -34,6 +36,7 @@ final class MangoHUDHostTelemetryReader: @unchecked Sendable {
     }
 
     private var previousCPU: CPUTickSample?
+    private lazy var cachedCPUModel: String = Self.readCPUModelName()
 
     struct HardwareReading: Sendable {
         var gpuLoad: Int?
@@ -43,6 +46,7 @@ final class MangoHUDHostTelemetryReader: @unchecked Sendable {
         var vramUsedGiB: Double?
         var gpuMemClock: Int?
         var cpuLoad: Int
+        var cpuModelName: String
         var ramUsedGiB: Double
         var hasRealGPU: Bool
     }
@@ -59,9 +63,20 @@ final class MangoHUDHostTelemetryReader: @unchecked Sendable {
             vramUsedGiB: gpu.vramUsedGiB,
             gpuMemClock: gpu.memClock,
             cpuLoad: cpu,
+            cpuModelName: cachedCPUModel,
             ramUsedGiB: ram,
             hasRealGPU: gpu.found
         )
+    }
+
+    static func readCPUModelName() -> String {
+        var buffer = [CChar](repeating: 0, count: 256)
+        var size = buffer.count
+        guard sysctlbyname("machdep.cpu.brand_string", &buffer, &size, nil, 0) == 0, size > 0 else {
+            return ""
+        }
+        buffer[buffer.count - 1] = 0
+        return String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private struct GPUReading {
@@ -255,6 +270,7 @@ final class MangoHUDLivePreviewModel: ObservableObject {
         }
         samples = initial
         snapshot.frametimeSamples = initial
+        snapshot.cpuModelName = MangoHUDHostTelemetryReader.readCPUModelName()
         updateDerivedFrameMetrics()
     }
 
@@ -285,6 +301,7 @@ final class MangoHUDLivePreviewModel: ObservableObject {
                 next.vramUsedGiB = hw.vramUsedGiB
                 next.gpuMemClock = hw.gpuMemClock
                 next.cpuLoad = hw.cpuLoad
+                next.cpuModelName = hw.cpuModelName
                 next.ramUsedGiB = hw.ramUsedGiB
                 next.hasRealGPU = hw.hasRealGPU
                 if next != self.snapshot {
@@ -395,6 +412,13 @@ struct MangoHUDLivePreviewView: View {
 
     private var isFPSOnly: Bool {
         enabled == [.fps]
+    }
+
+    private var cpuLabelText: String {
+        if config.showCPUModel, !model.snapshot.cpuModelName.isEmpty {
+            return model.snapshot.cpuModelName
+        }
+        return "CPU"
     }
 
     private var valueColumnWidth: CGFloat {
@@ -618,7 +642,9 @@ struct MangoHUDLivePreviewView: View {
             }
         case .cpu:
             HStack(alignment: .top, spacing: gap) {
-                outlinedText("CPU", color: MangoHUDPalette.cpu)
+                outlinedText(cpuLabelText, color: MangoHUDPalette.cpu)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 metricCell(value: "\(snap.cpuLoad)", fullUnit: "%")
             }
         case .ram:
@@ -652,17 +678,31 @@ struct MangoHUDLivePreviewView: View {
         let col2: CardMetricValue?
     }
 
-    private var cardWidth: CGFloat {
+    private var baseCardWidth: CGFloat {
         // Scaled 3-column MangoHud card width wide enough for 4-digit MHz values and "Mem clock" without wrapping.
         max(168, effectiveFontSize * 16.5)
+    }
+
+    private func cardLayoutMetrics(for rows: [CardRow]) -> (cardWidth: CGFloat, col0Width: CGFloat, cellSlotWidth: CGFloat) {
+        let baseCol0Width = max(58, effectiveFontSize * 5.3)
+        let cellSlotWidth = max(52, (baseCardWidth - baseCol0Width - 8) / 2.0)
+        let labelFont = NSFont.systemFont(ofSize: effectiveFontSize)
+        let maxLabelWidth = rows
+            .map { ceil(($0.label as NSString).size(withAttributes: [.font: labelFont]).width) }
+            .max() ?? 0
+        let col0Width = max(baseCol0Width, maxLabelWidth + max(8, effectiveFontSize * 0.7))
+        let cardWidth = max(baseCardWidth, col0Width + cellSlotWidth * 2.0 + 8.0)
+        return (cardWidth, col0Width, cellSlotWidth)
     }
 
     private var cardHUDContent: some View {
         let rows = buildCardRows()
         let snap = model.snapshot
         let rowSpacing = max(1.0, effectiveFontSize * 0.14)
-        let col0Width = max(58, effectiveFontSize * 5.3)
-        let cellSlotWidth = max(52, (cardWidth - col0Width - 8) / 2.0)
+        let layout = cardLayoutMetrics(for: rows)
+        let cardWidth = layout.cardWidth
+        let col0Width = layout.col0Width
+        let cellSlotWidth = layout.cellSlotWidth
 
         return VStack(alignment: .leading, spacing: rowSpacing) {
             ForEach(rows) { row in
@@ -790,7 +830,7 @@ struct MangoHUDLivePreviewView: View {
         if enabled.contains(.cpuStats) {
             rows.append(CardRow(
                 id: "cpu",
-                label: "CPU",
+                label: cpuLabelText,
                 labelColor: MangoHUDPalette.cpu,
                 col1: CardMetricValue(value: "\(snap.cpuLoad)", unit: "%", isSmallUnit: false),
                 col2: nil

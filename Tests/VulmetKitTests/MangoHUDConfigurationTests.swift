@@ -19,6 +19,44 @@ final class MangoHUDConfigurationTests: XCTestCase {
         XCTAssertTrue(detailed.configString.contains("horizontal=0"))
         XCTAssertTrue(detailed.effectiveMetrics.contains(.gpuMemClock))
         XCTAssertFalse(detailed.configString.contains("gpu_mem="))
+        XCTAssertFalse(detailed.showCPUModel)
+        XCTAssertTrue(detailed.configString.contains("cpu_text=CPU"))
+    }
+
+    func testCPUModelToggleAndLegacyJSONDecoding() throws {
+        var config = MangoHUDConfiguration(preset: .detailed)
+        XCTAssertTrue(config.configFileContent().contains("cpu_text=CPU\n"))
+
+        config.showCPUModel = true
+        XCTAssertFalse(config.configString.contains("cpu_text=CPU"))
+        XCTAssertFalse(config.configFileContent().contains("cpu_text=CPU\n"))
+
+        // Extra options remain last so raw cpu_text overrides still win when provided.
+        config.showCPUModel = false
+        config.extra = "cpu_text=CustomCPU"
+        let lines = config.configFileContent().split(separator: "\n").map(String.init)
+        XCTAssertLessThan(lines.firstIndex(of: "cpu_text=CPU") ?? Int.max, lines.firstIndex(of: "cpu_text=CustomCPU") ?? -1)
+
+        // Older persisted JSON without `showCPUModel` must decode cleanly with default `false`.
+        let legacyJSON = """
+        {
+          "preset": "detailed",
+          "metrics": ["fps", "cpu_stats"],
+          "layout": "card",
+          "position": "top-left",
+          "fontSize": 24,
+          "opacity": 70,
+          "rounding": 8,
+          "startHidden": false,
+          "toggleHUD": "Shift_R+F12",
+          "extra": ""
+        }
+        """
+        let decoded = try JSONDecoder().decode(MangoHUDConfiguration.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.preset, .detailed)
+        XCTAssertEqual(decoded.fontSize, 24)
+        XCTAssertFalse(decoded.showCPUModel)
+        XCTAssertTrue(decoded.configString.contains("cpu_text=CPU"))
     }
 
     func testDependenciesClampRangesAndRawOptionsAreLast() {

@@ -401,7 +401,7 @@ extension BackendService {
                 engine: engine,
                 prefixPath: prefixPath,
                 supportDir: supportDir,
-                baseEnv: ProcessInfo.processInfo.environment
+                baseEnv: Self.buildHostEnvironmentSync()
             )
             return Self.runProcessSync(
                 executable: engine.runner,
@@ -412,6 +412,21 @@ extension BackendService {
         }.value
         if !res.stdout.isEmpty { appendConsole(res.stdout) }
         if !res.stderr.isEmpty { appendConsole(res.stderr) }
+        let terminatedBySignal = res.exitCode == 9 || res.exitCode == 15 || res.exitCode == 137 || res.exitCode == 143
+        if res.exitCode != 0 && !terminatedBySignal {
+            let firstSignalLine = res.stderr
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { line in
+                    !line.isEmpty
+                        && !line.contains(":fixme:")
+                        && !line.hasPrefix("[mvk-info]")
+                }
+            lastError = firstSignalLine.map { "启动 Wine 工具 \(tool) 失败（退出码 \(res.exitCode)）：\($0)" }
+                ?? "启动 Wine 工具 \(tool) 失败（退出码 \(res.exitCode)）。"
+        } else if tool == "winecfg" || tool == "regedit" || tool == "uninstaller" {
+            await refreshPrefixes()
+        }
     }
 
     /// Checks whether a container's effective engine changed since `last_booted_wine_root`.

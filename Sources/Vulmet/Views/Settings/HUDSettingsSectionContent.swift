@@ -164,7 +164,35 @@ private struct MangoHUDEditor: View {
             Divider()
             metricGroup(l10n.t("画面", "Rendering"), [.fps, .frametime, .frameTiming, .engineVersion])
             metricGroup("GPU", [.gpuStats, .gpuTemp, .gpuCoreClock, .gpuPower, .vram, .gpuMemClock])
-            metricGroup(l10n.t("系统", "System"), [.cpuStats, .ram])
+            HStack(alignment: .firstTextBaseline) {
+                Text(l10n.t("系统", "System"))
+                    .font(.subheadline.weight(.medium))
+                    .frame(width: 78, alignment: .leading)
+                ContainerFlowLayout(horizontalSpacing: 14) {
+                    ForEach([MangoHUDMetric.cpuStats, .ram], id: \.self) { metric in
+                        Toggle(metric.title(l10n), isOn: Binding(
+                            get: { config.effectiveMetrics.contains(metric) },
+                            set: { config.setMetric(metric, enabled: $0) }
+                        ))
+                        .toggleStyle(.checkbox)
+                    }
+                    Toggle(
+                        l10n.t("显示完整 CPU 型号名", "Show full CPU model"),
+                        isOn: Binding(
+                            get: { config.showCPUModel },
+                            set: { enabled in
+                                config.preset = .custom
+                                config.showCPUModel = enabled
+                                if enabled && !config.effectiveMetrics.contains(.cpuStats) {
+                                    config.setMetric(.cpuStats, enabled: true)
+                                }
+                            }
+                        )
+                    )
+                    .toggleStyle(.checkbox)
+                    .accessibilityIdentifier("hud-toggle-full-cpu-model")
+                }
+            }
             Divider()
 
             ContainerDisclosureSection(

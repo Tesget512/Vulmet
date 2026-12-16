@@ -233,6 +233,18 @@ struct WineOverviewCard: View {
                     Label(l10n.t("在终端中打开", "Open in Terminal"), systemImage: "terminal")
                 }
 
+                Button {
+                    onLaunchTool("winecfg")
+                } label: {
+                    Label(l10n.t("Wine 设置 (winecfg)", "Wine Settings (winecfg)"), systemImage: "gearshape.2")
+                }
+                .accessibilityIdentifier("container-open-winecfg")
+                .accessibilityLabel(l10n.t("Wine 设置 (winecfg)", "Wine Settings (winecfg)"))
+                .help(l10n.t(
+                    "使用当前容器引擎与 WINEPREFIX 打开原生 Wine 配置窗口（winecfg）",
+                    "Open native Wine configuration (winecfg) using this container's Wine engine and WINEPREFIX"
+                ))
+
                 Menu {
                     Button("winecfg") { onLaunchTool("winecfg") }
                     Button("regedit") { onLaunchTool("regedit") }
