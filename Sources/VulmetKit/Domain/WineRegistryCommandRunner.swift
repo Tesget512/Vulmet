@@ -118,10 +118,60 @@ public struct WineRegistryCommandPlan: Equatable, Sendable {
 
     public let wineInvocations: [[String]]
     public let flushWithWineserver: Bool
+    /// When `true`, `reg delete` invocations that exit non-zero solely because the target key or value
+    /// does not exist are treated as benign no-ops instead of failing the plan.
+    public let ignoreMissingDeleteErrors: Bool
 
-    public init(wineInvocations: [[String]], flushWithWineserver: Bool = true) {
+    public init(
+        wineInvocations: [[String]],
+        flushWithWineserver: Bool = true,
+        ignoreMissingDeleteErrors: Bool = false
+    ) {
         self.wineInvocations = wineInvocations
         self.flushWithWineserver = flushWithWineserver
+        self.ignoreMissingDeleteErrors = ignoreMissingDeleteErrors
+    }
+
+    public static func appDefaultMacDriverKey(executableName: String) -> String {
+        #"HKCU\Software\Wine\AppDefaults\\#(executableName)\Mac Driver"#
+    }
+
+    /// Builds a registry plan synchronizing per-executable `AppDefaults\<exe>\Mac Driver\RetinaMode`
+    /// (and optional `explorer.exe` Retina coordination) without touching global `Mac Driver\RetinaMode`.
+    public static func appDefaultRetinaModePlan(
+        executableNames: [String],
+        mode: AppHiDPIMode,
+        ensureExplorerRetina: Bool? = nil,
+        flushWithWineserver: Bool = true
+    ) -> WineRegistryCommandPlan {
+        var invocations: [[String]] = []
+        var seen = Set<String>()
+        for rawName in executableNames {
+            guard let exe = ContainerDisplayPolicy.sanitizeAppDefaultExecutableName(rawName) else {
+                continue
+            }
+            let low = exe.lowercased()
+            guard seen.insert(low).inserted else { continue }
+            let key = appDefaultMacDriverKey(executableName: exe)
+            if let val = mode.registryRetinaValue {
+                invocations.append(regAddArguments(key: key, valueName: "RetinaMode", type: .sz, data: val))
+            } else {
+                invocations.append(regDeleteArguments(key: key, valueName: "RetinaMode"))
+            }
+        }
+        if let ensureExplorerRetina {
+            let explorerKey = appDefaultMacDriverKey(executableName: ContainerDisplayPolicy.explorerExecutableName)
+            if ensureExplorerRetina {
+                invocations.append(regAddArguments(key: explorerKey, valueName: "RetinaMode", type: .sz, data: "Y"))
+            } else {
+                invocations.append(regDeleteArguments(key: explorerKey, valueName: "RetinaMode"))
+            }
+        }
+        return WineRegistryCommandPlan(
+            wineInvocations: invocations,
+            flushWithWineserver: flushWithWineserver,
+            ignoreMissingDeleteErrors: true
+        )
     }
 
     public static func regAddArguments(
@@ -457,7 +507,7 @@ public enum WineRegistryCommandRunner {
 
     private static func hasActiveNonWineserverProcesses(in prefixPath: String) -> Bool {
         ContainerProcessMonitor.runningProcesses(forPrefix: prefixPath).contains { proc in
-            proc.windowsExecutableName.lowercased() != "wineserver"
+            !proc.isWineService && proc.windowsExecutableName.lowercased() != "wineserver"
         }
     }
 
@@ -626,6 +676,25 @@ public enum WineRegistryCommandRunner {
                 )
                 executed += 1
                 if res.exitCode != 0 {
+                    let isBenignMissingDelete: Bool = {
+                        guard plan.ignoreMissingDeleteErrors,
+                              args.count >= 2,
+                              args[0].caseInsensitiveCompare("reg") == .orderedSame,
+                              args[1].caseInsensitiveCompare("delete") == .orderedSame else {
+                            return false
+                        }
+                        let lowErr = res.stderr.lowercased()
+                        return res.exitCode == 1 && (
+                            lowErr.contains("unable to find") ||
+                            lowErr.contains("not found") ||
+                            lowErr.contains("cannot find") ||
+                            lowErr.contains("does not exist") ||
+                            lowErr.isEmpty
+                        )
+                    }()
+                    if isBenignMissingDelete {
+                        continue
+                    }
                     return WineRegistryCommandExecutionResult(
                         succeeded: false,
                         executedCommands: executed,
@@ -837,13 +906,23 @@ public enum WineRegistryCommandRunner {
         bootEnv["WINEDEBUG"] = "-all"
 
         if let ws = engine.wineserverPath {
-            _ = runProcessSync(
-                executable: ws,
-                arguments: ["-p\(max(5, wineserverPersistSeconds))"],
-                environment: bootEnv,
-                currentDirectory: prefixPath,
-                timeoutSeconds: 4.0
-            )
+            // `wineserver -p<N>` daemonizes a background child; attach `/dev/null` instead of pipes
+            // so the daemon never inherits pipe write FDs and cannot block pipe drain / EOF.
+            let wsProc = Process()
+            wsProc.executableURL = URL(fileURLWithPath: ws)
+            wsProc.arguments = ["-p\(max(5, wineserverPersistSeconds))"]
+            wsProc.environment = bootEnv
+            if FileManager.default.fileExists(atPath: prefixPath) {
+                wsProc.currentDirectoryURL = URL(fileURLWithPath: prefixPath, isDirectory: true)
+            }
+            wsProc.standardInput = FileHandle.nullDevice
+            wsProc.standardOutput = FileHandle.nullDevice
+            wsProc.standardError = FileHandle.nullDevice
+            let wsDone = DispatchSemaphore(value: 0)
+            wsProc.terminationHandler = { _ in wsDone.signal() }
+            if (try? wsProc.run()) != nil {
+                _ = wsDone.wait(timeout: .now() + 4.0)
+            }
         }
 
         _ = runProcessSync(

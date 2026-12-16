@@ -576,4 +576,233 @@ final class ShaderCacheAndRetinaTests: XCTestCase {
             ContainerDisplayPolicy.resolvedSteamLaunchRegistryDPI(retinaEnabled: true, scaleMode: .auto, currentPrefixDPI: 96)
         )
     }
+
+    // MARK: - 3. Per-Process HiDPI Mode, Presets, Output Pixel Readout & AppDefaults Sync
+
+    func testAppHiDPIModeAndLegacyCodableBackwardsCompatibility() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        for mode in AppHiDPIMode.allCases {
+            let data = try encoder.encode(mode)
+            let decoded = try decoder.decode(AppHiDPIMode.self, from: data)
+            XCTAssertEqual(decoded, mode)
+        }
+
+        XCTAssertTrue(AppHiDPIMode.followContainer.effectiveRetinaMode(containerRetinaMode: true))
+        XCTAssertFalse(AppHiDPIMode.followContainer.effectiveRetinaMode(containerRetinaMode: false))
+        XCTAssertTrue(AppHiDPIMode.forceRetina.effectiveRetinaMode(containerRetinaMode: false))
+        XCTAssertFalse(AppHiDPIMode.logicalScale.effectiveRetinaMode(containerRetinaMode: true))
+        XCTAssertNil(AppHiDPIMode.followContainer.registryRetinaValue)
+        XCTAssertEqual(AppHiDPIMode.forceRetina.registryRetinaValue, "Y")
+        XCTAssertEqual(AppHiDPIMode.logicalScale.registryRetinaValue, "N")
+
+        // Legacy SteamClientConfig JSON without `hiDPIMode` must default to `.followContainer`.
+        let legacySteamJSON = """
+        {
+          "graphicsBackend": "accelvk",
+          "arguments": "-silent",
+          "locale": "zh_CN.UTF-8"
+        }
+        """
+        let decodedSteam = try decoder.decode(SteamClientConfig.self, from: Data(legacySteamJSON.utf8))
+        XCTAssertEqual(decodedSteam.hiDPIMode, .followContainer)
+
+        var explicitSteam = decodedSteam
+        explicitSteam.hiDPIMode = .forceRetina
+        let roundTrippedSteam = try decoder.decode(SteamClientConfig.self, from: try encoder.encode(explicitSteam))
+        XCTAssertEqual(roundTrippedSteam.hiDPIMode, .forceRetina)
+
+        // Legacy VulmetLibraryRecord JSON without `hiDPIMode` must decode cleanly as nil.
+        let legacyItemJSON = """
+        {
+          "id": "1CD70E8E-F178-4D1D-B974-E7E761C3AA46",
+          "title": "Monster Hunter Wilds",
+          "exePath": "/prefix/drive_c/Program Files (x86)/Steam/Steam.exe",
+          "steamAppID": "2246340"
+        }
+        """
+        let decodedItem = try decoder.decode(VulmetLibraryRecord.self, from: Data(legacyItemJSON.utf8))
+        XCTAssertNil(decodedItem.hiDPIMode)
+    }
+
+    func testContainerDisplayPresetsAndHostDisplayMetricsFormatting() {
+        XCTAssertEqual(ContainerDisplayPreset.resolve(retinaMode: true, dpi: 144), .hidpiSharp)
+        XCTAssertEqual(ContainerDisplayPreset.resolve(retinaMode: false, dpi: 96), .gamePerformance)
+        XCTAssertEqual(ContainerDisplayPreset.resolve(retinaMode: true, dpi: 96), .custom)
+        XCTAssertEqual(ContainerDisplayPreset.resolve(retinaMode: false, dpi: 144), .custom)
+        XCTAssertEqual(ContainerDisplayPreset.resolve(retinaMode: true, dpi: 192), .custom)
+
+        XCTAssertEqual(ContainerDisplayPreset.hidpiSharp.targetSettings?.retinaMode, true)
+        XCTAssertEqual(ContainerDisplayPreset.hidpiSharp.targetSettings?.dpi, 144)
+        XCTAssertEqual(ContainerDisplayPreset.gamePerformance.targetSettings?.retinaMode, false)
+        XCTAssertEqual(ContainerDisplayPreset.gamePerformance.targetSettings?.dpi, 96)
+        XCTAssertNil(ContainerDisplayPreset.custom.targetSettings)
+
+        // Explorer Retina coordination invariant: only needed when container=N and >=1 app forces Retina.
+        XCTAssertFalse(ContainerDisplayPolicy.shouldForceExplorerRetina(containerRetinaMode: true, appModesInContainer: [.logicalScale, .forceRetina]))
+        XCTAssertFalse(ContainerDisplayPolicy.shouldForceExplorerRetina(containerRetinaMode: false, appModesInContainer: [.followContainer, .logicalScale]))
+        XCTAssertTrue(ContainerDisplayPolicy.shouldForceExplorerRetina(containerRetinaMode: false, appModesInContainer: [.followContainer, .forceRetina]))
+
+        // 2x HiDPI display formatting
+        let hiDPI = HostDisplayMetrics(logicalWidth: 1680, logicalHeight: 945, backingScaleFactor: 2.0)
+        XCTAssertTrue(hiDPI.isHiDPI)
+        XCTAssertEqual(hiDPI.physicalWidth, 3360)
+        XCTAssertEqual(hiDPI.physicalHeight, 1890)
+
+        let zhRetinaOn = ContainerDisplayPolicy.effectiveOutputSummary(metrics: hiDPI, retinaEnabled: true, isChinese: true)
+        XCTAssertTrue(zhRetinaOn.contains("3360×1890"))
+        let zhRetinaOff = ContainerDisplayPolicy.effectiveOutputSummary(metrics: hiDPI, retinaEnabled: false, isChinese: true)
+        XCTAssertTrue(zhRetinaOff.contains("1680×945"))
+        XCTAssertTrue(zhRetinaOff.contains("2×"))
+
+        // 1x non-HiDPI display formatting
+        let standard1x = HostDisplayMetrics(logicalWidth: 1920, logicalHeight: 1080, backingScaleFactor: 1.0)
+        XCTAssertFalse(standard1x.isHiDPI)
+        let zh1x = ContainerDisplayPolicy.effectiveOutputSummary(metrics: standard1x, retinaEnabled: false, isChinese: true)
+        XCTAssertTrue(zh1x.contains("1920×1080"))
+        XCTAssertTrue(zh1x.contains("1×"))
+    }
+
+    func testResolveTargetExecutablesForDirectAppSteamClientAndSteamGame() throws {
+        let tmp = try makeTempDir("hidpi-exe-resolve")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let prefix = tmp.appendingPathComponent("DailyApps", isDirectory: true)
+        let steamRoot = prefix.appendingPathComponent("drive_c/Program Files (x86)/Steam", isDirectory: true)
+        let steamApps = steamRoot.appendingPathComponent("steamapps", isDirectory: true)
+        let gameDir = steamApps.appendingPathComponent("common/MonsterHunterWilds", isDirectory: true)
+        try FileManager.default.createDirectory(at: gameDir, withIntermediateDirectories: true)
+
+        // Minimal valid PE header (`MZ` + PE offset 0x40 + `PE\0\0`)
+        var fakePE = Data(count: 128)
+        fakePE[0] = 0x4d; fakePE[1] = 0x5a // MZ
+        fakePE[0x3c] = 0x40
+        fakePE[0x40] = 0x50; fakePE[0x41] = 0x45; fakePE[0x42] = 0x00; fakePE[0x43] = 0x00 // PE\0\0
+
+        try fakePE.write(to: steamRoot.appendingPathComponent("Steam.exe"))
+        try fakePE.write(to: gameDir.appendingPathComponent("MonsterHunterWilds.exe"))
+        try fakePE.write(to: gameDir.appendingPathComponent("CrashReport.exe"))
+        try fakePE.write(to: gameDir.appendingPathComponent("InstallerMessage.exe"))
+
+        let acf = """
+        "AppState"
+        {
+            "appid"     "2246340"
+            "name"      "Monster Hunter Wilds"
+            "installdir" "MonsterHunterWilds"
+        }
+        """
+        try Data(acf.utf8).write(to: steamApps.appendingPathComponent("appmanifest_2246340.acf"))
+
+        // 1. Steam game resolves game executable only, NEVER steam.exe / CrashReport.exe / InstallerMessage.exe.
+        let gameTargets = ContainerDisplayPolicy.resolveTargetExecutableNames(
+            exePath: steamRoot.appendingPathComponent("Steam.exe").path,
+            steamAppID: "2246340",
+            prefixPath: prefix.path
+        )
+        XCTAssertEqual(gameTargets, ["MonsterHunterWilds.exe"])
+
+        // 2. Steam client entry targets steam.exe + steamwebhelper.exe.
+        let steamClientTargets = ContainerDisplayPolicy.resolveTargetExecutableNames(
+            exePath: "C:\\Program Files (x86)\\Steam\\Steam.exe",
+            steamAppID: nil,
+            prefixPath: prefix.path
+        )
+        XCTAssertEqual(steamClientTargets, ["steam.exe", "steamwebhelper.exe"])
+
+        // 3. Regular standalone app targets its own exe basename.
+        let regularTargets = ContainerDisplayPolicy.resolveTargetExecutableNames(
+            exePath: "C:\\Games\\CyberGame\\GameMain.exe",
+            steamAppID: "",
+            prefixPath: prefix.path
+        )
+        XCTAssertEqual(regularTargets, ["GameMain.exe"])
+    }
+
+    func testAppDefaultsRetinaModeRegistrySyncAndCleanup() throws {
+        let tmp = try makeTempDir("appdefaults-retina")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let prefix = tmp.appendingPathComponent("Prefix", isDirectory: true)
+        try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
+        try WineRegistryEditor.applyRetinaMode(prefixPath: prefix.path, enabled: true, dpi: 144)
+
+        // 1. Apply per-app logicalScale (RetinaMode="N") for MonsterHunterWilds.exe.
+        let synced = try WineRegistryEditor.syncAppRetinaMode(
+            prefixPath: prefix.path,
+            executableNames: ["MonsterHunterWilds.exe"],
+            mode: .logicalScale,
+            ensureExplorerRetina: false
+        )
+        XCTAssertEqual(synced, ["MonsterHunterWilds.exe"])
+
+        let userRegURL = prefix.appendingPathComponent("user.reg")
+        var userReg = try String(contentsOf: userRegURL, encoding: .utf8)
+        XCTAssertEqual(ContainerDisplayPolicy.readRawRetinaModeValue(fromUserReg: userReg), "Y", "Global RetinaMode must remain Y")
+        XCTAssertEqual(
+            ContainerDisplayPolicy.readAppRetinaModeValue(fromUserReg: userReg, executableName: "MonsterHunterWilds.exe"),
+            "N"
+        )
+        XCTAssertNil(
+            ContainerDisplayPolicy.readAppRetinaModeValue(fromUserReg: userReg, executableName: "explorer.exe")
+        )
+
+        // 2. Apply forceRetina with ensureExplorerRetina=true (e.g. container=N hosting a forceRetina app).
+        try WineRegistryEditor.syncAppRetinaMode(
+            prefixPath: prefix.path,
+            executableNames: ["ReaderApp.exe"],
+            mode: .forceRetina,
+            ensureExplorerRetina: true
+        )
+        userReg = try String(contentsOf: userRegURL, encoding: .utf8)
+        XCTAssertEqual(
+            ContainerDisplayPolicy.readAppRetinaModeValue(fromUserReg: userReg, executableName: "ReaderApp.exe"),
+            "Y"
+        )
+        XCTAssertEqual(
+            ContainerDisplayPolicy.readAppRetinaModeValue(fromUserReg: userReg, executableName: "explorer.exe"),
+            "Y"
+        )
+
+        // 3. Reset back to followContainer cleans up both the app override and explorer.exe override.
+        try WineRegistryEditor.syncAppRetinaMode(
+            prefixPath: prefix.path,
+            executableNames: ["MonsterHunterWilds.exe", "ReaderApp.exe"],
+            mode: .followContainer,
+            ensureExplorerRetina: false
+        )
+        userReg = try String(contentsOf: userRegURL, encoding: .utf8)
+        XCTAssertNil(
+            ContainerDisplayPolicy.readAppRetinaModeValue(fromUserReg: userReg, executableName: "MonsterHunterWilds.exe")
+        )
+        XCTAssertNil(
+            ContainerDisplayPolicy.readAppRetinaModeValue(fromUserReg: userReg, executableName: "ReaderApp.exe")
+        )
+        XCTAssertNil(
+            ContainerDisplayPolicy.readAppRetinaModeValue(fromUserReg: userReg, executableName: "explorer.exe")
+        )
+        XCTAssertEqual(ContainerDisplayPolicy.readRawRetinaModeValue(fromUserReg: userReg), "Y")
+
+        // 4. Verify WineRegistryCommandPlan output & benign missing-delete flag.
+        let addPlan = WineRegistryCommandPlan.appDefaultRetinaModePlan(
+            executableNames: ["MonsterHunterWilds.exe"],
+            mode: .logicalScale,
+            ensureExplorerRetina: false
+        )
+        XCTAssertTrue(addPlan.ignoreMissingDeleteErrors)
+        XCTAssertEqual(addPlan.wineInvocations, [
+            ["reg", "add", #"HKCU\Software\Wine\AppDefaults\MonsterHunterWilds.exe\Mac Driver"#, "/v", "RetinaMode", "/t", "REG_SZ", "/d", "N", "/f"],
+            ["reg", "delete", #"HKCU\Software\Wine\AppDefaults\explorer.exe\Mac Driver"#, "/v", "RetinaMode", "/f"],
+        ])
+
+        let deletePlan = WineRegistryCommandPlan.appDefaultRetinaModePlan(
+            executableNames: ["MonsterHunterWilds.exe"],
+            mode: .followContainer,
+            ensureExplorerRetina: nil
+        )
+        XCTAssertEqual(deletePlan.wineInvocations, [
+            ["reg", "delete", #"HKCU\Software\Wine\AppDefaults\MonsterHunterWilds.exe\Mac Driver"#, "/v", "RetinaMode", "/f"],
+        ])
+    }
 }

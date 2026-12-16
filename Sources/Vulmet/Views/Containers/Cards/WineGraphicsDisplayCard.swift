@@ -13,7 +13,25 @@ struct WineGraphicsDisplayCard: View {
     let retinaDisplayValue: Bool
     let isApplyingRetina: Bool
     let onToggleRetina: (Bool) -> Void
+    let onApplyDisplayPreset: (ContainerDisplayPreset) -> Void
     @EnvironmentObject private var l10n: L10n
+    @State private var displayMetrics: HostDisplayMetrics = HostDisplayMetrics.currentMainScreen()
+    @State private var customModeExpanded: Bool = false
+
+    private var activePreset: ContainerDisplayPreset {
+        if customModeExpanded {
+            return .custom
+        }
+        return ContainerDisplayPreset.resolve(retinaMode: retinaDisplayValue, dpi: selectedDPI)
+    }
+
+    private var outputResolutionLine: String {
+        ContainerDisplayPolicy.effectiveOutputSummary(
+            metrics: displayMetrics,
+            retinaEnabled: retinaDisplayValue,
+            isChinese: l10n.language == .zhHans
+        )
+    }
 
     private var accelVKHostHint: String {
         let hostVersion = service.graphicsLayers
@@ -130,49 +148,71 @@ struct WineGraphicsDisplayCard: View {
 
             Divider()
 
-            ContainerLabeledRow("DPI") {
-                HStack(spacing: 8) {
-                    Picker("", selection: $selectedDPI) {
-                        Text("96").tag(96)
-                        Text("120").tag(120)
-                        Text("144").tag(144)
-                        Text("192").tag(192)
-                    }
-                    .labelsHidden()
-                    .frame(width: 100)
-                    Button(l10n.t("应用", "Apply")) {
-                        Task {
-                            _ = await service.applyDPI(
-                                prefixPath: prefix.path,
-                                wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
-                                dpi: selectedDPI
-                            )
+            ContainerLabeledRow(
+                l10n.t("高分显示预设（Retina + DPI）", "HiDPI Display Preset (Retina + DPI)"),
+                subtitle: outputResolutionLine
+            ) {
+                Picker(
+                    "",
+                    selection: Binding(
+                        get: { activePreset },
+                        set: { preset in
+                            if preset == .custom {
+                                customModeExpanded = true
+                            } else {
+                                customModeExpanded = false
+                                onApplyDisplayPreset(preset)
+                            }
                         }
-                    }
-                    .controlSize(.small)
-                    .disabled(service.isBusy)
+                    )
+                ) {
+                    Text(l10n.t("高分清晰", "HiDPI Sharp")).tag(ContainerDisplayPreset.hidpiSharp)
+                    Text(l10n.t("性能优先", "Performance")).tag(ContainerDisplayPreset.gamePerformance)
+                    Text(l10n.t("自定义", "Custom")).tag(ContainerDisplayPreset.custom)
                 }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 240)
+                .disabled(isApplyingRetina || service.isBusy)
+                .accessibilityLabel(l10n.t("高分显示预设", "HiDPI Display Preset"))
             }
 
-            Divider()
-
-            ContainerLabeledRow(
-                l10n.t("高分辨率模式（Retina）", "High Resolution Mode (Retina)"),
-                subtitle: l10n.t(
-                    "默认关闭（RetinaMode=N），防止 3D 游戏在 2× 显示器上被拉升至 4K/5K；修改与启动容器时同步写入 user.reg，绝不动 macOS 系统 HiDPI。",
-                    "Off by default (RetinaMode=N) to keep 3D games from silently scaling to 4K/5K on 2x displays. Synced to user.reg on toggle & launch without touching macOS HiDPI."
+            HStack(spacing: 8) {
+                BadgeChip(
+                    text: retinaDisplayValue ? "RetinaMode=Y" : "RetinaMode=N",
+                    tint: retinaDisplayValue ? .green : .secondary
                 )
-            ) {
-                HStack(spacing: 8) {
-                    BadgeChip(
-                        text: retinaDisplayValue ? "RetinaMode=Y" : "RetinaMode=N",
-                        tint: retinaDisplayValue ? .green : .secondary
+                BadgeChip(
+                    text: "\(prefix.dpi) DPI",
+                    tint: .secondary
+                )
+                Text(
+                    l10n.t(
+                        "单款游戏可在主页「编辑配置 → 高分显示模式」独立覆写（同容器内可保持 Steam 高清、3D 游戏逻辑放大）。",
+                        "Individual games can override HiDPI in Home → Edit Config (keep Steam crisp while 3D games use logical scaling)."
                     )
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if activePreset == .custom || customModeExpanded {
+                Divider()
+
+                ContainerLabeledRow(
+                    l10n.t("高分辨率模式（Retina）", "High Resolution Mode (Retina)"),
+                    subtitle: l10n.t(
+                        "切换时同步联动推荐 DPI，绝不改动 macOS 系统 HiDPI。",
+                        "Auto-links recommended DPI on toggle without altering macOS system HiDPI."
+                    )
+                ) {
                     Toggle(
                         "",
                         isOn: Binding(
                             get: { retinaDisplayValue },
                             set: { enabled in
+                                customModeExpanded = false
                                 onToggleRetina(enabled)
                             }
                         )
@@ -183,7 +223,41 @@ struct WineGraphicsDisplayCard: View {
                     .disabled(isApplyingRetina || service.isBusy)
                     .accessibilityLabel(l10n.t("高分辨率模式（Retina）", "High Resolution Mode (Retina)"))
                 }
+
+                ContainerLabeledRow("DPI (LogPixels)") {
+                    HStack(spacing: 8) {
+                        Picker("", selection: $selectedDPI) {
+                            Text("96 (100%)").tag(96)
+                            Text("120 (125%)").tag(120)
+                            Text("144 (150%)").tag(144)
+                            Text("192 (200%)").tag(192)
+                        }
+                        .labelsHidden()
+                        .frame(width: 120)
+                        Button(l10n.t("应用", "Apply")) {
+                            Task {
+                                _ = await service.applyDPI(
+                                    prefixPath: prefix.path,
+                                    wineRoot: service.resolveEffectiveEngine(for: prefix).resolution.wineRoot,
+                                    dpi: selectedDPI
+                                )
+                                if ContainerDisplayPreset.resolve(retinaMode: retinaDisplayValue, dpi: selectedDPI) != .custom {
+                                    customModeExpanded = false
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(service.isBusy)
+                    }
+                }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            displayMetrics = HostDisplayMetrics.currentMainScreen()
+        }
+        .onAppear {
+            displayMetrics = HostDisplayMetrics.currentMainScreen()
+            customModeExpanded = (ContainerDisplayPreset.resolve(retinaMode: retinaDisplayValue, dpi: selectedDPI) == .custom)
         }
     }
 }

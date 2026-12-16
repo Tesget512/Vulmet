@@ -58,6 +58,7 @@ public enum SteamUIScaleMode: String, Codable, CaseIterable, Identifiable, Equat
 public struct SteamClientConfig: Codable, Equatable, Sendable {
     public var graphicsBackend: String?
     public var uiScaleMode: SteamUIScaleMode?
+    public var hiDPIMode: AppHiDPIMode
     public var arguments: String
     public var locale: String
     public var hudOverride: HUDOverride
@@ -78,6 +79,7 @@ public struct SteamClientConfig: Codable, Equatable, Sendable {
     public enum CodingKeys: String, CodingKey {
         case graphicsBackend
         case uiScaleMode
+        case hiDPIMode
         case arguments
         case locale
         case hudOverride
@@ -99,6 +101,7 @@ public struct SteamClientConfig: Codable, Equatable, Sendable {
     public init(
         graphicsBackend: String? = nil,
         uiScaleMode: SteamUIScaleMode? = nil,
+        hiDPIMode: AppHiDPIMode = .followContainer,
         arguments: String = "",
         locale: String = "zh_CN.UTF-8",
         hudOverride: HUDOverride = .inherit,
@@ -118,6 +121,7 @@ public struct SteamClientConfig: Codable, Equatable, Sendable {
     ) {
         self.graphicsBackend = graphicsBackend
         self.uiScaleMode = uiScaleMode
+        self.hiDPIMode = hiDPIMode
         self.arguments = arguments
         self.locale = locale
         self.hudOverride = hudOverride
@@ -140,6 +144,7 @@ public struct SteamClientConfig: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         graphicsBackend = try c.decodeIfPresent(String.self, forKey: .graphicsBackend)
         uiScaleMode = try c.decodeIfPresent(SteamUIScaleMode.self, forKey: .uiScaleMode)
+        hiDPIMode = try c.decodeIfPresent(AppHiDPIMode.self, forKey: .hiDPIMode) ?? .followContainer
         arguments = try c.decodeIfPresent(String.self, forKey: .arguments) ?? ""
         locale = try c.decodeIfPresent(String.self, forKey: .locale) ?? "zh_CN.UTF-8"
         hudOverride = try c.decodeIfPresent(HUDOverride.self, forKey: .hudOverride) ?? .inherit

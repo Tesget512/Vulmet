@@ -164,15 +164,46 @@ extension BackendService {
             }.value
         }
         let targetDPI = ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: enabled, currentDPI: currentDPI)
+        return await applyDisplaySettings(
+            prefixPath: targetRoot,
+            wineRoot: wineRoot,
+            retinaMode: enabled,
+            dpi: targetDPI,
+            title: enabled ? "开启高分辨率模式（Retina）" : "关闭高分辨率模式（Retina）"
+        )
+    }
+
+    /// Atomically applies a container's linked `RetinaMode` + `LogPixels` DPI display settings
+    /// in a single registry operation (used by Display Presets and Retina toggles).
+    func applyDisplaySettings(
+        prefixPath: String?,
+        wineRoot: String?,
+        retinaMode: Bool,
+        dpi: Int,
+        title: String? = nil,
+        appModesInContainer: [AppHiDPIMode]? = nil
+    ) async -> Bool {
+        lastError = nil
+        guard let targetRoot = resolveContainerRoot(prefixPath: prefixPath) else {
+            lastError = "A Wine container is required."
+            return false
+        }
         let engine = resolveWineEngine(forRoot: wineRoot ?? "")
         let supportDir = vulmetSupportDir
+        let opTitle = title ?? (retinaMode ? "应用显示预设（高分清晰）" : "应用显示预设（游戏性能优先）")
         let operationID = operations.start(
             kind: .containerConfig,
-            title: enabled ? "开启高分辨率模式（Retina）" : "关闭高分辨率模式（Retina）",
+            title: opTitle,
             phase: "写入注册表 RetinaMode 与 LogPixels…",
-            detail: "DPI \(targetDPI)",
+            detail: "RetinaMode=\(retinaMode ? "Y" : "N") · DPI \(dpi)",
             cancellable: false
         )
+        let ensureExplorerRetina: Bool? = appModesInContainer.map {
+            ContainerDisplayPolicy.shouldForceExplorerRetina(
+                containerRetinaMode: retinaMode,
+                appModesInContainer: $0
+            )
+        }
         let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
             do {
                 let engineConfig = Self.resolveRegistryEngineConfigSync(
@@ -182,12 +213,23 @@ extension BackendService {
                 )
                 try WineRegistryEditor.applyRetinaMode(
                     prefixPath: targetRoot,
-                    enabled: enabled,
-                    dpi: targetDPI,
+                    enabled: retinaMode,
+                    dpi: dpi,
                     wineBinaryPath: engineConfig?.wineBinaryPath,
                     wineserverPath: engineConfig?.wineserverPath,
                     frameworksDir: engineConfig?.frameworksDir
                 )
+                if let ensureExplorerRetina {
+                    try WineRegistryEditor.syncAppRetinaMode(
+                        prefixPath: targetRoot,
+                        executableNames: [],
+                        mode: .followContainer,
+                        ensureExplorerRetina: ensureExplorerRetina,
+                        wineBinaryPath: engineConfig?.wineBinaryPath,
+                        wineserverPath: engineConfig?.wineserverPath,
+                        frameworksDir: engineConfig?.frameworksDir
+                    )
+                }
                 return .success(())
             } catch {
                 return .failure(error)
@@ -195,7 +237,7 @@ extension BackendService {
         }.value
         switch result {
         case .success:
-            appendConsole("[prefix] RetinaMode=\(enabled ? "Y" : "N") (DPI \(targetDPI)) for \(targetRoot)")
+            appendConsole("[prefix] RetinaMode=\(retinaMode ? "Y" : "N") (DPI \(dpi)) for \(targetRoot)")
             completeOperationWithAutoDismiss(id: operationID)
             await refreshPrefixes()
             return true
@@ -203,6 +245,71 @@ extension BackendService {
             lastError = err.localizedDescription
             operations.fail(id: operationID, error: err.localizedDescription)
             return false
+        }
+    }
+
+    /// Synchronizes an application's per-process `AppDefaults\<exe>\Mac Driver\RetinaMode` rule
+    /// (and `explorer.exe` coordination) into its container registry immediately after editing.
+    func syncAppHiDPIRule(for item: LibraryItem, store: LibraryStore? = nil) async {
+        let prefixPath = item.winePrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prefixPath.isEmpty else { return }
+        let normalizedPrefix = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL.path
+        let summary = prefixSummary(forPath: normalizedPrefix)
+        let containerRetina = summary?.retinaMode ?? ContainerDisplayPolicy.defaultRetinaMode
+        let engine = resolveEffectiveEngine(for: item).engine
+        let supportDir = vulmetSupportDir
+        let steamAppID = item.resolvedSteamAppID
+        let exePath = item.exePath
+        let mode = item.hiDPIMode
+
+        var allModes: [AppHiDPIMode] = [mode]
+        if let store {
+            for entry in store.items where entry.id != item.id {
+                let entryPrefix = URL(fileURLWithPath: entry.winePrefix, isDirectory: true).standardizedFileURL.path
+                if entryPrefix == normalizedPrefix {
+                    allModes.append(entry.hiDPIMode)
+                }
+            }
+        }
+        if let steamCfg = loadSteamClientConfig(),
+           ContainerProcessMonitor.normalizePrefixPath(managedSteamPrefixURL.path) == ContainerProcessMonitor.normalizePrefixPath(normalizedPrefix) {
+            allModes.append(steamCfg.hiDPIMode)
+        }
+        let ensureExplorerRetina = ContainerDisplayPolicy.shouldForceExplorerRetina(
+            containerRetinaMode: containerRetina,
+            appModesInContainer: allModes
+        )
+
+        let logLine: String? = await Task.detached(priority: .utility) {
+            let targets = ContainerDisplayPolicy.resolveTargetExecutableNames(
+                exePath: exePath,
+                steamAppID: steamAppID.isEmpty ? nil : steamAppID,
+                prefixPath: normalizedPrefix
+            )
+            guard !targets.isEmpty else { return nil }
+            let engineConfig = Self.resolveRegistryEngineConfigSync(
+                engine: engine,
+                targetRoot: normalizedPrefix,
+                supportDir: supportDir
+            )
+            do {
+                let synced = try WineRegistryEditor.syncAppRetinaMode(
+                    prefixPath: normalizedPrefix,
+                    executableNames: targets,
+                    mode: mode,
+                    ensureExplorerRetina: ensureExplorerRetina,
+                    wineBinaryPath: engineConfig?.wineBinaryPath,
+                    wineserverPath: engineConfig?.wineserverPath,
+                    frameworksDir: engineConfig?.frameworksDir
+                )
+                let val = mode.registryRetinaValue ?? "follow_container"
+                return "[Vulmet Display] Synced AppDefaults RetinaMode=\(val) for \(synced.joined(separator: ", ")) (explorerRetina=\(ensureExplorerRetina))"
+            } catch {
+                return "[Vulmet Display] Warning: failed to sync AppDefaults RetinaMode for \(targets.joined(separator: ", ")): \(error.localizedDescription)"
+            }
+        }.value
+        if let logLine {
+            appendConsole(logLine)
         }
     }
 

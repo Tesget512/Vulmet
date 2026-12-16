@@ -1,5 +1,50 @@
+import AppKit
 import Foundation
 import VulmetKit
+
+extension AppHiDPIMode {
+    @MainActor
+    func title(_ l10n: L10n) -> String {
+        l10n.t(labelZH, labelEN)
+    }
+
+    @MainActor
+    func shortTitle(_ l10n: L10n) -> String {
+        l10n.t(shortLabelZH, shortLabelEN)
+    }
+
+    @MainActor
+    func description(_ l10n: L10n) -> String {
+        l10n.t(descriptionZH, descriptionEN)
+    }
+}
+
+extension ContainerDisplayPreset {
+    @MainActor
+    func title(_ l10n: L10n) -> String {
+        l10n.t(labelZH, labelEN)
+    }
+
+    @MainActor
+    func detail(_ l10n: L10n) -> String {
+        l10n.t(detailZH, detailEN)
+    }
+}
+
+extension HostDisplayMetrics {
+    @MainActor
+    static func currentMainScreen() -> HostDisplayMetrics {
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        guard let screen else {
+            return HostDisplayMetrics(logicalWidth: 1920, logicalHeight: 1080, backingScaleFactor: 1.0)
+        }
+        return HostDisplayMetrics(
+            logicalWidth: max(1, Int(screen.frame.size.width.rounded())),
+            logicalHeight: max(1, Int(screen.frame.size.height.rounded())),
+            backingScaleFactor: Double(max(1.0, screen.backingScaleFactor))
+        )
+    }
+}
 
 enum PatcherTab: String, CaseIterable, Identifiable {
     case library = "Home"
@@ -121,6 +166,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var graphicsBackend: GraphicsBackend = .d3dmetal
     var chromiumCompatMode: ChromiumCompatMode = .off
     var hudOverride: HUDOverride = .inherit
+    var hiDPIMode: AppHiDPIMode = .followContainer
     var steamAntiFlicker: Bool = true
     var steamUIScaleOverride: SteamUIScaleMode? = nil
     var networkProxyMode: NetworkProxyMode? = nil
@@ -153,7 +199,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         case provider, productID, productKind, containerID
         case runnerMode, selectedBottle, legacyCrossOverBottleName
         case wineRoot, winePrefix, graphicsBackend
-        case chromiumCompatMode, hudOverride, steamAntiFlicker, steamUIScaleOverride
+        case chromiumCompatMode, hudOverride, hiDPIMode, steamAntiFlicker, steamUIScaleOverride
         case networkProxyMode
         case locale, useChineseLocale, dllOverrides, virtualDesktopEnabled, virtualDesktopResolution
         case gamepadMode, sdlGameControllerConfig
@@ -181,6 +227,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         graphicsBackend: GraphicsBackend = .d3dmetal,
         chromiumCompatMode: ChromiumCompatMode = .off,
         hudOverride: HUDOverride = .inherit,
+        hiDPIMode: AppHiDPIMode = .followContainer,
         steamAntiFlicker: Bool = true,
         steamUIScaleOverride: SteamUIScaleMode? = nil,
         networkProxyMode: NetworkProxyMode? = nil,
@@ -225,6 +272,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         self.graphicsBackend = graphicsBackend
         self.chromiumCompatMode = chromiumCompatMode
         self.hudOverride = hudOverride
+        self.hiDPIMode = hiDPIMode
         self.steamAntiFlicker = steamAntiFlicker
         self.steamUIScaleOverride = steamUIScaleOverride
         self.networkProxyMode = networkProxyMode
@@ -286,6 +334,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         graphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .d3dmetal
         chromiumCompatMode = try c.decodeIfPresent(ChromiumCompatMode.self, forKey: .chromiumCompatMode) ?? .off
         hudOverride = try c.decodeIfPresent(HUDOverride.self, forKey: .hudOverride) ?? .inherit
+        hiDPIMode = try c.decodeIfPresent(AppHiDPIMode.self, forKey: .hiDPIMode) ?? .followContainer
         steamAntiFlicker = try c.decodeIfPresent(Bool.self, forKey: .steamAntiFlicker) ?? true
         steamUIScaleOverride = try c.decodeIfPresent(SteamUIScaleMode.self, forKey: .steamUIScaleOverride)
         networkProxyMode = try c.decodeIfPresent(NetworkProxyMode.self, forKey: .networkProxyMode)
@@ -338,6 +387,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
         try c.encode(graphicsBackend, forKey: .graphicsBackend)
         try c.encode(chromiumCompatMode, forKey: .chromiumCompatMode)
         try c.encode(hudOverride, forKey: .hudOverride)
+        try c.encode(hiDPIMode, forKey: .hiDPIMode)
         try c.encode(steamAntiFlicker, forKey: .steamAntiFlicker)
         try c.encodeIfPresent(steamUIScaleOverride, forKey: .steamUIScaleOverride)
         try c.encode(locale, forKey: .locale)

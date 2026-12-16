@@ -76,6 +76,9 @@ struct WineContainerDetailView: View {
                     isApplyingRetina: isApplyingRetina,
                     onToggleRetina: { enabled in
                         applyRetinaToggle(enabled)
+                    },
+                    onApplyDisplayPreset: { preset in
+                        applyDisplayPreset(preset)
                     }
                 )
 
@@ -193,14 +196,20 @@ struct WineContainerDetailView: View {
         guard enabled != currentValue, !isApplyingRetina else { return }
         let targetPath = prefix.path
         let targetWineRoot = service.resolveEffectiveEngine(for: prefix).resolution.wineRoot
+        let targetDPI = ContainerDisplayPolicy.desiredDPIOnRetinaToggle(enabled: enabled, currentDPI: selectedDPI)
+        let modesInContainer = appHiDPIModes(in: targetPath)
         retinaPendingPrefixPath = targetPath
         retinaPendingValue = enabled
+        selectedDPI = targetDPI
         isApplyingRetina = true
         Task {
-            _ = await service.applyRetinaMode(
+            _ = await service.applyDisplaySettings(
                 prefixPath: targetPath,
                 wineRoot: targetWineRoot,
-                enabled: enabled
+                retinaMode: enabled,
+                dpi: targetDPI,
+                title: enabled ? "开启高分辨率模式（Retina）" : "关闭高分辨率模式（Retina）",
+                appModesInContainer: modesInContainer
             )
             if retinaPendingPrefixPath == targetPath {
                 retinaPendingPrefixPath = nil
@@ -208,6 +217,49 @@ struct WineContainerDetailView: View {
                 isApplyingRetina = false
             }
         }
+    }
+
+    private func applyDisplayPreset(_ preset: ContainerDisplayPreset) {
+        guard let target = preset.targetSettings, !isApplyingRetina else { return }
+        let currentRetina = retinaPendingValue ?? prefix.retinaMode
+        guard target.retinaMode != currentRetina || target.dpi != prefix.dpi else {
+            selectedDPI = target.dpi
+            return
+        }
+        let targetPath = prefix.path
+        let targetWineRoot = service.resolveEffectiveEngine(for: prefix).resolution.wineRoot
+        let modesInContainer = appHiDPIModes(in: targetPath)
+        retinaPendingPrefixPath = targetPath
+        retinaPendingValue = target.retinaMode
+        selectedDPI = target.dpi
+        isApplyingRetina = true
+        Task {
+            _ = await service.applyDisplaySettings(
+                prefixPath: targetPath,
+                wineRoot: targetWineRoot,
+                retinaMode: target.retinaMode,
+                dpi: target.dpi,
+                title: "应用显示预设（\(preset.labelZH)）",
+                appModesInContainer: modesInContainer
+            )
+            if retinaPendingPrefixPath == targetPath {
+                retinaPendingPrefixPath = nil
+                retinaPendingValue = nil
+                isApplyingRetina = false
+            }
+        }
+    }
+
+    private func appHiDPIModes(in prefixPath: String) -> [AppHiDPIMode] {
+        let norm = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL.path
+        var modes = store.items
+            .filter { URL(fileURLWithPath: $0.winePrefix, isDirectory: true).standardizedFileURL.path == norm }
+            .map(\.hiDPIMode)
+        if let steamCfg = service.loadSteamClientConfig(),
+           ContainerProcessMonitor.normalizePrefixPath(service.managedSteamPrefixURL.path) == ContainerProcessMonitor.normalizePrefixPath(norm) {
+            modes.append(steamCfg.hiDPIMode)
+        }
+        return modes
     }
 
     private func launchTool(_ tool: String) {

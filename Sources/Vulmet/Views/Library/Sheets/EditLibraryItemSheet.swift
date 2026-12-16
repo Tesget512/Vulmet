@@ -46,6 +46,7 @@ struct EditLibraryItemSheet: View {
     @State private var iconRefreshToken: Int = 0
     @State private var optiScalerDeployedManifest: OptiScalerDeploymentManifest? = nil
     @State private var fsr4RestoreStatusText: String? = nil
+    @State private var displayMetrics: HostDisplayMetrics = HostDisplayMetrics.currentMainScreen()
 
     init(service: BackendService, store: LibraryStore, item: LibraryItem) {
         self.service = service
@@ -300,6 +301,40 @@ struct EditLibraryItemSheet: View {
                             ForEach(HUDOverride.allCases) { ov in
                                 Text(ov.title(l10n)).tag(ov)
                             }
+                        }
+
+                        Picker(
+                            l10n.t("高分显示模式（HiDPI）", "HiDPI Display Mode"),
+                            selection: $draft.hiDPIMode
+                        ) {
+                            ForEach(AppHiDPIMode.allCases) { mode in
+                                Text(mode.title(l10n)).tag(mode)
+                            }
+                        }
+
+                        let containerRetinaForDraft: Bool = {
+                            let targetPrefix = originalWinePrefix.isEmpty ? draft.winePrefix : originalWinePrefix
+                            return service.prefixSummary(forPath: targetPrefix)?.retinaMode
+                                ?? ContainerDisplayPolicy.defaultRetinaMode
+                        }()
+                        let effectiveRetinaForDraft = draft.hiDPIMode.effectiveRetinaMode(
+                            containerRetinaMode: containerRetinaForDraft
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(
+                                ContainerDisplayPolicy.effectiveOutputSummary(
+                                    metrics: displayMetrics,
+                                    retinaEnabled: effectiveRetinaForDraft,
+                                    isChinese: l10n.language == .zhHans
+                                )
+                            )
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            Text(draft.hiDPIMode.description(l10n))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
 
                         if isSteamClientEntry {
@@ -863,6 +898,10 @@ struct EditLibraryItemSheet: View {
                     } else {
                         store.update(draft)
                     }
+                    let savedDraft = draft
+                    Task {
+                        await service.syncAppHiDPIRule(for: savedDraft, store: store)
+                    }
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -875,6 +914,12 @@ struct EditLibraryItemSheet: View {
         .frame(width: 660, height: 620)
         .task(id: draftProbeKey) {
             await runDebouncedDraftProbe(for: draftProbeKey)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            displayMetrics = HostDisplayMetrics.currentMainScreen()
+        }
+        .onAppear {
+            displayMetrics = HostDisplayMetrics.currentMainScreen()
         }
     }
 

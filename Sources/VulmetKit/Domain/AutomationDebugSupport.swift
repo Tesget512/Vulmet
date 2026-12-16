@@ -689,6 +689,7 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
     public var isSteamClient: Bool?
     public var options: Options
     public var hudOverride: HUDOverride?
+    public var hiDPIMode: AppHiDPIMode?
     public var fsr4Config: FSR4Config?
 
     public var isGenericSteamClient: Bool {
@@ -723,6 +724,7 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
         chromiumCompatMode: String = "off",
         isSteamClient: Bool? = nil,
         options: Options = Options(),
+        hiDPIMode: AppHiDPIMode? = nil,
         fsr4Config: FSR4Config? = nil
     ) {
         self.id = id
@@ -748,6 +750,7 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
         self.chromiumCompatMode = chromiumCompatMode
         self.isSteamClient = isSteamClient
         self.options = options
+        self.hiDPIMode = hiDPIMode
         self.fsr4Config = fsr4Config
     }
 
@@ -777,6 +780,7 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
         isSteamClient = try c.decodeIfPresent(Bool.self, forKey: .isSteamClient)
         options = try c.decodeIfPresent(Options.self, forKey: .options) ?? Options()
         hudOverride = try c.decodeIfPresent(HUDOverride.self, forKey: .hudOverride)
+        hiDPIMode = try c.decodeIfPresent(AppHiDPIMode.self, forKey: .hiDPIMode)
         fsr4Config = try c.decodeIfPresent(FSR4Config.self, forKey: .fsr4Config)
     }
 }

@@ -25,6 +25,7 @@ struct LibraryInspectorView: View {
     @State private var saveDirs: [ContainerSaveDirectory] = []
     @State private var loadedCoverKey: InspectorCoverKey?
     @State private var loadedCoverImage: NSImage?
+    @State private var displayMetrics: HostDisplayMetrics = HostDisplayMetrics.currentMainScreen()
 
     init(
         service: BackendService,
@@ -99,6 +100,12 @@ struct LibraryInspectorView: View {
             .sheet(isPresented: $showPEDependencySheet) {
                 PEDependencySheet(service: service, item: item)
                     .environmentObject(l10n)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+                displayMetrics = HostDisplayMetrics.currentMainScreen()
+            }
+            .onAppear {
+                displayMetrics = HostDisplayMetrics.currentMainScreen()
             }
         } else {
             ContentUnavailableView(
@@ -302,6 +309,21 @@ struct LibraryInspectorView: View {
                     value: item.hudOverride.title(l10n)
                 )
             }
+
+            let containerRetinaForItem = service.prefixSummary(forPath: item.winePrefix)?.retinaMode
+                ?? ContainerDisplayPolicy.defaultRetinaMode
+            let effectiveRetinaForItem = item.hiDPIMode.effectiveRetinaMode(
+                containerRetinaMode: containerRetinaForItem
+            )
+            let compactResolution = ContainerDisplayPolicy.compactOutputSummary(
+                metrics: displayMetrics,
+                retinaEnabled: effectiveRetinaForItem,
+                isChinese: l10n.language == .zhHans
+            )
+            inspectorRow(
+                label: l10n.t("高分显示", "HiDPI"),
+                value: "\(item.hiDPIMode.shortTitle(l10n)) · \(compactResolution)"
+            )
 
             if isSteamClientItem {
                 inspectorRow(

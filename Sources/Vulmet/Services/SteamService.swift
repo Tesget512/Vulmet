@@ -35,6 +35,7 @@ extension BackendService {
         let config = SteamClientConfig(
             graphicsBackend: item.graphicsBackend.rawValue,
             uiScaleMode: item.steamUIScaleOverride,
+            hiDPIMode: item.hiDPIMode,
             arguments: item.arguments.trimmingCharacters(in: .whitespacesAndNewlines),
             locale: trimmedLocale.isEmpty ? "zh_CN.UTF-8" : trimmedLocale,
             hudOverride: item.hudOverride,
@@ -80,6 +81,7 @@ extension BackendService {
             item.graphicsBackend = parsedBackend
         }
         item.steamUIScaleOverride = config.uiScaleMode
+        item.hiDPIMode = config.hiDPIMode
         item.arguments = config.arguments
         let trimmedLocale = config.locale.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedLocale.isEmpty {
@@ -886,6 +888,7 @@ extension BackendService {
             winePrefix: prefixURL.path,
             graphicsBackend: effectiveBackend,
             hudOverride: config?.hudOverride ?? .inherit,
+            hiDPIMode: config?.hiDPIMode ?? .followContainer,
             steamAntiFlicker: config?.steamAntiFlicker ?? globalSteamAntiFlicker,
             steamUIScaleOverride: config?.uiScaleMode,
             networkProxyMode: config?.networkProxyMode,

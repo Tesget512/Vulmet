@@ -384,6 +384,20 @@ extension BackendService {
         })
         let fallbackRetina = prefixSummary?.retinaMode ?? false
         let fallbackDPI = prefixSummary?.dpi ?? 96
+        var appModesInPrefixAtLaunch: [AppHiDPIMode] = [item.hiDPIMode]
+        if let store {
+            for entry in store.items where entry.id != item.id {
+                let entryPrefix = URL(fileURLWithPath: entry.winePrefix, isDirectory: true).standardizedFileURL.path
+                if entryPrefix == standardizedPrefixPath {
+                    appModesInPrefixAtLaunch.append(entry.hiDPIMode)
+                }
+            }
+        }
+        if let steamCfg = loadSteamClientConfig(),
+           ContainerProcessMonitor.normalizePrefixPath(managedSteamPrefixURL.path) == ContainerProcessMonitor.normalizePrefixPath(standardizedPrefixPath) {
+            appModesInPrefixAtLaunch.append(steamCfg.hiDPIMode)
+        }
+        let capturedAppModesInPrefix = appModesInPrefixAtLaunch
         let steamAntiFlickerOn = item.isManagedSteamClient
             ? item.steamAntiFlicker
             : (globalSteamAntiFlicker && item.steamAntiFlicker)
@@ -628,6 +642,7 @@ extension BackendService {
             let vkd3dCache = ShaderCacheManager.defaultVKD3DCacheRoot()
 
             var displaySyncNote: String? = nil
+            var appHiDPISyncNote: String? = nil
             var audioRepairNote: String? = nil
             var steamInhibitClearedNote: String? = nil
             var steamGPUAccelNote: String? = nil
@@ -780,6 +795,40 @@ extension BackendService {
                     prefixRetina = liveDisplay.retinaMode
                     prefixDPI = liveDisplay.dpi
                 }
+            } else if let liveDisplay = SteamCompat.readPrefixDisplaySettings(prefixPath: item.winePrefix) {
+                prefixRetina = liveDisplay.retinaMode
+                prefixDPI = liveDisplay.dpi
+            }
+
+            // Synchronize per-application `AppDefaults\<exe>\Mac Driver\RetinaMode` (even on Steam IPC
+            // handoff so an already-running Steam spawns the game with the latest HiDPI override).
+            do {
+                let targetExeNames = ContainerDisplayPolicy.resolveTargetExecutableNames(
+                    exePath: exe,
+                    steamAppID: steamGameAppID,
+                    prefixPath: item.winePrefix
+                )
+                let ensureExplorerRetina = ContainerDisplayPolicy.shouldForceExplorerRetina(
+                    containerRetinaMode: prefixRetina,
+                    appModesInContainer: capturedAppModesInPrefix
+                )
+                if !targetExeNames.isEmpty {
+                    let syncedExes = try WineRegistryEditor.syncAppRetinaMode(
+                        prefixPath: item.winePrefix,
+                        executableNames: targetExeNames,
+                        mode: item.hiDPIMode,
+                        ensureExplorerRetina: ensureExplorerRetina,
+                        wineBinaryPath: baseEngine.runner,
+                        wineserverPath: baseWineserverPath,
+                        frameworksDir: baseEngine.frameworksDir
+                    )
+                    if item.hiDPIMode != .followContainer || ensureExplorerRetina {
+                        let val = item.hiDPIMode.registryRetinaValue ?? "follow"
+                        appHiDPISyncNote = "[Vulmet Display] Per-app HiDPI (\(item.hiDPIMode.rawValue)): AppDefaults[\(syncedExes.joined(separator: ", "))]\\Mac Driver\\RetinaMode=\(val) (containerRetina=\(prefixRetina ? "Y" : "N"), explorerRetina=\(ensureExplorerRetina))"
+                    }
+                }
+            } catch {
+                appHiDPISyncNote = "[Vulmet Display] Warning: per-app RetinaMode sync failed: \(error.localizedDescription)"
             }
 
             if isSteamExe && !steamIPCHandoff {
@@ -1138,6 +1187,7 @@ extension BackendService {
                 legacyBackendFallbackNote ?? "",
                 accelVKRestoreNote ?? "",
                 displaySyncNote ?? "",
+                appHiDPISyncNote ?? "",
                 proxySyncNote ?? "",
                 gpuMetadataNote ?? "",
                 crashDialogNote ?? "",

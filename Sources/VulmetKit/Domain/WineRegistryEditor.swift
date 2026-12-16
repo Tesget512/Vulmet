@@ -896,6 +896,137 @@ public enum WineRegistryEditor {
         }
     }
 
+    /// Synchronizes per-executable `HKCU\Software\Wine\AppDefaults\<exe>\Mac Driver\RetinaMode`
+    /// (and optional `explorer.exe` Retina coordination) in `prefixPath`.
+    ///
+    /// Safe while `wineserver` / Steam is actively running: uses live `wine reg add/delete` when an
+    /// engine is available, and falls back to atomic `user.reg` mutation only when offline.
+    @discardableResult
+    public static func syncAppRetinaMode(
+        prefixPath: String,
+        executableNames: [String],
+        mode: AppHiDPIMode,
+        ensureExplorerRetina: Bool? = nil,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> [String] {
+        let root = try validatePrefixRoot(prefixPath)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        var sanitized: [String] = []
+        var seen = Set<String>()
+        for raw in executableNames {
+            if let exe = ContainerDisplayPolicy.sanitizeAppDefaultExecutableName(raw),
+               seen.insert(exe.lowercased()).inserted {
+                sanitized.append(exe)
+            }
+        }
+        guard !sanitized.isEmpty || ensureExplorerRetina != nil else {
+            return []
+        }
+
+        return try WineRegistryCommandRunner.withPrefixLock(prefixPath: root.path) {
+            let online = WineRegistryCommandRunner.isPrefixOnline(root.path)
+            let userRegURL = root.appendingPathComponent("user.reg")
+
+            // Fast idempotent short-circuit when prefix is offline and `user.reg` already matches
+            // the desired per-app and explorer.exe RetinaMode rules (avoids spawning cold wineserver).
+            if !online {
+                let existingText = readRegistryFileIfExists(at: userRegURL)
+                var allMatch = true
+                for exe in sanitized {
+                    let currentVal = ContainerDisplayPolicy.readAppRetinaModeValue(
+                        fromUserReg: existingText,
+                        executableName: exe
+                    )?.uppercased()
+                    if currentVal != mode.registryRetinaValue {
+                        allMatch = false
+                        break
+                    }
+                }
+                if allMatch, let ensureExplorerRetina {
+                    let expCurrent = ContainerDisplayPolicy.readAppRetinaModeValue(
+                        fromUserReg: existingText,
+                        executableName: ContainerDisplayPolicy.explorerExecutableName
+                    )?.uppercased()
+                    let expDesired: String? = ensureExplorerRetina ? "Y" : nil
+                    if expCurrent != expDesired {
+                        allMatch = false
+                    }
+                }
+                if allMatch {
+                    return sanitized
+                }
+            }
+
+            if let engine = WineRegistryEngineConfig.resolve(
+                wineBinaryPath: wineBinaryPath,
+                wineserverPath: wineserverPath,
+                frameworksDir: frameworksDir
+            ) {
+                let plan = WineRegistryCommandPlan.appDefaultRetinaModePlan(
+                    executableNames: sanitized,
+                    mode: mode,
+                    ensureExplorerRetina: ensureExplorerRetina,
+                    flushWithWineserver: !online
+                )
+                if !plan.wineInvocations.isEmpty {
+                    let result = WineRegistryCommandRunner.execute(plan: plan, prefixPath: root.path, engine: engine)
+                    if try handleRuntimeCommandResult(result, prefixPath: root.path) {
+                        return sanitized
+                    }
+                }
+            }
+
+            if online {
+                throw WineRegistryError.activeWineserverRequiresEngine(prefixPath: root.path)
+            }
+
+            try updateRegistryFile(at: userRegURL, createIfMissing: mode.registryRetinaValue != nil || ensureExplorerRetina == true) { text in
+                var updated = text
+                for exe in sanitized {
+                    let section = ContainerDisplayPolicy.appDefaultsMacDriverSection(executableName: exe)
+                    if let val = mode.registryRetinaValue {
+                        updated = applySectionMutations(
+                            in: updated,
+                            section: section,
+                            updates: [("\"RetinaMode\"", "\"\(val)\"")]
+                        )
+                    } else if readRegValue(in: updated, section: section, key: "\"RetinaMode\"") != nil {
+                        updated = applySectionMutations(
+                            in: updated,
+                            section: section,
+                            updates: [],
+                            removals: ["\"RetinaMode\""]
+                        )
+                    }
+                }
+                if let ensureExplorerRetina {
+                    let expSection = ContainerDisplayPolicy.appDefaultsMacDriverSection(
+                        executableName: ContainerDisplayPolicy.explorerExecutableName
+                    )
+                    if ensureExplorerRetina {
+                        updated = applySectionMutations(
+                            in: updated,
+                            section: expSection,
+                            updates: [("\"RetinaMode\"", "\"Y\"")]
+                        )
+                    } else if readRegValue(in: updated, section: expSection, key: "\"RetinaMode\"") != nil {
+                        updated = applySectionMutations(
+                            in: updated,
+                            section: expSection,
+                            updates: [],
+                            removals: ["\"RetinaMode\""]
+                        )
+                    }
+                }
+                return updated
+            }
+            return sanitized
+        }
+    }
+
     @discardableResult
     public static func applyWinver(
         prefixPath: String,
