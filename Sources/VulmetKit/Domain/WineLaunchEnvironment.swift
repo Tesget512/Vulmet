@@ -1203,12 +1203,14 @@ public enum WineLaunchEnvironment {
             }
         }
 
-        // Apply Wine sync mode (`auto` preserves Electron automatic MSync suppression).
+        // Apply Wine sync mode (`auto` enables MSync by default on AccelVK while suppressing
+        // MSync for Electron/Chromium apps to prevent Mojo IPC deadlocks).
         WineSyncMode.apply(
             mode: resolvedAdaptation.effectiveSyncMode,
             legacyMSync: input.msync,
             legacyESync: input.esync,
             isElectronOrChromium: input.isElectronOrChromium,
+            defaultAutoMSync: input.backend == .accelvk,
             to: &env
         )
         if input.isElectronOrChromium {

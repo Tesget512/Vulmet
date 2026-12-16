@@ -556,4 +556,46 @@ final class WineRegistryCommandTests: XCTestCase {
         }
         XCTAssertEqual(nestedResult, 42)
     }
+
+    func testCleanEnvironmentReappliesExplicitInheritedSyncEnvOnlyWhenProvided() {
+        let stripped = WineRegistryCommandRunner.buildCleanEnvironment(
+            prefixPath: "/tmp/prefix",
+            baseEnv: ["WINEMSYNC": "1", "WINEESYNC": "1"]
+        )
+        XCTAssertNil(stripped["WINEMSYNC"])
+        XCTAssertNil(stripped["WINEESYNC"])
+
+        let inherited = WineRegistryCommandRunner.buildCleanEnvironment(
+            prefixPath: "/tmp/prefix",
+            baseEnv: ["WINEMSYNC": "1", "VK_ICD_FILENAMES": "/tmp/icd.json"],
+            inheritedSyncEnv: ["WINEMSYNC": "1"]
+        )
+        XCTAssertEqual(inherited["WINEMSYNC"], "1")
+        XCTAssertNil(inherited["WINEESYNC"])
+        XCTAssertNil(inherited["VK_ICD_FILENAMES"])
+    }
+
+    func testExtractLiveWineserverSyncEnvironmentMatchesTargetPrefixOnly() {
+        let records: [RawProcessRecord] = [
+            .init(
+                pid: 1001,
+                executablePath: "/Engines/wine/bin/wineserver",
+                arguments: ["/Engines/wine/bin/wineserver"],
+                environment: ["WINEPREFIX": "/Users/test/Prefixes/Other", "WINEESYNC": "1"],
+                startTime: nil
+            ),
+            .init(
+                pid: 1002,
+                executablePath: "/Engines/wine/bin/wineserver",
+                arguments: ["/Engines/wine/bin/wineserver"],
+                environment: ["WINEPREFIX": "/Users/test/Prefixes/DailyApps/", "WINEMSYNC": "1"],
+                startTime: nil
+            ),
+        ]
+        let syncEnv = ContainerProcessMonitor.extractLiveWineserverSyncEnvironment(
+            from: records,
+            prefixPath: "/Users/test/Prefixes/DailyApps"
+        )
+        XCTAssertEqual(syncEnv, ["WINEMSYNC": "1"])
+    }
 }

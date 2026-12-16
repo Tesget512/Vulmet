@@ -493,11 +493,20 @@ public enum WineRegistryCommandRunner {
         prefixPath: String,
         wineRoot: String? = nil,
         frameworksDir: String? = nil,
-        baseEnv: [String: String] = ProcessInfo.processInfo.environment
+        baseEnv: [String: String] = ProcessInfo.processInfo.environment,
+        inheritedSyncEnv: [String: String]? = nil
     ) -> [String: String] {
         var env = baseEnv
         for key in strippedGraphicsEnvKeys {
             env.removeValue(forKey: key)
+        }
+        if let inheritedSyncEnv {
+            if let msync = inheritedSyncEnv["WINEMSYNC"], !msync.isEmpty {
+                env["WINEMSYNC"] = msync
+            }
+            if let esync = inheritedSyncEnv["WINEESYNC"], !esync.isEmpty {
+                env["WINEESYNC"] = esync
+            }
         }
 
         env["WINEPREFIX"] = prefixPath
@@ -592,15 +601,19 @@ public enum WineRegistryCommandRunner {
         }
 
         return withPrefixLock(prefixPath: validatedRoot.path) {
+            let onlineChecker = isPrefixOnline ?? Self.isPrefixOnline
+            let wasOnlineBefore = onlineChecker(validatedRoot.path)
+            let liveSyncEnv: [String: String]? = (wasOnlineBefore && isPrefixOnline == nil)
+                ? ContainerProcessMonitor.liveWineserverSyncEnvironment(forPrefix: validatedRoot.path)
+                : nil
+
             let env = buildCleanEnvironment(
                 prefixPath: validatedRoot.path,
                 wineRoot: engine.wineRoot,
                 frameworksDir: engine.frameworksDir,
-                baseEnv: baseEnv
+                baseEnv: baseEnv,
+                inheritedSyncEnv: liveSyncEnv
             )
-
-            let onlineChecker = isPrefixOnline ?? Self.isPrefixOnline
-            let wasOnlineBefore = onlineChecker(validatedRoot.path)
 
             var executed = 0
             for args in plan.wineInvocations {
@@ -662,6 +675,20 @@ public enum WineRegistryCommandRunner {
                         // non-zero wait status only means wineserver stayed alive; never report
                         // command failure or trigger a stale direct `.reg` disk overwrite.
                         flushWarning = wsRes.stderr
+                    }
+                    // If this cold registry helper spawned a transient wineserver without MSync
+                    // and no real app booted in the meantime, ensure that idle wineserver exits
+                    // immediately so a subsequent WINEMSYNC=1 game launch does not collide with it.
+                    if isPrefixOnline == nil,
+                       Self.isPrefixOnline(validatedRoot.path),
+                       !hasActiveNonWineserverProcesses(in: validatedRoot.path) {
+                        _ = runProcessSync(
+                            executable: wineserver,
+                            arguments: ["-k"],
+                            environment: env,
+                            currentDirectory: validatedRoot.path,
+                            timeoutSeconds: 3.0
+                        )
                     }
                 }
             }
@@ -766,12 +793,16 @@ public enum WineRegistryCommandRunner {
         valueName: String,
         prefixPath: String,
         engine: WineRegistryEngineConfig,
+        syncEnvironment: [String: String]? = nil,
         timeoutSeconds: TimeInterval = 4.0
     ) -> String? {
+        let effectiveSyncEnv = syncEnvironment
+            ?? ContainerProcessMonitor.liveWineserverSyncEnvironment(forPrefix: prefixPath)
         let cleanEnv = buildCleanEnvironment(
             prefixPath: prefixPath,
             wineRoot: engine.wineRoot,
-            frameworksDir: engine.frameworksDir
+            frameworksDir: engine.frameworksDir,
+            inheritedSyncEnv: effectiveSyncEnv
         )
         let res = runProcessCapturingOutputSync(
             executable: engine.wineBinaryPath,
@@ -839,6 +870,7 @@ public enum WineRegistryCommandRunner {
                 valueName: "DriverDesc",
                 prefixPath: prefixPath,
                 engine: engine,
+                syncEnvironment: bootEnv,
                 timeoutSeconds: 3.0
             )
             lastDriverDescPresent = (queried != nil)

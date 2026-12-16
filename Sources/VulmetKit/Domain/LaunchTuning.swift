@@ -28,7 +28,7 @@ public enum WineSyncMode: String, Codable, CaseIterable, Identifiable, Sendable 
 
     public var descriptionZH: String {
         switch self {
-        case .auto: return "自动遵循推荐策略，并为 Electron/Chromium 自动抑制 MSync 防止 Mojo IPC 死锁。"
+        case .auto: return "AccelVK 默认自动启用 WINEMSYNC=1（不支持 MSync 的引擎自动降级 ESync），并为 Electron/Chromium 抑制 MSync 防止 Mojo IPC 死锁。"
         case .msync: return "强制开启 WINEMSYNC=1（macOS Mach 信号量同步，多数 3D 游戏帧时间更低）。"
         case .esync: return "强制开启 WINEESYNC=1（eventfd 同步，适合部分 MSync 异常的老程序）。"
         case .none: return "关闭 MSync 与 ESync，使用标准 wineserver 同步以换取最高兼容性。"
@@ -37,7 +37,7 @@ public enum WineSyncMode: String, Codable, CaseIterable, Identifiable, Sendable 
 
     public var descriptionEN: String {
         switch self {
-        case .auto: return "Uses safe defaults and automatically suppresses MSync for Electron/Chromium apps."
+        case .auto: return "Enables WINEMSYNC=1 by default on AccelVK (downgrades to ESync if unsupported) while suppressing MSync for Electron/Chromium apps."
         case .msync: return "Forces WINEMSYNC=1 (macOS Mach semaphore sync for lower overhead in 3D games)."
         case .esync: return "Forces WINEESYNC=1 (eventfd sync, useful when MSync causes issues)."
         case .none: return "Disables both MSync and ESync for maximum compatibility."
@@ -49,18 +49,23 @@ public enum WineSyncMode: String, Codable, CaseIterable, Identifiable, Sendable 
         legacyMSync: Bool,
         legacyESync: Bool,
         isElectronOrChromium: Bool,
+        defaultAutoMSync: Bool = false,
         to env: inout [String: String]
     ) {
         switch mode {
         case .auto:
-            // Preserve legacy behavior: Electron/Chromium suppresses automatic msync.
-            if legacyMSync && !isElectronOrChromium {
-                env["WINEMSYNC"] = "1"
-            } else if isElectronOrChromium {
+            // Electron/Chromium always suppresses automatic msync to prevent Mojo IPC stalls.
+            if isElectronOrChromium {
                 env.removeValue(forKey: "WINEMSYNC")
-            }
-            if legacyESync {
+                if legacyESync {
+                    env["WINEESYNC"] = "1"
+                }
+            } else if legacyESync && !legacyMSync {
                 env["WINEESYNC"] = "1"
+                env.removeValue(forKey: "WINEMSYNC")
+            } else if legacyMSync || defaultAutoMSync {
+                env["WINEMSYNC"] = "1"
+                env.removeValue(forKey: "WINEESYNC")
             }
         case .msync:
             env["WINEMSYNC"] = "1"

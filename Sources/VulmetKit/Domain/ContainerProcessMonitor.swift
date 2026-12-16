@@ -776,6 +776,48 @@ public enum ContainerProcessMonitor {
         return filterProcesses(from: records, prefixPath: prefixPath, now: now)
     }
 
+    /// Extracts `WINEMSYNC` / `WINEESYNC` flags from the live `wineserver` (or fallback active Wine
+    /// process) owning `prefixPath` so out-of-band `wine reg` helpers match the server's sync mode.
+    public static func extractLiveWineserverSyncEnvironment(
+        from records: [RawProcessRecord],
+        prefixPath: String
+    ) -> [String: String] {
+        let targetPrefix = normalizePrefixPath(prefixPath)
+        guard !targetPrefix.isEmpty else { return [:] }
+
+        var fallback: [String: String]?
+        for record in records {
+            guard let rawPrefix = record.environment["WINEPREFIX"], !rawPrefix.isEmpty,
+                  normalizePrefixPath(rawPrefix) == targetPrefix,
+                  isWineOrWindowsProcess(record) else {
+                continue
+            }
+            var syncEnv: [String: String] = [:]
+            if let msync = record.environment["WINEMSYNC"], !msync.isEmpty {
+                syncEnv["WINEMSYNC"] = msync
+            }
+            if let esync = record.environment["WINEESYNC"], !esync.isEmpty {
+                syncEnv["WINEESYNC"] = esync
+            }
+            let winName = extractWindowsExecutableName(
+                executablePath: record.executablePath,
+                arguments: record.arguments
+            ).lowercased()
+            if winName == "wineserver" {
+                return syncEnv
+            }
+            if fallback == nil && !syncEnv.isEmpty {
+                fallback = syncEnv
+            }
+        }
+        return fallback ?? [:]
+    }
+
+    /// Queries the live `wineserver` for `prefixPath` to obtain its active `WINEMSYNC`/`WINEESYNC` flags.
+    public static func liveWineserverSyncEnvironment(forPrefix prefixPath: String) -> [String: String] {
+        extractLiveWineserverSyncEnvironment(from: listOwnProcessRecords(), prefixPath: prefixPath)
+    }
+
     /// Scans own processes once and groups matching Wine/Windows processes by normalized prefix path.
     public static func runningProcessesByPrefix(
         forPrefixes prefixPaths: [String],

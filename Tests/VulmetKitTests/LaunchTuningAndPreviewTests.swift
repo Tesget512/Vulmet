@@ -122,4 +122,80 @@ final class LaunchTuningAndPreviewTests: XCTestCase {
         XCTAssertFalse(preview.copyableShellPreview.contains("UNRELATED_HOST_NOISE"))
         XCTAssertTrue(preview.copyableShellPreview.contains("/opt/wine/bin/wine64 explorer /desktop=Port86,1920x1080 '/Games/My Game/game.exe' -windowed"))
     }
+
+    func testWineSyncModeAutoDefaultsToMSyncOnAccelVKAndRespectsExceptions() {
+        let defaultAccelVK = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/wine",
+            prefixPath: "/tmp/prefix",
+            syncMode: .auto,
+            msync: false,
+            esync: false,
+            isElectronOrChromium: false
+        ))
+        XCTAssertEqual(defaultAccelVK["WINEMSYNC"], "1")
+        XCTAssertNil(defaultAccelVK["WINEESYNC"])
+
+        let electronAccelVK = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/wine",
+            prefixPath: "/tmp/prefix",
+            syncMode: .auto,
+            msync: false,
+            esync: false,
+            isElectronOrChromium: true
+        ))
+        XCTAssertNil(electronAccelVK["WINEMSYNC"])
+        XCTAssertNil(electronAccelVK["WINEESYNC"])
+
+        let legacyESyncAccelVK = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/wine",
+            prefixPath: "/tmp/prefix",
+            syncMode: .auto,
+            msync: false,
+            esync: true,
+            isElectronOrChromium: false
+        ))
+        XCTAssertNil(legacyESyncAccelVK["WINEMSYNC"])
+        XCTAssertEqual(legacyESyncAccelVK["WINEESYNC"], "1")
+
+        let nonMsyncCaps = WineEngineCapabilities(
+            parsedVersion: "11.23-devel",
+            channel: .gcenxDevel,
+            supportsMsync: false,
+            supportsD3DMetalABI: false,
+            supportsNewWoW64: true,
+            hasGStreamer: true,
+            supportsVulkanPortability: true,
+            isPrereleaseRC: false
+        )
+        let adapted = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/Engines/wine-11.23-devel",
+            prefixPath: "/tmp/prefix",
+            syncMode: .auto,
+            msync: false,
+            esync: false,
+            engineCapabilities: nonMsyncCaps
+        ))
+        XCTAssertTrue(adapted.adaptation.msyncDowngradedToEsync)
+        XCTAssertEqual(adapted.adaptation.effectiveSyncMode, .esync)
+        XCTAssertNil(adapted.env["WINEMSYNC"])
+        XCTAssertEqual(adapted.env["WINEESYNC"], "1")
+    }
+
+    func testSteamHostFingerprintTracksMSyncAndESyncDrift() {
+        let fpNoSync = SteamHostEnvironmentFingerprint.make(environment: ["VKD3D_CONFIG": "allow_fl_without_sparse"])
+        let fpMSync = SteamHostEnvironmentFingerprint.make(environment: [
+            "VKD3D_CONFIG": "allow_fl_without_sparse",
+            "WINEMSYNC": "1",
+        ])
+        let fpESync = SteamHostEnvironmentFingerprint.make(environment: [
+            "VKD3D_CONFIG": "allow_fl_without_sparse",
+            "WINEESYNC": "1",
+        ])
+        XCTAssertNotEqual(fpNoSync, fpMSync)
+        XCTAssertNotEqual(fpMSync, fpESync)
+    }
 }

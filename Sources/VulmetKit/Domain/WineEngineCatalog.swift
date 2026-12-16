@@ -482,7 +482,8 @@ public struct WineEngineCapabilities: Codable, Equatable, Sendable {
         case .msync:
             wantsMsync = true
         case .auto:
-            wantsMsync = legacyMSync && !isElectronOrChromium
+            let wantsAutoMSync = legacyMSync || (requestedBackend == .accelvk && !legacyESync)
+            wantsMsync = wantsAutoMSync && !isElectronOrChromium
         case .esync, .none:
             wantsMsync = false
         }

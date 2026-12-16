@@ -53,6 +53,7 @@ public enum SteamHostEnvironmentFingerprint {
         "VULMET_FSR4_PREFER_FFX_240", "VULMET_AMDXCFFX64_PATH",
         "VKD3D_CONFIG", "VKD3D_DEBUG", "RADV_DEBUG", "WINEDEBUG",
         "WINEDLLPATH", "WINEDLLOVERRIDES", "DYLD_INSERT_LIBRARIES",
+        "WINEMSYNC", "WINEESYNC",
     ]
 
     private static let markerName = "steam-host-environment.json"
