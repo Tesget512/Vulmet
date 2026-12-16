@@ -274,6 +274,83 @@ static void read_driver_versions(VulmetAGSContext *ctx) {
 
 typedef HRESULT (WINAPI *PFN_CreateDXGIFactory1)(REFIID, void **);
 
+/*
+ * Map AMD (0x1002) PCI DeviceId ranges dynamically to AGSAsicFamily.
+ * Covers discrete & APU families across GCN1-4, Vega, and RDNA1-4;
+ * unrecognized PCI IDs honestly report AGSAsicFamily_Unknown.
+ */
+static AGSAsicFamily classify_amd_asic_family(UINT device_id) {
+    /* RDNA4 (GFX12 / Navi 4x) */
+    if (device_id >= 0x7550u && device_id <= 0x759Fu) {
+        return AGSAsicFamily_RDNA4;
+    }
+
+    /* RDNA3 (GFX11 / Navi 3x & Phoenix / Hawk Point / Strix APUs) */
+    if ((device_id >= 0x7440u && device_id <= 0x749Fu) ||
+        device_id == 0x15BFu || device_id == 0x15C8u ||
+        device_id == 0x150Eu || device_id == 0x1586u ||
+        device_id == 0x1900u || device_id == 0x1114u) {
+        return AGSAsicFamily_RDNA3;
+    }
+
+    /* RDNA2 (GFX10.3 / Navi 21-24 & VanGogh / Rembrandt / Raphael / Mendocino APUs) */
+    if ((device_id >= 0x73A0u && device_id <= 0x73FFu) ||
+        (device_id >= 0x7420u && device_id <= 0x743Fu) ||
+        device_id == 0x163Fu || device_id == 0x164Du ||
+        device_id == 0x164Eu || device_id == 0x1681u ||
+        device_id == 0x1506u) {
+        return AGSAsicFamily_RDNA2;
+    }
+
+    /* RDNA1 (GFX10.1 / Navi 10, 12, 14) */
+    if (device_id >= 0x7310u && device_id <= 0x736Fu) {
+        return AGSAsicFamily_RDNA;
+    }
+
+    /* Vega (GFX9 / Vega 10, 12, 20 & Raven / Picasso / Renoir / Cezanne / Lucienne APUs) */
+    if ((device_id >= 0x6860u && device_id <= 0x687Fu) ||
+        (device_id >= 0x69A0u && device_id <= 0x69AFu) ||
+        (device_id >= 0x66A0u && device_id <= 0x66AFu) ||
+        device_id == 0x15D8u || device_id == 0x15DDu ||
+        device_id == 0x1636u || device_id == 0x1638u ||
+        device_id == 0x164Cu) {
+        return AGSAsicFamily_Vega;
+    }
+
+    /* GCN4 (GFX8 / Polaris 10, 11, 12, 20) */
+    if ((device_id >= 0x67C0u && device_id <= 0x67FFu) ||
+        (device_id >= 0x6980u && device_id <= 0x699Fu) ||
+        device_id == 0x6FDFu) {
+        return AGSAsicFamily_GCN4;
+    }
+
+    /* GCN3 (GFX8 / Tonga, Fiji, Carrizo, Stoney) */
+    if ((device_id >= 0x6920u && device_id <= 0x693Fu) ||
+        device_id == 0x7300u ||
+        (device_id >= 0x9870u && device_id <= 0x987Fu) ||
+        device_id == 0x98E4u) {
+        return AGSAsicFamily_GCN3;
+    }
+
+    /* GCN2 (GFX7 / Bonaire, Hawaii, Kaveri, Kabini, Mullins) */
+    if ((device_id >= 0x6640u && device_id <= 0x665Fu) ||
+        (device_id >= 0x67A0u && device_id <= 0x67BFu) ||
+        (device_id >= 0x1304u && device_id <= 0x131Fu) ||
+        (device_id >= 0x9830u && device_id <= 0x985Fu)) {
+        return AGSAsicFamily_GCN2;
+    }
+
+    /* GCN1 (GFX6 / Tahiti, Pitcairn, Cape Verde, Oland, Hainan) */
+    if ((device_id >= 0x6780u && device_id <= 0x679Fu) ||
+        (device_id >= 0x6800u && device_id <= 0x683Fu) ||
+        (device_id >= 0x6600u && device_id <= 0x663Fu) ||
+        (device_id >= 0x6660u && device_id <= 0x666Fu)) {
+        return AGSAsicFamily_GCN1;
+    }
+
+    return AGSAsicFamily_Unknown;
+}
+
 static int populate_devices_from_dxgi(VulmetAGSContext *ctx) {
     ctx->num_devices = 0;
     int amd_found = 0;
@@ -311,7 +388,7 @@ static int populate_devices_from_dxgi(VulmetAGSContext *ctx) {
                                     ctx->adapter_names[slot], sizeof(ctx->adapter_names[slot]) - 1,
                                     NULL, NULL);
                 dev->adapterString = ctx->adapter_names[slot];
-                dev->asicFamily = AGSAsicFamily_RDNA2;
+                dev->asicFamily = classify_amd_asic_family(desc.DeviceId);
                 dev->isPrimaryDevice = (slot == 0) ? 1u : 0u;
                 dev->vendorId = (int)desc.VendorId;
                 dev->deviceId = (int)desc.DeviceId;
@@ -319,6 +396,8 @@ static int populate_devices_from_dxgi(VulmetAGSContext *ctx) {
                 dev->localMemoryInBytes = (unsigned long long)desc.DedicatedVideoMemory;
                 dev->sharedMemoryInBytes = (unsigned long long)desc.SharedSystemMemory;
                 dev->adlAdapterIndex = slot;
+                ags_log("adapter[%d]=\"%s\" vendor=0x%04x device=0x%04x asicFamily=%d",
+                        slot, dev->adapterString, desc.VendorId, desc.DeviceId, (int)dev->asicFamily);
 
                 int disp_count = 0;
                 for (UINT oidx = 0; oidx < MAX_AGS_DISPLAYS; ++oidx) {

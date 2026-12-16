@@ -70,13 +70,13 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-macos-x86_64 --install
 ```
 
-To set an explicit version tag for `.app` metadata and `.zip` output, prepend `RELEASE_VERSION=v0.3.0`.
+To set an explicit version tag for `.app` metadata and `.zip` output, prepend `RELEASE_VERSION=v0.4.1`.
 
 ### MangoHud Vulkan HUD
 
 Vulmet bundles the optional x86_64 MangoHud layer at app-build time; the upstream dylib is not stored in this repository. By default, `scripts/build-app.sh` reads `../MangoHud-macOS/dist/MangoHud-macos-layer/explicit_layer.d/`. Set `MANGOHUD_LAYER_DIR` to another trusted package or `explicit_layer.d` folder and `MANGOHUD_LICENSE` to its license notice when building.
 
-The Settings > Performance HUD panel selects Off, MangoHud (recommended), or Mesa Overlay. MangoHud styles are shared between the app and the CLI. `vulmet-cli hud status --json` reports whether the bundled or user override component is active. Launches accept `--hud-backend off|mangohud|mesa` and `--hud-preset minimal|horizontal|detailed|custom`; legacy `--hud` flags remain available for Mesa Overlay. User overrides live under `~/Library/Application Support/Vulmet/Layers/MangoHud/override/explicit_layer.d/` and can be restored from the advanced component section.
+The Settings > Performance HUD panel lets you toggle **Show in Game** live and edit MangoHud presets, layout, position, font size, opacity, rounding, and metrics while AccelVK games are running (changes atomically update the managed `MangoHud.conf` and hot-reload in game without restarting), alongside a live-simulated preview driven by real macOS host hardware telemetry. MangoHud styles are shared between the app and the CLI. `vulmet-cli hud status --json` reports whether the bundled or user override component is active. Launches accept `--hud-backend off|mangohud|mesa` and `--hud-preset minimal|horizontal|detailed|custom`; legacy `--hud` flags remain available for Mesa Overlay. User overrides live under `~/Library/Application Support/Vulmet/Layers/MangoHud/override/explicit_layer.d/` and can be restored from the advanced component section.
 
 Only metrics exposed by the macOS MangoHud collector are offered. Hardware-dependent values may remain hidden when the active device does not report them.
 

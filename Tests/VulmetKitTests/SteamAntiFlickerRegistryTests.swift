@@ -79,6 +79,104 @@ final class SteamAntiFlickerRegistryTests: XCTestCase {
         XCTAssertFalse(marker.contains("must-not-be-written"))
     }
 
+    func testSteamHostFingerprintIgnoresCacheDirsAndMinorVars() {
+        let base: [String: String] = [
+            "VK_ICD_FILENAMES": "/accelvk/accelvk_icd.json",
+            "VKD3D_CONFIG": "allow_fl_without_sparse,emulate_tiled_resources",
+            "MANGOHUD": "1",
+            "MANGOHUD_CONFIGFILE": "/Users/test/Config/MangoHud.conf",
+            "WINEDLLPATH": "/amdshim/x86_64-windows",
+            "WINEDLLOVERRIDES": "amd_ags_x64=b",
+            "DYLD_INSERT_LIBRARIES": "/shim/libvulmet_macdrv_input.dylib",
+            "MESA_SHADER_CACHE_DIR": "/cache/appA",
+            "VKD3D_SHADER_CACHE_PATH": "/cache/vkd3dA",
+            "ACCELVK_INFO_LOG": "0",
+            "VKD3D_DEBUG": "",
+        ]
+        var variant = base
+        variant["MESA_SHADER_CACHE_DIR"] = "/cache/appB"
+        variant["VKD3D_SHADER_CACHE_PATH"] = "/cache/vkd3dB"
+        variant["MESA_SHADER_CACHE_MAX_SIZE"] = "8G"
+        variant["ACCELVK_INFO_LOG"] = "1"
+        variant["DXVK_FRAME_RATE"] = "60"
+        variant["VKD3D_DEBUG"] = nil
+
+        XCTAssertEqual(
+            SteamHostEnvironmentFingerprint.make(environment: base),
+            SteamHostEnvironmentFingerprint.make(environment: variant)
+        )
+    }
+
+    func testSteamHostEvaluateIPCHandoffDistinguishesDirectAutoRestartAndBlocked() {
+        let envA = [
+            "VKD3D_CONFIG": "allow_fl_without_sparse",
+            "MANGOHUD": "1",
+            "MANGOHUD_CONFIGFILE": "/tmp/MangoHud.conf",
+        ]
+        let envB = [
+            "VKD3D_CONFIG": "allow_fl_without_sparse,emulate_tiled_resources",
+            "MANGOHUD": "1",
+            "MANGOHUD_CONFIGFILE": "/tmp/MangoHud.conf",
+        ]
+        let fpA = SteamHostEnvironmentFingerprint.make(environment: envA)
+
+        let steamProc = WineRunningProcess(
+            pid: 1001,
+            windowsExecutableName: "Steam.exe",
+            commandSummary: "Steam.exe",
+            fullCommandLine: "Steam.exe",
+            winePrefix: "/tmp/pfx",
+            elapsedSeconds: 30,
+            isWineService: false,
+            isSteamProcess: true
+        )
+        let wineService = WineRunningProcess(
+            pid: 1002,
+            windowsExecutableName: "services.exe",
+            commandSummary: "services.exe",
+            fullCommandLine: "services.exe",
+            winePrefix: "/tmp/pfx",
+            elapsedSeconds: 30,
+            isWineService: true,
+            isSteamProcess: false
+        )
+        let runningGame = WineRunningProcess(
+            pid: 1003,
+            windowsExecutableName: "MonsterHunterWilds.exe",
+            commandSummary: "MonsterHunterWilds.exe",
+            fullCommandLine: "MonsterHunterWilds.exe",
+            winePrefix: "/tmp/pfx",
+            elapsedSeconds: 120,
+            isWineService: false,
+            isSteamProcess: false
+        )
+
+        XCTAssertEqual(
+            SteamHostEnvironmentFingerprint.evaluateIPCHandoff(
+                recordedFingerprint: fpA,
+                targetEnvironment: envA,
+                runningPrefixProcesses: [steamProc, wineService]
+            ),
+            .directIPC
+        )
+        XCTAssertEqual(
+            SteamHostEnvironmentFingerprint.evaluateIPCHandoff(
+                recordedFingerprint: fpA,
+                targetEnvironment: envB,
+                runningPrefixProcesses: [steamProc, wineService]
+            ),
+            .autoRestartSteam
+        )
+        XCTAssertEqual(
+            SteamHostEnvironmentFingerprint.evaluateIPCHandoff(
+                recordedFingerprint: fpA,
+                targetEnvironment: envB,
+                runningPrefixProcesses: [steamProc, wineService, runningGame]
+            ),
+            .blockedByRunningGames(["MonsterHunterWilds.exe"])
+        )
+    }
+
     func testApplyGPUAccelWebViewsPolicyWritesAndTogglesWhilePreservingExistingKeys() throws {
         let prefix = tempRoot.appendingPathComponent("SteamRegPfx", isDirectory: true)
         try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)

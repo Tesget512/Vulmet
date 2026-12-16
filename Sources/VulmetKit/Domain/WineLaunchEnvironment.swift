@@ -1247,7 +1247,10 @@ public enum WineLaunchEnvironment {
         // selected above them in the GUI. Legacy callers retain the Mesa backend.
         if input.backend == .accelvk {
             let settings = input.hudSettings ?? HUDLaunchSettings(
-                backend: effectiveHUDMode == .off ? .off : .mesa, mode: effectiveHUDMode, corner: input.hudCorner
+                backend: effectiveHUDMode == .off ? .off : .mesa,
+                mode: effectiveHUDMode,
+                corner: input.hudCorner,
+                useManagedConfigFile: false
             )
             HUDLayerEnvironment.apply(settings, accelVKDir: input.accelVKDir, to: &env)
         }

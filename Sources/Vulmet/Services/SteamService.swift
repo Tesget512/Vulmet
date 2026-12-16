@@ -871,7 +871,7 @@ extension BackendService {
             prefixDPI: dpi
         )
 
-        let item = LibraryItem(
+        var item = LibraryItem(
             id: activeAppID == nil ? BackendService.steamClientItemID : UUID(),
             title: activeAppID.map { "Steam (\($0))" } ?? "Steam",
             provider: .steam,
@@ -901,6 +901,7 @@ extension BackendService {
             dxmtHud: config?.dxmtHud ?? false,
             preLaunchCommand: config?.preLaunchCommand ?? ""
         )
+        item.options.emulateTiledResources = ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: prefixURL.path)
         launchDirectWineItem(item, store: nil, effectiveBackend: effectiveBackend)
         await refreshSteamStatus()
         return lastError == nil
@@ -1346,13 +1347,14 @@ extension BackendService {
             }.value
         }
 
-        let deadline = Date().addingTimeInterval(6.0)
+        let deadline = Date().addingTimeInterval(10.0)
         while Date() < deadline {
             let remaining = await Task.detached(priority: .utility) {
                 ContainerProcessMonitor.runningProcesses(forPrefix: normPrefix)
                     .filter { $0.isSteamProcess }
             }.value
             if remaining.isEmpty {
+                try? await Task.sleep(nanoseconds: 400_000_000)
                 return true
             }
             try? await Task.sleep(nanoseconds: 250_000_000)

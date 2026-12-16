@@ -32,25 +32,44 @@ struct HUDSettingsSectionContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ContainerLabeledRow(
-                l10n.t("浮层后端", "HUD Backend"),
-                subtitle: l10n.t("下次启动 AccelVK 游戏时生效。", "Applies on the next AccelVK launch.")
+                l10n.t("在游戏中显示", "Show in Game"),
+                subtitle: hudManager.selectedBackend == .mangohud
+                    ? l10n.t(
+                        "随时开关或修改样式均实时生效于运行中的 AccelVK 游戏，无需重启。",
+                        "Toggles and style edits apply live to running AccelVK games without restarting."
+                    )
+                    : l10n.t(
+                        "Mesa Overlay 为基础回退后端，切换后端后将在下次启动时生效。",
+                        "Mesa Overlay is a fallback backend; backend switches apply on next launch."
+                    )
             ) {
-                Picker(l10n.t("浮层后端", "HUD Backend"), selection: $hudManager.backend) {
-                    ForEach(HUDBackend.allCases, id: \.self) { backend in
-                        Text(backend == .mangohud
-                             ? l10n.t("MangoHud（推荐）", "MangoHud (Recommended)")
-                             : backend.hudTitle(l10n)).tag(backend)
-                    }
-                }
+                Toggle("", isOn: Binding(
+                    get: { hudManager.isOverlayVisible },
+                    set: { hudManager.isOverlayVisible = $0 }
+                ))
                 .labelsHidden()
-                .frame(maxWidth: 240)
+                .toggleStyle(.switch)
             }
 
-            switch hudManager.backend {
-            case .off:
-                EmptyView()
-            case .mangohud:
-                MangoHUDEditor(config: $hudManager.mango)
+            ContainerLabeledRow(l10n.t("浮层后端", "HUD Backend")) {
+                Picker(l10n.t("浮层后端", "HUD Backend"), selection: Binding(
+                    get: { hudManager.selectedBackend },
+                    set: { hudManager.selectedBackend = $0 }
+                )) {
+                    Text(l10n.t("MangoHud（推荐 · 实时热重载）", "MangoHud (Recommended · Live Reload)"))
+                        .tag(HUDBackend.mangohud)
+                    Text("Mesa Overlay").tag(HUDBackend.mesa)
+                }
+                .labelsHidden()
+                .frame(maxWidth: 280)
+            }
+
+            switch hudManager.selectedBackend {
+            case .off, .mangohud:
+                MangoHUDEditor(
+                    config: $hudManager.mango,
+                    isOverlayVisible: hudManager.isOverlayVisible
+                )
             case .mesa:
                 ContainerLabeledRow(l10n.t("显示档位", "HUD Preset")) {
                     Picker("Mesa Overlay", selection: $hudManager.globalMode) {
@@ -78,6 +97,7 @@ struct HUDSettingsSectionContent: View {
 
 private struct MangoHUDEditor: View {
     @Binding var config: MangoHUDConfiguration
+    let isOverlayVisible: Bool
     @EnvironmentObject private var l10n: L10n
     @State private var advanced = false
 
@@ -116,7 +136,7 @@ private struct MangoHUDEditor: View {
             }
             .pickerStyle(.segmented)
 
-            MangoHUDPreview(config: config)
+            MangoHUDLivePreviewView(config: config, isOverlayVisible: isOverlayVisible)
 
             ContainerFlowLayout(horizontalSpacing: 16) {
                 Picker(l10n.t("布局", "Layout"), selection: layout) {
@@ -222,107 +242,6 @@ private extension MangoHUDMetric {
         case .gpuMemClock: return l10n.t("显存频率", "Memory clock")
         case .cpuStats: return l10n.t("CPU 总负载", "CPU load")
         case .ram: return "RAM"
-        }
-    }
-}
-
-/// A scaled style swatch, not a sampler. Group child fields as MangoHud does,
-/// and wrap long bars inside the settings pane rather than clipping metrics.
-private struct MangoHUDPreview: View {
-    let config: MangoHUDConfiguration
-    @EnvironmentObject private var l10n: L10n
-
-    private var alignment: Alignment {
-        switch config.position {
-        case .topLeft: return .topLeading
-        case .topCenter: return .top
-        case .topRight: return .topTrailing
-        case .bottomLeft: return .bottomLeading
-        case .bottomCenter: return .bottom
-        case .bottomRight: return .bottomTrailing
-        }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(l10n.t("样式预览 · 示例数据", "Style preview · Sample data"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            LinearGradient(colors: [.indigo, .teal.opacity(0.75), .blue], startPoint: .topLeading, endPoint: .bottomTrailing)
-                .frame(height: 184)
-                .overlay(alignment: alignment) {
-                    if !config.effectiveMetrics.isEmpty {
-                        Group {
-                            if config.layout == .horizontal {
-                                ContainerFlowLayout(horizontalSpacing: 12, verticalSpacing: 4) { rows }
-                            } else {
-                                VStack(alignment: .leading, spacing: 3) { rows }
-                            }
-                        }
-                        .font(.system(size: 6 + CGFloat(config.fontSize) * 0.22, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .padding(8)
-                        .background(
-                            Color.black.opacity(Double(config.opacity) / 100),
-                            in: RoundedRectangle(cornerRadius: CGFloat(config.rounding) / 2)
-                        )
-                        .padding(8)
-                    } else {
-                        Text(l10n.t("请选择指标", "Select metrics below"))
-                            .foregroundStyle(.white)
-                            .padding()
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-        }
-    }
-
-    @ViewBuilder
-    private var rows: some View {
-        let enabled = config.effectiveMetrics
-        if enabled.contains(.fps) {
-            HStack(spacing: 6) {
-                Text(enabled.contains(.engineVersion) ? "Vulkan" : "FPS").foregroundStyle(.green)
-                Text("60")
-                if enabled.contains(.frametime) { Text("16.7 ms") }
-            }
-        }
-        if enabled.contains(.gpuStats) {
-            HStack(spacing: 6) {
-                Text("GPU").foregroundStyle(.cyan)
-                Text("87%")
-                if enabled.contains(.gpuTemp) { Text("63°C") }
-                if enabled.contains(.gpuCoreClock) { Text("2100 MHz") }
-                if enabled.contains(.gpuPower) { Text("140 W") }
-            }
-        }
-        if enabled.contains(.vram) {
-            HStack(spacing: 6) {
-                Text("VRAM").foregroundStyle(.cyan)
-                Text("5.2 GB")
-                if enabled.contains(.gpuMemClock) { Text("1800 MHz") }
-            }
-        }
-        if enabled.contains(.cpuStats) {
-            HStack(spacing: 6) {
-                Text("CPU").foregroundStyle(.yellow)
-                Text("36%")
-            }
-        }
-        if enabled.contains(.ram) {
-            HStack(spacing: 6) {
-                Text("RAM").foregroundStyle(.yellow)
-                Text("9.6 GB")
-            }
-        }
-        if enabled.contains(.frameTiming) {
-            Path { path in
-                let samples: [CGFloat] = [11, 10, 11, 8, 11, 12, 9, 11, 8, 10, 3, 9, 11, 10, 9, 10, 11, 10]
-                path.addLines(samples.enumerated().map { CGPoint(x: CGFloat($0.offset) * 7, y: $0.element) })
-            }
-            .stroke(.green, lineWidth: 1.5)
-            .frame(width: 120, height: 16)
-            .accessibilityLabel(l10n.t("帧时间曲线", "Frame time graph"))
         }
     }
 }

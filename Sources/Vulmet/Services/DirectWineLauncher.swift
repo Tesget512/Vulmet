@@ -480,7 +480,7 @@ extension BackendService {
             }
 
             let existingPrefixProcsBeforeLaunch = ContainerProcessMonitor.runningProcesses(forPrefix: item.winePrefix)
-            let prefixHadRunningProcesses = !existingPrefixProcsBeforeLaunch.isEmpty
+            var prefixHadRunningProcesses = !existingPrefixProcsBeforeLaunch.isEmpty
             var accelVKRestoreNote: String? = nil
 
             if backendKind == .accelvk, let accelDir = accelVKDir {
@@ -944,18 +944,87 @@ extension BackendService {
             ))
             var env = builtLaunch.env
             let engineAdaptation = builtLaunch.adaptation
+            var effectiveSteamIPCHandoff = steamIPCHandoff
+            var steamAutoRestarted = false
+            var steamAutoRestartNote: String? = nil
 
-            if steamIPCHandoff,
-               SteamHostEnvironmentFingerprint.needsRefresh(
-                   recordedFingerprint: SteamHostEnvironmentFingerprint.read(prefixPath: item.winePrefix),
-                   environment: env
-               ) {
-                let message = "Wine Steam is already running with a different or unrecorded graphics/HUD environment. Quit Steam in this Wine container, then launch it again before starting this game."
-                await MainActor.run {
-                    self.lastError = message
-                    self.appendSessionLog(itemID: itemID, text: "[Vulmet Steam] \(message)\n")
+            if effectiveSteamIPCHandoff {
+                let liveProcsForHandoff = ContainerProcessMonitor.runningProcesses(forPrefix: item.winePrefix)
+                let ipcDecision = SteamHostEnvironmentFingerprint.evaluateIPCHandoff(
+                    recordedFingerprint: SteamHostEnvironmentFingerprint.read(prefixPath: item.winePrefix),
+                    targetEnvironment: env,
+                    runningPrefixProcesses: liveProcsForHandoff
+                )
+                switch ipcDecision {
+                case .directIPC:
+                    break
+                case .blockedByRunningGames(let runningGames):
+                    let names = runningGames.joined(separator: "、")
+                    let message = "当前容器中的 Steam 正以旧版图形或浮层环境运行，且容器内仍有其他游戏或程序正在运行（\(names)），无法自动重启 Steam。请先退出正在运行的游戏与 Steam 后再启动。"
+                    sessionTeeWriter?.append("[Vulmet Steam] \(message)\n")
+                    sessionTeeWriter?.close()
+                    await MainActor.run {
+                        self.lastError = message
+                        self.appendSessionLog(itemID: itemID, text: "[Vulmet Steam] \(message)\n")
+                        if var s = self.appSessions[itemID] {
+                            s.isRunning = false
+                            s.exitCode = 1
+                            s.endedAt = Date()
+                            self.appSessions[itemID] = s
+                        }
+                    }
+                    return
+                case .autoRestartSteam:
+                    let restartNotice = "[Vulmet Steam] 检测到当前容器内 Steam 宿主环境与目标游戏不一致，且无其他运行中游戏，正在优雅退出旧 Steam 并以最新环境冷启动…\n"
+                    sessionTeeWriter?.append(restartNotice)
+                    await MainActor.run {
+                        self.appendSessionLog(itemID: itemID, text: restartNotice)
+                    }
+                    let shutdownSucceeded = await self.gracefulShutdownSteam(
+                        prefixPath: item.winePrefix,
+                        wineRoot: baseEngine.wineRoot
+                    )
+                    guard shutdownSucceeded else {
+                        let message = "无法自动关闭容器内正在运行的旧 Steam 进程，请先手动退出容器中的 Steam 后再试。"
+                        sessionTeeWriter?.append("[Vulmet Steam] \(message)\n")
+                        sessionTeeWriter?.close()
+                        await MainActor.run {
+                            self.lastError = message
+                            self.appendSessionLog(itemID: itemID, text: "[Vulmet Steam] \(message)\n")
+                            if var s = self.appSessions[itemID] {
+                                s.isRunning = false
+                                s.exitCode = 1
+                                s.endedAt = Date()
+                                self.appSessions[itemID] = s
+                            }
+                        }
+                        return
+                    }
+                    effectiveSteamIPCHandoff = false
+                    steamAutoRestarted = true
+                    prefixHadRunningProcesses = !ContainerProcessMonitor.runningProcesses(forPrefix: item.winePrefix).isEmpty
+                    steamAutoRestartNote = "[Vulmet Steam] 旧 Steam 已优雅退出，正在使用最新图形/兼容层环境冷启动 Steam 并拉起目标游戏。"
+                    if isSteamExe {
+                        if let targetDPI = ContainerDisplayPolicy.resolvedSteamLaunchRegistryDPI(
+                            retinaEnabled: prefixRetina,
+                            scaleMode: steamUIScaleMode,
+                            currentPrefixDPI: prefixDPI
+                        ) {
+                            try? WineRegistryEditor.applyDPI(
+                                prefixPath: item.winePrefix,
+                                dpi: targetDPI,
+                                wineBinaryPath: baseEngine.runner,
+                                wineserverPath: baseWineserverPath,
+                                frameworksDir: baseEngine.frameworksDir
+                            )
+                            prefixDPI = targetDPI
+                        }
+                        if let steamRoot = SteamIsolationManager.findSteamRoot(in: item.winePrefix),
+                           (try? SteamIsolationManager.clearUpdateInhibitIfSteamUIMissing(steamRoot: steamRoot)) == true {
+                            steamInhibitClearedNote = "[Vulmet Steam] Cleared stale BootStrapperInhibitAll from Steam.cfg because steamui.dll is missing (allowing initial Steam self-update)."
+                        }
+                    }
                 }
-                return
             }
 
             if backendKind == .accelvk {
@@ -994,7 +1063,11 @@ extension BackendService {
                 antiFlickerEnabled: steamAntiFlickerOn,
                 dxvkIsolated: steamDXVKIsolated
             )
-            if isSteamExe && !steamIPCHandoff {
+            if steamAutoRestarted, steamGameAppID != nil,
+               !appArgs.contains(where: { $0.lowercased() == "-silent" }) {
+                appArgs.insert("-silent", at: 0)
+            }
+            if isSteamExe && !effectiveSteamIPCHandoff {
                 let scaled = SteamCompat.resolveSteamScalingEnvironment(
                     exePath: exe,
                     existingArgs: appArgs,
@@ -1018,7 +1091,7 @@ extension BackendService {
                     policy: steamWebViewPolicy
                 )
             }
-            if effectiveSteamAntiFlicker && !steamIPCHandoff {
+            if effectiveSteamAntiFlicker && !effectiveSteamIPCHandoff {
                 appArgs = SteamCompat.mergeSteamLaunchArguments(
                     exePath: exe,
                     existingArgs: appArgs,
@@ -1079,7 +1152,8 @@ extension BackendService {
                 steamGPUAccelNote ?? "",
                 steamWebHelperOverrideNote ?? "",
                 steamScaleNote ?? "",
-                steamIPCHandoff ? "[Vulmet Steam] Steam already running in prefix; forwarding -applaunch \(steamGameAppID ?? "") via IPC" : "",
+                steamAutoRestartNote ?? "",
+                effectiveSteamIPCHandoff ? "[Vulmet Steam] Steam already running in prefix; forwarding -applaunch \(steamGameAppID ?? "") via IPC" : "",
                 isElectronApp ? "[Vulmet Direct] Electron/Chromium mode: stdout -> /dev/null, stderr -> event-driven log file, ELECTRON_NO_ATTACH_CONSOLE=1" : "",
                 extraLaunchArgsNote ?? "",
             ])
@@ -1399,7 +1473,7 @@ extension BackendService {
                 }
                 let baselineWindowNumbers = InteractiveWindowActivator.snapshotOnScreenWindowNumbers()
                 try proc.run()
-                if isSteamExe && !steamIPCHandoff {
+                if isSteamExe && !effectiveSteamIPCHandoff {
                     // Save the environment of the Wine Steam host, not the later IPC caller.
                     _ = SteamHostEnvironmentFingerprint.record(environment: env, prefixPath: item.winePrefix)
                 }
@@ -1450,6 +1524,7 @@ extension BackendService {
                         )
                     }
                 }
+                let finalSteamIPCHandoff = effectiveSteamIPCHandoff
                 await MainActor.run {
                     if let steamGameAppID {
                         if !processRaceGuard.hasTerminated && proc.isRunning {
@@ -1463,7 +1538,7 @@ extension BackendService {
                         let prefixPath = item.winePrefix
                         self.appendSessionLog(
                             itemID: itemID,
-                            text: steamIPCHandoff
+                            text: finalSteamIPCHandoff
                                 ? "[Vulmet Steam] Sent -applaunch \(steamGameAppID) via Steam IPC; tracking game process...\n"
                                 : "[Vulmet Steam] Cold-started Steam for AppID \(steamGameAppID); tracking game process independently of Steam host...\n"
                         )
@@ -1473,7 +1548,7 @@ extension BackendService {
                             prefixPath: prefixPath,
                             installDirName: steamGameInstallDirName,
                             baselineNonSteamPIDs: baselineNonSteamPIDs,
-                            startupTimeoutSeconds: steamIPCHandoff ? 60.0 : 120.0,
+                            startupTimeoutSeconds: finalSteamIPCHandoff ? 60.0 : 120.0,
                             knownExecutablePath: exe,
                             onLog: { [weak self] msg in
                                 self?.appendSessionLog(itemID: itemID, text: msg)

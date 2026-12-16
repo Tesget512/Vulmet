@@ -70,13 +70,13 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-macos-x86_64 --install
 ```
 
-如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.3.0`。
+如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.4.1`。
 
 ### MangoHud Vulkan 性能浮层
 
 Vulmet 在打包时内置可选的 x86_64 MangoHud Layer；上游 dylib 不存入本仓库。默认从 `../MangoHud-macOS/dist/MangoHud-macos-layer/explicit_layer.d/` 读取。构建时可用 `MANGOHUD_LAYER_DIR` 指定其他可信组件包或 `explicit_layer.d` 目录，并用 `MANGOHUD_LICENSE` 指定对应许可文件。
 
-设置 > 性能浮层可选择关闭、MangoHud（推荐）或 Mesa Overlay。MangoHud 样式由应用与 CLI 共用。`vulmet-cli hud status --json` 可查看当前使用内置组件还是用户覆盖版本；启动支持 `--hud-backend off|mangohud|mesa` 与 `--hud-preset minimal|horizontal|detailed|custom`，旧版 `--hud` 参数仍用于 Mesa Overlay。用户覆盖组件位于 `~/Library/Application Support/Vulmet/Layers/MangoHud/override/explicit_layer.d/`，可在高级组件区域恢复内置版本。
+设置 > 性能浮层支持在 AccelVK 游戏运行期间随时开关「在游戏中显示」并实时调整 MangoHud 预设、布局、位置、字号、透明度、圆角与监控项（原子写入受管 `MangoHud.conf` 并由游戏内热重载即时生效，无需重启游戏），同时提供接入宿主机真实硬件遥测与实时帧率曲线的 1:1 样式预览。MangoHud 样式由应用与 CLI 共用。`vulmet-cli hud status --json` 可查看当前使用内置组件还是用户覆盖版本；启动支持 `--hud-backend off|mangohud|mesa` 与 `--hud-preset minimal|horizontal|detailed|custom`，旧版 `--hud` 参数仍用于 Mesa Overlay。用户覆盖组件位于 `~/Library/Application Support/Vulmet/Layers/MangoHud/override/explicit_layer.d/`，可在高级组件区域恢复内置版本。
 
 界面仅提供 macOS MangoHud 采集器支持的指标；当前硬件未上报的值会保持隐藏。
 

@@ -35,27 +35,32 @@ public struct SteamIsolationResult: Equatable, Sendable {
     }
 }
 
+/// Decision when launching a Steam game into a prefix where Wine Steam is already running.
+public enum SteamHostIPCAction: Equatable, Sendable {
+    case directIPC
+    case autoRestartSteam
+    case blockedByRunningGames([String])
+}
+
 /// Tracks only graphics and overlay variables that must be inherited by Wine Steam itself
 /// before it forwards a game's `-applaunch` request through its IPC endpoint.
 public enum SteamHostEnvironmentFingerprint {
     public static let trackedKeys: [String] = [
         "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_LAYER_PATH", "VK_INSTANCE_LAYERS",
-        "VK_LAYER_MESA_OVERLAY_CONFIG", "VK_LOADER_DEBUG",
+        "VK_LAYER_MESA_OVERLAY_CONFIG",
         "MANGOHUD", "MANGOHUD_CONFIG", "MANGOHUD_CONFIGFILE",
         "FSR4_UPGRADE", "FSR4_MODEL", "MLFG_UPGRADE", "PROTON_FSR4_INDICATOR",
         "VULMET_FSR4_PREFER_FFX_240", "VULMET_AMDXCFFX64_PATH",
-        "MESA_SHADER_CACHE_DIR", "MESA_SHADER_CACHE_MAX_SIZE", "VKD3D_SHADER_CACHE_PATH",
-        "VKD3D_CONFIG", "VKD3D_DEBUG", "RADV_DEBUG", "WINEDEBUG", "ACCELVK_INFO_LOG",
-        "DRIRC_CONFIGDIR", "DXVK_FRAME_RATE", "DXVK_HUD", "DXMT_HUD",
-        "MTL_HUD_ENABLED", "ACCELVK_WSI_STATS", "WINE_D3D_CONFIG",
+        "VKD3D_CONFIG", "VKD3D_DEBUG", "RADV_DEBUG", "WINEDEBUG",
         "WINEDLLPATH", "WINEDLLOVERRIDES", "DYLD_INSERT_LIBRARIES",
     ]
 
     private static let markerName = "steam-host-environment.json"
 
     public static func make(environment: [String: String]) -> String {
-        let canonical = trackedKeys.sorted().map { key in
-            "\(key)=\(environment[key] ?? "<unset>")"
+        let canonical = trackedKeys.sorted().map { key -> String in
+            let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return "\(key)=\(raw.isEmpty ? "<unset>" : raw)"
         }.joined(separator: "\n")
         let digest = SHA256.hash(data: Data(canonical.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
@@ -96,6 +101,30 @@ public enum SteamHostEnvironmentFingerprint {
     public static func needsRefresh(recordedFingerprint: String?, environment: [String: String]) -> Bool {
         guard let recordedFingerprint else { return true }
         return recordedFingerprint != make(environment: environment)
+    }
+
+    /// Evaluates whether an already-running Steam host can immediately receive `-applaunch`,
+    /// should be gracefully restarted with the target game's environment, or is blocked because
+    /// another non-Steam game/application is currently active in the same container.
+    public static func evaluateIPCHandoff(
+        recordedFingerprint: String?,
+        targetEnvironment: [String: String],
+        runningPrefixProcesses: [WineRunningProcess]
+    ) -> SteamHostIPCAction {
+        guard needsRefresh(recordedFingerprint: recordedFingerprint, environment: targetEnvironment) else {
+            return .directIPC
+        }
+        let activeNonSteam = runningPrefixProcesses
+            .filter { !$0.isSteamProcess && !$0.isWineService }
+            .map { $0.windowsExecutableName.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !activeNonSteam.isEmpty {
+            let uniqueNames = Array(Set(activeNonSteam)).sorted {
+                $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+            }
+            return .blockedByRunningGames(uniqueNames)
+        }
+        return .autoRestartSteam
     }
 
     private struct Marker: Codable {

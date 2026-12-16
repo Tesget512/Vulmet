@@ -98,15 +98,16 @@ public struct MangoHUDConfiguration: Codable, Equatable, Sendable {
     /// The layer enables several rows by default, so absent switches must be
     /// explicit zeros. Declaration order (not Set order) fixes row order and
     /// integer hundredths avoid locale-dependent decimal separators.
-    public var configString: String {
+    private func serializedFields(forceHidden: Bool, splitExtraLines: Bool) -> [String] {
         let enabled = effectiveMetrics
         let percent = min(100, max(0, opacity))
         let alpha = "\(percent / 100).\(percent / 10 % 10)\(percent % 10)"
         let bar = layout == .horizontal
+        let hide = forceHidden || startHidden
         var fields = [
             "legacy_layout=0", "horizontal=\(bar ? 1 : 0)", "position=\(position.rawValue)",
             "font_size=\(min(48, max(12, fontSize)))", "background_alpha=\(alpha)",
-            "round_corners=\(min(24, max(0, rounding)))", "no_display=\(startHidden ? 1 : 0)",
+            "round_corners=\(min(24, max(0, rounding)))", "no_display=\(hide ? 1 : 0)",
             "hide_engine_names=0", "engine_short_names=0",
             "fps_only=\(enabled == [.fps] ? 1 : 0)",
         ]
@@ -117,7 +118,27 @@ public struct MangoHUDConfiguration: Codable, Equatable, Sendable {
         }
         // Keep raw MangoHud escapes intact; the layer owns its option grammar.
         let raw = extra.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !raw.isEmpty, !raw.contains("\0") { fields.append(raw) }
-        return fields.joined(separator: ",")
+        if !raw.isEmpty, !raw.contains("\0") {
+            if splitExtraLines {
+                let extras = raw
+                    .replacingOccurrences(of: "\r\n", with: "\n")
+                    .components(separatedBy: CharacterSet(charactersIn: ",\n"))
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                fields.append(contentsOf: extras)
+            } else {
+                fields.append(raw)
+            }
+        }
+        return fields
+    }
+
+    public var configString: String {
+        serializedFields(forceHidden: false, splitExtraLines: false).joined(separator: ",")
+    }
+
+    /// Newline-separated `MangoHud.conf` content for live `MANGOHUD_CONFIGFILE` hot-reload.
+    public func configFileContent(forceHidden: Bool = false) -> String {
+        serializedFields(forceHidden: forceHidden, splitExtraLines: true).joined(separator: "\n") + "\n"
     }
 }

@@ -55,21 +55,64 @@ final class MangoHUDConfigurationTests: XCTestCase {
         let component = MangoHUDComponent(resourcesDirectory: resources, supportDirectory: root)
 
         var env = ["VK_ADD_LAYER_PATH": "/custom:/accel:/custom", "VK_INSTANCE_LAYERS": "VK_LAYER_CUSTOM"]
+        let managedConf = root.appendingPathComponent("Config/MangoHud.conf")
         HUDLayerEnvironment.apply(
             HUDLaunchSettings(backend: .mangohud, mango: MangoHUDConfiguration(preset: .detailed)),
-            accelVKDir: "/accel", to: &env, component: component
+            accelVKDir: "/accel", to: &env, component: component, managedConfigFileURL: managedConf
         )
         XCTAssertEqual(env["VK_ADD_LAYER_PATH"], "/custom:/accel:\(explicit.path)")
         XCTAssertEqual(env["VK_INSTANCE_LAYERS"], "VK_LAYER_CUSTOM:\(MangoHUDComponent.layerName)")
         XCTAssertEqual(env["MANGOHUD"], "1")
-        XCTAssertEqual(env["MANGOHUD_CONFIG"], MangoHUDConfiguration(preset: .detailed).configString)
+        XCTAssertNil(env["MANGOHUD_CONFIG"])
+        XCTAssertEqual(env["MANGOHUD_CONFIGFILE"], managedConf.path)
+        let written = try String(contentsOf: managedConf, encoding: .utf8)
+        XCTAssertTrue(written.contains("no_display=0\n"))
+        XCTAssertTrue(written.contains("horizontal=0\n"))
+        XCTAssertTrue(written.contains("gpu_mem_clock=1\n"))
+
+        // Global `.off` with managed config still mounts MangoHud with `no_display=1` for live toggling.
+        var hiddenEnv: [String: String] = [:]
+        HUDLayerEnvironment.apply(
+            HUDLaunchSettings(backend: .off, mango: MangoHUDConfiguration(preset: .horizontal), useManagedConfigFile: true),
+            accelVKDir: "/accel", to: &hiddenEnv, component: component, managedConfigFileURL: managedConf
+        )
+        XCTAssertEqual(hiddenEnv["VK_INSTANCE_LAYERS"], MangoHUDComponent.layerName)
+        XCTAssertEqual(hiddenEnv["MANGOHUD"], "1")
+        XCTAssertEqual(hiddenEnv["MANGOHUD_CONFIGFILE"], managedConf.path)
+        XCTAssertNil(hiddenEnv["MANGOHUD_CONFIG"])
+        let hiddenText = try String(contentsOf: managedConf, encoding: .utf8)
+        XCTAssertTrue(hiddenText.contains("no_display=1\n"))
+
+        // Explicit per-game static preset uses inline MANGOHUD_CONFIG without touching global config.
+        var presetEnv: [String: String] = [:]
+        let staticPreset = HUDLaunchSettings(backend: .mangohud).resolved(for: .mangoMinimal)
+        HUDLayerEnvironment.apply(
+            staticPreset,
+            accelVKDir: "/accel", to: &presetEnv, component: component, managedConfigFileURL: managedConf
+        )
+        XCTAssertEqual(presetEnv["MANGOHUD_CONFIG"], MangoHUDConfiguration(preset: .minimal).configString)
+        XCTAssertNil(presetEnv["MANGOHUD_CONFIGFILE"])
 
         var invalid = MangoHUDConfiguration(preset: .custom)
         invalid.setMetric(.fps, enabled: true)
         let launch = HUDLaunchSettings(backend: .mangohud, mango: invalid)
         XCTAssertEqual(launch.resolved(for: .mangoHorizontal).mango, MangoHUDConfiguration(preset: .horizontal))
         XCTAssertEqual(launch.resolved(for: .off).backend, .off)
+        XCTAssertFalse(launch.resolved(for: .off).useManagedConfigFile)
         XCTAssertEqual(HUDLayerEnvironment.merge("/a:/b", "/b:/c"), "/a:/b:/c")
+    }
+
+    func testConfigFileContentSplitsExtraOptionsAndSupportsForceHidden() throws {
+        var config = MangoHUDConfiguration(preset: .horizontal)
+        config.extra = "fps_limit=60, custom_text=Vulmet"
+        let visible = config.configFileContent(forceHidden: false)
+        XCTAssertTrue(visible.contains("no_display=0\n"))
+        XCTAssertTrue(visible.contains("fps_limit=60\n"))
+        XCTAssertTrue(visible.contains("custom_text=Vulmet\n"))
+
+        let hidden = config.configFileContent(forceHidden: true)
+        XCTAssertTrue(hidden.contains("no_display=1\n"))
+        XCTAssertFalse(hidden.contains("no_display=0\n"))
     }
 
     func testCLIOptionsSelectBackendAndPreset() throws {
