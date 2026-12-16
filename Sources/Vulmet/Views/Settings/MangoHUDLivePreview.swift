@@ -443,7 +443,9 @@ struct MangoHUDLivePreviewView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: config.layout == .horizontal ? 128 : 244)
+            // Constant game-viewport height across all presets/layouts prevents SwiftUI List
+            // row-height invalidation loops during segmented-control clicks.
+            .frame(height: 244)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
@@ -527,23 +529,39 @@ struct MangoHUDLivePreviewView: View {
             RoundedRectangle(cornerRadius: cornerRadius)
                 .fill(MangoHUDPalette.background.opacity(backgroundAlpha))
         )
-        .drawingGroup(opaque: false)
     }
 
     // MARK: - Horizontal Bar Layout (`horizontal=1`)
 
+    private enum HorizontalGroupKind: Hashable {
+        case fps, gpu, vram, cpu, ram, engineVersion, frameTiming
+    }
+
+    private var activeHorizontalGroups: [HorizontalGroupKind] {
+        var out: [HorizontalGroupKind] = []
+        if enabled.contains(.fps) { out.append(.fps) }
+        if enabled.contains(.gpuStats) { out.append(.gpu) }
+        if enabled.contains(.vram) { out.append(.vram) }
+        if enabled.contains(.cpuStats) { out.append(.cpu) }
+        if enabled.contains(.ram) { out.append(.ram) }
+        if enabled.contains(.engineVersion) { out.append(.engineVersion) }
+        if enabled.contains(.frameTiming) { out.append(.frameTiming) }
+        return out
+    }
+
     private var horizontalHUDContent: some View {
-        let groups = buildHorizontalGroups()
-        return ContainerFlowLayout(horizontalSpacing: 0, verticalSpacing: 4) {
-            ForEach(Array(groups.enumerated()), id: \.offset) { idx, group in
+        let groups = activeHorizontalGroups
+        return HStack(alignment: .center, spacing: 0) {
+            ForEach(Array(groups.enumerated()), id: \.element) { idx, kind in
                 HStack(alignment: .center, spacing: 0) {
-                    group
+                    horizontalGroupView(kind)
                     if idx + 1 < groups.count {
                         horizontalSeparator
                     }
                 }
             }
         }
+        .lineLimit(1)
     }
 
     private var horizontalSeparator: some View {
@@ -559,100 +577,79 @@ struct MangoHUDLivePreviewView: View {
         .padding(.horizontal, max(5, effectiveFontSize * 0.42))
     }
 
-    private func buildHorizontalGroups() -> [AnyView] {
-        var groups: [AnyView] = []
+    @ViewBuilder
+    private func horizontalGroupView(_ kind: HorizontalGroupKind) -> some View {
         let snap = model.snapshot
-
-        if enabled.contains(.fps) {
-            groups.append(AnyView(
-                HStack(alignment: .top, spacing: max(4, effectiveFontSize * 0.35)) {
-                    outlinedText("FPS", color: MangoHUDPalette.engine)
-                    outlinedText(String(format: "%.0f", snap.fps), color: MangoHUDPalette.text)
-                    if enabled.contains(.frametime) {
-                        metricCell(value: String(format: "%.1f", snap.frametimeMs), smallUnit: "ms")
-                    }
+        let gap = max(4, effectiveFontSize * 0.35)
+        switch kind {
+        case .fps:
+            HStack(alignment: .top, spacing: gap) {
+                outlinedText("FPS", color: MangoHUDPalette.engine)
+                outlinedText(String(format: "%.0f", snap.fps), color: MangoHUDPalette.text)
+                if enabled.contains(.frametime) {
+                    metricCell(value: String(format: "%.1f", snap.frametimeMs), smallUnit: "ms")
                 }
-            ))
-        }
-
-        if enabled.contains(.gpuStats) {
-            groups.append(AnyView(
-                HStack(alignment: .top, spacing: max(4, effectiveFontSize * 0.35)) {
-                    outlinedText("GPU", color: MangoHUDPalette.gpu)
-                    if let load = snap.gpuLoad {
-                        metricCell(value: "\(load)", fullUnit: "%")
-                    }
-                    if enabled.contains(.gpuTemp), let temp = snap.gpuTemp {
-                        metricCell(value: "\(temp)", fullUnit: "°C")
-                    }
-                    if enabled.contains(.gpuCoreClock), let clock = snap.gpuCoreClock {
-                        metricCell(value: "\(clock)", smallUnit: "MHz")
-                    }
-                    if enabled.contains(.gpuPower), let power = snap.gpuPower {
-                        metricCell(value: formatPower(power), smallUnit: "W")
-                    }
+            }
+        case .gpu:
+            HStack(alignment: .top, spacing: gap) {
+                outlinedText("GPU", color: MangoHUDPalette.gpu)
+                if let load = snap.gpuLoad {
+                    metricCell(value: "\(load)", fullUnit: "%")
                 }
-            ))
-        }
-
-        if enabled.contains(.vram) {
-            groups.append(AnyView(
-                HStack(alignment: .top, spacing: max(4, effectiveFontSize * 0.35)) {
-                    outlinedText("VRAM", color: MangoHUDPalette.vram)
-                    if let vram = snap.vramUsedGiB {
-                        metricCell(value: String(format: "%.1f", vram), smallUnit: "GiB")
-                    }
-                    if enabled.contains(.gpuMemClock), let memClock = snap.gpuMemClock {
-                        metricCell(value: "\(memClock)", smallUnit: "MHz")
-                    }
+                if enabled.contains(.gpuTemp), let temp = snap.gpuTemp {
+                    metricCell(value: "\(temp)", fullUnit: "°C")
                 }
-            ))
-        }
-
-        if enabled.contains(.cpuStats) {
-            groups.append(AnyView(
-                HStack(alignment: .top, spacing: max(4, effectiveFontSize * 0.35)) {
-                    outlinedText("CPU", color: MangoHUDPalette.cpu)
-                    metricCell(value: "\(snap.cpuLoad)", fullUnit: "%")
+                if enabled.contains(.gpuCoreClock), let clock = snap.gpuCoreClock {
+                    metricCell(value: "\(clock)", smallUnit: "MHz")
                 }
-            ))
-        }
-
-        if enabled.contains(.ram) {
-            groups.append(AnyView(
-                HStack(alignment: .top, spacing: max(4, effectiveFontSize * 0.35)) {
-                    outlinedText("RAM", color: MangoHUDPalette.ram)
-                    metricCell(value: String(format: "%.1f", snap.ramUsedGiB), smallUnit: "GiB")
+                if enabled.contains(.gpuPower), let power = snap.gpuPower {
+                    metricCell(value: formatPower(power), smallUnit: "W")
                 }
-            ))
+            }
+        case .vram:
+            HStack(alignment: .top, spacing: gap) {
+                outlinedText("VRAM", color: MangoHUDPalette.vram)
+                if let vram = snap.vramUsedGiB {
+                    metricCell(value: String(format: "%.1f", vram), smallUnit: "GiB")
+                }
+                if enabled.contains(.gpuMemClock), let memClock = snap.gpuMemClock {
+                    metricCell(value: "\(memClock)", smallUnit: "MHz")
+                }
+            }
+        case .cpu:
+            HStack(alignment: .top, spacing: gap) {
+                outlinedText("CPU", color: MangoHUDPalette.cpu)
+                metricCell(value: "\(snap.cpuLoad)", fullUnit: "%")
+            }
+        case .ram:
+            HStack(alignment: .top, spacing: gap) {
+                outlinedText("RAM", color: MangoHUDPalette.ram)
+                metricCell(value: String(format: "%.1f", snap.ramUsedGiB), smallUnit: "GiB")
+            }
+        case .engineVersion:
+            outlinedText("2.14.1/1.4.305", color: MangoHUDPalette.engine)
+        case .frameTiming:
+            frametimeGraph(
+                width: 150 * Self.previewScale,
+                height: max(10, effectiveFontSize * 0.85)
+            )
         }
-
-        if enabled.contains(.engineVersion) {
-            groups.append(AnyView(
-                outlinedText("2.14.1/1.4.305", color: MangoHUDPalette.engine)
-            ))
-        }
-
-        if enabled.contains(.frameTiming) {
-            groups.append(AnyView(
-                frametimeGraph(
-                    width: 150 * Self.previewScale,
-                    height: max(10, effectiveFontSize * 0.85)
-                )
-            ))
-        }
-
-        return groups
     }
 
     // MARK: - 3-Column Card Layout (`horizontal=0`, `table_columns=3`)
+
+    private struct CardMetricValue {
+        let value: String
+        let unit: String
+        let isSmallUnit: Bool
+    }
 
     private struct CardRow: Identifiable {
         let id: String
         let label: String
         let labelColor: Color
-        let col1: AnyView?
-        let col2: AnyView?
+        let col1: CardMetricValue?
+        let col2: CardMetricValue?
     }
 
     private var cardWidth: CGFloat {
@@ -675,13 +672,13 @@ struct MangoHUDLivePreviewView: View {
                         .frame(width: col0Width, alignment: .leading)
                         .lineLimit(1)
                     if let col1 = row.col1 {
-                        col1
+                        cardMetricView(col1)
                             .frame(width: cellSlotWidth, alignment: .trailing)
                     } else {
                         Spacer().frame(width: cellSlotWidth)
                     }
                     if let col2 = row.col2 {
-                        col2
+                        cardMetricView(col2)
                             .frame(width: cellSlotWidth, alignment: .trailing)
                     }
                 }
@@ -720,9 +717,9 @@ struct MangoHUDLivePreviewView: View {
 
         // Order strictly matches `MangoHUDMetric.allCases` emitted under `legacy_layout=0`.
         if enabled.contains(.fps) {
-            let fpsCell = AnyView(metricCell(value: String(format: "%.0f", snap.fps), smallUnit: "FPS"))
-            let ftCell = enabled.contains(.frametime)
-                ? AnyView(metricCell(value: String(format: "%.1f", snap.frametimeMs), smallUnit: "ms"))
+            let fpsCell = CardMetricValue(value: String(format: "%.0f", snap.fps), unit: "FPS", isSmallUnit: true)
+            let ftCell: CardMetricValue? = enabled.contains(.frametime)
+                ? CardMetricValue(value: String(format: "%.1f", snap.frametimeMs), unit: "ms", isSmallUnit: true)
                 : nil
             rows.append(CardRow(
                 id: "fps",
@@ -734,18 +731,18 @@ struct MangoHUDLivePreviewView: View {
         }
 
         if enabled.contains(.gpuStats) {
-            var gpuCells: [AnyView] = []
+            var gpuCells: [CardMetricValue] = []
             if let load = snap.gpuLoad {
-                gpuCells.append(AnyView(metricCell(value: "\(load)", fullUnit: "%")))
+                gpuCells.append(CardMetricValue(value: "\(load)", unit: "%", isSmallUnit: false))
             }
             if enabled.contains(.gpuTemp), let temp = snap.gpuTemp {
-                gpuCells.append(AnyView(metricCell(value: "\(temp)", fullUnit: "°C")))
+                gpuCells.append(CardMetricValue(value: "\(temp)", unit: "°C", isSmallUnit: false))
             }
             if enabled.contains(.gpuCoreClock), let clock = snap.gpuCoreClock {
-                gpuCells.append(AnyView(metricCell(value: "\(clock)", smallUnit: "MHz")))
+                gpuCells.append(CardMetricValue(value: "\(clock)", unit: "MHz", isSmallUnit: true))
             }
             if enabled.contains(.gpuPower), let power = snap.gpuPower {
-                gpuCells.append(AnyView(metricCell(value: formatPower(power), smallUnit: "W")))
+                gpuCells.append(CardMetricValue(value: formatPower(power), unit: "W", isSmallUnit: true))
             }
             if gpuCells.isEmpty {
                 rows.append(CardRow(id: "gpu-0", label: "GPU", labelColor: MangoHUDPalette.gpu, col1: nil, col2: nil))
@@ -769,7 +766,7 @@ struct MangoHUDLivePreviewView: View {
 
         if enabled.contains(.vram) {
             let vramCell = snap.vramUsedGiB.map {
-                AnyView(metricCell(value: String(format: "%.1f", $0), smallUnit: "GiB"))
+                CardMetricValue(value: String(format: "%.1f", $0), unit: "GiB", isSmallUnit: true)
             }
             rows.append(CardRow(
                 id: "vram",
@@ -784,7 +781,7 @@ struct MangoHUDLivePreviewView: View {
                     id: "mem-clock",
                     label: "Mem clock",
                     labelColor: MangoHUDPalette.vram,
-                    col1: AnyView(metricCell(value: "\(memClock)", smallUnit: "MHz")),
+                    col1: CardMetricValue(value: "\(memClock)", unit: "MHz", isSmallUnit: true),
                     col2: nil
                 ))
             }
@@ -795,7 +792,7 @@ struct MangoHUDLivePreviewView: View {
                 id: "cpu",
                 label: "CPU",
                 labelColor: MangoHUDPalette.cpu,
-                col1: AnyView(metricCell(value: "\(snap.cpuLoad)", fullUnit: "%")),
+                col1: CardMetricValue(value: "\(snap.cpuLoad)", unit: "%", isSmallUnit: false),
                 col2: nil
             ))
         }
@@ -805,7 +802,7 @@ struct MangoHUDLivePreviewView: View {
                 id: "ram",
                 label: "RAM",
                 labelColor: MangoHUDPalette.ram,
-                col1: AnyView(metricCell(value: String(format: "%.1f", snap.ramUsedGiB), smallUnit: "GiB")),
+                col1: CardMetricValue(value: String(format: "%.1f", snap.ramUsedGiB), unit: "GiB", isSmallUnit: true),
                 col2: nil
             ))
         }
@@ -814,6 +811,15 @@ struct MangoHUDLivePreviewView: View {
     }
 
     // MARK: - Primitives matching ImGui `RenderOutlinedText` & `PlotLines`
+
+    @ViewBuilder
+    private func cardMetricView(_ cell: CardMetricValue) -> some View {
+        if cell.isSmallUnit {
+            metricCell(value: cell.value, smallUnit: cell.unit)
+        } else {
+            metricCell(value: cell.value, fullUnit: cell.unit)
+        }
+    }
 
     private func formatPower(_ watts: Double) -> String {
         let s = String(format: "%.1f", watts)
