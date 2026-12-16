@@ -443,7 +443,7 @@ struct MangoHUDLivePreviewView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: config.layout == .horizontal ? 128 : 236)
+            .frame(height: config.layout == .horizontal ? 128 : 244)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
@@ -656,21 +656,22 @@ struct MangoHUDLivePreviewView: View {
     }
 
     private var cardWidth: CGFloat {
-        // Matches `overlay_params.cpp:1152`: `width = font_size * font_scale * table_columns * 4.6`.
-        max(120, effectiveFontSize * 3.0 * 4.6)
+        // Scaled 3-column MangoHud card width wide enough for 4-digit MHz values and "Mem clock" without wrapping.
+        max(168, effectiveFontSize * 16.5)
     }
 
     private var cardHUDContent: some View {
         let rows = buildCardRows()
         let snap = model.snapshot
         let rowSpacing = max(1.0, effectiveFontSize * 0.14)
-        let col0Width = max(44, effectiveFontSize * 4.1)
-        let cellSlotWidth = max(42, (cardWidth - col0Width) / 2.0)
+        let col0Width = max(58, effectiveFontSize * 5.3)
+        let cellSlotWidth = max(52, (cardWidth - col0Width - 8) / 2.0)
 
         return VStack(alignment: .leading, spacing: rowSpacing) {
             ForEach(rows) { row in
                 HStack(alignment: .top, spacing: 4) {
                     outlinedText(row.label, color: row.labelColor)
+                        .fixedSize(horizontal: true, vertical: false)
                         .frame(width: col0Width, alignment: .leading)
                         .lineLimit(1)
                     if let col1 = row.col1 {
@@ -822,16 +823,22 @@ struct MangoHUDLivePreviewView: View {
     private func metricCell(value: String, smallUnit: String) -> some View {
         HStack(alignment: .top, spacing: 1) {
             outlinedText(value, color: MangoHUDPalette.text)
-                .frame(minWidth: config.layout == .card ? valueColumnWidth * 0.72 : nil, alignment: .trailing)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             outlinedSmallText(smallUnit, color: MangoHUDPalette.text)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 
     private func metricCell(value: String, fullUnit: String) -> some View {
         HStack(alignment: .top, spacing: 1) {
             outlinedText(value, color: MangoHUDPalette.text)
-                .frame(minWidth: config.layout == .card ? valueColumnWidth * 0.72 : nil, alignment: .trailing)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             outlinedText(fullUnit, color: MangoHUDPalette.text)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 
