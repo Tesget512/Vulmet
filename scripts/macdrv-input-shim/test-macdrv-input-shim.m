@@ -22,6 +22,8 @@
 typedef BOOL (*scale_devmode_fn)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, BOOL);
 typedef BOOL (*scale_rcwork_fn)(int32_t[4], uint32_t, uint32_t, uint32_t, uint32_t, BOOL);
 typedef uint32_t (*adj_logpixels_fn)(uint32_t, int, int, BOOL);
+typedef CGRect (*clamp_window_frame_fn)(CGRect, CGRect, CGRect, CGFloat, CGFloat, BOOL, BOOL);
+typedef BOOL (*is_decorated_windowed_fn)(BOOL, BOOL, BOOL, uint32_t);
 
 #define DEVMODEW_SIZE 220u
 #define DEVMODEW_OFF_DMSIZE 0x44u
@@ -275,10 +277,12 @@ int main(void) {
         scale_devmode_fn scaleDevMode = (scale_devmode_fn)dlsym(RTLD_DEFAULT, "vulmet_scale_devmode_if_retina_oversized");
         scale_rcwork_fn scaleRcWork = (scale_rcwork_fn)dlsym(RTLD_DEFAULT, "vulmet_scale_rcwork_if_retina_oversized");
         adj_logpixels_fn adjLogPixels = (adj_logpixels_fn)dlsym(RTLD_DEFAULT, "vulmet_adjusted_logpixels_for_override");
-        check_cond(scaleDevMode != NULL && scaleRcWork != NULL && adjLogPixels != NULL,
+        clamp_window_frame_fn clampFrame = (clamp_window_frame_fn)dlsym(RTLD_DEFAULT, "vulmet_clamp_window_frame_for_logical_screen");
+        is_decorated_windowed_fn isDecoratedWindowed = (is_decorated_windowed_fn)dlsym(RTLD_DEFAULT, "vulmet_window_is_decorated_windowed");
+        check_cond(scaleDevMode != NULL && scaleRcWork != NULL && adjLogPixels != NULL && clampFrame != NULL && isDecoratedWindowed != NULL,
                    "retina_override_helpers_exported", "expected helper symbols from libvulmet_macdrv_input.dylib");
 
-        if (scaleDevMode && scaleRcWork && adjLogPixels) {
+        if (scaleDevMode && scaleRcWork && adjLogPixels && clampFrame) {
             uint8_t dm[DEVMODEW_SIZE];
             memset(dm, 0, sizeof(dm));
             uint16_t dmSize = DEVMODEW_SIZE;
@@ -340,6 +344,36 @@ int main(void) {
             check_cond(didScaleRc && rc[0] == 0 && rc[1] == 25 && rc[2] == 1680 && rc[3] == 945,
                        "rcwork_retina_halved_cleanly", "expected (0,25)-(1680,945)");
 
+            /* Already-logical rc_work (0, 30)-(1680, 878) MUST NOT be double-halved even if explorerPublishedRetina=YES. */
+            int32_t rcLogical[4] = {0, 30, 1680, 878};
+            BOOL didDoubleScaleRc = scaleRcWork(rcLogical, 1680, 945, 3360, 1890, YES);
+            check_cond(!didDoubleScaleRc && rcLogical[0] == 0 && rcLogical[1] == 30 && rcLogical[2] == 1680 && rcLogical[3] == 878,
+                       "rcwork_logical_not_double_halved", "logical rc_work must never be halved again");
+
+            /* Fractional HiDPI scale (e.g. 1.5x: 1600x900 logical / 2400x1350 physical) scales dynamically. */
+            uint8_t dm15[DEVMODEW_SIZE];
+            memset(dm15, 0, sizeof(dm15));
+            uint16_t dm15Size = DEVMODEW_SIZE;
+            uint32_t w15 = 2400, h15 = 1350;
+            memcpy(dm15 + DEVMODEW_OFF_DMSIZE, &dm15Size, 2);
+            memcpy(dm15 + DEVMODEW_OFF_WIDTH, &w15, 4);
+            memcpy(dm15 + DEVMODEW_OFF_HEIGHT, &h15, 4);
+            BOOL didScale15 = scaleDevMode(dm15, DEVMODEW_SIZE, 1600, 900, 2400, 1350, NO);
+            memcpy(&w15, dm15 + DEVMODEW_OFF_WIDTH, 4);
+            memcpy(&h15, dm15 + DEVMODEW_OFF_HEIGHT, 4);
+            check_cond(didScale15 && w15 == 1600 && h15 == 900,
+                       "devmode_dynamic_1_5x_scale", "expected 2400x1350 -> 1600x900 on 1.5x display");
+
+            /* Modes array oversized mode (e.g. 2560x1440 on 1680x945 2x) scales cleanly with forceHalve=YES. */
+            uint32_t wMode = 2560, hMode = 1440;
+            memcpy(dm + DEVMODEW_OFF_WIDTH, &wMode, 4);
+            memcpy(dm + DEVMODEW_OFF_HEIGHT, &hMode, 4);
+            BOOL didScaleOversizedMode = scaleDevMode(dm, DEVMODEW_SIZE, 1680, 945, 3360, 1890, YES);
+            memcpy(&wMode, dm + DEVMODEW_OFF_WIDTH, 4);
+            memcpy(&hMode, dm + DEVMODEW_OFF_HEIGHT, 4);
+            check_cond(didScaleOversizedMode && wMode == 1280 && hMode == 720,
+                       "modes_array_oversized_2560x1440_scaled_to_1280x720", "expected 2560x1440 -> 1280x720");
+
             /* LogPixels drops >=144 -> 96 only when per-process override switches Retina Y -> N. */
             check_cond(adjLogPixels(144, 1, 0, YES) == 96 &&
                        adjLogPixels(192, 1, 0, YES) == 96 &&
@@ -347,6 +381,79 @@ int main(void) {
                        adjLogPixels(144, 1, 1, NO) == 144 &&
                        adjLogPixels(144, 0, 0, NO) == 144,
                        "logpixels_per_process_override_semantics", "unexpected LogPixels adjustment");
+
+            /* Window frame clamping on 1680x945 logical screen (30pt menu bar, 67pt Dock -> visibleFrame 1680x848). */
+            CGRect scr = CGRectMake(0, 0, 1680, 945);
+            CGRect vis = CGRectMake(0, 67, 1680, 848);
+
+            /* 1) Oversized borderless window (3360x1890 or 1920x1080) snaps flush to 1680x945. */
+            CGRect b1 = clampFrame(CGRectMake(0, 0, 3360, 1890), scr, vis, 0, 0, NO, NO);
+            CGRect b2 = clampFrame(CGRectMake(0, -135, 1920, 1080), scr, vis, 0, 0, NO, NO);
+            check_cond(CGRectEqualToRect(b1, scr) && CGRectEqualToRect(b2, scr),
+                       "borderless_oversized_snaps_flush_to_logical_screen", "expected flush (0,0,1680,945)");
+
+            /* 2) Exact borderless 1680x945 stays flush at (0,0,1680,945). */
+            CGRect b3 = clampFrame(CGRectMake(0, 0, 1680, 945), scr, vis, 0, 0, NO, NO);
+            check_cond(CGRectEqualToRect(b3, scr),
+                       "borderless_exact_1680x945_stays_flush", "expected exact (0,0,1680,945)");
+
+            /* 3) Legacy oversized titled windowed config (1920x1080 + 6x32 chrome = 1926x1112) fits visibleFrame preserving 16:9 and centered. */
+            CGRect w1 = clampFrame(CGRectMake(40, -197, 1926, 1112), scr, vis, 6, 32, YES, NO);
+            CGFloat w1ClientW = w1.size.width - 6.0;
+            CGFloat w1ClientH = w1.size.height - 32.0;
+            double aspectErr = fabs((w1ClientW / w1ClientH) - (16.0 / 9.0));
+            check_cond(w1.origin.x >= vis.origin.x && CGRectGetMaxX(w1) <= CGRectGetMaxX(vis) &&
+                       w1.origin.y >= vis.origin.y && CGRectGetMaxY(w1) <= CGRectGetMaxY(vis) &&
+                       aspectErr < 0.02 && w1ClientW >= 1400.0,
+                       "titled_oversized_1920x1080_fits_visible_preserving_aspect",
+                       "expected proportional centered fit inside 1680x848 visibleFrame");
+
+            /* 4) Normal titled window (1280x720 + 6x32 = 1286x752) preserves exact size and stays inside visibleFrame. */
+            CGRect w2 = clampFrame(CGRectMake(500, 100, 1286, 752), scr, vis, 6, 32, YES, NO);
+            check_cond(fabs(w2.size.width - 1286.0) < 0.5 && fabs(w2.size.height - 752.0) < 0.5 &&
+                       CGRectGetMaxX(w2) <= CGRectGetMaxX(vis) && w2.origin.y >= vis.origin.y,
+                       "titled_1280x720_preserves_size_and_shifts_in_bounds",
+                       "expected exact 1286x752 shifted within visibleFrame");
+
+            /* 5) Native macOS fullscreen is never modified. */
+            CGRect fsReq = CGRectMake(0, 0, 1920, 1080);
+            CGRect fsOut = clampFrame(fsReq, scr, vis, 0, 0, NO, YES);
+            check_cond(CGRectEqualToRect(fsOut, fsReq),
+                       "fullscreen_frame_passthrough", "fullscreen window must pass through untouched");
+
+            /* 6) Secondary monitor at x=1680 (1920x1080 1x) clamps to secondary monitor bounds. */
+            CGRect scr2 = CGRectMake(1680, 0, 1920, 1080);
+            CGRect vis2 = CGRectMake(1680, 0, 1920, 1050);
+            CGRect bSec = clampFrame(CGRectMake(1680, 0, 2560, 1440), scr2, vis2, 0, 0, NO, NO);
+            check_cond(CGRectEqualToRect(bSec, scr2),
+                       "secondary_monitor_borderless_snaps_to_secondary_screen",
+                       "expected flush snap to secondary monitor (1680,0,1920,1080)");
+
+            /* 7) Win32-decorated windowed mode (WS_CAPTION / WS_THICKFRAME) inside borderless NSWindow
+             * with hasShadow=NO (unmanaged Win32 chrome, e.g. MHW windowed) must classify as windowed,
+             * while pure WS_POPUP borderless fullscreen must classify as borderless. */
+            if (isDecoratedWindowed) {
+                BOOL mhwWindowed = isDecoratedWindowed(NO, NO, YES, 0x14CA0000u); /* WS_VISIBLE|WS_CLIPSIBLINGS|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX */
+                BOOL thickWindowed = isDecoratedWindowed(NO, NO, YES, 0x90040000u); /* WS_POPUP|WS_VISIBLE|WS_THICKFRAME */
+                BOOL nativeTitled = isDecoratedWindowed(YES, YES, NO, 0u);
+                BOOL popupBorderless = isDecoratedWindowed(NO, NO, YES, 0x96000000u); /* WS_POPUP|WS_VISIBLE|WS_CLIPCHILDREN|WS_CLIPSIBLINGS */
+                BOOL popupBareBorder = isDecoratedWindowed(NO, NO, YES, 0x90800000u); /* WS_POPUP|WS_VISIBLE|WS_BORDER */
+                check_cond(mhwWindowed && thickWindowed && nativeTitled && !popupBorderless && !popupBareBorder,
+                           "win32_decorated_windowed_vs_popup_borderless_classification",
+                           "unexpected decorated windowed vs WS_POPUP borderless classification");
+            }
+
+            /* 8) 1600x900 + 6x32 Win32 chrome (1606x932) exceeds 1680x848 visibleFrame vertically:
+             * must fit cleanly inside visibleFrame (no Menu Bar / Dock overlap) preserving 16:9. */
+            CGRect w1600 = clampFrame(CGRectMake(200, -99, 1606, 932), scr, vis, 6, 32, YES, NO);
+            CGFloat w1600CW = w1600.size.width - 6.0;
+            CGFloat w1600CH = w1600.size.height - 32.0;
+            double aspectErr1600 = fabs((w1600CW / w1600CH) - (16.0 / 9.0));
+            check_cond(w1600.origin.x >= vis.origin.x && CGRectGetMaxX(w1600) <= CGRectGetMaxX(vis) &&
+                       w1600.origin.y >= vis.origin.y && CGRectGetMaxY(w1600) <= CGRectGetMaxY(vis) &&
+                       aspectErr1600 < 0.02,
+                       "win32_1600x900_windowed_fits_visible_without_menubar_or_dock_overlap",
+                       "expected 1606x932 windowed frame to fit inside 1680x848 visibleFrame");
         }
 
         printf("Total failures: %d\n", g_failures);

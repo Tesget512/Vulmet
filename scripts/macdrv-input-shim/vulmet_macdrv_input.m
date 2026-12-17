@@ -32,6 +32,7 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <ctype.h>
@@ -75,6 +76,30 @@ static BOOL (*g_origSetCursorPosition)(id, SEL, CGPoint) = NULL;
 static BOOL (*g_origStartClippingCursor)(id, SEL, CGRect) = NULL;
 static BOOL (*g_origStopClippingCursor)(id, SEL) = NULL;
 static NSPoint (*g_origMouseLocation)(id, SEL) = NULL;
+static void (*g_origSendDisplaysChanged)(id, SEL, BOOL) = NULL;
+static CALayer *(*g_origMetalViewMakeBackingLayer)(id, SEL) = NULL;
+static BOOL (*g_origMetalViewShouldInheritScale)(id, SEL, CALayer *, CGFloat, NSWindow *) = NULL;
+static NSRect (*g_origWineWindowConstrainFrameRect)(id, SEL, NSRect, NSScreen *) = NULL;
+
+/* Forward declarations for per-process RetinaMode state shared with AppKit/Cocoa hooks. */
+static BOOL g_retinaResolved = NO;
+static int g_containerRetina = 0;   /* 0 or 1 */
+static int g_effectiveRetina = 0;   /* 0 or 1 */
+static BOOL g_retinaOverrideActive = NO;
+static BOOL is_logical_scale_override_active(void);
+static void resolve_retina_from_hkcu_if_needed(void);
+static BOOL lookup_hwnd_gwl_style(void *hwnd, uint32_t *styleOut);
+
+#define VULMET_WS_THICKFRAME 0x00040000u
+#define VULMET_WS_DLGFRAME 0x00400000u
+__attribute__((visibility("default")))
+CGRect vulmet_clamp_window_frame_for_logical_screen(CGRect reqFrame,
+                                                    CGRect screenFrame,
+                                                    CGRect visibleFrame,
+                                                    CGFloat borderW,
+                                                    CGFloat titleBarH,
+                                                    BOOL isTitled,
+                                                    BOOL isFullscreen);
 
 static BOOL shim_log_verbose(void) {
     const char *v = getenv("VULMET_MACDRV_INPUT_LOG_VERBOSE");
@@ -605,6 +630,254 @@ static void swizzled_handleScrollWheel(id self, SEL _cmd, NSEvent *theEvent) {
     g_overrideCGEventLocation = NO;
 }
 
+static void swizzled_sendDisplaysChanged(id self, SEL _cmd, BOOL activating) {
+    if (!g_retinaResolved) {
+        resolve_retina_from_hkcu_if_needed();
+    }
+    if (is_logical_scale_override_active() && activating) {
+        if (shim_should_log_event()) {
+            shim_log("suppressed sendDisplaysChanged:YES in RetinaMode=N override process to protect shared display state");
+        }
+        return;
+    }
+    if (g_origSendDisplaysChanged) {
+        g_origSendDisplaysChanged(self, _cmd, activating);
+    }
+}
+
+static CALayer *swizzled_metalView_makeBackingLayer(id self, SEL _cmd) {
+    CALayer *layer = g_origMetalViewMakeBackingLayer ? g_origMetalViewMakeBackingLayer(self, _cmd) : nil;
+    if (!g_retinaResolved) {
+        resolve_retina_from_hkcu_if_needed();
+    }
+    if (layer && g_retinaResolved && g_effectiveRetina == 0 && fabs(layer.contentsScale - 1.0) > 0.01) {
+        layer.contentsScale = 1.0;
+    }
+    return layer;
+}
+
+static BOOL swizzled_metalView_shouldInheritContentsScale(id self, SEL _cmd, CALayer *layer, CGFloat newScale, NSWindow *window) {
+    if (!g_retinaResolved) {
+        resolve_retina_from_hkcu_if_needed();
+    }
+    if (g_retinaResolved && g_effectiveRetina == 0) {
+        if (layer && fabs(layer.contentsScale - 1.0) > 0.01) {
+            layer.contentsScale = 1.0;
+        }
+        if (shim_should_log_event() && fabs(newScale - 1.0) > 0.01) {
+            shim_log("blocked WineMetalView contentsScale inheritance %.2f -> kept 1.0 (RetinaMode=N)", newScale);
+        }
+        return NO;
+    }
+    if (g_origMetalViewShouldInheritScale) {
+        return g_origMetalViewShouldInheritScale(self, _cmd, layer, newScale, window);
+    }
+    return YES;
+}
+
+static NSScreen *best_screen_for_frame(NSWindow *win, NSRect frameRect, NSScreen *hintScreen) {
+    if (hintScreen) return hintScreen;
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    NSScreen *best = nil;
+    CGFloat bestArea = -1.0;
+    for (NSScreen *scr in screens) {
+        NSRect inter = NSIntersectionRect(frameRect, scr.frame);
+        CGFloat area = inter.size.width * inter.size.height;
+        if (area > bestArea) {
+            bestArea = area;
+            best = scr;
+        }
+    }
+    if (best && bestArea > 0.0) return best;
+    if (win.screen) return win.screen;
+    return [NSScreen mainScreen] ?: screens.firstObject;
+}
+
+__attribute__((visibility("default")))
+CGRect vulmet_clamp_window_frame_for_logical_screen(CGRect reqFrame,
+                                                    CGRect screenFrame,
+                                                    CGRect visibleFrame,
+                                                    CGFloat borderW,
+                                                    CGFloat titleBarH,
+                                                    BOOL isTitled,
+                                                    BOOL isFullscreen) {
+    if (isFullscreen) return reqFrame;
+    if (reqFrame.size.width < 64.0 || reqFrame.size.height < 64.0) return reqFrame;
+    if (screenFrame.size.width < 64.0 || screenFrame.size.height < 64.0) return reqFrame;
+
+    if (!isTitled) {
+        /* Borderless / WS_POPUP window:
+         * - If it exceeds logical screen bounds or is intended as borderless fullscreen,
+         *   snap flush to the logical screen frame (0 overflow, native macOS 2x upscale).
+         * - If smaller than the screen (e.g. borderless 1280x720), keep exact size and keep in bounds. */
+        BOOL exceedsScreen = (reqFrame.size.width > screenFrame.size.width + 1.0) ||
+                             (reqFrame.size.height > screenFrame.size.height + 1.0);
+        BOOL nearFullscreen = (reqFrame.size.width >= screenFrame.size.width - 2.0) &&
+                              (reqFrame.size.height >= screenFrame.size.height - 2.0);
+        if (exceedsScreen || nearFullscreen) {
+            return screenFrame;
+        }
+        CGRect out = reqFrame;
+        if (out.origin.x + out.size.width > CGRectGetMaxX(screenFrame)) {
+            out.origin.x = CGRectGetMaxX(screenFrame) - out.size.width;
+        }
+        if (out.origin.x < CGRectGetMinX(screenFrame)) {
+            out.origin.x = CGRectGetMinX(screenFrame);
+        }
+        if (out.origin.y + out.size.height > CGRectGetMaxY(screenFrame)) {
+            out.origin.y = CGRectGetMaxY(screenFrame) - out.size.height;
+        }
+        if (out.origin.y < CGRectGetMinY(screenFrame)) {
+            out.origin.y = CGRectGetMinY(screenFrame);
+        }
+        return out;
+    }
+
+    /* Titled windowed mode: keep entirely within usable visibleFrame (below Menu Bar, above Dock). */
+    CGRect usable = (visibleFrame.size.width >= 64.0 && visibleFrame.size.height >= 64.0)
+        ? visibleFrame : screenFrame;
+    if (borderW < 0.0) borderW = 0.0;
+    if (titleBarH < 0.0) titleBarH = 0.0;
+
+    BOOL exceedsUsable = (reqFrame.size.width > usable.size.width + 1.0) ||
+                         (reqFrame.size.height > usable.size.height + 1.0);
+    if (exceedsUsable) {
+        /* Legacy oversized windowed config (e.g. 1920x1080 saved under RetinaMode=Y):
+         * proportionally scale client content to preserve aspect ratio, then center cleanly. */
+        CGFloat cw = MAX(1.0, reqFrame.size.width - borderW);
+        CGFloat ch = MAX(1.0, reqFrame.size.height - titleBarH);
+        CGFloat maxCW = MAX(64.0, usable.size.width - borderW);
+        CGFloat maxCH = MAX(64.0, usable.size.height - titleBarH);
+        CGFloat scale = MIN(maxCW / cw, maxCH / ch);
+        if (scale > 1.0) scale = 1.0;
+        CGFloat newCW = floor(cw * scale);
+        CGFloat newCH = floor(ch * scale);
+        if (newCW >= 64.0 && (((long)newCW) & 1L) != 0) newCW -= 1.0;
+        if (newCH >= 64.0 && (((long)newCH) & 1L) != 0) newCH -= 1.0;
+        CGFloat newW = MIN(usable.size.width, newCW + borderW);
+        CGFloat newH = MIN(usable.size.height, newCH + titleBarH);
+        CGFloat newX = floor(usable.origin.x + (usable.size.width - newW) * 0.5);
+        CGFloat newY = floor(usable.origin.y + (usable.size.height - newH) * 0.5);
+        return CGRectMake(newX, newY, newW, newH);
+    }
+
+    /* Normal resolution (<= usable bounds): preserve exact size, shift only if overflowing. */
+    CGRect out = reqFrame;
+    if (out.origin.x + out.size.width > CGRectGetMaxX(usable)) {
+        out.origin.x = CGRectGetMaxX(usable) - out.size.width;
+    }
+    if (out.origin.x < CGRectGetMinX(usable)) {
+        out.origin.x = CGRectGetMinX(usable);
+    }
+    if (out.origin.y + out.size.height > CGRectGetMaxY(usable)) {
+        out.origin.y = CGRectGetMaxY(usable) - out.size.height;
+    }
+    if (out.origin.y < CGRectGetMinY(usable)) {
+        out.origin.y = CGRectGetMinY(usable);
+    }
+    return out;
+}
+
+__attribute__((visibility("default")))
+BOOL vulmet_window_is_decorated_windowed(BOOL cocoaTitled,
+                                         BOOL cocoaHasShadow,
+                                         BOOL hasWin32Style,
+                                         uint32_t win32GwlStyle) {
+    if (cocoaTitled || cocoaHasShadow) {
+        return YES;
+    }
+    if (hasWin32Style) {
+        /* WS_CAPTION (= WS_BORDER | WS_DLGFRAME), WS_DLGFRAME, or WS_THICKFRAME
+         * denotes a decorated Win32 window even when winemac.so draws Win32 chrome
+         * inside an NSWindowStyleMaskBorderless window with hasShadow=NO. */
+        if ((win32GwlStyle & (VULMET_WS_DLGFRAME | VULMET_WS_THICKFRAME)) != 0u) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSRect swizzled_wineWindow_constrainFrameRect(id self, SEL _cmd, NSRect frameRect, NSScreen *screen) {
+    if (!g_retinaResolved) {
+        resolve_retina_from_hkcu_if_needed();
+    }
+    if (!g_retinaResolved || g_effectiveRetina != 0) {
+        return g_origWineWindowConstrainFrameRect
+            ? g_origWineWindowConstrainFrameRect(self, _cmd, frameRect, screen)
+            : frameRect;
+    }
+
+    NSWindow *win = (NSWindow *)self;
+    /* Only bypass clamping for macOS native Spaces fullscreen. Do NOT skip based on
+     * WineWindow.isFullscreen: winemac updates that flag after setFrameAndWineFrame:,
+     * so it is still YES while transitioning from borderless fullscreen back to windowed. */
+    BOOL isNativeFullscreen = (([win styleMask] & NSWindowStyleMaskFullScreen) != 0);
+    if (isNativeFullscreen) {
+        return g_origWineWindowConstrainFrameRect
+            ? g_origWineWindowConstrainFrameRect(self, _cmd, frameRect, screen)
+            : frameRect;
+    }
+
+    NSScreen *targetScreen = best_screen_for_frame(win, frameRect, screen);
+    if (!targetScreen) {
+        return g_origWineWindowConstrainFrameRect
+            ? g_origWineWindowConstrainFrameRect(self, _cmd, frameRect, screen)
+            : frameRect;
+    }
+
+    BOOL isTitled = (([win styleMask] & NSWindowStyleMaskTitled) != 0);
+    void *hwnd = NULL;
+    SEL hwndSel = NSSelectorFromString(@"hwnd");
+    if ([win respondsToSelector:hwndSel]) {
+        hwnd = ((void *(*)(id, SEL))objc_msgSend)(win, hwndSel);
+    }
+    uint32_t gwlStyle = 0;
+    BOOL hasWin32Style = lookup_hwnd_gwl_style(hwnd, &gwlStyle);
+    BOOL isWindowed = vulmet_window_is_decorated_windowed(isTitled, [win hasShadow],
+                                                          hasWin32Style, gwlStyle);
+    NSRect contentSample = [win contentRectForFrameRect:frameRect];
+    CGFloat borderW = MAX(0.0, frameRect.size.width - contentSample.size.width);
+    CGFloat titleBarH = MAX(0.0, frameRect.size.height - contentSample.size.height);
+    if (isWindowed && !isTitled && borderW < 1.0 && titleBarH < 1.0) {
+        /* Approximate Win32 non-client frame (6px borders, 32px caption) to preserve client aspect ratio. */
+        borderW = 6.0;
+        titleBarH = 32.0;
+    }
+
+    NSRect clamped = vulmet_clamp_window_frame_for_logical_screen(
+        frameRect, targetScreen.frame, targetScreen.visibleFrame,
+        borderW, titleBarH, isWindowed, NO
+    );
+
+    BOOL changed = (fabs(clamped.origin.x - frameRect.origin.x) > 0.5 ||
+                    fabs(clamped.origin.y - frameRect.origin.y) > 0.5 ||
+                    fabs(clamped.size.width - frameRect.size.width) > 0.5 ||
+                    fabs(clamped.size.height - frameRect.size.height) > 0.5);
+    if (changed && shim_should_log_event()) {
+        shim_log("constrainFrameRect(%s style=0x%08x hasStyle=%d): (%.0f,%.0f %.0fx%.0f) -> (%.0f,%.0f %.0fx%.0f) screen=(%.0f,%.0f %.0fx%.0f) vis=(%.0f,%.0f %.0fx%.0f)",
+                 isWindowed ? (isTitled ? "titled" : "win32-windowed") : "borderless",
+                 gwlStyle, hasWin32Style ? 1 : 0,
+                 frameRect.origin.x, frameRect.origin.y, frameRect.size.width, frameRect.size.height,
+                 clamped.origin.x, clamped.origin.y, clamped.size.width, clamped.size.height,
+                 targetScreen.frame.origin.x, targetScreen.frame.origin.y,
+                 targetScreen.frame.size.width, targetScreen.frame.size.height,
+                 targetScreen.visibleFrame.origin.x, targetScreen.visibleFrame.origin.y,
+                 targetScreen.visibleFrame.size.width, targetScreen.visibleFrame.size.height);
+    }
+
+    if (!isWindowed) {
+        /* Borderless fullscreen must remain flush with screenFrame (above Dock/Menu Bar). */
+        return clamped;
+    }
+    if (!isTitled) {
+        /* Win32-decorated borderless NSWindow: return clamped visibleFrame rect directly. */
+        return clamped;
+    }
+    return g_origWineWindowConstrainFrameRect
+        ? g_origWineWindowConstrainFrameRect(self, _cmd, clamped, screen)
+        : clamped;
+}
+
 static void try_install_hooks(void) {
     pthread_mutex_lock(&g_installLock);
     if (g_hooksInstalled) {
@@ -625,6 +898,7 @@ static void try_install_hooks(void) {
     Method mStartClip = class_getInstanceMethod(ctrlCls, NSSelectorFromString(@"startClippingCursor:"));
     Method mStopClip = class_getInstanceMethod(ctrlCls, NSSelectorFromString(@"stopClippingCursor"));
     Method mMouseLoc = class_getClassMethod([NSEvent class], @selector(mouseLocation));
+    Method mSendDisplays = class_getInstanceMethod(ctrlCls, NSSelectorFromString(@"sendDisplaysChanged:"));
 
     if (mMove) {
         g_origHandleMouseMove = (void (*)(id, SEL, NSEvent *))method_setImplementation(mMove, (IMP)swizzled_handleMouseMove);
@@ -647,13 +921,43 @@ static void try_install_hooks(void) {
     if (mMouseLoc) {
         g_origMouseLocation = (NSPoint (*)(id, SEL))method_setImplementation(mMouseLoc, (IMP)swizzled_mouseLocation);
     }
+    if (mSendDisplays) {
+        g_origSendDisplaysChanged = (void (*)(id, SEL, BOOL))method_setImplementation(mSendDisplays, (IMP)swizzled_sendDisplaysChanged);
+    }
+
+    Class metalViewCls = objc_getClass("WineMetalView");
+    if (metalViewCls) {
+        Method mMakeLayer = class_getInstanceMethod(metalViewCls, NSSelectorFromString(@"makeBackingLayer"));
+        if (mMakeLayer) {
+            g_origMetalViewMakeBackingLayer = (CALayer *(*)(id, SEL))method_setImplementation(
+                mMakeLayer, (IMP)swizzled_metalView_makeBackingLayer);
+        }
+        SEL inheritSel = NSSelectorFromString(@"layer:shouldInheritContentsScale:fromWindow:");
+        Method mInherit = class_getInstanceMethod(metalViewCls, inheritSel);
+        if (mInherit) {
+            g_origMetalViewShouldInheritScale = (BOOL (*)(id, SEL, CALayer *, CGFloat, NSWindow *))method_setImplementation(
+                mInherit, (IMP)swizzled_metalView_shouldInheritContentsScale);
+        } else {
+            class_addMethod(metalViewCls, inheritSel, (IMP)swizzled_metalView_shouldInheritContentsScale, "B@:@d@");
+        }
+    }
+
+    Class wineWindowCls = objc_getClass("WineWindow");
+    if (wineWindowCls) {
+        Method mConstrain = class_getInstanceMethod(wineWindowCls, @selector(constrainFrameRect:toScreen:));
+        if (mConstrain) {
+            g_origWineWindowConstrainFrameRect = (NSRect (*)(id, SEL, NSRect, NSScreen *))method_setImplementation(
+                mConstrain, (IMP)swizzled_wineWindow_constrainFrameRect);
+        }
+    }
 
     g_hooksInstalled = (g_origHandleMouseMove != NULL);
-    shim_log("installed winemac.drv hooks: move=%p btn=%p scroll=%p setPos=%p startClip=%p stopClip=%p mouseLoc=%p",
+    shim_log("installed winemac.drv hooks: move=%p btn=%p scroll=%p setPos=%p startClip=%p stopClip=%p mouseLoc=%p displays=%p metal=%p constrain=%p",
              (void *)g_origHandleMouseMove, (void *)g_origHandleMouseButton,
              (void *)g_origHandleScrollWheel, (void *)g_origSetCursorPosition,
              (void *)g_origStartClippingCursor, (void *)g_origStopClippingCursor,
-             (void *)g_origMouseLocation);
+             (void *)g_origMouseLocation, (void *)g_origSendDisplaysChanged,
+             (void *)g_origMetalViewMakeBackingLayer, (void *)g_origWineWindowConstrainFrameRect);
     pthread_mutex_unlock(&g_installLock);
 }
 
@@ -688,13 +992,25 @@ typedef struct {
 
 typedef int32_t (*nt_open_key_ex_fn)(void **key_handle, uint32_t access,
                                      const vulmet_object_attributes_t *attr, uint32_t options);
+typedef int32_t (*nt_create_key_fn)(void **key_handle, uint32_t access,
+                                    const vulmet_object_attributes_t *attr, uint32_t title_index,
+                                    const vulmet_unicode_string_t *class_name, uint32_t create_options,
+                                    uint32_t *disposition);
 typedef int32_t (*nt_query_value_key_fn)(void *key_handle, const vulmet_unicode_string_t *value_name,
                                          uint32_t info_class, void *info, uint32_t length,
                                          uint32_t *result_length);
+typedef int32_t (*nt_set_value_key_fn)(void *key_handle, const vulmet_unicode_string_t *value_name,
+                                       uint32_t title_index, uint32_t type,
+                                       const void *data, uint32_t data_size);
+typedef uint32_t (*wine_server_call_fn)(void *req_ptr);
+typedef uintptr_t (*ntuser_call_hwnd_param_fn)(void *hwnd, intptr_t param, uint32_t code);
 typedef int32_t (*nt_close_fn)(void *handle);
 typedef void *(*rtl_get_current_peb_fn)(void);
 
 #define VULMET_STATUS_SUCCESS ((int32_t)0)
+#define VULMET_WINE_REQ_SET_WINSTATION_MONITORS 0xafu
+#define VULMET_NTUSER_GET_WINDOW_LONG 10u
+#define VULMET_GWL_STYLE ((intptr_t)-16)
 #define VULMET_KEY_VALUE_PARTIAL_INFO 2u
 #define VULMET_REG_SZ 1u
 #define VULMET_REG_BINARY 3u
@@ -715,7 +1031,11 @@ typedef void *(*rtl_get_current_peb_fn)(void);
 
 static pthread_mutex_t g_retinaLock = PTHREAD_MUTEX_INITIALIZER;
 static nt_open_key_ex_fn g_origNtOpenKeyEx = NULL;
+static nt_create_key_fn g_origNtCreateKey = NULL;
 static nt_query_value_key_fn g_origNtQueryValueKey = NULL;
+static nt_set_value_key_fn g_origNtSetValueKey = NULL;
+static wine_server_call_fn g_origWineServerCall = NULL;
+static ntuser_call_hwnd_param_fn g_origNtUserCallHwndParam = NULL;
 static nt_close_fn g_ntClose = NULL;
 static rtl_get_current_peb_fn g_rtlGetCurrentPeb = NULL;
 
@@ -730,11 +1050,51 @@ static void *g_hkcuRootHandle = NULL;
 static void *g_rcworkHandles[VULMET_RCWORK_RING_SIZE];
 static unsigned int g_rcworkNextSlot = 0;
 
-static BOOL g_retinaResolved = NO;
-static int g_containerRetina = 0;   /* 0 or 1 */
-static int g_effectiveRetina = 0;   /* 0 or 1 */
-static BOOL g_retinaOverrideActive = NO;
+#define VULMET_HWND_STYLE_CACHE_SIZE 64
+typedef struct {
+    void *hwnd;
+    uint32_t style;
+} vulmet_hwnd_style_entry_t;
+
+static pthread_mutex_t g_hwndStyleLock = PTHREAD_MUTEX_INITIALIZER;
+static vulmet_hwnd_style_entry_t g_hwndStyles[VULMET_HWND_STYLE_CACHE_SIZE];
+static unsigned int g_hwndStyleNextSlot = 0;
+
+static void record_hwnd_gwl_style(void *hwnd, uint32_t style) {
+    if (!hwnd) return;
+    pthread_mutex_lock(&g_hwndStyleLock);
+    for (unsigned int i = 0; i < VULMET_HWND_STYLE_CACHE_SIZE; i++) {
+        if (g_hwndStyles[i].hwnd == hwnd) {
+            g_hwndStyles[i].style = style;
+            pthread_mutex_unlock(&g_hwndStyleLock);
+            return;
+        }
+    }
+    unsigned int slot = g_hwndStyleNextSlot++ % VULMET_HWND_STYLE_CACHE_SIZE;
+    g_hwndStyles[slot].hwnd = hwnd;
+    g_hwndStyles[slot].style = style;
+    pthread_mutex_unlock(&g_hwndStyleLock);
+}
+
+static BOOL lookup_hwnd_gwl_style(void *hwnd, uint32_t *styleOut) {
+    if (!hwnd || !styleOut) return NO;
+    pthread_mutex_lock(&g_hwndStyleLock);
+    for (unsigned int i = 0; i < VULMET_HWND_STYLE_CACHE_SIZE; i++) {
+        if (g_hwndStyles[i].hwnd == hwnd) {
+            *styleOut = g_hwndStyles[i].style;
+            pthread_mutex_unlock(&g_hwndStyleLock);
+            return YES;
+        }
+    }
+    pthread_mutex_unlock(&g_hwndStyleLock);
+    return NO;
+}
+
 static BOOL g_explorerPublishedRetina = NO;
+
+static BOOL is_logical_scale_override_active(void) {
+    return g_retinaResolved && g_retinaOverrideActive && g_containerRetina == 1 && g_effectiveRetina == 0;
+}
 
 static BOOL utf16_equals_ascii_ci(const uint16_t *w, size_t wlen, const char *ascii) {
     if (!w || !ascii) return NO;
@@ -779,30 +1139,95 @@ static BOOL parse_retina_bool_utf16(const uint16_t *w, size_t wlen, int *outVal)
     return NO;
 }
 
-static BOOL query_host_display_geometry(uint32_t *outLogicalW, uint32_t *outLogicalH,
-                                        uint32_t *outPixelW, uint32_t *outPixelH) {
-    CGDirectDisplayID mainID = CGMainDisplayID();
-    CGRect bounds = CGDisplayBounds(mainID);
-    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return NO;
-    uint32_t lw = (uint32_t)llround(bounds.size.width);
-    uint32_t lh = (uint32_t)llround(bounds.size.height);
-    uint32_t pw = lw;
-    uint32_t ph = lh;
-    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(mainID);
-    if (mode) {
-        size_t mpw = CGDisplayModeGetPixelWidth(mode);
-        size_t mph = CGDisplayModeGetPixelHeight(mode);
-        if (mpw > 0 && mph > 0) {
-            pw = (uint32_t)mpw;
-            ph = (uint32_t)mph;
-        }
-        CGDisplayModeRelease(mode);
+#define VULMET_MAX_DISPLAYS 16u
+
+typedef struct {
+    int32_t logicalX;
+    int32_t logicalY;
+    uint32_t logicalW;
+    uint32_t logicalH;
+    uint32_t pixelW;
+    uint32_t pixelH;
+    double scaleX;
+    double scaleY;
+    BOOL isHiDPI;
+} vulmet_display_info_t;
+
+static uint32_t query_active_displays(vulmet_display_info_t *outList, uint32_t maxCount) {
+    if (!outList || maxCount == 0) return 0;
+    CGDirectDisplayID ids[VULMET_MAX_DISPLAYS];
+    uint32_t cap = maxCount < VULMET_MAX_DISPLAYS ? maxCount : VULMET_MAX_DISPLAYS;
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(cap, ids, &count) != kCGErrorSuccess || count == 0) {
+        ids[0] = CGMainDisplayID();
+        count = 1;
     }
-    if (outLogicalW) *outLogicalW = lw;
-    if (outLogicalH) *outLogicalH = lh;
-    if (outPixelW) *outPixelW = pw;
-    if (outPixelH) *outPixelH = ph;
-    return YES;
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < count && written < cap; i++) {
+        CGRect bounds = CGDisplayBounds(ids[i]);
+        if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) continue;
+        uint32_t lw = (uint32_t)llround(bounds.size.width);
+        uint32_t lh = (uint32_t)llround(bounds.size.height);
+        uint32_t pw = lw;
+        uint32_t ph = lh;
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(ids[i]);
+        if (mode) {
+            size_t mpw = CGDisplayModeGetPixelWidth(mode);
+            size_t mph = CGDisplayModeGetPixelHeight(mode);
+            if (mpw > 0 && mph > 0) {
+                pw = (uint32_t)mpw;
+                ph = (uint32_t)mph;
+            }
+            CGDisplayModeRelease(mode);
+        }
+        double sx = (lw > 0) ? ((double)pw / (double)lw) : 1.0;
+        double sy = (lh > 0) ? ((double)ph / (double)lh) : 1.0;
+        outList[written].logicalX = (int32_t)llround(bounds.origin.x);
+        outList[written].logicalY = (int32_t)llround(bounds.origin.y);
+        outList[written].logicalW = lw;
+        outList[written].logicalH = lh;
+        outList[written].pixelW = pw;
+        outList[written].pixelH = ph;
+        outList[written].scaleX = sx;
+        outList[written].scaleY = sy;
+        outList[written].isHiDPI = (sx > 1.05 && sy > 1.05);
+        written++;
+    }
+    return written;
+}
+
+static const vulmet_display_info_t *match_hidpi_display_for_dims(const vulmet_display_info_t *displays,
+                                                                 uint32_t count,
+                                                                 int32_t posX, int32_t posY,
+                                                                 uint32_t w, uint32_t h) {
+    const vulmet_display_info_t *primaryHiDPI = NULL;
+    const vulmet_display_info_t *dimMatch = NULL;
+    for (uint32_t i = 0; i < count; i++) {
+        const vulmet_display_info_t *d = &displays[i];
+        if (!d->isHiDPI) continue;
+        if (!primaryHiDPI) primaryHiDPI = d;
+        int32_t physX = (int32_t)llround((double)d->logicalX * d->scaleX);
+        int32_t physY = (int32_t)llround((double)d->logicalY * d->scaleY);
+        BOOL posMatches = (abs(posX - physX) <= 8 && abs(posY - physY) <= 8) ||
+                          (abs(posX - d->logicalX) <= 8 && abs(posY - d->logicalY) <= 8);
+        BOOL physSizeMatches = (w + 4u >= d->pixelW && w <= d->pixelW + 4u &&
+                                h + 4u >= d->pixelH && h <= d->pixelH + 4u);
+        if (posMatches && physSizeMatches) return d;
+        if (!dimMatch && physSizeMatches) dimMatch = d;
+    }
+    if (dimMatch) return dimMatch;
+    /* Check if posX/posY sits inside a specific HiDPI display's physical rect. */
+    for (uint32_t i = 0; i < count; i++) {
+        const vulmet_display_info_t *d = &displays[i];
+        if (!d->isHiDPI) continue;
+        int32_t physX = (int32_t)llround((double)d->logicalX * d->scaleX);
+        int32_t physY = (int32_t)llround((double)d->logicalY * d->scaleY);
+        if (posX >= physX - 8 && posX < physX + (int32_t)d->pixelW + 8 &&
+            posY >= physY - 8 && posY < physY + (int32_t)d->pixelH + 8) {
+            return d;
+        }
+    }
+    return primaryHiDPI;
 }
 
 static BOOL extract_current_exe_basename(uint16_t *outBuf, size_t outCap, size_t *outLen) {
@@ -960,7 +1385,9 @@ BOOL vulmet_scale_devmode_if_retina_oversized(uint8_t *dm, uint32_t dmLen,
                                               uint32_t pixelW, uint32_t pixelH,
                                               BOOL forceHalve) {
     if (!dm || dmLen < VULMET_COMPACT_DEVMODEW_SIZE || logicalW == 0 || logicalH == 0) return NO;
-    if (pixelW < logicalW * 2u - 4u || pixelH < logicalH * 2u - 4u) return NO;
+    double scaleX = (double)pixelW / (double)logicalW;
+    double scaleY = (double)pixelH / (double)logicalH;
+    if (scaleX <= 1.05 || scaleY <= 1.05) return NO;
 
     uint32_t offPosX = 0, offPosY = 0, offW = 0, offH = 0;
     if (dmLen >= VULMET_DEVMODEW_SIZE) {
@@ -987,18 +1414,21 @@ BOOL vulmet_scale_devmode_if_retina_oversized(uint8_t *dm, uint32_t dmLen,
     memcpy(&px, dm + offPosX, sizeof(px));
     memcpy(&py, dm + offPosY, sizeof(py));
 
-    BOOL matchesPhysical = (w >= logicalW * 2u - 4u && w <= pixelW + 4u &&
-                            h >= logicalH * 2u - 4u && h <= pixelH + 4u);
-    BOOL oversizedEven = (w > logicalW && h > logicalH && (w % 2u) == 0u && (h % 2u) == 0u &&
-                          (w / 2u) <= logicalW && (h / 2u) <= logicalH);
-    if (!matchesPhysical && !(forceHalve && oversizedEven)) {
+    uint32_t scaledW = (uint32_t)llround((double)w / scaleX);
+    uint32_t scaledH = (uint32_t)llround((double)h / scaleY);
+    BOOL matchesPhysical = (w + 4u >= pixelW && w <= pixelW + 4u &&
+                            h + 4u >= pixelH && h <= pixelH + 4u);
+    BOOL oversizedForLogical = (w > logicalW || h > logicalH) &&
+                               (scaledW > 0u && scaledH > 0u &&
+                                scaledW <= logicalW + 2u && scaledH <= logicalH + 2u);
+    if (!matchesPhysical && !(forceHalve && oversizedForLogical)) {
         return NO;
     }
 
-    w /= 2u;
-    h /= 2u;
-    px /= 2;
-    py /= 2;
+    w = scaledW;
+    h = scaledH;
+    px = (int32_t)llround((double)px / scaleX);
+    py = (int32_t)llround((double)py / scaleY);
     memcpy(dm + offW, &w, sizeof(w));
     memcpy(dm + offH, &h, sizeof(h));
     memcpy(dm + offPosX, &px, sizeof(px));
@@ -1011,18 +1441,22 @@ BOOL vulmet_scale_rcwork_if_retina_oversized(int32_t rect[4],
                                              uint32_t logicalW, uint32_t logicalH,
                                              uint32_t pixelW, uint32_t pixelH,
                                              BOOL explorerPublishedRetina) {
+    (void)explorerPublishedRetina;
     if (!rect || logicalW == 0 || logicalH == 0) return NO;
-    if (pixelW < logicalW * 2u - 4u || pixelH < logicalH * 2u - 4u) return NO;
+    double scaleX = (double)pixelW / (double)logicalW;
+    double scaleY = (double)pixelH / (double)logicalH;
+    if (scaleX <= 1.05 || scaleY <= 1.05) return NO;
     int32_t w = rect[2] - rect[0];
     int32_t h = rect[3] - rect[1];
-    if (!explorerPublishedRetina && (w <= (int32_t)logicalW && h <= (int32_t)logicalH)) {
+    if (w <= 0 || h <= 0) return NO;
+    /* Never double-scale an already-logical work area. */
+    if (w <= (int32_t)logicalW && h <= (int32_t)logicalH) {
         return NO;
     }
-    if (w <= 0 || h <= 0) return NO;
-    rect[0] /= 2;
-    rect[1] /= 2;
-    rect[2] /= 2;
-    rect[3] /= 2;
+    rect[0] = (int32_t)llround((double)rect[0] / scaleX);
+    rect[1] = (int32_t)llround((double)rect[1] / scaleY);
+    rect[2] = (int32_t)llround((double)rect[2] / scaleX);
+    rect[3] = (int32_t)llround((double)rect[3] / scaleY);
     return YES;
 }
 
@@ -1035,6 +1469,14 @@ uint32_t vulmet_adjusted_logpixels_for_override(uint32_t rawDpi,
         return 96u;
     }
     return rawDpi;
+}
+
+static uintptr_t hooked_winemac_NtUserCallHwndParam(void *hwnd, intptr_t param, uint32_t code) {
+    uintptr_t ret = g_origNtUserCallHwndParam ? g_origNtUserCallHwndParam(hwnd, param, code) : 0;
+    if (hwnd != NULL && code == VULMET_NTUSER_GET_WINDOW_LONG && param == VULMET_GWL_STYLE) {
+        record_hwnd_gwl_style(hwnd, (uint32_t)ret);
+    }
+    return ret;
 }
 
 static int32_t hooked_winemac_NtOpenKeyEx(void **key_handle, uint32_t access,
@@ -1147,6 +1589,72 @@ static int32_t hooked_win32u_NtOpenKeyEx(void **key_handle, uint32_t access,
     return st;
 }
 
+static int32_t hooked_win32u_NtCreateKey(void **key_handle, uint32_t access,
+                                         const vulmet_object_attributes_t *attr, uint32_t title_index,
+                                         const vulmet_unicode_string_t *class_name, uint32_t create_options,
+                                         uint32_t *disposition) {
+    int32_t st = g_origNtCreateKey(key_handle, access, attr, title_index, class_name, create_options, disposition);
+    if (st == VULMET_STATUS_SUCCESS && key_handle && *key_handle && attr && attr->ObjectName &&
+        attr->ObjectName->Buffer && attr->ObjectName->Length > 0) {
+        size_t wlen = attr->ObjectName->Length / 2;
+        const uint16_t *wbuf = attr->ObjectName->Buffer;
+        if (utf16_contains_ascii_ci(wbuf, wlen, "{233a9ef3-afc4-4abd-b564-c32f21f1535b}\\0004")) {
+            record_rcwork_handle(*key_handle);
+        }
+    }
+    return st;
+}
+
+static int32_t hooked_win32u_NtSetValueKey(void *key_handle,
+                                           const vulmet_unicode_string_t *value_name,
+                                           uint32_t title_index, uint32_t type,
+                                           const void *data, uint32_t data_size) {
+    if (!g_retinaResolved) {
+        resolve_retina_from_hkcu_if_needed();
+    }
+    if (is_logical_scale_override_active()) {
+        const uint16_t *vbuf = (value_name && value_name->Buffer) ? value_name->Buffer : NULL;
+        size_t vlen = value_name ? (value_name->Length / 2) : 0;
+        BOOL isDisplayCacheVal = (vbuf && (utf16_equals_ascii_ci(vbuf, vlen, "Current") ||
+                                           utf16_equals_ascii_ci(vbuf, vlen, "Physical") ||
+                                           utf16_equals_ascii_ci(vbuf, vlen, "Registry") ||
+                                           utf16_equals_ascii_ci(vbuf, vlen, "Modes") ||
+                                           utf16_equals_ascii_ci(vbuf, vlen, "Dpi"))) ||
+                                 (vlen == 0 && is_rcwork_handle(key_handle));
+        if (isDisplayCacheVal) {
+            if (shim_should_log_event()) {
+                shim_log("suppressed shared display registry write (type=0x%x size=%u) in RetinaMode=N override process",
+                         type, data_size);
+            }
+            return VULMET_STATUS_SUCCESS;
+        }
+    }
+    return g_origNtSetValueKey(key_handle, value_name, title_index, type, data, data_size);
+}
+
+static uint32_t hooked_win32u_wine_server_call(void *req_ptr) {
+    if (req_ptr) {
+        uint32_t reqId = 0;
+        memcpy(&reqId, req_ptr, sizeof(reqId));
+        if (reqId == VULMET_WINE_REQ_SET_WINSTATION_MONITORS) {
+            if (!g_retinaResolved) {
+                resolve_retina_from_hkcu_if_needed();
+            }
+            if (is_logical_scale_override_active()) {
+                /* Protect wineserver's global winstation->monitors (owned by RetinaMode=Y explorer.exe)
+                 * so RetinaMode=Y siblings like Steam.exe are never clamped to 1x logical bounds. */
+                uint64_t zeroSerial = 0;
+                memcpy((uint8_t *)req_ptr + 8, &zeroSerial, sizeof(zeroSerial));
+                if (shim_should_log_event()) {
+                    shim_log("suppressed REQ_set_winstation_monitors in RetinaMode=N override process");
+                }
+                return (uint32_t)VULMET_STATUS_SUCCESS;
+            }
+        }
+    }
+    return g_origWineServerCall(req_ptr);
+}
+
 static int32_t hooked_win32u_NtQueryValueKey(void *key_handle,
                                              const vulmet_unicode_string_t *value_name,
                                              uint32_t info_class, void *info,
@@ -1191,53 +1699,75 @@ static int32_t hooked_win32u_NtQueryValueKey(void *key_handle,
         return st;
     }
 
-    uint32_t logicalW = 0, logicalH = 0, pixelW = 0, pixelH = 0;
-    if (!query_host_display_geometry(&logicalW, &logicalH, &pixelW, &pixelH)) {
+    vulmet_display_info_t displays[VULMET_MAX_DISPLAYS];
+    uint32_t displayCount = query_active_displays(displays, VULMET_MAX_DISPLAYS);
+    if (displayCount == 0) {
         return st;
     }
-    if (pixelW < logicalW * 2u - 4u || pixelH < logicalH * 2u - 4u) {
+    BOOL hasAnyHiDPI = NO;
+    for (uint32_t i = 0; i < displayCount; i++) {
+        if (displays[i].isHiDPI) { hasAnyHiDPI = YES; break; }
+    }
+    if (!hasAnyHiDPI) {
         return st;
     }
 
     if (isSingleDevMode && kv->Type == VULMET_REG_BINARY && kv->DataLength >= VULMET_COMPACT_DEVMODEW_SIZE) {
-        if (vulmet_scale_devmode_if_retina_oversized(kv->Data, kv->DataLength,
-                                                     logicalW, logicalH, pixelW, pixelH, NO)) {
+        uint32_t offPosX = (kv->DataLength < VULMET_DEVMODEW_SIZE)
+            ? VULMET_COMPACT_DEVMODEW_OFF_POS_X : VULMET_DEVMODEW_OFF_POS_X;
+        uint32_t offPosY = (kv->DataLength < VULMET_DEVMODEW_SIZE)
+            ? VULMET_COMPACT_DEVMODEW_OFF_POS_Y : VULMET_DEVMODEW_OFF_POS_Y;
+        uint32_t offW = (kv->DataLength < VULMET_DEVMODEW_SIZE)
+            ? VULMET_COMPACT_DEVMODEW_OFF_WIDTH : VULMET_DEVMODEW_OFF_WIDTH;
+        uint32_t offH = (kv->DataLength < VULMET_DEVMODEW_SIZE)
+            ? VULMET_COMPACT_DEVMODEW_OFF_HEIGHT : VULMET_DEVMODEW_OFF_HEIGHT;
+        int32_t px = 0, py = 0;
+        uint32_t rw = 0, rh = 0;
+        memcpy(&px, kv->Data + offPosX, 4);
+        memcpy(&py, kv->Data + offPosY, 4);
+        memcpy(&rw, kv->Data + offW, 4);
+        memcpy(&rh, kv->Data + offH, 4);
+        const vulmet_display_info_t *d = match_hidpi_display_for_dims(displays, displayCount, px, py, rw, rh);
+        if (d && vulmet_scale_devmode_if_retina_oversized(kv->Data, kv->DataLength,
+                                                          d->logicalW, d->logicalH, d->pixelW, d->pixelH, NO)) {
             g_explorerPublishedRetina = YES;
-            uint32_t offW = (kv->DataLength < VULMET_DEVMODEW_SIZE)
-                ? VULMET_COMPACT_DEVMODEW_OFF_WIDTH : VULMET_DEVMODEW_OFF_WIDTH;
-            uint32_t offH = (kv->DataLength < VULMET_DEVMODEW_SIZE)
-                ? VULMET_COMPACT_DEVMODEW_OFF_HEIGHT : VULMET_DEVMODEW_OFF_HEIGHT;
             uint32_t nw = 0, nh = 0;
             memcpy(&nw, kv->Data + offW, 4);
             memcpy(&nh, kv->Data + offH, 4);
             shim_log("per-process logicalScale scaled DEVMODE(len=%u) -> %ux%u (logical=%ux%u pixel=%ux%u)",
-                     kv->DataLength, nw, nh, logicalW, logicalH, pixelW, pixelH);
+                     kv->DataLength, nw, nh, d->logicalW, d->logicalH, d->pixelW, d->pixelH);
         }
         return st;
     }
 
     if (isModesArray && kv->Type == VULMET_REG_BINARY && kv->DataLength >= VULMET_DEVMODEW_SIZE) {
         uint32_t count = kv->DataLength / VULMET_DEVMODEW_SIZE;
-        BOOL anyPhysical = g_explorerPublishedRetina;
-        if (!anyPhysical) {
-            for (uint32_t i = 0; i < count; i++) {
-                uint8_t *dm = kv->Data + (size_t)i * VULMET_DEVMODEW_SIZE;
-                uint32_t w = 0, h = 0;
-                memcpy(&w, dm + VULMET_DEVMODEW_OFF_WIDTH, 4);
-                memcpy(&h, dm + VULMET_DEVMODEW_OFF_HEIGHT, 4);
-                if (w >= logicalW * 2u - 4u && w <= pixelW + 4u &&
-                    h >= logicalH * 2u - 4u && h <= pixelH + 4u) {
-                    anyPhysical = YES;
+        const vulmet_display_info_t *matched = NULL;
+        for (uint32_t i = 0; i < count; i++) {
+            uint8_t *dm = kv->Data + (size_t)i * VULMET_DEVMODEW_SIZE;
+            uint32_t w = 0, h = 0;
+            memcpy(&w, dm + VULMET_DEVMODEW_OFF_WIDTH, 4);
+            memcpy(&h, dm + VULMET_DEVMODEW_OFF_HEIGHT, 4);
+            for (uint32_t di = 0; di < displayCount; di++) {
+                if (!displays[di].isHiDPI) continue;
+                if (w + 4u >= displays[di].pixelW && w <= displays[di].pixelW + 4u &&
+                    h + 4u >= displays[di].pixelH && h <= displays[di].pixelH + 4u) {
+                    matched = &displays[di];
                     break;
                 }
             }
+            if (matched) break;
         }
-        if (anyPhysical) {
+        if (!matched && g_explorerPublishedRetina) {
+            matched = match_hidpi_display_for_dims(displays, displayCount, 0, 0, 0, 0);
+        }
+        if (matched) {
             uint32_t scaledCount = 0;
             for (uint32_t i = 0; i < count; i++) {
                 uint8_t *dm = kv->Data + (size_t)i * VULMET_DEVMODEW_SIZE;
                 if (vulmet_scale_devmode_if_retina_oversized(dm, VULMET_DEVMODEW_SIZE,
-                                                             logicalW, logicalH, pixelW, pixelH, YES)) {
+                                                             matched->logicalW, matched->logicalH,
+                                                             matched->pixelW, matched->pixelH, YES)) {
                     scaledCount++;
                 }
             }
@@ -1253,8 +1783,15 @@ static int32_t hooked_win32u_NtQueryValueKey(void *key_handle,
     if (isRcWork && kv->DataLength == 16) {
         int32_t rect[4];
         memcpy(rect, kv->Data, 16);
-        if (vulmet_scale_rcwork_if_retina_oversized(rect, logicalW, logicalH, pixelW, pixelH,
-                                                    g_explorerPublishedRetina)) {
+        int32_t rw = rect[2] - rect[0];
+        int32_t rh = rect[3] - rect[1];
+        const vulmet_display_info_t *d = match_hidpi_display_for_dims(
+            displays, displayCount, rect[0], rect[1],
+            rw > 0 ? (uint32_t)rw : 0u, rh > 0 ? (uint32_t)rh : 0u
+        );
+        if (d && vulmet_scale_rcwork_if_retina_oversized(rect, d->logicalW, d->logicalH,
+                                                         d->pixelW, d->pixelH,
+                                                         g_explorerPublishedRetina)) {
             memcpy(kv->Data, rect, 16);
             shim_log("per-process logicalScale scaled rc_work (type=0x%x) -> (%d,%d)-(%d,%d)",
                      kv->Type, rect[0], rect[1], rect[2], rect[3]);
@@ -1390,20 +1927,27 @@ static void try_rebind_wine_image(const struct mach_header *mh, intptr_t slide) 
         vulmet_rebind_entry_t rebinds[] = {
             { "_NtOpenKeyEx", (void *)hooked_winemac_NtOpenKeyEx, (void **)&g_origNtOpenKeyEx },
             { "_NtQueryValueKey", (void *)hooked_winemac_NtQueryValueKey, (void **)&g_origNtQueryValueKey },
+            { "_NtUserCallHwndParam", (void *)hooked_winemac_NtUserCallHwndParam, (void **)&g_origNtUserCallHwndParam },
         };
-        rebind_image_got(mh, slide, rebinds, 2);
+        rebind_image_got(mh, slide, rebinds, 3);
         g_winemacRebound = YES;
-        shim_log("rebound winemac.so GOT for per-process RetinaMode (origOpen=%p origQuery=%p)",
-                 (void *)g_origNtOpenKeyEx, (void *)g_origNtQueryValueKey);
+        shim_log("rebound winemac.so GOT for per-process RetinaMode (origOpen=%p origQuery=%p origHwndParam=%p)",
+                 (void *)g_origNtOpenKeyEx, (void *)g_origNtQueryValueKey,
+                 (void *)g_origNtUserCallHwndParam);
     } else if (!g_win32uRebound && path_has_suffix(dli.dli_fname, "/win32u.so")) {
         vulmet_rebind_entry_t rebinds[] = {
             { "_NtOpenKeyEx", (void *)hooked_win32u_NtOpenKeyEx, (void **)&g_origNtOpenKeyEx },
+            { "_NtCreateKey", (void *)hooked_win32u_NtCreateKey, (void **)&g_origNtCreateKey },
             { "_NtQueryValueKey", (void *)hooked_win32u_NtQueryValueKey, (void **)&g_origNtQueryValueKey },
+            { "_NtSetValueKey", (void *)hooked_win32u_NtSetValueKey, (void **)&g_origNtSetValueKey },
+            { "_wine_server_call", (void *)hooked_win32u_wine_server_call, (void **)&g_origWineServerCall },
         };
-        rebind_image_got(mh, slide, rebinds, 2);
+        rebind_image_got(mh, slide, rebinds, 5);
         g_win32uRebound = YES;
-        shim_log("rebound win32u.so GOT for per-process display cache scaling (origOpen=%p origQuery=%p)",
-                 (void *)g_origNtOpenKeyEx, (void *)g_origNtQueryValueKey);
+        shim_log("rebound win32u.so GOT for per-process display cache scaling (origOpen=%p origCreate=%p origQuery=%p origSet=%p origServer=%p)",
+                 (void *)g_origNtOpenKeyEx, (void *)g_origNtCreateKey,
+                 (void *)g_origNtQueryValueKey, (void *)g_origNtSetValueKey,
+                 (void *)g_origWineServerCall);
     }
 }
 

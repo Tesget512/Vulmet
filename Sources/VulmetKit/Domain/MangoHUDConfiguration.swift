@@ -53,6 +53,20 @@ public enum MangoHUDMetric: String, Codable, CaseIterable, Sendable {
 }
 
 public struct MangoHUDConfiguration: Codable, Equatable, Sendable {
+    /// Non-game helper and launcher processes excluded from MangoHud by default.
+    /// Users can override or clear this list by providing `blacklist=...` in `extra`.
+    public static let defaultProcessBlacklist: [String] = [
+        "steam.exe",
+        "steamwebhelper.exe",
+        "explorer.exe",
+        "winecfg.exe",
+        "regedit.exe",
+        "uninstaller.exe",
+        "conhost.exe",
+        "services.exe",
+        "winedevice.exe",
+    ]
+
     public var preset: MangoHUDPreset
     public var metrics: Set<MangoHUDMetric>
     public var layout: MangoHUDLayout = .card
@@ -117,6 +131,44 @@ public struct MangoHUDConfiguration: Codable, Equatable, Sendable {
         }
     }
 
+    private static func isBlacklistOption(_ entry: String) -> Bool {
+        let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let eqIndex = trimmed.firstIndex(of: "=") else { return false }
+        let key = trimmed[..<eqIndex].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return key == "blacklist"
+    }
+
+    /// Splits user `extra` raw options for newline-delimited `MangoHud.conf` while keeping
+    /// comma-delimited `blacklist=a.exe,b.exe` lines intact.
+    private static func parsedExtraLines(from raw: String) -> [String] {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        var result: [String] = []
+        for rawLine in normalized.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if isBlacklistOption(line) {
+                result.append(line)
+            } else {
+                let items = line
+                    .components(separatedBy: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                result.append(contentsOf: items)
+            }
+        }
+        return result
+    }
+
+    private static func hasCustomBlacklistOverride(in raw: String) -> Bool {
+        guard !raw.isEmpty else { return false }
+        for entry in parsedExtraLines(from: raw) {
+            if isBlacklistOption(entry) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// The layer enables several rows by default, so absent switches must be
     /// explicit zeros. Declaration order (not Set order) fixes row order and
     /// integer hundredths avoid locale-dependent decimal separators.
@@ -144,14 +196,15 @@ public struct MangoHUDConfiguration: Codable, Equatable, Sendable {
         }
         // Keep raw MangoHud escapes intact; the layer owns its option grammar.
         let raw = extra.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !Self.hasCustomBlacklistOverride(in: raw) {
+            // Inline MANGOHUD_CONFIG splits options on ",:;=", whereas MangoHud.conf is newline-delimited.
+            // MangoHud's parse_blacklist tokenizes on ",:+", so '+' avoids splitting inline env configs.
+            let separator = splitExtraLines ? "," : "+"
+            fields.append("blacklist=\(Self.defaultProcessBlacklist.joined(separator: separator))")
+        }
         if !raw.isEmpty, !raw.contains("\0") {
             if splitExtraLines {
-                let extras = raw
-                    .replacingOccurrences(of: "\r\n", with: "\n")
-                    .components(separatedBy: CharacterSet(charactersIn: ",\n"))
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                fields.append(contentsOf: extras)
+                fields.append(contentsOf: Self.parsedExtraLines(from: raw))
             } else {
                 fields.append(raw)
             }

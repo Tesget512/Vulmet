@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT_DIR="/tmp/vulmet_macdrv_input_build"
-BUILD_VERSION="v1.2.0"
+BUILD_VERSION="v1.3.0"
 INSTALL_LAYER=0
 SUPPORT_DIR="$HOME/Library/Application Support/Vulmet"
 
@@ -43,7 +43,7 @@ OUT_DYLIB="$OUT_DIR/libvulmet_macdrv_input.dylib"
 echo "[macdrv-input-build] Compiling $OUT_DYLIB (x86_64)..."
 clang -arch x86_64 -mmacosx-version-min=14.0 -shared -O2 -Wall -Wextra -fobjc-arc \
   "$SCRIPT_DIR/vulmet_macdrv_input.m" \
-  -framework AppKit -framework CoreGraphics -framework Foundation \
+  -framework AppKit -framework CoreGraphics -framework Foundation -framework QuartzCore \
   -install_name "@rpath/libvulmet_macdrv_input.dylib" \
   -o "$OUT_DYLIB"
 

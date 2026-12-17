@@ -153,6 +153,32 @@ final class MangoHUDConfigurationTests: XCTestCase {
         XCTAssertFalse(hidden.contains("no_display=0\n"))
     }
 
+    func testDefaultProcessBlacklistAndCustomOverride() {
+        let defaultConfig = MangoHUDConfiguration(preset: .horizontal)
+        let expectedFileLine = "blacklist=steam.exe,steamwebhelper.exe,explorer.exe,winecfg.exe,regedit.exe,uninstaller.exe,conhost.exe,services.exe,winedevice.exe\n"
+        XCTAssertTrue(defaultConfig.configFileContent().contains(expectedFileLine))
+        XCTAssertTrue(
+            defaultConfig.configString.contains(
+                "blacklist=steam.exe+steamwebhelper.exe+explorer.exe+winecfg.exe+regedit.exe+uninstaller.exe+conhost.exe+services.exe+winedevice.exe"
+            )
+        )
+
+        // Custom blacklist in extra replaces default and preserves comma-separated values on one line.
+        var custom = MangoHUDConfiguration(preset: .detailed)
+        custom.extra = "fps_limit=60\nblacklist=launcher.exe,helper.exe"
+        let customFile = custom.configFileContent()
+        XCTAssertFalse(customFile.contains("steamwebhelper.exe"))
+        XCTAssertTrue(customFile.contains("fps_limit=60\n"))
+        XCTAssertTrue(customFile.contains("blacklist=launcher.exe,helper.exe\n"))
+
+        // Explicit empty blacklist= clears default exclusions.
+        var cleared = MangoHUDConfiguration(preset: .minimal)
+        cleared.extra = "blacklist="
+        let clearedFile = cleared.configFileContent()
+        XCTAssertFalse(clearedFile.contains("steam.exe"))
+        XCTAssertTrue(clearedFile.contains("blacklist=\n"))
+    }
+
     func testCLIOptionsSelectBackendAndPreset() throws {
         let command = try VulmetCLICommand.parse([
             "exec", "--prefix", "DailyApps", "--exe", "/tmp/game.exe",
