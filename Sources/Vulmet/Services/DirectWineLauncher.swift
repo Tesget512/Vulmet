@@ -333,6 +333,9 @@ extension BackendService {
             return
         }
 
+        // Snapshot live main-display HiDPI density on MainActor before entering background launch prep
+        // so `.auto` Steam UI scaling only applies Retina scaling on true HiDPI displays.
+        let hostDisplayIsHiDPI = HostDisplayMetrics.currentMainScreen().isHiDPI
         let itemID = item.id
         let sessionStartedAt = Date()
         lastError = nil
@@ -1326,7 +1329,8 @@ extension BackendService {
                     existingEnv: env,
                     scaleMode: steamUIScaleMode,
                     retinaEnabled: prefixRetina,
-                    prefixDPI: prefixDPI
+                    prefixDPI: prefixDPI,
+                    hostDisplayIsHiDPI: hostDisplayIsHiDPI
                 )
                 env = scaled.env
                 appArgs = SteamCompat.applyWindowsHighDPIScalingArgs(
@@ -1336,7 +1340,7 @@ extension BackendService {
                     resolvedFactor: scaled.resolvedFactor
                 )
                 let highDPIOff = appArgs.contains(where: { $0.lowercased() == "-disablehighdpi" })
-                steamScaleNote = "[Vulmet Steam] UI scale mode=\(steamUIScaleMode.rawValue) retina=\(prefixRetina) dpi=\(prefixDPI) factor=\(scaled.resolvedFactor ?? "unset") disableHighDPI=\(highDPIOff) STEAM_FORCE_DESKTOPUI_SCALING=\(env["STEAM_FORCE_DESKTOPUI_SCALING"] ?? "<unset>")"
+                steamScaleNote = "[Vulmet Steam] UI scale mode=\(steamUIScaleMode.rawValue) retina=\(prefixRetina) dpi=\(prefixDPI) hostHiDPI=\(hostDisplayIsHiDPI) factor=\(scaled.resolvedFactor ?? "unset") disableHighDPI=\(highDPIOff) STEAM_FORCE_DESKTOPUI_SCALING=\(env["STEAM_FORCE_DESKTOPUI_SCALING"] ?? "<unset>")"
                 appArgs = SteamCompat.applyWebViewPolicyArgs(
                     exePath: exe,
                     args: appArgs,
@@ -1350,7 +1354,8 @@ extension BackendService {
                     antiFlickerEnabled: true,
                     retinaEnabled: prefixRetina,
                     prefixDPI: prefixDPI,
-                    uiScaleMode: steamUIScaleMode
+                    uiScaleMode: steamUIScaleMode,
+                    hostDisplayIsHiDPI: hostDisplayIsHiDPI
                 )
             }
 

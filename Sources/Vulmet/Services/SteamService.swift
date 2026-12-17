@@ -867,13 +867,15 @@ extension BackendService {
             customEnv["VULMET_STEAM_APPID"] = activeAppID
         }
 
+        let hostDisplayIsHiDPI = HostDisplayMetrics.currentMainScreen().isHiDPI
         let scaled = SteamCompat.resolveSteamScalingEnvironment(
             exePath: steamExe,
             existingArgs: combinedArgs,
             existingEnv: customEnv,
             scaleMode: effectiveScaleMode,
             retinaEnabled: retinaOn,
-            prefixDPI: dpi
+            prefixDPI: dpi,
+            hostDisplayIsHiDPI: hostDisplayIsHiDPI
         )
 
         var item = LibraryItem(

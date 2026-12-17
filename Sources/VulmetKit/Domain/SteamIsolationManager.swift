@@ -815,7 +815,8 @@ public enum SteamIsolationManager {
         retinaEnabled: Bool,
         prefixDPI: Int,
         dxvkIsolated: Bool,
-        backend: GraphicsBackendKind = .d3dmetal
+        backend: GraphicsBackendKind = .d3dmetal,
+        hostDisplayIsHiDPI: Bool = true
     ) -> [String] {
         var args: [String] = []
         args = SteamCompat.mergeSteamLaunchArguments(
@@ -823,7 +824,8 @@ public enum SteamIsolationManager {
             existingArgs: args,
             antiFlickerEnabled: false,
             retinaEnabled: retinaEnabled,
-            prefixDPI: prefixDPI
+            prefixDPI: prefixDPI,
+            hostDisplayIsHiDPI: hostDisplayIsHiDPI
         )
         let policy = SteamWebViewPolicy.resolve(
             backend: backend,

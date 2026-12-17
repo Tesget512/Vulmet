@@ -390,6 +390,7 @@ extension BackendService {
             mode: item.chromiumCompatMode,
             prefixPath: shortcutPrefixPath
         )
+        let hostDisplayIsHiDPI = HostDisplayMetrics.currentMainScreen().isHiDPI
         let mergedArgs = SteamCompat.mergeSteamLaunchArguments(
             exePath: exe,
             existingArgs: ChromiumCompatibility.mergeLaunchArguments(
@@ -400,7 +401,8 @@ extension BackendService {
             ),
             antiFlickerEnabled: globalSteamAntiFlicker && item.steamAntiFlicker,
             retinaEnabled: prefixSummary?.retinaMode ?? false,
-            prefixDPI: prefixSummary?.dpi ?? 96
+            prefixDPI: prefixSummary?.dpi ?? 96,
+            hostDisplayIsHiDPI: hostDisplayIsHiDPI
         )
         let supportDir = vulmetSupportDir
         let accelVKDir = installedLayerPath(for: .accelvk)

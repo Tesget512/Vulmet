@@ -301,4 +301,145 @@ final class SteamConfigAndScalingTests: XCTestCase {
         )
         XCTAssertEqual(nonSteam, ["-windowed"])
     }
+
+    func testAutoSteamScalingGatedByHostDisplayHiDPIWhilePreservingExplicitModes() {
+        let steamExe = "/prefix/drive_c/Program Files (x86)/Steam/steam.exe"
+
+        // 1. Live 1x non-HiDPI host display: `.auto` MUST NOT inject 1.5x/2.0x scaling
+        //    even when the prefix registry has RetinaMode="Y" and LogPixels=144.
+        XCTAssertNil(
+            SteamCompat.resolveDesktopScalingFactor(
+                scaleMode: .auto,
+                retinaEnabled: true,
+                prefixDPI: 144,
+                hostDisplayIsHiDPI: false
+            )
+        )
+        XCTAssertNil(
+            SteamCompat.resolveDesktopScalingFactor(
+                scaleMode: .auto,
+                retinaEnabled: true,
+                prefixDPI: 96,
+                hostDisplayIsHiDPI: false
+            )
+        )
+        XCTAssertNil(
+            SteamCompat.resolveExplicitScalingValue(
+                scaleMode: .auto,
+                retinaEnabled: true,
+                prefixDPI: 144,
+                hostDisplayIsHiDPI: false
+            )
+        )
+
+        let auto1xEnv = SteamCompat.resolveSteamScalingEnvironment(
+            exePath: steamExe,
+            existingArgs: ["-language", "schinese", "-silent"],
+            existingEnv: ["VULMET_PROVIDER": "steam"],
+            scaleMode: .auto,
+            retinaEnabled: true,
+            prefixDPI: 144,
+            hostDisplayIsHiDPI: false
+        )
+        XCTAssertNil(auto1xEnv.resolvedFactor)
+        XCTAssertNil(auto1xEnv.env["STEAM_FORCE_DESKTOPUI_SCALING"])
+        XCTAssertEqual(auto1xEnv.args, ["-language", "schinese", "-silent"])
+
+        let merged1x = SteamCompat.mergeSteamLaunchArguments(
+            exePath: steamExe,
+            existingArgs: ["-language", "schinese"],
+            antiFlickerEnabled: true,
+            retinaEnabled: true,
+            prefixDPI: 144,
+            uiScaleMode: .auto,
+            hostDisplayIsHiDPI: false
+        )
+        XCTAssertFalse(merged1x.contains("-forcedesktopscaling"))
+
+        let built1x = SteamIsolationManager.buildSteamLaunchArguments(
+            mode: .inProcessDisableGPU,
+            language: .simplifiedChinese,
+            appID: nil,
+            antiFlickerEnabled: false,
+            retinaEnabled: true,
+            prefixDPI: 144,
+            dxvkIsolated: false,
+            backend: .accelvk,
+            hostDisplayIsHiDPI: false
+        )
+        XCTAssertFalse(built1x.contains("-forcedesktopscaling"))
+
+        // 2. True 2x HiDPI host display: `.auto` preserves existing 1.5x (144 DPI) / 2.0x (96 DPI + Retina).
+        let auto2xEnv = SteamCompat.resolveSteamScalingEnvironment(
+            exePath: steamExe,
+            existingArgs: ["-language", "schinese"],
+            existingEnv: [:],
+            scaleMode: .auto,
+            retinaEnabled: true,
+            prefixDPI: 144,
+            hostDisplayIsHiDPI: true
+        )
+        XCTAssertEqual(auto2xEnv.resolvedFactor, "1.5")
+        XCTAssertEqual(auto2xEnv.env["STEAM_FORCE_DESKTOPUI_SCALING"], "1.5")
+        XCTAssertEqual(auto2xEnv.args, ["-language", "schinese", "-forcedesktopscaling", "1.5"])
+
+        XCTAssertEqual(
+            SteamCompat.resolveExplicitScalingValue(
+                scaleMode: .auto,
+                retinaEnabled: true,
+                prefixDPI: 96,
+                hostDisplayIsHiDPI: true
+            ),
+            "2.0"
+        )
+
+        // 3. Explicit manual scale modes MUST still be honored verbatim on 1x non-HiDPI displays.
+        let manualModes: [(SteamUIScaleMode, String)] = [
+            (.scale1_0, "1.0"),
+            (.scale1_25, "1.25"),
+            (.scale1_5, "1.5"),
+            (.scale1_75, "1.75"),
+            (.scale2_0, "2.0"),
+        ]
+        for (mode, expected) in manualModes {
+            let res = SteamCompat.resolveSteamScalingEnvironment(
+                exePath: steamExe,
+                existingArgs: ["-language", "schinese"],
+                existingEnv: [:],
+                scaleMode: mode,
+                retinaEnabled: true,
+                prefixDPI: 144,
+                hostDisplayIsHiDPI: false
+            )
+            XCTAssertEqual(res.resolvedFactor, expected, "Manual mode \(mode.rawValue) must not be overridden on 1x")
+            XCTAssertEqual(res.env["STEAM_FORCE_DESKTOPUI_SCALING"], expected)
+            XCTAssertEqual(res.args, ["-language", "schinese", "-forcedesktopscaling", expected])
+        }
+
+        // 4. Explicit user -forcedesktopscaling arg or env MUST still be honored on 1x under `.auto`.
+        let explicitUserArgOn1x = SteamCompat.resolveSteamScalingEnvironment(
+            exePath: steamExe,
+            existingArgs: ["-forcedesktopscaling", "1.25"],
+            existingEnv: [:],
+            scaleMode: .auto,
+            retinaEnabled: true,
+            prefixDPI: 144,
+            hostDisplayIsHiDPI: false
+        )
+        XCTAssertEqual(explicitUserArgOn1x.resolvedFactor, "1.25")
+        XCTAssertEqual(explicitUserArgOn1x.env["STEAM_FORCE_DESKTOPUI_SCALING"], "1.25")
+        XCTAssertEqual(explicitUserArgOn1x.args, ["-forcedesktopscaling", "1.25"])
+
+        let explicitUserEnvOn1x = SteamCompat.resolveSteamScalingEnvironment(
+            exePath: steamExe,
+            existingArgs: ["-silent"],
+            existingEnv: ["STEAM_FORCE_DESKTOPUI_SCALING": "1.35"],
+            scaleMode: .auto,
+            retinaEnabled: true,
+            prefixDPI: 144,
+            hostDisplayIsHiDPI: false
+        )
+        XCTAssertEqual(explicitUserEnvOn1x.resolvedFactor, "1.35")
+        XCTAssertEqual(explicitUserEnvOn1x.args, ["-silent", "-forcedesktopscaling", "1.35"])
+    }
 }

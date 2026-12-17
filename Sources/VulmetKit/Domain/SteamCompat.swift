@@ -721,10 +721,16 @@ public enum SteamCompat {
     }
 
     /// Resolves the `-forcedesktopscaling` factor for `steam.exe`, or `nil` when scaling should be omitted.
+    ///
+    /// In `.auto` mode, high-DPI scaling derived from container `prefixDPI` / `retinaEnabled` is gated
+    /// on `hostDisplayIsHiDPI` so a `RetinaMode="Y"` / `LogPixels=144` container running on a live 1x
+    /// non-HiDPI display falls back to native 1.0x without injecting `-forcedesktopscaling 1.5`.
+    /// Explicit manual scale modes (non-`.auto`) are always honored verbatim regardless of host HiDPI state.
     public static func resolveDesktopScalingFactor(
         scaleMode: SteamUIScaleMode,
         retinaEnabled: Bool,
-        prefixDPI: Int
+        prefixDPI: Int,
+        hostDisplayIsHiDPI: Bool = true
     ) -> String? {
         switch scaleMode {
         case .scale1_0:
@@ -738,6 +744,9 @@ public enum SteamCompat {
         case .scale2_0:
             return "2.0"
         case .auto:
+            guard hostDisplayIsHiDPI else {
+                return nil
+            }
             if prefixDPI > 96 {
                 return desktopScalingFactor(forDPI: prefixDPI)
             }
@@ -752,10 +761,16 @@ public enum SteamCompat {
     /// `STEAM_FORCE_DESKTOPUI_SCALING` and `-forcedesktopscaling`).
     /// Unlike `resolveDesktopScalingFactor`, `.scale1_0` returns `"1.0"` so Steam
     /// is forced to 1.0x even inside a Retina / 144-DPI Wine container.
+    ///
+    /// In `.auto` mode, returns `nil` on a 1x non-HiDPI host display (`hostDisplayIsHiDPI == false`)
+    /// so Steam uses native 1.0x scaling alongside `MacDrvInputShim`'s 1x `LogPixels=96` fallback,
+    /// while true HiDPI displays keep the existing `prefixDPI` / `retinaEnabled` derivation and
+    /// explicit manual scale modes remain untouched.
     public static func resolveExplicitScalingValue(
         scaleMode: SteamUIScaleMode,
         retinaEnabled: Bool,
-        prefixDPI: Int
+        prefixDPI: Int,
+        hostDisplayIsHiDPI: Bool = true
     ) -> String? {
         switch scaleMode {
         case .scale1_0:
@@ -769,6 +784,9 @@ public enum SteamCompat {
         case .scale2_0:
             return "2.0"
         case .auto:
+            guard hostDisplayIsHiDPI else {
+                return nil
+            }
             if prefixDPI > 96 {
                 return desktopScalingFactor(forDPI: prefixDPI)
             }
@@ -782,13 +800,16 @@ public enum SteamCompat {
     /// Resolves and injects BOTH `STEAM_FORCE_DESKTOPUI_SCALING` in environment AND
     /// `-forcedesktopscaling <factor>` in arguments for `steam.exe` without duplicating flags.
     /// Honors explicit user `-forcedesktopscaling` args or `STEAM_FORCE_DESKTOPUI_SCALING` env.
+    /// In `.auto` mode, `hostDisplayIsHiDPI` gates high-DPI derivation so 1x displays do not
+    /// receive forced 1.5x/2.0x scaling from a container's Retina registry settings.
     public static func resolveSteamScalingEnvironment(
         exePath: String,
         existingArgs: [String],
         existingEnv: [String: String],
         scaleMode: SteamUIScaleMode,
         retinaEnabled: Bool,
-        prefixDPI: Int
+        prefixDPI: Int,
+        hostDisplayIsHiDPI: Bool = true
     ) -> (env: [String: String], args: [String], resolvedFactor: String?) {
         guard isSteamExecutable(exePath) else {
             return (env: existingEnv, args: existingArgs, resolvedFactor: nil)
@@ -808,7 +829,8 @@ public enum SteamCompat {
                 ?? resolveExplicitScalingValue(
                     scaleMode: scaleMode,
                     retinaEnabled: retinaEnabled,
-                    prefixDPI: prefixDPI
+                    prefixDPI: prefixDPI,
+                    hostDisplayIsHiDPI: hostDisplayIsHiDPI
                 )
             if existingEnvScale == nil, let resolved {
                 outEnv["STEAM_FORCE_DESKTOPUI_SCALING"] = resolved
@@ -820,7 +842,8 @@ public enum SteamCompat {
             ?? resolveExplicitScalingValue(
                 scaleMode: scaleMode,
                 retinaEnabled: retinaEnabled,
-                prefixDPI: prefixDPI
+                prefixDPI: prefixDPI,
+                hostDisplayIsHiDPI: hostDisplayIsHiDPI
             )
 
         guard let factor = resolved else {
@@ -962,7 +985,8 @@ public enum SteamCompat {
         antiFlickerEnabled: Bool,
         retinaEnabled: Bool,
         prefixDPI: Int,
-        uiScaleMode: SteamUIScaleMode = .auto
+        uiScaleMode: SteamUIScaleMode = .auto,
+        hostDisplayIsHiDPI: Bool = true
     ) -> [String] {
         guard isSteamExecutable(exePath) else { return existingArgs }
         var out = existingArgs
@@ -977,7 +1001,8 @@ public enum SteamCompat {
         if let scaleFactor = resolveDesktopScalingFactor(
             scaleMode: uiScaleMode,
             retinaEnabled: retinaEnabled,
-            prefixDPI: prefixDPI
+            prefixDPI: prefixDPI,
+            hostDisplayIsHiDPI: hostDisplayIsHiDPI
         ) {
             let hasScaling = existingArgs.contains(where: {
                 let low = $0.lowercased()
