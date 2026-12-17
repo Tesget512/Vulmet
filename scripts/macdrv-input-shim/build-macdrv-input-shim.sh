@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT_DIR="/tmp/vulmet_macdrv_input_build"
-BUILD_VERSION="v1.3.0"
+BUILD_VERSION="v1.4.0"
 INSTALL_LAYER=0
 SUPPORT_DIR="$HOME/Library/Application Support/Vulmet"
 
@@ -15,7 +15,7 @@ Compile Vulmet's open-source LGPL-2.1 macOS winemac.drv pinned-cursor input shim
 (libvulmet_macdrv_input.dylib) using Apple Command Line Tools clang.
 
 Options:
-  --version <label>        Layer version label (default: v1.0.0)
+  --version <label>        Layer version label (default: v1.4.0)
   --out-dir <dir>          Output directory (default: /tmp/vulmet_macdrv_input_build)
   --install-layer          Install built dylib into ~/Library/Application Support/Vulmet/Layers/MacDrvInputShim/<version>
   --support-dir <dir>      Vulmet Application Support dir (default: ~/Library/Application Support/Vulmet)

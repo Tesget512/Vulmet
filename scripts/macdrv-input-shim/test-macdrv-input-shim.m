@@ -24,6 +24,17 @@ typedef BOOL (*scale_rcwork_fn)(int32_t[4], uint32_t, uint32_t, uint32_t, uint32
 typedef uint32_t (*adj_logpixels_fn)(uint32_t, int, int, BOOL);
 typedef CGRect (*clamp_window_frame_fn)(CGRect, CGRect, CGRect, CGFloat, CGFloat, BOOL, BOOL);
 typedef BOOL (*is_decorated_windowed_fn)(BOOL, BOOL, BOOL, uint32_t);
+typedef BOOL (*display_mode_is_hidpi_fn)(uint32_t, uint32_t, uint32_t, uint32_t);
+typedef BOOL (*parse_init_mode_unit_fn)(const uint16_t *, size_t, uint32_t *);
+typedef int (*decide_init_mode_action_fn)(uint32_t, uint32_t, uint32_t, uint32_t, BOOL, uint32_t, uint32_t, uint32_t, uint32_t);
+typedef int32_t (*write_partial_dword_fn)(void *, uint32_t, uint32_t, uint32_t *);
+typedef int32_t (*write_partial_sz_fn)(void *, uint32_t, const uint16_t *, size_t, uint32_t *);
+
+#define INIT_MODE_PASSTHROUGH     0
+#define INIT_MODE_SUPPRESS        1
+#define INIT_MODE_SYNTHESIZE_LIVE 2
+#define TEST_STATUS_SUCCESS         ((int32_t)0)
+#define TEST_STATUS_BUFFER_OVERFLOW ((int32_t)0x80000005u)
 
 #define DEVMODEW_SIZE 220u
 #define DEVMODEW_OFF_DMSIZE 0x44u
@@ -99,23 +110,41 @@ typedef BOOL (*is_decorated_windowed_fn)(BOOL, BOOL, BOOL, uint32_t);
     BOOL lastEventWasDiscardedPreWarp;
     int deliveredMoveCount;
     int deliveredButtonCount;
+    int setRetinaModeCalls;
+    BOOL lastRetinaModeValue;
+    int reconfigCallbackCalls;
 }
 @property (nonatomic, readonly) CGPoint lastDeliveredLocation;
 @property (nonatomic, readonly) BOOL lastEventWasDiscardedPreWarp;
 @property (nonatomic, readonly) int deliveredMoveCount;
 @property (nonatomic, readonly) int deliveredButtonCount;
+@property (nonatomic, readonly) int setRetinaModeCalls;
+@property (nonatomic, readonly) BOOL lastRetinaModeValue;
+@property (nonatomic, readonly) int reconfigCallbackCalls;
++ (instancetype)sharedController;
 - (BOOL)clippingCursor;
 - (NSTimeInterval)lastSetCursorPositionTime;
 - (BOOL)startClippingCursor:(CGRect)rect;
 - (BOOL)stopClippingCursor;
 - (BOOL)setCursorPosition:(CGPoint)pos;
+- (void)setRetinaMode:(BOOL)mode;
+- (void)cgDisplay:(CGDirectDisplayID)display wasReconfiguredWithFlags:(CGDisplayChangeSummaryFlags)flags;
 - (void)handleMouseMove:(NSEvent *)anEvent;
 - (void)handleMouseButton:(NSEvent *)theEvent;
 - (void)handleScrollWheel:(NSEvent *)theEvent;
 @end
 
 @implementation WineApplicationController
-@synthesize lastDeliveredLocation, lastEventWasDiscardedPreWarp, deliveredMoveCount, deliveredButtonCount;
+@synthesize lastDeliveredLocation, lastEventWasDiscardedPreWarp, deliveredMoveCount, deliveredButtonCount,
+            setRetinaModeCalls, lastRetinaModeValue, reconfigCallbackCalls;
+
++ (instancetype)sharedController {
+    static WineApplicationController *s_ctrl = nil;
+    if (!s_ctrl) {
+        s_ctrl = [[WineApplicationController alloc] init];
+    }
+    return s_ctrl;
+}
 
 - (instancetype)init {
     self = [super init];
@@ -139,6 +168,15 @@ typedef BOOL (*is_decorated_windowed_fn)(BOOL, BOOL, BOOL, uint32_t);
     (void)pos;
     lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
     return YES;
+}
+- (void)setRetinaMode:(BOOL)mode {
+    setRetinaModeCalls++;
+    lastRetinaModeValue = mode;
+}
+- (void)cgDisplay:(CGDirectDisplayID)display wasReconfiguredWithFlags:(CGDisplayChangeSummaryFlags)flags {
+    (void)display;
+    (void)flags;
+    reconfigCallbackCalls++;
 }
 - (void)handleMouseMove:(NSEvent *)anEvent {
     lastEventWasDiscardedPreWarp = NO;
@@ -454,6 +492,129 @@ int main(void) {
                        aspectErr1600 < 0.02,
                        "win32_1600x900_windowed_fits_visible_without_menubar_or_dock_overlap",
                        "expected 1606x932 windowed frame to fit inside 1680x848 visibleFrame");
+        }
+
+        /* 10. v1.4.0 1x non-HiDPI anti-mis-doubling & dynamic 1x <-> 2x Initial Display Mode guard. */
+        display_mode_is_hidpi_fn isHiDPI =
+            (display_mode_is_hidpi_fn)dlsym(RTLD_DEFAULT, "vulmet_display_mode_is_hidpi");
+        parse_init_mode_unit_fn parseUnit =
+            (parse_init_mode_unit_fn)dlsym(RTLD_DEFAULT, "vulmet_parse_initial_display_mode_unit");
+        decide_init_mode_action_fn decideAction =
+            (decide_init_mode_action_fn)dlsym(RTLD_DEFAULT, "vulmet_decide_initial_display_mode_action");
+        write_partial_dword_fn writeDword =
+            (write_partial_dword_fn)dlsym(RTLD_DEFAULT, "vulmet_write_partial_reg_dword");
+        write_partial_sz_fn writeSz =
+            (write_partial_sz_fn)dlsym(RTLD_DEFAULT, "vulmet_write_partial_reg_sz_utf16");
+        check_cond(isHiDPI != NULL && parseUnit != NULL && decideAction != NULL &&
+                   writeDword != NULL && writeSz != NULL,
+                   "v140_initial_mode_guard_helpers_exported",
+                   "expected v1.4.0 1x guard helper symbols from libvulmet_macdrv_input.dylib");
+
+        if (isHiDPI && parseUnit && decideAction && writeDword && writeSz) {
+            /* 1x vs HiDPI classification. */
+            check_cond(!isHiDPI(1920, 1080, 1920, 1080) &&
+                       !isHiDPI(1680, 944, 1680, 944) &&
+                       !isHiDPI(0, 1080, 1920, 1080) &&
+                       !isHiDPI(1920, 1080, 0, 0) &&
+                       isHiDPI(1680, 945, 3360, 1890) &&
+                       isHiDPI(1600, 900, 2400, 1350),
+                       "hidpi_vs_1x_classification",
+                       "1x and zero modes must return NO; 2x and 1.5x HiDPI modes must return YES");
+
+            /* Registry path parsing for Initial Display Mode\Display 0x<hex>. */
+            const char *p0 = "\\Registry\\Machine\\Software\\Wine\\Mac Driver\\Initial Display Mode\\Display 0x00000000";
+            const char *p1 = "\\registry\\machine\\software\\wine\\mac driver\\initial display mode\\display 0x0000001A";
+            const char *pRel = "Initial Display Mode\\Display 0x3";
+            const char *pOther = "\\Registry\\Machine\\Software\\Wine\\Mac Driver";
+            const char *pBadHex = "\\Registry\\Machine\\Software\\Wine\\Mac Driver\\Initial Display Mode\\Display 0x12G4";
+            const char *pEmptyHex = "\\Registry\\Machine\\Software\\Wine\\Mac Driver\\Initial Display Mode\\Display 0x";
+            const char *pTooLong = "\\Registry\\Machine\\Software\\Wine\\Mac Driver\\Initial Display Mode\\Display 0x123456789";
+            uint16_t w0[128], w1[128], wRel[64], wOther[64], wBad[128], wEmpty[128], wLong[128];
+            size_t l0 = strlen(p0), l1 = strlen(p1), lRel = strlen(pRel), lOther = strlen(pOther),
+                   lBad = strlen(pBadHex), lEmpty = strlen(pEmptyHex), lLong = strlen(pTooLong);
+            for (size_t i = 0; i < l0; i++) w0[i] = (uint16_t)(unsigned char)p0[i];
+            for (size_t i = 0; i < l1; i++) w1[i] = (uint16_t)(unsigned char)p1[i];
+            for (size_t i = 0; i < lRel; i++) wRel[i] = (uint16_t)(unsigned char)pRel[i];
+            for (size_t i = 0; i < lOther; i++) wOther[i] = (uint16_t)(unsigned char)pOther[i];
+            for (size_t i = 0; i < lBad; i++) wBad[i] = (uint16_t)(unsigned char)pBadHex[i];
+            for (size_t i = 0; i < lEmpty; i++) wEmpty[i] = (uint16_t)(unsigned char)pEmptyHex[i];
+            for (size_t i = 0; i < lLong; i++) wLong[i] = (uint16_t)(unsigned char)pTooLong[i];
+
+            uint32_t u0 = 99u, u1 = 0u, uRel = 0u, uTmp = 0u;
+            check_cond(parseUnit(w0, l0, &u0) && u0 == 0u &&
+                       parseUnit(w1, l1, &u1) && u1 == 0x1au &&
+                       parseUnit(wRel, lRel, &uRel) && uRel == 3u &&
+                       !parseUnit(wOther, lOther, &uTmp) &&
+                       !parseUnit(wBad, lBad, &uTmp) &&
+                       !parseUnit(wEmpty, lEmpty, &uTmp) &&
+                       !parseUnit(wLong, lLong, &uTmp),
+                       "parse_initial_display_mode_unit_cases",
+                       "Initial Display Mode unit parser mishandled valid or malformed paths");
+
+            /* Policy matrix:
+             * 1) 1x 1920x1080 at startup -> SUPPRESS (prevents 3840x2160 fabrication & keeps 1920x1080 Safe).
+             * 2) 1x 1680x944 after 2x -> 1x switch -> SUPPRESS (prevents 3360x1888 fabrication).
+             * 3) True 2x 1680x945/3360x1890 matching stored 2x -> PASSTHROUGH untouched.
+             * 4) Dynamic 1x -> 2x switch (stored 1920x1080/1920x1080, live 1680x945/3360x1890) -> SYNTHESIZE_LIVE.
+             * 5) Dynamic 2x -> different 2x switch -> SYNTHESIZE_LIVE.
+             * 6) True 2x live with missing stored values -> SYNTHESIZE_LIVE.
+             * 7) Zero/invalid live dims -> PASSTHROUGH (fail-safe). */
+            int a1xStart = decideAction(1920, 1080, 1920, 1080, YES, 1920, 1080, 1920, 1080);
+            int a2xTo1x  = decideAction(1680, 944, 1680, 944, YES, 1680, 945, 3360, 1890);
+            int a2xMatch = decideAction(1680, 945, 3360, 1890, YES, 1680, 945, 3360, 1890);
+            int a1xTo2x  = decideAction(1680, 945, 3360, 1890, YES, 1920, 1080, 1920, 1080);
+            int a2xTo2x  = decideAction(1440, 810, 2880, 1620, YES, 1680, 945, 3360, 1890);
+            int a2xNoReg = decideAction(1680, 945, 3360, 1890, NO, 0, 0, 0, 0);
+            int aInvalid = decideAction(0, 0, 0, 0, YES, 1680, 945, 3360, 1890);
+            check_cond(a1xStart == INIT_MODE_SUPPRESS &&
+                       a2xTo1x  == INIT_MODE_SUPPRESS &&
+                       a2xMatch == INIT_MODE_PASSTHROUGH &&
+                       a1xTo2x  == INIT_MODE_SYNTHESIZE_LIVE &&
+                       a2xTo2x  == INIT_MODE_SYNTHESIZE_LIVE &&
+                       a2xNoReg == INIT_MODE_SYNTHESIZE_LIVE &&
+                       aInvalid == INIT_MODE_PASSTHROUGH,
+                       "initial_display_mode_policy_matrix",
+                       "unexpected Initial Display Mode decision for 1x, 2x, dynamic switch, or invalid dims");
+
+            /* KEY_VALUE_PARTIAL_INFORMATION encoding & buffer-overflow checks. */
+            uint8_t dwBuf[32];
+            memset(dwBuf, 0xaa, sizeof(dwBuf));
+            uint32_t resLen = 0;
+            int32_t stShort = writeDword(dwBuf, 12u, 3360u, &resLen);
+            int32_t stOk = writeDword(dwBuf, sizeof(dwBuf), 3360u, &resLen);
+            uint32_t typeOut = 0, dataLenOut = 0, valOut = 0;
+            memcpy(&typeOut, dwBuf + 4, 4);
+            memcpy(&dataLenOut, dwBuf + 8, 4);
+            memcpy(&valOut, dwBuf + 12, 4);
+            check_cond(stShort == TEST_STATUS_BUFFER_OVERFLOW &&
+                       stOk == TEST_STATUS_SUCCESS && resLen == 16u &&
+                       typeOut == 4u && dataLenOut == 4u && valOut == 3360u,
+                       "partial_reg_dword_encoding_and_overflow",
+                       "REG_DWORD partial info encoding or overflow status mismatch");
+
+            const uint16_t encW[4] = {'R','G','B','A'};
+            uint8_t szBuf[32];
+            memset(szBuf, 0xbb, sizeof(szBuf));
+            uint32_t szRes = 0;
+            int32_t szShort = writeSz(szBuf, 20u, encW, 4u, &szRes);
+            int32_t szOk = writeSz(szBuf, sizeof(szBuf), encW, 4u, &szRes);
+            uint32_t szType = 0, szDataLen = 0;
+            uint16_t szTail = 0xffffu;
+            memcpy(&szType, szBuf + 4, 4);
+            memcpy(&szDataLen, szBuf + 8, 4);
+            memcpy(&szTail, szBuf + 12 + 8, 2);
+            check_cond(szShort == TEST_STATUS_BUFFER_OVERFLOW && szRes == 22u &&
+                       szOk == TEST_STATUS_SUCCESS && szType == 1u &&
+                       szDataLen == 10u && szTail == 0u,
+                       "partial_reg_sz_utf16_encoding_and_overflow",
+                       "REG_SZ UTF-16 partial info encoding or NUL termination mismatch");
+
+            /* Swizzled sharedController & cgDisplay:wasReconfiguredWithFlags: forward cleanly. */
+            WineApplicationController *shared = [WineApplicationController sharedController];
+            [shared cgDisplay:CGMainDisplayID() wasReconfiguredWithFlags:kCGDisplaySetModeFlag];
+            check_cond(shared != nil && shared.reconfigCallbackCalls == 1,
+                       "swizzled_shared_controller_and_reconfig_forward_cleanly",
+                       "swizzled sharedController or cgDisplay:wasReconfiguredWithFlags: failed to forward");
         }
 
         printf("Total failures: %d\n", g_failures);

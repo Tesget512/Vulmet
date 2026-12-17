@@ -28,6 +28,18 @@
  *   that process's win32u.so display cache reads (Current/Physical/Registry/Modes/rc_work)
  *   and >=144 LogPixels down to logical 1x / 96 DPI so the window fills the HiDPI display
  *   cleanly via native macOS 2x upscaling without shifting cursor coordinates or clipping.
+ *
+ * 1x non-HiDPI anti-mis-doubling & dynamic 1x <-> 2x Retina synchronization (v1.4.0):
+ * - Upstream winemac.drv assumes RetinaMode=Y implies a 2x Retina backing store on the
+ *   display's Initial Display Mode, blindly doubling Width/Height by 2x (and initializing
+ *   retina_on=1 before _check_retina_status) even when the live CGDisplayMode is 1x
+ *   (pixelWidth <= width && pixelHeight <= height). On 1x displays this fabricates bogus
+ *   2x resolutions (e.g. 1920x1080 -> 3840x2160) and hijacks the only Safe native mode.
+ * - Guards winemac.so reads of HKLM\...\Initial Display Mode\Display 0x<unit> against
+ *   each display's live CGDisplayMode: suppresses the descriptor on 1x modes, passes
+ *   matching HiDPI descriptors through untouched, and serves live HiDPI metadata after a
+ *   mid-session 1x -> 2x switch. Syncs WineApplicationController setRetinaMode: on
+ *   initial sharedController creation and display reconfiguration before UpdateDisplayDevices.
  */
 
 #import <AppKit/AppKit.h>
@@ -77,9 +89,13 @@ static BOOL (*g_origStartClippingCursor)(id, SEL, CGRect) = NULL;
 static BOOL (*g_origStopClippingCursor)(id, SEL) = NULL;
 static NSPoint (*g_origMouseLocation)(id, SEL) = NULL;
 static void (*g_origSendDisplaysChanged)(id, SEL, BOOL) = NULL;
+static id (*g_origSharedController)(id, SEL) = NULL;
+static void (*g_origCgDisplayWasReconfigured)(id, SEL, CGDirectDisplayID, CGDisplayChangeSummaryFlags) = NULL;
 static CALayer *(*g_origMetalViewMakeBackingLayer)(id, SEL) = NULL;
 static BOOL (*g_origMetalViewShouldInheritScale)(id, SEL, CALayer *, CGFloat, NSWindow *) = NULL;
 static NSRect (*g_origWineWindowConstrainFrameRect)(id, SEL, NSRect, NSScreen *) = NULL;
+
+static BOOL g_initialRetinaSynced = NO;
 
 /* Forward declarations for per-process RetinaMode state shared with AppKit/Cocoa hooks. */
 static BOOL g_retinaResolved = NO;
@@ -89,6 +105,30 @@ static BOOL g_retinaOverrideActive = NO;
 static BOOL is_logical_scale_override_active(void);
 static void resolve_retina_from_hkcu_if_needed(void);
 static BOOL lookup_hwnd_gwl_style(void *hwnd, uint32_t *styleOut);
+static void sync_cocoa_retina_mode_for_main_display(id controller, const char *reason);
+
+/* Action returned by vulmet_decide_initial_display_mode_action() for winemac.so's
+ * Initial Display Mode descriptor lookup. */
+#define VULMET_INIT_MODE_PASSTHROUGH     0
+#define VULMET_INIT_MODE_SUPPRESS        1
+#define VULMET_INIT_MODE_SYNTHESIZE_LIVE 2
+
+__attribute__((visibility("default")))
+BOOL vulmet_display_mode_is_hidpi(uint32_t logicalW, uint32_t logicalH,
+                                  uint32_t pixelW, uint32_t pixelH);
+__attribute__((visibility("default")))
+BOOL vulmet_parse_initial_display_mode_unit(const uint16_t *wbuf, size_t wlen,
+                                            uint32_t *unitOut);
+__attribute__((visibility("default")))
+int vulmet_decide_initial_display_mode_action(uint32_t liveLogicalW, uint32_t liveLogicalH,
+                                              uint32_t livePixelW, uint32_t livePixelH,
+                                              BOOL hasStored,
+                                              uint32_t storedLogicalW, uint32_t storedLogicalH,
+                                              uint32_t storedPixelW, uint32_t storedPixelH);
+__attribute__((visibility("default")))
+int32_t vulmet_write_partial_reg_dword(void *info, uint32_t length, uint32_t value, uint32_t *resultLength);
+__attribute__((visibility("default")))
+int32_t vulmet_write_partial_reg_sz_utf16(void *info, uint32_t length, const uint16_t *utf16, size_t charCount, uint32_t *resultLength);
 
 #define VULMET_WS_THICKFRAME 0x00040000u
 #define VULMET_WS_DLGFRAME 0x00400000u
@@ -645,6 +685,36 @@ static void swizzled_sendDisplaysChanged(id self, SEL _cmd, BOOL activating) {
     }
 }
 
+/* Runs on the main thread when macdrv_start_cocoa_app creates the singleton controller,
+ * strictly before its NSConditionLock releases _macdrv_init -> _init_user_driver ->
+ * _macdrv_UpdateDisplayDevices. Corrects winemac.so's premature retina_on = retina_enabled
+ * assignment before the first _macdrv_get_monitors call so 1x displays never double
+ * rc_monitor / rc_work. */
+static id swizzled_sharedController(id self, SEL _cmd) {
+    id ctrl = g_origSharedController ? g_origSharedController(self, _cmd) : nil;
+    if (ctrl && !g_initialRetinaSynced && [NSThread isMainThread]) {
+        g_initialRetinaSynced = YES;
+        sync_cocoa_retina_mode_for_main_display(ctrl, "sharedController");
+    }
+    return ctrl;
+}
+
+/* Runs on the main thread after CoreGraphics completes a display reconfiguration, before
+ * winemac.so posts sendDisplaysChanged: -> _macdrv_UpdateDisplayDevices. Synchronizing
+ * setRetinaMode: here keeps _retina_on, clipCursorHandler, WineWindow scale, and
+ * _macdrv_get_monitors coherent across mid-session 1x <-> 2x transitions. */
+static void swizzled_cgDisplayWasReconfigured(id self, SEL _cmd,
+                                              CGDirectDisplayID display,
+                                              CGDisplayChangeSummaryFlags flags) {
+    if ((flags & kCGDisplayBeginConfigurationFlag) == 0 && [NSThread isMainThread]) {
+        g_initialRetinaSynced = YES;
+        sync_cocoa_retina_mode_for_main_display(self, "displayReconfigured");
+    }
+    if (g_origCgDisplayWasReconfigured) {
+        g_origCgDisplayWasReconfigured(self, _cmd, display, flags);
+    }
+}
+
 static CALayer *swizzled_metalView_makeBackingLayer(id self, SEL _cmd) {
     CALayer *layer = g_origMetalViewMakeBackingLayer ? g_origMetalViewMakeBackingLayer(self, _cmd) : nil;
     if (!g_retinaResolved) {
@@ -899,6 +969,8 @@ static void try_install_hooks(void) {
     Method mStopClip = class_getInstanceMethod(ctrlCls, NSSelectorFromString(@"stopClippingCursor"));
     Method mMouseLoc = class_getClassMethod([NSEvent class], @selector(mouseLocation));
     Method mSendDisplays = class_getInstanceMethod(ctrlCls, NSSelectorFromString(@"sendDisplaysChanged:"));
+    Method mSharedCtrl = class_getClassMethod(ctrlCls, NSSelectorFromString(@"sharedController"));
+    Method mReconfig = class_getInstanceMethod(ctrlCls, NSSelectorFromString(@"cgDisplay:wasReconfiguredWithFlags:"));
 
     if (mMove) {
         g_origHandleMouseMove = (void (*)(id, SEL, NSEvent *))method_setImplementation(mMove, (IMP)swizzled_handleMouseMove);
@@ -923,6 +995,13 @@ static void try_install_hooks(void) {
     }
     if (mSendDisplays) {
         g_origSendDisplaysChanged = (void (*)(id, SEL, BOOL))method_setImplementation(mSendDisplays, (IMP)swizzled_sendDisplaysChanged);
+    }
+    if (mSharedCtrl) {
+        g_origSharedController = (id (*)(id, SEL))method_setImplementation(mSharedCtrl, (IMP)swizzled_sharedController);
+    }
+    if (mReconfig) {
+        g_origCgDisplayWasReconfigured = (void (*)(id, SEL, CGDirectDisplayID, CGDisplayChangeSummaryFlags))method_setImplementation(
+            mReconfig, (IMP)swizzled_cgDisplayWasReconfigured);
     }
 
     Class metalViewCls = objc_getClass("WineMetalView");
@@ -952,11 +1031,12 @@ static void try_install_hooks(void) {
     }
 
     g_hooksInstalled = (g_origHandleMouseMove != NULL);
-    shim_log("installed winemac.drv hooks: move=%p btn=%p scroll=%p setPos=%p startClip=%p stopClip=%p mouseLoc=%p displays=%p metal=%p constrain=%p",
+    shim_log("installed winemac.drv hooks: move=%p btn=%p scroll=%p setPos=%p startClip=%p stopClip=%p mouseLoc=%p displays=%p shared=%p reconfig=%p metal=%p constrain=%p",
              (void *)g_origHandleMouseMove, (void *)g_origHandleMouseButton,
              (void *)g_origHandleScrollWheel, (void *)g_origSetCursorPosition,
              (void *)g_origStartClippingCursor, (void *)g_origStopClippingCursor,
              (void *)g_origMouseLocation, (void *)g_origSendDisplaysChanged,
+             (void *)g_origSharedController, (void *)g_origCgDisplayWasReconfigured,
              (void *)g_origMetalViewMakeBackingLayer, (void *)g_origWineWindowConstrainFrameRect);
     pthread_mutex_unlock(&g_installLock);
 }
@@ -1008,6 +1088,8 @@ typedef int32_t (*nt_close_fn)(void *handle);
 typedef void *(*rtl_get_current_peb_fn)(void);
 
 #define VULMET_STATUS_SUCCESS ((int32_t)0)
+#define VULMET_STATUS_BUFFER_OVERFLOW ((int32_t)0x80000005u)
+#define VULMET_STATUS_OBJECT_NAME_NOT_FOUND ((int32_t)0xC0000034u)
 #define VULMET_WINE_REQ_SET_WINSTATION_MONITORS 0xafu
 #define VULMET_NTUSER_GET_WINDOW_LONG 10u
 #define VULMET_GWL_STYLE ((intptr_t)-16)
@@ -1036,11 +1118,32 @@ static nt_query_value_key_fn g_origNtQueryValueKey = NULL;
 static nt_set_value_key_fn g_origNtSetValueKey = NULL;
 static wine_server_call_fn g_origWineServerCall = NULL;
 static ntuser_call_hwnd_param_fn g_origNtUserCallHwndParam = NULL;
+static nt_close_fn g_origWinemacNtClose = NULL;
 static nt_close_fn g_ntClose = NULL;
 static rtl_get_current_peb_fn g_rtlGetCurrentPeb = NULL;
 
 static BOOL g_winemacRebound = NO;
 static BOOL g_win32uRebound = NO;
+
+/* Live HiDPI mode snapshot attached to an open Initial Display Mode key handle when
+ * the volatile registry entry holds a stale 1x or mismatched mode after a dynamic switch. */
+typedef struct {
+    BOOL valid;
+    void *keyHandle;
+    uint32_t unitNumber;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixelWidth;
+    uint32_t pixelHeight;
+    uint32_t ioFlags;
+    uint32_t refreshRateTimes100;
+    uint16_t pixelEncoding[64];
+    size_t pixelEncodingChars;
+} vulmet_initial_mode_override_t;
+
+#define VULMET_INITIAL_MODE_SLOTS 16u
+static vulmet_initial_mode_override_t g_initialModeSlots[VULMET_INITIAL_MODE_SLOTS];
+static unsigned int g_initialModeNextSlot = 0;
 
 static void *g_macdrvAppKey = NULL;
 static char g_macdrvAppExe[260] = {0};
@@ -1152,6 +1255,303 @@ typedef struct {
     double scaleY;
     BOOL isHiDPI;
 } vulmet_display_info_t;
+
+/* Returns YES strictly when a CGDisplayMode has a higher pixel backing density than its
+ * logical point dimensions (true HiDPI / Retina). 1x modes (pixel <= logical) and
+ * invalid/zero dimensions return NO so they are never treated as 2x Retina. */
+__attribute__((visibility("default")))
+BOOL vulmet_display_mode_is_hidpi(uint32_t logicalW, uint32_t logicalH,
+                                  uint32_t pixelW, uint32_t pixelH) {
+    if (logicalW == 0u || logicalH == 0u || pixelW == 0u || pixelH == 0u) {
+        return NO;
+    }
+    return (pixelW > logicalW || pixelH > logicalH) ? YES : NO;
+}
+
+/* Parses the hex CGDisplayUnitNumber suffix from Wine's volatile registry path:
+ * "...\Initial Display Mode\Display 0x<hex>" (case-insensitive, 1..8 hex digits). */
+__attribute__((visibility("default")))
+BOOL vulmet_parse_initial_display_mode_unit(const uint16_t *wbuf, size_t wlen,
+                                            uint32_t *unitOut) {
+    if (!wbuf || wlen == 0 || !unitOut) return NO;
+    static const char kMarker[] = "Initial Display Mode\\Display 0x";
+    const size_t mlen = sizeof(kMarker) - 1;
+    if (wlen <= mlen) return NO;
+
+    size_t matchPos = (size_t)-1;
+    for (size_t i = 0; i + mlen < wlen; i++) {
+        /* Require path boundary before "Initial Display Mode" (either start of string or '\'). */
+        if (i > 0 && wbuf[i - 1] != (uint16_t)'\\') continue;
+        BOOL ok = YES;
+        for (size_t j = 0; j < mlen; j++) {
+            uint16_t c = wbuf[i + j];
+            if (c >= 128 || tolower((unsigned char)c) != tolower((unsigned char)kMarker[j])) {
+                ok = NO;
+                break;
+            }
+        }
+        if (ok) {
+            matchPos = i + mlen;
+            break;
+        }
+    }
+    if (matchPos == (size_t)-1) return NO;
+
+    size_t hexLen = wlen - matchPos;
+    if (hexLen == 0 || hexLen > 8) return NO;
+
+    uint32_t parsed = 0;
+    for (size_t k = 0; k < hexLen; k++) {
+        uint16_t c = wbuf[matchPos + k];
+        uint32_t digit = 0;
+        if (c >= '0' && c <= '9') {
+            digit = (uint32_t)(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            digit = 10u + (uint32_t)(c - 'a');
+        } else if (c >= 'A' && c <= 'F') {
+            digit = 10u + (uint32_t)(c - 'A');
+        } else {
+            return NO;
+        }
+        parsed = (parsed << 4) | digit;
+    }
+    *unitOut = parsed;
+    return YES;
+}
+
+/* Pure decision policy for winemac.so's Initial Display Mode descriptor lookup:
+ * - Invalid/zero live geometry -> PASSTHROUGH (fail safe, never hide valid state).
+ * - Live mode is 1x non-HiDPI -> SUPPRESS so winemac.so treats no mode on this display
+ *   as a 2x Retina initial mode, preventing 1920x1080 -> 3840x2160 hijacking.
+ * - Live mode is true HiDPI and stored registry matches live -> PASSTHROUGH untouched.
+ * - Live mode is true HiDPI but stored registry is 1x or stale (after dynamic switch)
+ *   -> SYNTHESIZE_LIVE so winemac.so adopts the current HiDPI mode without restarting wineserver. */
+__attribute__((visibility("default")))
+int vulmet_decide_initial_display_mode_action(uint32_t liveLogicalW, uint32_t liveLogicalH,
+                                              uint32_t livePixelW, uint32_t livePixelH,
+                                              BOOL hasStored,
+                                              uint32_t storedLogicalW, uint32_t storedLogicalH,
+                                              uint32_t storedPixelW, uint32_t storedPixelH) {
+    if (liveLogicalW == 0u || liveLogicalH == 0u || livePixelW == 0u || livePixelH == 0u) {
+        return VULMET_INIT_MODE_PASSTHROUGH;
+    }
+    if (!vulmet_display_mode_is_hidpi(liveLogicalW, liveLogicalH, livePixelW, livePixelH)) {
+        return VULMET_INIT_MODE_SUPPRESS;
+    }
+    if (hasStored &&
+        vulmet_display_mode_is_hidpi(storedLogicalW, storedLogicalH, storedPixelW, storedPixelH) &&
+        storedLogicalW == liveLogicalW && storedLogicalH == liveLogicalH &&
+        storedPixelW == livePixelW && storedPixelH == livePixelH) {
+        return VULMET_INIT_MODE_PASSTHROUGH;
+    }
+    return VULMET_INIT_MODE_SYNTHESIZE_LIVE;
+}
+
+/* Encodes a REG_DWORD KEY_VALUE_PARTIAL_INFORMATION payload following NT semantics:
+ * header (12 bytes) + 4-byte DWORD = 16 bytes; returns STATUS_BUFFER_OVERFLOW if short. */
+__attribute__((visibility("default")))
+int32_t vulmet_write_partial_reg_dword(void *info, uint32_t length, uint32_t value,
+                                       uint32_t *resultLength) {
+    const uint32_t needed = 12u + 4u;
+    if (resultLength) *resultLength = needed;
+    if (!info || length < needed) {
+        return VULMET_STATUS_BUFFER_OVERFLOW;
+    }
+    vulmet_kv_partial_t *kv = (vulmet_kv_partial_t *)info;
+    kv->TitleIndex = 0;
+    kv->Type = VULMET_REG_DWORD;
+    kv->DataLength = 4u;
+    memcpy(kv->Data, &value, 4u);
+    return VULMET_STATUS_SUCCESS;
+}
+
+/* Encodes a NUL-terminated UTF-16LE REG_SZ KEY_VALUE_PARTIAL_INFORMATION payload. */
+__attribute__((visibility("default")))
+int32_t vulmet_write_partial_reg_sz_utf16(void *info, uint32_t length,
+                                          const uint16_t *utf16, size_t charCount,
+                                          uint32_t *resultLength) {
+    uint32_t dataBytes = (uint32_t)((charCount + 1u) * 2u);
+    uint32_t needed = 12u + dataBytes;
+    if (resultLength) *resultLength = needed;
+    if (!info || length < needed) {
+        return VULMET_STATUS_BUFFER_OVERFLOW;
+    }
+    vulmet_kv_partial_t *kv = (vulmet_kv_partial_t *)info;
+    kv->TitleIndex = 0;
+    kv->Type = VULMET_REG_SZ;
+    kv->DataLength = dataBytes;
+    if (charCount > 0 && utf16) {
+        memcpy(kv->Data, utf16, charCount * 2u);
+    }
+    uint16_t nul = 0;
+    memcpy(kv->Data + charCount * 2u, &nul, 2u);
+    return VULMET_STATUS_SUCCESS;
+}
+
+static BOOL snapshot_live_display_mode(CGDirectDisplayID displayID,
+                                       vulmet_initial_mode_override_t *outSnap) {
+    if (!outSnap) return NO;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
+    if (!mode) return NO;
+
+    memset(outSnap, 0, sizeof(*outSnap));
+    outSnap->unitNumber = CGDisplayUnitNumber(displayID);
+    outSnap->width = (uint32_t)CGDisplayModeGetWidth(mode);
+    outSnap->height = (uint32_t)CGDisplayModeGetHeight(mode);
+    outSnap->pixelWidth = (uint32_t)CGDisplayModeGetPixelWidth(mode);
+    outSnap->pixelHeight = (uint32_t)CGDisplayModeGetPixelHeight(mode);
+    outSnap->ioFlags = CGDisplayModeGetIOFlags(mode);
+    /* Match winemac.so _init_original_display_mode: store refresh * 100 (0 stays 0, which
+     * _create_original_display_mode_descriptor and _display_mode_matches_descriptor map to 60.0). */
+    double hz = CGDisplayModeGetRefreshRate(mode);
+    outSnap->refreshRateTimes100 = (hz > 0.0) ? (uint32_t)llround(hz * 100.0) : 0u;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CFStringRef enc = CGDisplayModeCopyPixelEncoding(mode);
+#pragma clang diagnostic pop
+    if (enc) {
+        CFIndex clen = CFStringGetLength(enc);
+        if (clen > 0) {
+            size_t copyLen = (size_t)clen;
+            if (copyLen >= 63u) copyLen = 63u;
+            CFStringGetCharacters(enc, CFRangeMake(0, (CFIndex)copyLen), outSnap->pixelEncoding);
+            outSnap->pixelEncoding[copyLen] = 0;
+            outSnap->pixelEncodingChars = copyLen;
+        }
+        CFRelease(enc);
+    }
+    CGDisplayModeRelease(mode);
+    return (outSnap->width > 0u && outSnap->height > 0u &&
+            outSnap->pixelWidth > 0u && outSnap->pixelHeight > 0u);
+}
+
+static BOOL find_display_id_for_unit(uint32_t unitNumber, CGDirectDisplayID *displayOut) {
+    if (!displayOut) return NO;
+    CGDirectDisplayID ids[VULMET_MAX_DISPLAYS];
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(VULMET_MAX_DISPLAYS, ids, &count) == kCGErrorSuccess && count > 0) {
+        CGDirectDisplayID mirrorFallback = kCGNullDirectDisplay;
+        for (uint32_t i = 0; i < count; i++) {
+            if (CGDisplayUnitNumber(ids[i]) == unitNumber) {
+                if (CGDisplayMirrorsDisplay(ids[i]) == kCGNullDirectDisplay) {
+                    *displayOut = ids[i];
+                    return YES;
+                }
+                if (mirrorFallback == kCGNullDirectDisplay) {
+                    mirrorFallback = ids[i];
+                }
+            }
+        }
+        if (mirrorFallback != kCGNullDirectDisplay) {
+            *displayOut = mirrorFallback;
+            return YES;
+        }
+    }
+    CGDirectDisplayID mainID = CGMainDisplayID();
+    if (mainID != kCGNullDirectDisplay && CGDisplayUnitNumber(mainID) == unitNumber) {
+        *displayOut = mainID;
+        return YES;
+    }
+    return NO;
+}
+
+static void sync_cocoa_retina_mode_for_main_display(id controller, const char *reason) {
+    if (!controller) return;
+    if (!g_retinaResolved) {
+        resolve_retina_from_hkcu_if_needed();
+    }
+    /* Only adjust winemac.so's Cocoa _retina_on when RetinaMode="Y" is effective.
+     * Processes explicitly overriding RetinaMode="N" keep _retina_on=0 untouched. */
+    if (!g_retinaResolved || g_effectiveRetina != 1) {
+        return;
+    }
+    vulmet_initial_mode_override_t snap;
+    if (!snapshot_live_display_mode(CGMainDisplayID(), &snap)) {
+        return;
+    }
+    BOOL mainIsHiDPI = vulmet_display_mode_is_hidpi(snap.width, snap.height,
+                                                    snap.pixelWidth, snap.pixelHeight);
+    SEL setRetinaSel = NSSelectorFromString(@"setRetinaMode:");
+    if ([controller respondsToSelector:setRetinaSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(controller, setRetinaSel, mainIsHiDPI);
+        if (shim_should_log_event()) {
+            shim_log("synced WineApplicationController setRetinaMode:%s on %s (main %ux%u logical / %ux%u pixel)",
+                     mainIsHiDPI ? "YES" : "NO", reason ? reason : "unknown",
+                     snap.width, snap.height, snap.pixelWidth, snap.pixelHeight);
+        }
+    }
+}
+
+static void record_initial_mode_override(void *keyHandle, const vulmet_initial_mode_override_t *snap) {
+    if (!keyHandle || !snap) return;
+    pthread_mutex_lock(&g_retinaLock);
+    for (unsigned int i = 0; i < VULMET_INITIAL_MODE_SLOTS; i++) {
+        if (g_initialModeSlots[i].valid && g_initialModeSlots[i].keyHandle == keyHandle) {
+            g_initialModeSlots[i] = *snap;
+            g_initialModeSlots[i].valid = YES;
+            g_initialModeSlots[i].keyHandle = keyHandle;
+            pthread_mutex_unlock(&g_retinaLock);
+            return;
+        }
+    }
+    unsigned int slot = g_initialModeNextSlot % VULMET_INITIAL_MODE_SLOTS;
+    g_initialModeNextSlot++;
+    g_initialModeSlots[slot] = *snap;
+    g_initialModeSlots[slot].valid = YES;
+    g_initialModeSlots[slot].keyHandle = keyHandle;
+    pthread_mutex_unlock(&g_retinaLock);
+}
+
+static BOOL lookup_initial_mode_override(void *keyHandle, vulmet_initial_mode_override_t *outSnap) {
+    if (!keyHandle || !outSnap) return NO;
+    BOOL found = NO;
+    pthread_mutex_lock(&g_retinaLock);
+    for (unsigned int i = 0; i < VULMET_INITIAL_MODE_SLOTS; i++) {
+        if (g_initialModeSlots[i].valid && g_initialModeSlots[i].keyHandle == keyHandle) {
+            *outSnap = g_initialModeSlots[i];
+            found = YES;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_retinaLock);
+    return found;
+}
+
+static void clear_initial_mode_override(void *keyHandle) {
+    if (!keyHandle) return;
+    pthread_mutex_lock(&g_retinaLock);
+    for (unsigned int i = 0; i < VULMET_INITIAL_MODE_SLOTS; i++) {
+        if (g_initialModeSlots[i].valid && g_initialModeSlots[i].keyHandle == keyHandle) {
+            g_initialModeSlots[i].valid = NO;
+            g_initialModeSlots[i].keyHandle = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_retinaLock);
+}
+
+static BOOL query_dword_value_from_key(void *keyHandle, const char *asciiName, uint32_t *outVal) {
+    if (!keyHandle || !asciiName || !outVal || !g_origNtQueryValueKey) return NO;
+    size_t slen = strlen(asciiName);
+    if (slen == 0 || slen >= 63) return NO;
+    uint16_t nameW[64];
+    for (size_t i = 0; i <= slen; i++) nameW[i] = (uint16_t)(unsigned char)asciiName[i];
+    vulmet_unicode_string_t ustr = {
+        .Length = (uint16_t)(slen * 2u),
+        .MaximumLength = (uint16_t)((slen + 1u) * 2u),
+        ._pad = 0,
+        .Buffer = nameW
+    };
+    uint8_t buf[64];
+    uint32_t resLen = 0;
+    int32_t st = g_origNtQueryValueKey(keyHandle, &ustr, VULMET_KEY_VALUE_PARTIAL_INFO,
+                                       buf, sizeof(buf), &resLen);
+    if (st != VULMET_STATUS_SUCCESS || resLen < 16u) return NO;
+    const vulmet_kv_partial_t *kv = (const vulmet_kv_partial_t *)buf;
+    if (kv->Type != VULMET_REG_DWORD || kv->DataLength < 4u) return NO;
+    memcpy(outVal, kv->Data, 4u);
+    return YES;
+}
 
 static uint32_t query_active_displays(vulmet_display_info_t *outList, uint32_t maxCount) {
     if (!outList || maxCount == 0) return 0;
@@ -1482,12 +1882,59 @@ static uintptr_t hooked_winemac_NtUserCallHwndParam(void *hwnd, intptr_t param, 
 static int32_t hooked_winemac_NtOpenKeyEx(void **key_handle, uint32_t access,
                                           const vulmet_object_attributes_t *attr,
                                           uint32_t options) {
+    const uint16_t *wbuf = (attr && attr->ObjectName && attr->ObjectName->Buffer && attr->ObjectName->Length > 0)
+        ? attr->ObjectName->Buffer : NULL;
+    size_t wlen = wbuf ? (attr->ObjectName->Length / 2) : 0;
+
+    /* Intercept winemac.so's Initial Display Mode\Display 0x<unit> descriptor reads.
+     * On a live 1x display, suppressing the key makes _create_original_display_mode_descriptor
+     * return NULL, preventing winemac.so from doubling 1x modes into bogus 2x resolutions and
+     * preserving safe native 1x modes (e.g. 1920x1080) in EnumDisplaySettingsExW & DXGI. */
+    uint32_t unitNumber = 0;
+    vulmet_initial_mode_override_t liveSnap;
+    BOOL isInitialModeKey = NO;
+    BOOL hasLiveSnap = NO;
+    if (wbuf && vulmet_parse_initial_display_mode_unit(wbuf, wlen, &unitNumber)) {
+        isInitialModeKey = YES;
+        CGDirectDisplayID displayID = kCGNullDirectDisplay;
+        if (find_display_id_for_unit(unitNumber, &displayID) &&
+            snapshot_live_display_mode(displayID, &liveSnap)) {
+            hasLiveSnap = YES;
+            int preAction = vulmet_decide_initial_display_mode_action(
+                liveSnap.width, liveSnap.height, liveSnap.pixelWidth, liveSnap.pixelHeight,
+                NO, 0, 0, 0, 0);
+            if (preAction == VULMET_INIT_MODE_SUPPRESS) {
+                if (key_handle) *key_handle = NULL;
+                if (shim_should_log_event()) {
+                    shim_log("suppressed Initial Display Mode for 1x Display 0x%08x (%ux%u logical / %ux%u pixel)",
+                             unitNumber, liveSnap.width, liveSnap.height,
+                             liveSnap.pixelWidth, liveSnap.pixelHeight);
+                }
+                return VULMET_STATUS_OBJECT_NAME_NOT_FOUND;
+            }
+        }
+    }
+
     int32_t st = g_origNtOpenKeyEx(key_handle, access, attr, options);
-    if (st == VULMET_STATUS_SUCCESS && key_handle && *key_handle && attr && attr->ObjectName &&
-        attr->ObjectName->Buffer && attr->ObjectName->Length > 0) {
-        size_t wlen = attr->ObjectName->Length / 2;
-        const uint16_t *wbuf = attr->ObjectName->Buffer;
-        if (attr->RootDirectory != NULL && utf16_ends_with_ascii_ci(wbuf, wlen, "\\Mac Driver")) {
+    if (st == VULMET_STATUS_SUCCESS && key_handle && *key_handle && wbuf) {
+        if (isInitialModeKey && hasLiveSnap) {
+            uint32_t sw = 0, sh = 0, spw = 0, sph = 0;
+            BOOL hasStored = query_dword_value_from_key(*key_handle, "Width", &sw) &&
+                             query_dword_value_from_key(*key_handle, "Height", &sh) &&
+                             query_dword_value_from_key(*key_handle, "PixelWidth", &spw) &&
+                             query_dword_value_from_key(*key_handle, "PixelHeight", &sph);
+            int action = vulmet_decide_initial_display_mode_action(
+                liveSnap.width, liveSnap.height, liveSnap.pixelWidth, liveSnap.pixelHeight,
+                hasStored, sw, sh, spw, sph);
+            if (action == VULMET_INIT_MODE_SYNTHESIZE_LIVE) {
+                record_initial_mode_override(*key_handle, &liveSnap);
+                if (shim_should_log_event()) {
+                    shim_log("synthesizing live HiDPI Initial Display Mode for Display 0x%08x: stored=%ux%u/%ux%u -> live=%ux%u/%ux%u",
+                             unitNumber, sw, sh, spw, sph,
+                             liveSnap.width, liveSnap.height, liveSnap.pixelWidth, liveSnap.pixelHeight);
+                }
+            }
+        } else if (attr->RootDirectory != NULL && utf16_ends_with_ascii_ci(wbuf, wlen, "\\Mac Driver")) {
             pthread_mutex_lock(&g_retinaLock);
             g_macdrvAppKey = *key_handle;
             size_t exeChars = wlen - strlen("\\Mac Driver");
@@ -1502,10 +1949,46 @@ static int32_t hooked_winemac_NtOpenKeyEx(void **key_handle, uint32_t access,
     return st;
 }
 
+static int32_t hooked_winemac_NtClose(void *handle) {
+    if (handle) {
+        clear_initial_mode_override(handle);
+    }
+    return g_origWinemacNtClose ? g_origWinemacNtClose(handle) : VULMET_STATUS_SUCCESS;
+}
+
 static int32_t hooked_winemac_NtQueryValueKey(void *key_handle,
                                               const vulmet_unicode_string_t *value_name,
                                               uint32_t info_class, void *info,
                                               uint32_t length, uint32_t *result_length) {
+    if (info_class == VULMET_KEY_VALUE_PARTIAL_INFO && key_handle && value_name && value_name->Buffer) {
+        vulmet_initial_mode_override_t snap;
+        if (lookup_initial_mode_override(key_handle, &snap)) {
+            const uint16_t *vbuf = value_name->Buffer;
+            size_t vlen = value_name->Length / 2;
+            if (utf16_equals_ascii_ci(vbuf, vlen, "Width")) {
+                return vulmet_write_partial_reg_dword(info, length, snap.width, result_length);
+            }
+            if (utf16_equals_ascii_ci(vbuf, vlen, "Height")) {
+                return vulmet_write_partial_reg_dword(info, length, snap.height, result_length);
+            }
+            if (utf16_equals_ascii_ci(vbuf, vlen, "PixelWidth")) {
+                return vulmet_write_partial_reg_dword(info, length, snap.pixelWidth, result_length);
+            }
+            if (utf16_equals_ascii_ci(vbuf, vlen, "PixelHeight")) {
+                return vulmet_write_partial_reg_dword(info, length, snap.pixelHeight, result_length);
+            }
+            if (utf16_equals_ascii_ci(vbuf, vlen, "IOFlags")) {
+                return vulmet_write_partial_reg_dword(info, length, snap.ioFlags, result_length);
+            }
+            if (utf16_equals_ascii_ci(vbuf, vlen, "RefreshRateTimes100")) {
+                return vulmet_write_partial_reg_dword(info, length, snap.refreshRateTimes100, result_length);
+            }
+            if (utf16_equals_ascii_ci(vbuf, vlen, "PixelEncoding") && snap.pixelEncodingChars > 0) {
+                return vulmet_write_partial_reg_sz_utf16(info, length, snap.pixelEncoding,
+                                                         snap.pixelEncodingChars, result_length);
+            }
+        }
+    }
     if (info_class == VULMET_KEY_VALUE_PARTIAL_INFO && value_name && value_name->Buffer &&
         utf16_equals_ascii_ci(value_name->Buffer, value_name->Length / 2, "RetinaMode")) {
         int32_t origStatus = g_origNtQueryValueKey(key_handle, value_name, info_class,
@@ -1928,12 +2411,13 @@ static void try_rebind_wine_image(const struct mach_header *mh, intptr_t slide) 
             { "_NtOpenKeyEx", (void *)hooked_winemac_NtOpenKeyEx, (void **)&g_origNtOpenKeyEx },
             { "_NtQueryValueKey", (void *)hooked_winemac_NtQueryValueKey, (void **)&g_origNtQueryValueKey },
             { "_NtUserCallHwndParam", (void *)hooked_winemac_NtUserCallHwndParam, (void **)&g_origNtUserCallHwndParam },
+            { "_NtClose", (void *)hooked_winemac_NtClose, (void **)&g_origWinemacNtClose },
         };
-        rebind_image_got(mh, slide, rebinds, 3);
+        rebind_image_got(mh, slide, rebinds, 4);
         g_winemacRebound = YES;
-        shim_log("rebound winemac.so GOT for per-process RetinaMode (origOpen=%p origQuery=%p origHwndParam=%p)",
+        shim_log("rebound winemac.so GOT for RetinaMode & Initial Display Mode guard (origOpen=%p origQuery=%p origHwndParam=%p origClose=%p)",
                  (void *)g_origNtOpenKeyEx, (void *)g_origNtQueryValueKey,
-                 (void *)g_origNtUserCallHwndParam);
+                 (void *)g_origNtUserCallHwndParam, (void *)g_origWinemacNtClose);
     } else if (!g_win32uRebound && path_has_suffix(dli.dli_fname, "/win32u.so")) {
         vulmet_rebind_entry_t rebinds[] = {
             { "_NtOpenKeyEx", (void *)hooked_win32u_NtOpenKeyEx, (void **)&g_origNtOpenKeyEx },
