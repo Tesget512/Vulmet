@@ -178,7 +178,7 @@ public enum AppUpdateChecker {
         if let shortVer, !shortVer.isEmpty {
             return shortVer
         }
-        return "0.5.2"
+        return "0.5.3"
     }
 
     public static func isAutoCheckEnabled(in defaults: UserDefaults = .standard) -> Bool {
