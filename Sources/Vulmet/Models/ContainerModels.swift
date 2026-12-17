@@ -581,6 +581,7 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
     let nvkNativeHUD: Bool
     let nvkDLSSEnabled: Bool
     let nvkMacDrvInputShimEnabled: Bool
+    let metalHUDEnabled: Bool
 
     var id: String { path }
     var resolvedFontMode: FontPolicyMode { FontPolicyMode.fromCLI(fontMode) }
@@ -617,6 +618,7 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         case nvkNativeHUD = "nvk_native_hud"
         case nvkDLSSEnabled = "nvk_dlss_enabled"
         case nvkMacDrvInputShimEnabled = "nvk_macdrv_input_shim"
+        case metalHUDEnabled = "metal_hud_enabled"
     }
 
     init(
@@ -648,7 +650,8 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         preferredGraphicsBackend: GraphicsBackendKind? = nil,
         nvkNativeHUD: Bool = ContainerNVKPolicy.defaultNativeHUD,
         nvkDLSSEnabled: Bool = ContainerNVKPolicy.defaultDLSSEnabled,
-        nvkMacDrvInputShimEnabled: Bool = ContainerNVKPolicy.defaultMacDrvInputShimEnabled
+        nvkMacDrvInputShimEnabled: Bool = ContainerNVKPolicy.defaultMacDrvInputShimEnabled,
+        metalHUDEnabled: Bool = ContainerMetalHUDPolicy.defaultMetalHUDEnabled
     ) {
         self.name = name
         self.path = path
@@ -680,6 +683,7 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         self.nvkNativeHUD = nvkNativeHUD
         self.nvkDLSSEnabled = nvkDLSSEnabled
         self.nvkMacDrvInputShimEnabled = nvkMacDrvInputShimEnabled
+        self.metalHUDEnabled = metalHUDEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -724,6 +728,8 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
             ?? ContainerNVKPolicy.defaultDLSSEnabled
         nvkMacDrvInputShimEnabled = try c.decodeIfPresent(Bool.self, forKey: .nvkMacDrvInputShimEnabled)
             ?? ContainerNVKPolicy.defaultMacDrvInputShimEnabled
+        metalHUDEnabled = try c.decodeIfPresent(Bool.self, forKey: .metalHUDEnabled)
+            ?? ContainerMetalHUDPolicy.defaultMetalHUDEnabled
     }
 }
 

@@ -18,6 +18,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
     public let hudEnabled: Bool
     public let hudMode: HUDDisplayMode
     public let hudCorner: HUDCorner
+    public let metalHUDEnabled: Bool
     public let extraWineDLLPaths: [String]
     public let syncMode: WineSyncMode
     public let msync: Bool
@@ -62,6 +63,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         hudEnabled: Bool = false,
         hudMode: HUDDisplayMode = .off,
         hudCorner: HUDCorner = .topLeft,
+        metalHUDEnabled: Bool = false,
         extraWineDLLPaths: [String] = [],
         syncMode: WineSyncMode = .auto,
         msync: Bool = false,
@@ -105,6 +107,7 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         self.hudEnabled = hudEnabled
         self.hudMode = hudMode
         self.hudCorner = hudCorner
+        self.metalHUDEnabled = metalHUDEnabled
         self.extraWineDLLPaths = extraWineDLLPaths
         self.syncMode = syncMode
         self.msync = msync
@@ -159,6 +162,33 @@ public enum ContainerAccelVKPolicy {
         WineFontManager.updatePrefixMetadata(
             root: root,
             fields: [emulateTiledResourcesMetadataKey: enabled]
+        )
+    }
+}
+
+/// Persists optional container-level macOS Metal HUD (`MTL_HUD_ENABLED=1`) preference in `.vulmet-prefix.json`
+/// for Metal-backed fallback backends (`d3dmetal`, `dxmt`, `dxvk`, `wine`).
+/// Old prefix metadata without this key decodes safely to `false`.
+public enum ContainerMetalHUDPolicy {
+    public static let metalHUDMetadataKey = "metal_hud_enabled"
+    public static let defaultMetalHUDEnabled = false
+
+    public static func resolveMetalHUDEnabled(metadata: [String: Any]) -> Bool {
+        if let flag = metadata[metalHUDMetadataKey] as? Bool { return flag }
+        if let num = metadata[metalHUDMetadataKey] as? NSNumber { return num.boolValue }
+        return defaultMetalHUDEnabled
+    }
+
+    public static func readMetalHUDEnabled(prefixPath: String) -> Bool {
+        let root = URL(fileURLWithPath: prefixPath, isDirectory: true)
+        return resolveMetalHUDEnabled(metadata: WineFontManager.readPrefixMetadata(root: root))
+    }
+
+    public static func saveMetalHUDEnabled(_ enabled: Bool, prefixPath: String) {
+        let root = URL(fileURLWithPath: prefixPath, isDirectory: true)
+        WineFontManager.updatePrefixMetadata(
+            root: root,
+            fields: [metalHUDMetadataKey: enabled]
         )
     }
 }
@@ -1263,6 +1293,9 @@ public enum WineLaunchEnvironment {
         env.removeValue(forKey: "MANGOHUD_CONFIGFILE")
         env.removeValue(forKey: "VK_LAYER_MESA_OVERLAY_CONFIG")
         env.removeValue(forKey: "ACCELVK_WSI_STATS")
+        env.removeValue(forKey: "MTL_HUD_ENABLED")
+        env.removeValue(forKey: "WINE_NVK_HUD")
+        env.removeValue(forKey: "NVK_HUD")
 
         let effectiveHUDMode: HUDDisplayMode = input.hudMode != .off
             ? input.hudMode
@@ -1482,9 +1515,6 @@ public enum WineLaunchEnvironment {
                     ? "\(winDir):\(unixDir)"
                     : "\(winDir):\(unixDir):\(existingDllPath)"
             }
-            if (input.hudSettings.map { $0.backend != .off } ?? (effectiveHUDMode != .off)) {
-                env["MTL_HUD_ENABLED"] = "1"
-            }
         case .dxvk:
             defaultOverrides = [
                 ("dxgi", "n,b"),
@@ -1504,8 +1534,14 @@ public enum WineLaunchEnvironment {
             ]
             if input.dxmtHud {
                 env["DXMT_HUD"] = "1"
-                env["MTL_HUD_ENABLED"] = "1"
             }
+        }
+
+        // Unified native macOS Metal HUD routing for Metal-presented fallback backends
+        // (d3dmetal, dxmt, dxvk, wine). Native Mesa Vulkan backends (accelvk, nvidiaNVK)
+        // never receive MTL_HUD_ENABLED.
+        if input.backend.supportsMetalHUD && input.metalHUDEnabled {
+            env["MTL_HUD_ENABLED"] = "1"
         }
 
         // Apply user custom environment variables (except WINEDLLOVERRIDES which is merged below).
@@ -1544,6 +1580,21 @@ public enum WineLaunchEnvironment {
                 useManagedConfigFile: false
             )
             HUDLayerEnvironment.apply(settings, accelVKDir: input.accelVKDir, to: &env)
+        }
+
+        // Strict cross-backend HUD isolation after userEnv merge:
+        // - AccelVK and NVIDIA NVK must never inherit or receive MTL_HUD_ENABLED (prevents
+        //   macOS Metal HUD from stacking on NVK's Metal drawable copy path or RADV).
+        // - Metal fallback backends must never leak MangoHud or NVK HUD variables.
+        if !input.backend.supportsMetalHUD {
+            env.removeValue(forKey: "MTL_HUD_ENABLED")
+        } else {
+            env.removeValue(forKey: "MANGOHUD")
+            env.removeValue(forKey: "MANGOHUD_CONFIG")
+            env.removeValue(forKey: "MANGOHUD_CONFIGFILE")
+            env.removeValue(forKey: "VK_LAYER_MESA_OVERLAY_CONFIG")
+            env.removeValue(forKey: "WINE_NVK_HUD")
+            env.removeValue(forKey: "NVK_HUD")
         }
 
         if input.backend == .wine {

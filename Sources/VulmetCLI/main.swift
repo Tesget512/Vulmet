@@ -639,6 +639,8 @@ struct VulmetCLI {
             && (nvkInspection?.supportsDLSS ?? false)
         let effectiveNVKMacDrvShim = opts.nvkMacDrvInputShim
             ?? ((record?.options.nvkMacDrvInputShimEnabled ?? true) && ContainerNVKPolicy.readMacDrvInputShimEnabled(prefixPath: resolvedPrefix))
+        let effectiveMetalHUD = opts.metalHUD
+            ?? ((record?.options.hud ?? false) || ContainerMetalHUDPolicy.readMetalHUDEnabled(prefixPath: resolvedPrefix))
 
         let built = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
             backend: resolvedBackend,
@@ -653,6 +655,7 @@ struct VulmetCLI {
             userEnv: userEnv,
             baseEnv: ProcessInfo.processInfo.environment,
             hudSettings: resolvedBackend == .accelvk ? hud : nil,
+            metalHUDEnabled: resolvedBackend.supportsMetalHUD && effectiveMetalHUD,
             extraWineDLLPaths: fsr4ExtraWineDLLPaths,
             syncMode: syncMode,
             msync: msync,

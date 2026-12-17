@@ -88,11 +88,45 @@ struct WineGraphicsDisplayCard: View {
                     if service.isD3DMetalAvailable {
                         Text("D3DMetal-x86").tag(Optional(GraphicsBackendKind.d3dmetal))
                     }
+                    if service.graphicsLayers.contains(where: { $0.kind == ManagedLayerKind.dxvk.rawValue && $0.installed })
+                        || prefix.preferredGraphicsBackend == .dxvk {
+                        Text("DXVK-macOS").tag(Optional(GraphicsBackendKind.dxvk))
+                    }
+                    if service.graphicsLayers.contains(where: { $0.kind == ManagedLayerKind.dxmt.rawValue && $0.installed })
+                        || prefix.preferredGraphicsBackend == .dxmt {
+                        Text("DXMT").tag(Optional(GraphicsBackendKind.dxmt))
+                    }
                     Text(l10n.t("Wine 原生渲染", "WineD3D")).tag(Optional(GraphicsBackendKind.wine))
                 }
                 .labelsHidden()
                 .frame(width: 200)
                 .disabled(service.isBusy)
+            }
+
+            if prefix.preferredGraphicsBackend?.supportsMetalHUD == true
+                || prefix.metalHUDEnabled
+                || (prefix.preferredGraphicsBackend == nil && !service.rdnaDetection.isAMDRDNA && !service.nvidiaDetection.hasNVIDIAGPU) {
+                ContainerLabeledRow(
+                    l10n.t("Metal 性能浮层（MTL_HUD_ENABLED）", "Metal Performance HUD (MTL_HUD_ENABLED)"),
+                    subtitle: l10n.t(
+                        "为 D3DMetal-x86 / DXMT / DXVK-macOS / WineD3D 回退后端默认注入 MTL_HUD_ENABLED=1（AccelVK 与 NVIDIA NVK 下自动隔离禁用）。",
+                        "Injects MTL_HUD_ENABLED=1 by default for D3DMetal-x86, DXMT, DXVK-macOS, and WineD3D fallback backends (strictly isolated on AccelVK & NVIDIA NVK)."
+                    )
+                ) {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { prefix.metalHUDEnabled },
+                            set: { enabled in
+                                Task { _ = await service.applyContainerMetalHUD(prefixPath: prefix.path, enabled: enabled) }
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(service.isBusy)
+                }
             }
 
             Divider()

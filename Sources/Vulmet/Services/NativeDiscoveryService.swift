@@ -434,6 +434,7 @@ extension BackendService {
         let nvkNativeHUD = ContainerNVKPolicy.resolveNativeHUD(metadata: meta)
         let nvkDLSS = ContainerNVKPolicy.resolveDLSSEnabled(metadata: meta)
         let nvkMacDrvShim = ContainerNVKPolicy.resolveMacDrvInputShimEnabled(metadata: meta)
+        let metalHUD = ContainerMetalHUDPolicy.resolveMetalHUDEnabled(metadata: meta)
 
         return PrefixSummary(
             name: dir.lastPathComponent,
@@ -464,7 +465,8 @@ extension BackendService {
             preferredGraphicsBackend: preferredBackend,
             nvkNativeHUD: nvkNativeHUD,
             nvkDLSSEnabled: nvkDLSS,
-            nvkMacDrvInputShimEnabled: nvkMacDrvShim
+            nvkMacDrvInputShimEnabled: nvkMacDrvShim,
+            metalHUDEnabled: metalHUD
         )
     }
 

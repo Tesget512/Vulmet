@@ -698,7 +698,14 @@ struct EditLibraryItemSheet: View {
                         }
                     } else if draft.graphicsBackend == .d3dmetal {
                         Section(l10n.t("D3DMetal-x86 调优", "D3DMetal-x86 Options")) {
-                            Toggle("Metal HUD", isOn: $draft.options.hud)
+                            Toggle(
+                                l10n.t("Metal 性能浮层 (MTL_HUD_ENABLED)", "Metal Performance HUD (MTL_HUD_ENABLED)"),
+                                isOn: $draft.options.hud
+                            )
+                            .help(l10n.t(
+                                "启用 macOS 原生 Metal 性能浮层（注入 MTL_HUD_ENABLED=1），不挂载 MangoHud 或 NVK HUD。",
+                                "Enables macOS native Metal Performance HUD (MTL_HUD_ENABLED=1); skips MangoHud and NVK HUD."
+                            ))
                             Toggle("MetalFX Compat", isOn: $draft.options.metalfx)
                             Toggle("Spatial Upscale", isOn: $draft.options.metalfxSpatial)
                             DisclosureGroup(
@@ -714,8 +721,16 @@ struct EditLibraryItemSheet: View {
                         }
                     } else if draft.graphicsBackend == .dxvk {
                         Section(l10n.t("DXVK-macOS 调优", "DXVK-macOS Tuning")) {
+                            Toggle(
+                                l10n.t("Metal 性能浮层 (MTL_HUD_ENABLED)", "Metal Performance HUD (MTL_HUD_ENABLED)"),
+                                isOn: $draft.options.hud
+                            )
+                            .help(l10n.t(
+                                "启用 macOS 原生 Metal 性能浮层（注入 MTL_HUD_ENABLED=1），适用于 DXVK-macOS / MoltenVK 呈现路径。",
+                                "Enables macOS native Metal Performance HUD (MTL_HUD_ENABLED=1) for the DXVK-macOS / MoltenVK presentation path."
+                            ))
                             Picker("DXVK_HUD", selection: $draft.dxvkHud) {
-                                Text(l10n.t("默认（跟随 Metal HUD）", "Default (Follow HUD Toggle)")).tag("")
+                                Text(l10n.t("默认（关闭）", "Default (Off)")).tag("")
                                 Text("fps,devinfo").tag("fps,devinfo")
                                 Text("fps").tag("fps")
                                 Text("full").tag("full")
@@ -740,11 +755,26 @@ struct EditLibraryItemSheet: View {
                         }
                     } else if draft.graphicsBackend == .dxmt {
                         Section(l10n.t("DXMT 调优", "DXMT Tuning")) {
+                            Toggle(
+                                l10n.t("Metal 性能浮层 (MTL_HUD_ENABLED)", "Metal Performance HUD (MTL_HUD_ENABLED)"),
+                                isOn: $draft.options.hud
+                            )
+                            .help(l10n.t(
+                                "启用 macOS 原生 Metal 性能浮层（注入 MTL_HUD_ENABLED=1），独立于 DXMT_HUD。",
+                                "Enables macOS native Metal Performance HUD (MTL_HUD_ENABLED=1), independent of DXMT_HUD."
+                            ))
                             Toggle("DXMT_HUD=1", isOn: $draft.dxmtHud)
                         }
                     } else {
                         Section(l10n.t("WineD3D 选项", "WineD3D Options")) {
-                            Toggle("Metal HUD", isOn: $draft.options.hud)
+                            Toggle(
+                                l10n.t("Metal 性能浮层 (MTL_HUD_ENABLED)", "Metal Performance HUD (MTL_HUD_ENABLED)"),
+                                isOn: $draft.options.hud
+                            )
+                            .help(l10n.t(
+                                "启用 macOS 原生 Metal 性能浮层（注入 MTL_HUD_ENABLED=1），不挂载 MangoHud 或 NVK HUD。",
+                                "Enables macOS native Metal Performance HUD (MTL_HUD_ENABLED=1); skips MangoHud and NVK HUD."
+                            ))
                         }
                     }
 
@@ -1129,6 +1159,7 @@ struct EditLibraryItemSheet: View {
         let effectiveNVKDLSS = (draft.options.nvkDLSSEnabled || (prefixSnap?.nvkDLSSEnabled ?? false))
             && service.nvkInspection.supportsDLSS
         let effectiveNVKShim = draft.options.nvkMacDrvInputShimEnabled && (prefixSnap?.nvkMacDrvInputShimEnabled ?? true)
+        let effectiveMetalHUD = draft.options.hud || (prefixSnap?.metalHUDEnabled ?? false)
 
         let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
             backend: backendKind,
@@ -1144,6 +1175,7 @@ struct EditLibraryItemSheet: View {
             userEnv: draft.customEnv,
             baseEnv: [:],
             hudSettings: backendKind == .accelvk ? hudSettings : nil,
+            metalHUDEnabled: backendKind.supportsMetalHUD && effectiveMetalHUD,
             syncMode: draft.options.syncMode,
             msync: draft.options.msync,
             esync: draft.options.esync,

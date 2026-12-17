@@ -560,4 +560,154 @@ final class WineLaunchEnvironmentTests: XCTestCase {
         XCTAssertEqual(env["LANG"], "zh_CN.UTF-8")
         XCTAssertEqual(env["LC_ALL"], "zh_CN.UTF-8")
     }
+
+    func testMetalHUDEnabledAndDisabledAcrossAllMetalFallbackBackends() {
+        let metalBackends: [GraphicsBackendKind] = [.d3dmetal, .dxmt, .dxvk, .wine]
+        let dirtyHostEnv: [String: String] = [
+            "MTL_HUD_ENABLED": "1",
+            "MANGOHUD": "1",
+            "MANGOHUD_CONFIG": "fps",
+            "MANGOHUD_CONFIGFILE": "/tmp/MangoHud.conf",
+            "VK_INSTANCE_LAYERS": "VK_LAYER_MANGOHUD_overlay_x86_64",
+            "VK_ADD_LAYER_PATH": "/tmp/mangohud",
+            "WINE_NVK_HUD": "fps,frametimes",
+            "NVK_HUD": "fps,frametimes",
+        ]
+
+        for backend in metalBackends {
+            XCTAssertTrue(backend.supportsMetalHUD, "\(backend.rawValue) must support native Metal HUD")
+
+            let envOn = WineLaunchEnvironment.build(WineDirectLaunchInput(
+                backend: backend,
+                wineRoot: "/opt/winecx",
+                prefixPath: "/tmp/prefix",
+                d3dMetalRuntimeDir: backend == .d3dmetal ? "/opt/d3dmetal" : nil,
+                baseEnv: dirtyHostEnv,
+                hudSettings: HUDLaunchSettings(backend: .mangohud),
+                metalHUDEnabled: true,
+                nvkNativeHUDEnabled: true
+            ))
+            XCTAssertEqual(envOn["MTL_HUD_ENABLED"], "1", "\(backend.rawValue) must inject MTL_HUD_ENABLED=1 when enabled")
+            XCTAssertNil(envOn["MANGOHUD"], "\(backend.rawValue) must not leak MANGOHUD")
+            XCTAssertNil(envOn["MANGOHUD_CONFIG"], "\(backend.rawValue) must not leak MANGOHUD_CONFIG")
+            XCTAssertNil(envOn["MANGOHUD_CONFIGFILE"], "\(backend.rawValue) must not leak MANGOHUD_CONFIGFILE")
+            XCTAssertNil(envOn["VK_INSTANCE_LAYERS"], "\(backend.rawValue) must not leak VK_INSTANCE_LAYERS")
+            XCTAssertNil(envOn["VK_ADD_LAYER_PATH"], "\(backend.rawValue) must not leak VK_ADD_LAYER_PATH")
+            XCTAssertNil(envOn["WINE_NVK_HUD"], "\(backend.rawValue) must not leak WINE_NVK_HUD")
+            XCTAssertNil(envOn["NVK_HUD"], "\(backend.rawValue) must not leak NVK_HUD")
+
+            let envOff = WineLaunchEnvironment.build(WineDirectLaunchInput(
+                backend: backend,
+                wineRoot: "/opt/winecx",
+                prefixPath: "/tmp/prefix",
+                d3dMetalRuntimeDir: backend == .d3dmetal ? "/opt/d3dmetal" : nil,
+                baseEnv: dirtyHostEnv,
+                hudSettings: HUDLaunchSettings(backend: .mangohud),
+                metalHUDEnabled: false,
+                nvkNativeHUDEnabled: true
+            ))
+            XCTAssertNil(envOff["MTL_HUD_ENABLED"], "\(backend.rawValue) must strip host MTL_HUD_ENABLED when disabled")
+            XCTAssertNil(envOff["MANGOHUD"], "\(backend.rawValue) must not leak MANGOHUD when disabled")
+            XCTAssertNil(envOff["WINE_NVK_HUD"], "\(backend.rawValue) must not leak WINE_NVK_HUD when disabled")
+            XCTAssertNil(envOff["NVK_HUD"], "\(backend.rawValue) must not leak NVK_HUD when disabled")
+        }
+
+        // DXMT_HUD and macOS Metal HUD must remain independently controllable.
+        let dxmtOnly = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .dxmt,
+            wineRoot: "/opt/winecx",
+            prefixPath: "/tmp/prefix",
+            baseEnv: ["MTL_HUD_ENABLED": "1"],
+            metalHUDEnabled: false,
+            dxmtHud: true
+        ))
+        XCTAssertEqual(dxmtOnly["DXMT_HUD"], "1")
+        XCTAssertNil(dxmtOnly["MTL_HUD_ENABLED"])
+
+        let dxmtBoth = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .dxmt,
+            wineRoot: "/opt/winecx",
+            prefixPath: "/tmp/prefix",
+            metalHUDEnabled: true,
+            dxmtHud: true
+        ))
+        XCTAssertEqual(dxmtBoth["DXMT_HUD"], "1")
+        XCTAssertEqual(dxmtBoth["MTL_HUD_ENABLED"], "1")
+    }
+
+    func testAccelVKAndNVIDIANVKStrictlyStripHostAndUserMetalHUD() {
+        XCTAssertFalse(GraphicsBackendKind.accelvk.supportsMetalHUD)
+        XCTAssertFalse(GraphicsBackendKind.nvidiaNVK.supportsMetalHUD)
+
+        let dirtyHostEnv: [String: String] = [
+            "MTL_HUD_ENABLED": "1",
+            "WINE_NVK_HUD": "fps",
+            "NVK_HUD": "fps",
+        ]
+
+        let accelEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .accelvk,
+            wineRoot: "/opt/winecx",
+            prefixPath: "/tmp/prefix",
+            accelVKDir: "/opt/accelvk",
+            userEnv: ["MTL_HUD_ENABLED": "1"],
+            baseEnv: dirtyHostEnv,
+            metalHUDEnabled: true
+        ))
+        XCTAssertNil(accelEnv["MTL_HUD_ENABLED"], "AccelVK must strictly strip MTL_HUD_ENABLED")
+        XCTAssertNil(accelEnv["WINE_NVK_HUD"], "AccelVK must not leak WINE_NVK_HUD")
+        XCTAssertNil(accelEnv["NVK_HUD"], "AccelVK must not leak NVK_HUD")
+
+        let nvkEnv = WineLaunchEnvironment.build(WineDirectLaunchInput(
+            backend: .nvidiaNVK,
+            wineRoot: "/opt/winecx",
+            prefixPath: "/tmp/prefix",
+            userEnv: ["MTL_HUD_ENABLED": "1"],
+            baseEnv: [
+                "MTL_HUD_ENABLED": "1",
+                "MANGOHUD": "1",
+                "VK_INSTANCE_LAYERS": "VK_LAYER_MANGOHUD_overlay_x86_64",
+            ],
+            metalHUDEnabled: true,
+            nvkProviderDir: "/Library/GPUBundles/nvmtl/wine",
+            nvkNativeHUDEnabled: true
+        ))
+        XCTAssertNil(nvkEnv["MTL_HUD_ENABLED"], "NVIDIA NVK must strictly strip MTL_HUD_ENABLED to protect Metal drawable copy path")
+        XCTAssertNil(nvkEnv["MANGOHUD"], "NVIDIA NVK must not mount MangoHud")
+        XCTAssertNil(nvkEnv["VK_INSTANCE_LAYERS"], "NVIDIA NVK must not inherit MangoHud VK_INSTANCE_LAYERS")
+        XCTAssertEqual(nvkEnv["WINE_NVK_HUD"], "fps,frametimes")
+        XCTAssertEqual(nvkEnv["NVK_HUD"], "fps,frametimes")
+    }
+
+    func testContainerMetalHUDPolicyBackwardCompatibilityAndCLIFlags() throws {
+        XCTAssertFalse(ContainerMetalHUDPolicy.resolveMetalHUDEnabled(metadata: [:]))
+        XCTAssertTrue(ContainerMetalHUDPolicy.resolveMetalHUDEnabled(metadata: ["metal_hud_enabled": true]))
+
+        let tempPrefix = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vulmet-metal-hud-policy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempPrefix, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempPrefix) }
+
+        XCTAssertFalse(ContainerMetalHUDPolicy.readMetalHUDEnabled(prefixPath: tempPrefix.path))
+        ContainerMetalHUDPolicy.saveMetalHUDEnabled(true, prefixPath: tempPrefix.path)
+        XCTAssertTrue(ContainerMetalHUDPolicy.readMetalHUDEnabled(prefixPath: tempPrefix.path))
+        ContainerMetalHUDPolicy.saveMetalHUDEnabled(false, prefixPath: tempPrefix.path)
+        XCTAssertFalse(ContainerMetalHUDPolicy.readMetalHUDEnabled(prefixPath: tempPrefix.path))
+
+        let cmdOn = try VulmetCLICommand.parse(["env", "DailyApps", "--backend", "dxvk", "--metal-hud"])
+        if case let .env(opts, _) = cmdOn {
+            XCTAssertEqual(opts.backend, "dxvk")
+            XCTAssertEqual(opts.metalHUD, true)
+        } else {
+            XCTFail("Expected .env command")
+        }
+
+        let cmdOff = try VulmetCLICommand.parse(["env", "DailyApps", "--backend", "wine", "--no-metal-hud"])
+        if case let .env(opts, _) = cmdOff {
+            XCTAssertEqual(opts.backend, "wine")
+            XCTAssertEqual(opts.metalHUD, false)
+        } else {
+            XCTFail("Expected .env command")
+        }
+    }
 }

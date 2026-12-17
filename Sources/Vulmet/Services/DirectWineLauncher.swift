@@ -1124,6 +1124,8 @@ extension BackendService {
 
             let containerEmulateTiled = ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: item.winePrefix)
             let effectiveEmulateTiled = item.options.emulateTiledResources || containerEmulateTiled
+            let effectiveMetalHUD = item.options.hud
+                || ContainerMetalHUDPolicy.readMetalHUDEnabled(prefixPath: item.winePrefix)
             let amdShimDir = backendKind == .accelvk
                 ? AMDCompatibilityShim.resolveLayerRoot(supportDir: supportDir)
                 : nil
@@ -1141,7 +1143,8 @@ extension BackendService {
                 userDLLOverrides: effectiveUserDLLOverrides,
                 userEnv: effectiveUserEnv,
                 baseEnv: baseEnv,
-                hudSettings: hudSettings,
+                hudSettings: backendKind == .accelvk ? hudSettings : nil,
+                metalHUDEnabled: backendKind.supportsMetalHUD && effectiveMetalHUD,
                 extraWineDLLPaths: fsr4ExtraWineDLLPaths,
                 syncMode: item.options.syncMode,
                 msync: item.options.msync,

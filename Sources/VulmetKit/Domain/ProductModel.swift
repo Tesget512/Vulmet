@@ -69,6 +69,17 @@ public enum GraphicsBackendKind: String, Codable, CaseIterable, Sendable {
     case dxvk
     case dxmt
     case wine
+
+    /// True for Metal-presented fallback backends eligible for macOS's native Metal HUD (`MTL_HUD_ENABLED=1`).
+    /// Strictly false for native Mesa Vulkan backends (`accelvk` uses MangoHud/Mesa Overlay; `nvidiaNVK` uses `WINE_NVK_HUD`).
+    public var supportsMetalHUD: Bool {
+        switch self {
+        case .d3dmetal, .dxmt, .dxvk, .wine:
+            return true
+        case .accelvk, .nvidiaNVK:
+            return false
+        }
+    }
 }
 
 public struct ContainerRecord: Identifiable, Equatable, Sendable {

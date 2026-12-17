@@ -1696,6 +1696,14 @@ extension BackendService {
         return true
     }
 
+    func applyContainerMetalHUD(prefixPath: String, enabled: Bool) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            ContainerMetalHUDPolicy.saveMetalHUDEnabled(enabled, prefixPath: prefixPath)
+        }.value
+        await refreshPrefixes()
+        return true
+    }
+
     func applyContainerNVKSettings(
         prefixPath: String,
         nativeHUD: Bool? = nil,

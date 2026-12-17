@@ -43,6 +43,7 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
     public var hudPreset: MangoHUDPreset?
     public var hudMode: HUDDisplayMode?
     public var hudCorner: HUDCorner?
+    public var metalHUD: Bool?
     public var nvkNativeHUD: Bool?
     public var nvkDLSS: Bool?
     public var nvkMacDrvInputShim: Bool?
@@ -80,6 +81,7 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         hudPreset: MangoHUDPreset? = nil,
         hudMode: HUDDisplayMode? = nil,
         hudCorner: HUDCorner? = nil,
+        metalHUD: Bool? = nil,
         nvkNativeHUD: Bool? = nil,
         nvkDLSS: Bool? = nil,
         nvkMacDrvInputShim: Bool? = nil,
@@ -116,6 +118,7 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         self.hudPreset = hudPreset
         self.hudMode = hudMode
         self.hudCorner = hudCorner
+        self.metalHUD = metalHUD
         self.nvkNativeHUD = nvkNativeHUD
         self.nvkDLSS = nvkDLSS
         self.nvkMacDrvInputShim = nvkMacDrvInputShim
@@ -476,6 +479,12 @@ public enum VulmetCLICommand: Equatable, Sendable {
                 i += 1
             case "--no-nvk-hud":
                 opts.nvkNativeHUD = false
+                i += 1
+            case "--metal-hud":
+                opts.metalHUD = true
+                i += 1
+            case "--no-metal-hud":
+                opts.metalHUD = false
                 i += 1
             case "--nvk-dlss":
                 opts.nvkDLSS = true

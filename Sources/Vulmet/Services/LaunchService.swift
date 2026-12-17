@@ -475,6 +475,8 @@ extension BackendService {
                         : ShaderCacheManager.defaultVKD3DCacheRoot().path
                     let effectiveEmulateTiled = item.options.emulateTiledResources
                         || ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: item.winePrefix)
+                    let effectiveMetalHUD = item.options.hud
+                        || ContainerMetalHUDPolicy.readMetalHUDEnabled(prefixPath: item.winePrefix)
                     let effectiveNVKNativeHUD = item.options.nvkNativeHUD
                         || ContainerNVKPolicy.readNativeHUD(prefixPath: item.winePrefix)
                     let effectiveNVKDLSS = (item.options.nvkDLSSEnabled || ContainerNVKPolicy.readDLSSEnabled(prefixPath: item.winePrefix))
@@ -498,7 +500,8 @@ extension BackendService {
                         userDLLOverrides: item.dllOverrides,
                         userEnv: item.customEnv,
                         baseEnv: [:],
-                        hudSettings: hudSettings,
+                        hudSettings: backendKind == .accelvk ? hudSettings : nil,
+                        metalHUDEnabled: backendKind.supportsMetalHUD && effectiveMetalHUD,
                         msync: item.options.msync,
                         esync: item.options.esync,
                         dxvkDisableMetalArgBuffers: item.dxvkDisableMetalArgBuffers,
