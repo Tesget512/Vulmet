@@ -70,7 +70,7 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-macos-x86_64 --install
 ```
 
-To set an explicit version tag for `.app` metadata and `.zip` output, prepend `RELEASE_VERSION=v0.4.3`.
+To set an explicit version tag for `.app` metadata and `.zip` output, prepend `RELEASE_VERSION=v0.4.4`.
 
 ### MangoHud Vulkan HUD
 

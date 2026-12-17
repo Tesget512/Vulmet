@@ -70,7 +70,7 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-macos-x86_64 --install
 ```
 
-如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.4.3`。
+如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.4.4`。
 
 ### MangoHud Vulkan 性能浮层
 

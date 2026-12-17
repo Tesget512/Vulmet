@@ -338,7 +338,7 @@ final class WineCXRebasedCatalogStore: ObservableObject {
             cfg.timeoutIntervalForRequest = 15
             cfg.timeoutIntervalForResource = 30
             DownloadSourceResolver.applyNoCachePolicy(to: cfg)
-            cfg.httpAdditionalHeaders = ["User-Agent": "Vulmet/0.4.3"]
+            cfg.httpAdditionalHeaders = ["User-Agent": "Vulmet/0.4.4"]
             switch mode {
             case .system:
                 break
@@ -353,7 +353,7 @@ final class WineCXRebasedCatalogStore: ObservableObject {
                 let request = DownloadSourceResolver.makeNoCacheURLRequest(
                     url: sidecarURL,
                     timeout: 15,
-                    additionalHeaders: ["User-Agent": "Vulmet/0.4.3"]
+                    additionalHeaders: ["User-Agent": "Vulmet/0.4.4"]
                 )
                 let (data, response) = try await session.data(for: request)
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
