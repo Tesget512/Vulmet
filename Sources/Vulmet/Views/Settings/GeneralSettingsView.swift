@@ -290,12 +290,181 @@ struct GeneralSettingsView: View {
                 ) {
                     AppUpdateSectionContent(service: service)
                 }
+
+                ContainerSectionCard(
+                    title: l10n.t("组件自动更新", "Component Updates"),
+                    systemImage: "shippingbox.and.arrow.backward"
+                ) {
+                    ComponentUpdateSectionContent(
+                        service: service,
+                        onSelectSection: onSelectSection
+                    )
+                }
             }
             .frame(maxWidth: 820, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(20)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct ComponentUpdateSectionContent: View {
+    @ObservedObject var service: BackendService
+    let onSelectSection: (SettingsSection) -> Void
+    @EnvironmentObject private var l10n: L10n
+    @AppStorage(VulmetDefaults.Keys.autoCheckComponentUpdates) private var autoCheckComponentUpdates = true
+
+    private var lastCheckedText: String {
+        guard let date = service.lastComponentUpdateCheckAt else {
+            return l10n.t("尚未检查", "Not checked yet")
+        }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        return l10n.t(
+            "上次检查：\(formatter.string(from: date))",
+            "Last checked: \(formatter.string(from: date))"
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ContainerLabeledRow(
+                l10n.t("启动时自动检查组件更新", "Automatically Check Component Updates on Launch"),
+                subtitle: l10n.t(
+                    "仅检查已安装的 Wine 引擎、AccelVK、翻译层与适配的 NVIDIA NVK，默认每 12 小时静默检查一次并使用 ETag 条件请求节省配额。",
+                    "Checks only installed Wine engines, AccelVK, translation layers, and applicable NVIDIA NVK in the background every 12 hours using ETag conditional requests."
+                )
+            ) {
+                Toggle("", isOn: $autoCheckComponentUpdates)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+            }
+
+            Divider()
+
+            ContainerLabeledRow(
+                l10n.t("已安装组件状态", "Installed Components Status"),
+                subtitle: lastCheckedText
+            ) {
+                HStack(spacing: 8) {
+                    if !service.availableComponentUpdates.isEmpty {
+                        BadgeChip(
+                            text: l10n.t(
+                                "\(service.availableComponentUpdates.count) 个可更新",
+                                "\(service.availableComponentUpdates.count) available"
+                            ),
+                            tint: .green
+                        )
+                    }
+                    Button {
+                        Task { await service.checkForComponentUpdates(force: true, silent: false) }
+                    } label: {
+                        if service.isCheckingComponentUpdates {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label(
+                                l10n.t("立即检查组件更新", "Check Component Updates Now"),
+                                systemImage: "arrow.clockwise"
+                            )
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(service.isCheckingComponentUpdates)
+                }
+            }
+
+            if service.isCheckingComponentUpdates {
+                Text(l10n.t("正在检查已安装组件的上游版本…", "Checking upstream releases for installed components…"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let err = service.componentUpdateCheckError, !err.isEmpty {
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(l10n.t(err, "Unable to reach GitHub or mirrors; keeping cached status."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if service.availableComponentUpdates.isEmpty && service.lastComponentUpdateCheckAt != nil {
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(l10n.t("所有已安装组件均为最新版本。", "All installed components are up to date."))
+                        .font(.caption)
+                }
+            }
+
+            if !service.availableComponentUpdates.isEmpty {
+                Divider()
+                ForEach(service.availableComponentUpdates) { update in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(l10n.t(update.componentID.displayNameZH, update.componentID.displayNameEN))
+                                    .font(.caption.weight(.semibold))
+                                BadgeChip(
+                                    text: "\(update.currentVersion) → \(update.latestVersion)",
+                                    tint: .green
+                                )
+                            }
+                            Text(update.componentID.githubRepo)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                        }
+                        Spacer(minLength: 8)
+                        if service.activeUpdatingComponentID == update.componentID {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Button {
+                                Task { _ = await service.updateComponent(update) }
+                            } label: {
+                                Label(
+                                    update.canOneClickInstall
+                                        ? l10n.t("一键更新", "Update")
+                                        : l10n.t("前往发布页", "Open Release"),
+                                    systemImage: update.canOneClickInstall ? "arrow.down.circle.fill" : "safari"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(service.activeUpdatingComponentID != nil || service.isInstallingLayer || service.isDownloadingEngine)
+                        }
+                        Button(l10n.t("跳过此版本", "Skip")) {
+                            service.skipComponentUpdate(update)
+                        }
+                        .controlSize(.small)
+                        Button(l10n.t("定位", "Manage")) {
+                            onSelectSection(update.settingsSection)
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            if !service.skippedComponentVersions.isEmpty {
+                Divider()
+                HStack(spacing: 8) {
+                    Text(l10n.t(
+                        "已跳过 \(service.skippedComponentVersions.count) 个组件版本提醒。",
+                        "\(service.skippedComponentVersions.count) component version reminder(s) skipped."
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(l10n.t("恢复已跳过版本", "Reset Skipped")) {
+                        service.clearAllSkippedComponentVersions()
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
     }
 }
 

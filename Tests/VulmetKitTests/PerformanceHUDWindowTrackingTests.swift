@@ -105,10 +105,10 @@ final class MesaOverlayHUDTests: XCTestCase {
         XCTAssertNil(env["VK_LAYER_MESA_OVERLAY_CONFIG"], "User custom config must not be overwritten")
     }
 
-    func testLayerCatalogAlignedWithAccelVKv022() {
-        XCTAssertEqual(LayerCatalog.recommendedAccelVKVersion, "v0.2.2")
-        XCTAssertEqual(LayerCatalog.recommendedAccelVKArchiveName, "AccelVK-v0.2.2-macos-x86_64.tar.gz")
+    func testLayerCatalogAlignedWithAccelVKv023() {
+        XCTAssertEqual(LayerCatalog.recommendedAccelVKVersion, "v0.2.3")
+        XCTAssertEqual(LayerCatalog.recommendedAccelVKArchiveName, "AccelVK-v0.2.3-macos-x86_64.tar.gz")
         XCTAssertEqual(LayerCatalog.recommendedAccelVKArchiveSHA256.count, 64)
-        XCTAssertTrue(LayerCatalog.recommendedAccelVKDownloadURL.contains("v0.2.2"))
+        XCTAssertTrue(LayerCatalog.recommendedAccelVKDownloadURL.contains("v0.2.3"))
     }
 }

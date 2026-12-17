@@ -25,15 +25,27 @@ struct SettingsView: View {
             HStack {
                 Spacer(minLength: 0)
                 Picker("", selection: $section) {
-                    Text(l10n.t("通用", "General")).tag(SettingsSection.general)
-                    Text(l10n.t("Wine 引擎", "Wine Engines")).tag(SettingsSection.engines)
-                    Text(l10n.t("图形转译层", "Graphics Layers")).tag(SettingsSection.layers)
+                    Text(segmentLabel(
+                        zh: "通用",
+                        en: "General",
+                        count: service.hasAvailableAppUpdate ? 1 : 0
+                    )).tag(SettingsSection.general)
+                    Text(segmentLabel(
+                        zh: "Wine 引擎",
+                        en: "Wine Engines",
+                        count: service.engineComponentUpdates.count
+                    )).tag(SettingsSection.engines)
+                    Text(segmentLabel(
+                        zh: "图形转译层",
+                        en: "Graphics Layers",
+                        count: service.layerComponentUpdates.count
+                    )).tag(SettingsSection.layers)
                     Text(l10n.t("着色器缓存", "Shader Cache")).tag(SettingsSection.cache)
                     Text(l10n.t("硬件诊断", "Diagnostics")).tag(SettingsSection.diagnostics)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 560)
+                .frame(maxWidth: 620)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 14)
@@ -84,5 +96,10 @@ struct SettingsView: View {
                 service.requestedSettingsSection = nil
             }
         }
+    }
+
+    private func segmentLabel(zh: String, en: String, count: Int) -> String {
+        let base = l10n.t(zh, en)
+        return count > 0 ? "\(base) (\(count))" : base
     }
 }

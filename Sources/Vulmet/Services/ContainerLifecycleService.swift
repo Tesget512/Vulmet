@@ -147,6 +147,7 @@ extension BackendService {
         guard refreshCoordinator.isLatest(generation, for: .engines) else { return }
         enginesResponse = native
         enginesState = .ready(native)
+        recomputeComponentUpdatesFromCache()
     }
 
     func refreshPrefixes(extraPrefixes: [String] = []) async {

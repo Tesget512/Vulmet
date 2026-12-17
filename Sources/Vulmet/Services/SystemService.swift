@@ -1522,6 +1522,7 @@ extension BackendService {
         layersDir = defaultLayersRoot.path
         layersState = .ready(scanned)
         await refreshNVIDIANVKStatus()
+        recomputeComponentUpdatesFromCache()
     }
 
     func fetchLayerReleases(kind: String) async {

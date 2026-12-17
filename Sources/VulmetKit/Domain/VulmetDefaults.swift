@@ -47,6 +47,11 @@ public enum VulmetDefaults {
         public static let autoCheckUpdates = "vulmetAutoCheckUpdates"
         public static let lastUpdateCheckAt = "vulmetLastUpdateCheckAt"
 
+        // Dot-free keys for background component update checking (Wine / AccelVK / layers / NVK).
+        public static let autoCheckComponentUpdates = "vulmetAutoCheckComponentUpdates"
+        public static let lastComponentUpdateCheckAt = "vulmetLastComponentUpdateCheckAt"
+        public static let skippedComponentVersions = "vulmetSkippedComponentVersions"
+
         // Global default FSR 4 / OptiScaler configuration (shared by GUI & vulmet-cli).
         public static let fsr4GlobalConfig = "vulmet.fsr4.globalConfig"
     }

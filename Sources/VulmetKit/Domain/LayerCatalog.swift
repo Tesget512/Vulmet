@@ -63,11 +63,11 @@ public struct LayerReleaseAssetCandidate: Equatable, Sendable {
 }
 
 public enum LayerCatalog {
-    /// Recommended AccelVK release aligned with Vulmet v0.3.0 (includes VK_LAYER_MESA_overlay HUD).
-    public static let recommendedAccelVKVersion = "v0.2.2"
-    public static let recommendedAccelVKArchiveName = "AccelVK-v0.2.2-macos-x86_64.tar.gz"
-    public static let recommendedAccelVKArchiveSHA256 = "c18ffb9d4bb482cfbdedd1e3980705a7686655a6c8afe96f7d7c57bb73450239"
-    public static let recommendedAccelVKDownloadURL = "https://github.com/Tesget512/AccelVK/releases/download/v0.2.2/AccelVK-v0.2.2-macos-x86_64.tar.gz"
+    /// Recommended AccelVK release aligned with upstream AccelVK v0.2.3.
+    public static let recommendedAccelVKVersion = "v0.2.3"
+    public static let recommendedAccelVKArchiveName = "AccelVK-v0.2.3-macos-x86_64.tar.gz"
+    public static let recommendedAccelVKArchiveSHA256 = "f89a4b4e3f60881ce8924f3cb13df9db261eb68a571d35e7dcc2897bf0b5a186"
+    public static let recommendedAccelVKDownloadURL = "https://github.com/Tesget512/AccelVK/releases/download/v0.2.3/AccelVK-v0.2.3-macos-x86_64.tar.gz"
 
     public static func defaultGraphicsBackend(
         hasAMDRDNA: Bool,

@@ -9,14 +9,14 @@
 
 Vulmet 是面向 Intel `x86_64` Mac 的原生 SwiftUI Windows 游戏与软件启动器、Wine 容器管理器及图形后端调度中心（Bundle ID：`org.vulmet.app`）。
 
-Vulmet 以 **WineCX Rebased**（默认启用 `WINEMSYNC=1`）和**双原生 Mesa Vulkan 后端**为核心：**AMD AccelVK（`v0.2.2`）** 面向受支持的 AMD RDNA 显卡，**NVIDIA NVK（`Beta`）** 对齐 `HighDelay/nvidia-macos-driver-nvk` 面向 Intel macOS 上的 NVIDIA 显卡。`Vulmet.app` 仅内置开源组件，严禁且绝不内嵌任何第三方非 GPL 或 NVIDIA 二进制文件。
+Vulmet 以 **WineCX Rebased**（默认启用 `WINEMSYNC=1`）和**双原生 Mesa Vulkan 后端**为核心：**AMD AccelVK（`v0.2.3`）** 面向受支持的 AMD RDNA 显卡，**NVIDIA NVK（`Beta`）** 对齐 `HighDelay/nvidia-macos-driver-nvk` 面向 Intel macOS 上的 NVIDIA 显卡。`Vulmet.app` 仅内置开源组件，严禁且绝不内嵌任何第三方非 GPL 或 NVIDIA 二进制文件。
 
 > **实验性项目提示**：Vulmet 仍处于积极开发阶段，其中 NVIDIA NVK 支持当前为 **Beta** 状态。使用过程中可能存在兼容性或稳定性问题，不承诺对所有 Windows 游戏或应用开箱即用。
 
 ## 核心亮点
 
 - **双原生 Mesa Vulkan 后端**：
-  - **AMD AccelVK（`v0.2.2`，默认 `WINEMSYNC=1`）**：基于 `IOAccelerator` 的纯用户态 Vulkan 1.4（`Mesa RADV + ACO`，零 `Metal.framework`），搭配内置 `vkd3d-proton-v3.2-vulmet.2` 与上游 `DXVK`。
+  - **AMD AccelVK（`v0.2.3`，默认 `WINEMSYNC=1`）**：基于 `IOAccelerator` 的纯用户态 Vulkan 1.4（`Mesa RADV + ACO`，零 `Metal.framework`），搭配内置 `vkd3d-proton-v3.2-vulmet.2` 与上游 `DXVK`。
   - **NVIDIA NVK（`Beta`）**：对齐 `HighDelay/nvidia-macos-driver-nvk` 与 `yaagl-nvk`，支持 `/Library/GPUBundles/nvmtl/wine` 与 IORegistry（`NVAccel`/`NVRM`）双层就绪探测、可选纯用户态 `wine-nvk-provider-*.tar.gz` 拉取与 `SHA256SUMS` 校验、跨后端 DLL / `NGXCore` 自动清理、NVK 原生 HUD、版本门禁 DLSS Super Resolution，且 `Vulmet.app` 零内嵌非 GPL 二进制。
 - **内置开源伴生组件栈**：随包集成 **`MangoHud-macOS v0.1.3-macos`**（实时热更新、非游戏进程默认黑名单、小 Swapchain 过滤、NVIDIA `NVAccel` 遥测与不可用传感器隐藏保护）、**`MacDrvInputShim v1.3.0`**（单应用独立 HiDPI `RetinaMode`、窗口/无边框防溢出约束、相对鼠标修复）与 **`AMDShim v1.0.1`**（开源 AGS/ADL2 兼容垫片）。
 - **容器与交互体验增强**：关联 `Retina + DPI` 预设、按本机 GPU 自适应的图形层排序、多盘符 Steam 扫描与独立冷启动生命周期追踪及 Steam IPC 转发、`winecfg` 动态 UTF-8 本地化、4 域 macOS 系统代理同步，以及 `vulmet-cli` 自动化控制。
@@ -26,7 +26,7 @@ Vulmet 以 **WineCX Rebased**（默认启用 `WINEMSYNC=1`）和**双原生 Mesa
 
 | 后端 | 支持 API | 底层链路 | 适用场景 | 核心特性 |
 |---|---|---|---|---|
-| **AccelVK (RADV) `v0.2.2`** | Direct3D 9/10/11/12、Vulkan 1.4 | `DX9/10/11/12 -> DXVK / vkd3d-proton -> Mesa RADV -> IOAccelerator` | AMD RDNA 显卡默认主力图形栈 | 零 `Metal.framework` 纯用户态 Vulkan 1.4 驱动；默认启用 `WINEMSYNC=1`；内置 `vkd3d-proton-v3.2-vulmet.2`（`allow_fl_without_sparse`、`emulate_tiled_resources`）、`AMDShim v1.0.1` 与 `MangoHud-macOS v0.1.3-macos`。 |
+| **AccelVK (RADV) `v0.2.3`** | Direct3D 9/10/11/12、Vulkan 1.4 | `DX9/10/11/12 -> DXVK / vkd3d-proton -> Mesa RADV -> IOAccelerator` | AMD RDNA 显卡默认主力图形栈 | 零 `Metal.framework` 纯用户态 Vulkan 1.4 驱动；默认启用 `WINEMSYNC=1`；内置 `vkd3d-proton-v3.2-vulmet.2`（`allow_fl_without_sparse`、`emulate_tiled_resources`）、`AMDShim v1.0.1` 与 `MangoHud-macOS v0.1.3-macos`。 |
 | **NVIDIA NVK（`Beta`）** | Direct3D 10/11/12、Vulkan | `DX10/11/12 -> NVK patched DXVK / vkd3d-proton -> Mesa NVK -> NVMTL` | 已安装 `HighDelay/nvidia-macos-driver-nvk` 的 NVIDIA 显卡 | 磁盘 manifest + IORegistry（`NVAccel`/`NVRM`）双层就绪校验；CoW 运行时防 MoltenVK 回落；WOW64 安全 `n,b` 覆写；独立 NVK 着色器缓存；跨后端切换自动清理冲突 DLL 与 `NGXCore`；NVK 原生 HUD（`WINE_NVK_HUD`）；版本门禁 DLSS Super Resolution；`MacDrvInputShim` 独立开关；自动跳过 `AMDShim` 与 `MangoHud-macOS`。 |
 | **DXVK (DXVK-macOS)** | Direct3D 10/11 | `DX10/11 -> DXVK-macOS -> MoltenVK -> Metal` | DX10/11 兼容回退与 Steam 客户端界面隔离 | 自动关闭 MoltenVK Argument Buffers，改善 `steamwebhelper.exe` 商店与库界面渲染稳定性。 |
 | **DXMT** | Direct3D 10/11 | `DX10/11 -> DXMT -> 原生 Metal` | 支持 Metal 3 的 Intel Mac 实验性 DX10/11 后端 | 跳过 MoltenVK，将 Direct3D 10/11 直接转译至原生 Metal。 |
@@ -58,7 +58,7 @@ Vulmet 以 **WineCX Rebased**（默认启用 `WINEMSYNC=1`）和**双原生 Mesa
 |---|---|
 | **操作系统** | macOS 14.0+（最低要求）；已在 macOS 26.x 实测验证 |
 | **架构** | Intel `x86_64` |
-| **显卡** | `AccelVK (RADV) v0.2.2` 推荐 AMD RDNA2/RDNA1（已在 Radeon RX 6750 GRE 12GB 实机验证）；`NVIDIA NVK (Beta)` 需 NVIDIA 显卡并已配置系统级 `HighDelay/nvidia-macos-driver-nvk` 驱动；`DXVK-macOS` / `DXMT` 需支持 Metal 3 的显卡；`WineD3D` 适用于任意 macOS 支持的显卡 |
+| **显卡** | `AccelVK (RADV) v0.2.3` 推荐 AMD RDNA2/RDNA1（已在 Radeon RX 6750 GRE 12GB 实机验证）；`NVIDIA NVK (Beta)` 需 NVIDIA 显卡并已配置系统级 `HighDelay/nvidia-macos-driver-nvk` 驱动；`DXVK-macOS` / `DXMT` 需支持 Metal 3 的显卡；`WineD3D` 适用于任意 macOS 支持的显卡 |
 | **构建依赖** | Xcode Command Line Tools（`DEVELOPER_DIR=/Library/Developer/CommandLineTools`）与 Swift 5.9+，构建时使用标准苹果 CLT 路径（`/usr/bin:/bin:/usr/sbin:/sbin`） |
 | **应用与数据路径** | Bundle ID `org.vulmet.app`；唯一安装路径 `/Applications/Vulmet.app`；默认支持目录 `~/Library/Application Support/Vulmet/`（可通过 `VULMET_DATA_DIR` 覆盖），缓存位于 `~/Library/Caches/Vulmet/`，日志位于 `~/Library/Logs/Vulmet/` |
 

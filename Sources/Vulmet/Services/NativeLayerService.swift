@@ -20,6 +20,13 @@ struct LayerCurrentMetadata: Codable {
     }
 }
 
+/// Result of a conditional HTTP GET supporting `ETag` / `If-None-Match` (`304 Not Modified`)
+/// across both official GitHub API endpoints and CDN passthrough mirrors.
+enum ConditionalHTTPFetchResult: Sendable {
+    case notModified(etag: String?, sourceLabel: String, usedMirror: Bool)
+    case modified(data: Data, etag: String?, sourceLabel: String, usedMirror: Bool)
+}
+
 @MainActor
 extension BackendService {
     nonisolated static func scanGraphicsLayersNative(
@@ -245,8 +252,43 @@ extension BackendService {
         allowThirdPartyMirrors: Bool = true,
         allowMetadataMirrorFallback: Bool = false
     ) async throws -> Data {
+        let result = try await fetchConditionalDataWithProxyFallback(
+            url: url,
+            preferredProxy: preferredProxy,
+            ifNoneMatch: nil,
+            allowThirdPartyMirrors: allowThirdPartyMirrors,
+            allowMetadataMirrorFallback: allowMetadataMirrorFallback
+        )
+        switch result {
+        case .modified(let data, _, _, _):
+            return data
+        case .notModified:
+            throw NSError(
+                domain: "VulmetHTTP",
+                code: 304,
+                userInfo: [NSLocalizedDescriptionKey: "HTTP 304 without cached payload"]
+            )
+        }
+    }
+
+    /// Fetches `url` through Vulmet's unified proxy + GitHub CDN mirror fallback chain with
+    /// optional `If-None-Match` conditional validation.
+    ///
+    /// - When `ifNoneMatch` is provided and upstream/mirror responds with `304 Not Modified`,
+    ///   returns `.notModified` (zero GitHub API quota consumed).
+    /// - When a CDN mirror omits or ignores `ETag`, returns `.modified` with `etag == nil` so
+    ///   callers smoothly fall back to time-throttled local caching.
+    func fetchConditionalDataWithProxyFallback(
+        url: URL,
+        preferredProxy: (url: String, host: String, port: Int)?,
+        ifNoneMatch: String? = nil,
+        allowThirdPartyMirrors: Bool = true,
+        allowMetadataMirrorFallback: Bool = false
+    ) async throws -> ConditionalHTTPFetchResult {
         let systemProxy = await resolveSystemProxyAsync()
         let hasSystemProxy = systemProxy.isEnabled || preferredProxy != nil
+        let trimmedETag = ifNoneMatch?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveIfNoneMatch = (trimmedETag?.isEmpty == false) ? trimmedETag : nil
 
         func makeSession(mode: URLSessionProxyMode, timeout: TimeInterval) -> URLSession {
             let cfg = URLSessionConfiguration.ephemeral
@@ -268,19 +310,46 @@ extension BackendService {
             return URLSession(configuration: cfg)
         }
 
-        func fetchOnce(targetURL: URL, mode: URLSessionProxyMode, timeout: TimeInterval) async throws -> Data {
+        func fetchOnce(
+            candidate: DownloadSourceCandidate,
+            mode: URLSessionProxyMode,
+            timeout: TimeInterval
+        ) async throws -> ConditionalHTTPFetchResult {
             let session = makeSession(mode: mode, timeout: timeout)
             defer { session.invalidateAndCancel() }
+            var headers: [String: String] = [
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "Vulmet/0.5.2",
+            ]
+            if let effectiveIfNoneMatch {
+                headers["If-None-Match"] = effectiveIfNoneMatch
+            }
             let request = DownloadSourceResolver.makeNoCacheURLRequest(
-                url: targetURL,
+                url: candidate.url,
                 timeout: timeout,
-                additionalHeaders: [
-                    "Accept": "application/vnd.github+json",
-                    "User-Agent": "Vulmet/0.5.2",
-                ]
+                additionalHeaders: headers
             )
             let (data, response) = try await session.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            guard let http = response as? HTTPURLResponse else {
+                return .modified(
+                    data: data,
+                    etag: nil,
+                    sourceLabel: candidate.label,
+                    usedMirror: candidate.isMirror
+                )
+            }
+            let responseETag = http.value(forHTTPHeaderField: "ETag")?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedETag = (responseETag?.isEmpty == false) ? responseETag : nil
+
+            if http.statusCode == 304 && effectiveIfNoneMatch != nil {
+                return .notModified(
+                    etag: normalizedETag,
+                    sourceLabel: candidate.label,
+                    usedMirror: candidate.isMirror
+                )
+            }
+            if !(200...299).contains(http.statusCode) {
                 throw NSError(
                     domain: "VulmetHTTP",
                     code: http.statusCode,
@@ -297,7 +366,12 @@ extension BackendService {
                     )
                 }
             }
-            return data
+            return .modified(
+                data: data,
+                etag: normalizedETag,
+                sourceLabel: candidate.label,
+                usedMirror: candidate.isMirror
+            )
         }
 
         let candidates: [DownloadSourceCandidate]
@@ -325,7 +399,7 @@ extension BackendService {
             }
             for mode in modes {
                 do {
-                    return try await fetchOnce(targetURL: candidate.url, mode: mode, timeout: timeout)
+                    return try await fetchOnce(candidate: candidate, mode: mode, timeout: timeout)
                 } catch {
                     lastError = error
                 }

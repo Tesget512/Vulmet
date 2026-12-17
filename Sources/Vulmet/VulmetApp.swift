@@ -605,6 +605,7 @@ private struct MainWindowView: View {
             await service.refreshAll(extraPrefixes: extra)
             LiveProcessSyncService.shared.startMonitoring(service: service, store: libraryStore)
             service.scheduleAutomaticUpdateCheckIfNeeded()
+            service.scheduleAutomaticComponentUpdateCheckIfNeeded()
             let launchEnv = ProcessInfo.processInfo.environment
             if let rawTarget = launchEnv["VULMET_AUTOLAUNCH_TARGET"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -732,7 +733,7 @@ private struct MainWindowView: View {
                 SidebarRouteRow(
                     route: route,
                     title: routeTitle(route),
-                    hasAvailableUpdate: route == .settings && service.hasAvailableAppUpdate,
+                    updateBadgeCount: route == .settings ? service.totalAvailableUpdateCount : 0,
                     sessionStatus: service.sessionLogStore.status
                 )
                 .tag(route)
@@ -761,6 +762,11 @@ private struct MainWindowView: View {
                 .padding(.vertical, 6)
                 .background(.bar)
                 .overlay(Color.orange.opacity(0.10))
+                Divider()
+            }
+
+            if !service.isComponentUpdateBannerDismissed {
+                ComponentUpdateBannerView(service: service)
                 Divider()
             }
 
@@ -859,20 +865,137 @@ private struct DetailRouteDeckView: View {
 private struct SidebarRouteRow: View {
     let route: AppRoute
     let title: String
-    let hasAvailableUpdate: Bool
+    let updateBadgeCount: Int
     @ObservedObject var sessionStatus: SessionStatusStore
 
-    var body: some View {
-        HStack(spacing: 6) {
-            Label(title, systemImage: route.systemImage)
-            if hasAvailableUpdate {
-                Spacer(minLength: 4)
-                Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: 7, height: 7)
-                    .accessibilityLabel("Update available")
-            }
+    private var badgeValue: Int {
+        switch route {
+        case .library:
+            return sessionStatus.runningSessionCount
+        case .settings:
+            return updateBadgeCount
+        case .containers:
+            return 0
         }
-        .badge(route == .library && sessionStatus.runningSessionCount > 0 ? sessionStatus.runningSessionCount : 0)
+    }
+
+    var body: some View {
+        Label(title, systemImage: route.systemImage)
+            .badge(badgeValue)
+    }
+}
+
+/// Non-intrusive top strip notifying the user when installed components have upstream updates.
+/// Never grabs focus or blocks interaction; supports one-click update, skip-version, and session dismiss.
+private struct ComponentUpdateBannerView: View {
+    @ObservedObject var service: BackendService
+    @EnvironmentObject private var l10n: L10n
+
+    var body: some View {
+        let updates = service.availableComponentUpdates
+        if let single = updates.first, updates.count == 1 {
+            singleUpdateBanner(single)
+        } else if updates.count > 1 {
+            multiUpdateBanner(updates)
+        }
+    }
+
+    private func singleUpdateBanner(_ update: ComponentUpdateItem) -> some View {
+        let name = l10n.t(update.componentID.displayNameZH, update.componentID.displayNameEN)
+        let isUpdatingThis = service.activeUpdatingComponentID == update.componentID
+        return HStack(spacing: 8) {
+            Image(systemName: "arrow.up.circle.fill")
+                .foregroundStyle(Color.accentColor)
+            Text(l10n.t(
+                "组件可更新：\(name) \(update.currentVersion) → \(update.latestVersion)",
+                "Component update: \(name) \(update.currentVersion) → \(update.latestVersion)"
+            ))
+            .font(.caption)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            Spacer(minLength: 8)
+            if isUpdatingThis {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Button {
+                    Task { _ = await service.updateComponent(update) }
+                } label: {
+                    Label(
+                        update.canOneClickInstall
+                            ? l10n.t("一键更新", "Update")
+                            : l10n.t("前往发布页", "Open Release"),
+                        systemImage: update.canOneClickInstall ? "arrow.down.circle" : "safari"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .disabled(service.activeUpdatingComponentID != nil || service.isInstallingLayer || service.isDownloadingEngine)
+            }
+            Button(l10n.t("查看", "View")) {
+                service.navigateToComponentUpdate(update)
+            }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            Button(l10n.t("跳过此版本", "Skip Version")) {
+                service.skipComponentUpdate(update)
+            }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            Button {
+                service.dismissComponentUpdateBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(l10n.t("关闭本次提示", "Dismiss for now"))
+            .accessibilityLabel(l10n.t("关闭本次提示", "Dismiss for now"))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(.bar)
+        .overlay(Color.accentColor.opacity(0.08))
+    }
+
+    private func multiUpdateBanner(_ updates: [ComponentUpdateItem]) -> some View {
+        let names = updates.prefix(3).map { l10n.t($0.componentID.displayNameZH, $0.componentID.displayNameEN) }
+        let summaryList = names.joined(separator: l10n.t("、", ", "))
+        let suffix = updates.count > 3 ? l10n.t(" 等", ", …") : ""
+        return HStack(spacing: 8) {
+            Image(systemName: "arrow.up.circle.fill")
+                .foregroundStyle(Color.accentColor)
+            Text(l10n.t(
+                "发现 \(updates.count) 个已安装组件可更新（\(summaryList)\(suffix)）",
+                "\(updates.count) installed component updates available (\(summaryList)\(suffix))"
+            ))
+            .font(.caption)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            Spacer(minLength: 8)
+            Button {
+                service.navigateToPendingComponentUpdates()
+            } label: {
+                Text(l10n.t("查看更新", "View Updates"))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            Button {
+                service.dismissComponentUpdateBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(l10n.t("关闭本次提示", "Dismiss for now"))
+            .accessibilityLabel(l10n.t("关闭本次提示", "Dismiss for now"))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(.bar)
+        .overlay(Color.accentColor.opacity(0.08))
     }
 }

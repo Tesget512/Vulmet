@@ -52,6 +52,25 @@ struct VulmetMenuBarView: View {
                     systemImage: "arrow.down.circle.fill"
                 )
             }
+            if service.availableComponentUpdates.isEmpty {
+                Divider()
+            }
+        }
+
+        if !service.availableComponentUpdates.isEmpty {
+            let count = service.availableComponentUpdates.count
+            Button {
+                service.navigateToPendingComponentUpdates()
+                bringMainWindowToFront()
+            } label: {
+                Label(
+                    l10n.t(
+                        "有 \(count) 个组件可更新…",
+                        "\(count) Component Update(s) Available…"
+                    ),
+                    systemImage: "arrow.up.circle.fill"
+                )
+            }
             Divider()
         }
 

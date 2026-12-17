@@ -9,14 +9,14 @@ English | [简体中文](README.zh-CN.md)
 
 Vulmet is a native SwiftUI Windows game and application launcher, Wine container manager, and graphics backend hub built for Intel `x86_64` Macs (`org.vulmet.app`).
 
-Vulmet centers on **WineCX Rebased** (`WINEMSYNC=1` by default) and **dual native Mesa Vulkan backends**: **AMD AccelVK (`v0.2.2`)** for supported AMD RDNA GPUs and **NVIDIA NVK (`Beta`)** aligned with `HighDelay/nvidia-macos-driver-nvk` for NVIDIA GPUs on Intel macOS. `Vulmet.app` ships only open-source components and never bundles any third-party non-GPL or NVIDIA binaries.
+Vulmet centers on **WineCX Rebased** (`WINEMSYNC=1` by default) and **dual native Mesa Vulkan backends**: **AMD AccelVK (`v0.2.3`)** for supported AMD RDNA GPUs and **NVIDIA NVK (`Beta`)** aligned with `HighDelay/nvidia-macos-driver-nvk` for NVIDIA GPUs on Intel macOS. `Vulmet.app` ships only open-source components and never bundles any third-party non-GPL or NVIDIA binaries.
 
 > **Experimental Software**: Vulmet is under active development. NVIDIA NVK support is currently in **Beta**. Rough edges and compatibility or stability issues are expected; broad out-of-the-box support for every Windows title is not guaranteed.
 
 ## Highlights
 
 - **Dual Native Mesa Vulkan Backends**:
-  - **AMD AccelVK (`v0.2.2`, `WINEMSYNC=1` default)**: Pure user-space Vulkan 1.4 (`Mesa RADV + ACO` over `IOAccelerator`, zero `Metal.framework`) paired with bundled `vkd3d-proton-v3.2-vulmet.2` and upstream `DXVK`.
+  - **AMD AccelVK (`v0.2.3`, `WINEMSYNC=1` default)**: Pure user-space Vulkan 1.4 (`Mesa RADV + ACO` over `IOAccelerator`, zero `Metal.framework`) paired with bundled `vkd3d-proton-v3.2-vulmet.2` and upstream `DXVK`.
   - **NVIDIA NVK (`Beta`)**: Aligned with `HighDelay/nvidia-macos-driver-nvk` and `yaagl-nvk`, with dual-layer readiness detection (`/Library/GPUBundles/nvmtl/wine` + live IORegistry `NVAccel`/`NVRM`), optional SHA-256 verified standalone user-space `wine-nvk-provider-*.tar.gz` downloads, automatic cross-backend DLL/`NGXCore` cleanup, NVK native HUD, version-gated DLSS Super Resolution, and zero non-GPL binaries bundled inside `Vulmet.app`.
 - **Built-in Open-Source Companion Stack**: Bundles **`MangoHud-macOS v0.1.3-macos`** (live hot-reload, default non-game process blacklist, small-swapchain filtering, NVIDIA `NVAccel` telemetry & unavailable-sensor guards), **`MacDrvInputShim v1.3.0`** (per-app independent HiDPI `RetinaMode`, windowed/borderless overflow clamping, relative mouse fixes), and **`AMDShim v1.0.1`** (open-source AGS/ADL2 shim).
 - **Container & Display Ergonomics**: Linked `Retina + DPI` presets, GPU-adaptive layer ordering, multi-drive Steam scanning with decoupled cold-start lifecycle tracking and Steam IPC forwarding, dynamic `winecfg` UTF-8 localization, 4-domain macOS proxy sync, and `vulmet-cli` automation.
@@ -26,7 +26,7 @@ Vulmet centers on **WineCX Rebased** (`WINEMSYNC=1` by default) and **dual nativ
 
 | Backend | Supported APIs | Underlying Pipeline | Best Fit | Key Characteristics |
 |---|---|---|---|---|
-| **AccelVK (RADV) `v0.2.2`** | Direct3D 9/10/11/12, Vulkan 1.4 | `DX9/10/11/12 -> DXVK / vkd3d-proton -> Mesa RADV -> IOAccelerator` | Default primary stack for AMD RDNA GPUs | Pure user-space Vulkan 1.4 with zero `Metal.framework`; default `WINEMSYNC=1`; ships bundled `vkd3d-proton-v3.2-vulmet.2` (`allow_fl_without_sparse`, `emulate_tiled_resources`), `AMDShim v1.0.1`, and `MangoHud-macOS v0.1.3-macos`. |
+| **AccelVK (RADV) `v0.2.3`** | Direct3D 9/10/11/12, Vulkan 1.4 | `DX9/10/11/12 -> DXVK / vkd3d-proton -> Mesa RADV -> IOAccelerator` | Default primary stack for AMD RDNA GPUs | Pure user-space Vulkan 1.4 with zero `Metal.framework`; default `WINEMSYNC=1`; ships bundled `vkd3d-proton-v3.2-vulmet.2` (`allow_fl_without_sparse`, `emulate_tiled_resources`), `AMDShim v1.0.1`, and `MangoHud-macOS v0.1.3-macos`. |
 | **NVIDIA NVK (`Beta`)** | Direct3D 10/11/12, Vulkan | `DX10/11/12 -> NVK patched DXVK / vkd3d-proton -> Mesa NVK -> NVMTL` | NVIDIA GPUs with `HighDelay/nvidia-macos-driver-nvk` installed | Dual-layer readiness check (disk manifest + live IORegistry `NVAccel`/`NVRM`); CoW runtime aliasing preventing MoltenVK fallback; WOW64-safe `n,b` overrides; isolated NVK shader cache; automatic cross-backend cleanup; NVK native HUD (`WINE_NVK_HUD`); version-gated DLSS Super Resolution; independent `MacDrvInputShim` toggle; skips `AMDShim` and `MangoHud-macOS`. |
 | **DXVK (DXVK-macOS)** | Direct3D 10/11 | `DX10/11 -> DXVK-macOS -> MoltenVK -> Metal` | DX10/11 fallback & Steam web UI isolation | Disables MoltenVK Argument Buffers to improve `steamwebhelper.exe` rendering stability. |
 | **DXMT** | Direct3D 10/11 | `DX10/11 -> DXMT -> Native Metal` | Experimental DX10/11 testing on Metal 3 Macs | Translates Direct3D 10/11 directly to Metal without MoltenVK. |
@@ -58,7 +58,7 @@ Vulmet centers on **WineCX Rebased** (`WINEMSYNC=1` by default) and **dual nativ
 |---|---|
 | **Operating System** | macOS 14.0+ (minimum); verified on macOS 26.x |
 | **Architecture** | Intel `x86_64` |
-| **GPU** | AMD RDNA2/RDNA1 recommended for `AccelVK (RADV) v0.2.2` (hardware-verified on Radeon RX 6750 GRE 12GB); NVIDIA GPU with system-installed `HighDelay/nvidia-macos-driver-nvk` driver for `NVIDIA NVK (Beta)`; Metal 3-capable GPU for `DXVK-macOS` / `DXMT`; any macOS-supported GPU for `WineD3D` |
+| **GPU** | AMD RDNA2/RDNA1 recommended for `AccelVK (RADV) v0.2.3` (hardware-verified on Radeon RX 6750 GRE 12GB); NVIDIA GPU with system-installed `HighDelay/nvidia-macos-driver-nvk` driver for `NVIDIA NVK (Beta)`; Metal 3-capable GPU for `DXVK-macOS` / `DXMT`; any macOS-supported GPU for `WineD3D` |
 | **Build Toolchain** | Xcode Command Line Tools (`DEVELOPER_DIR=/Library/Developer/CommandLineTools`) and Swift 5.9+ on standard Apple CLT paths (`/usr/bin:/bin:/usr/sbin:/sbin`) |
 | **App & Data Paths** | Bundle ID `org.vulmet.app`; single installed app `/Applications/Vulmet.app`; default data directory `~/Library/Application Support/Vulmet/` (override via `VULMET_DATA_DIR`), caches in `~/Library/Caches/Vulmet/`, logs in `~/Library/Logs/Vulmet/` |
 

@@ -358,15 +358,52 @@ final class BackendService: ObservableObject {
     let sessionLogStore = SessionLogStore()
     let operations = OperationCenter()
     let hudManager = PerformanceHUDManager()
+    let wineCXRebasedStore = WineCXRebasedCatalogStore()
     private var autoDismissTasks: [UUID: Task<Void, Never>] = [:]
     private var operationsActiveCancellable: AnyCancellable?
     var didScheduleAutoUpdateCheck: Bool = false
+    var didScheduleAutoComponentUpdateCheck: Bool = false
+
+    // MARK: - Component Automatic Update State
+    @Published var availableComponentUpdates: [ComponentUpdateItem] = []
+    @Published var isCheckingComponentUpdates: Bool = false
+    @Published var activeUpdatingComponentID: ManagedComponentID? = nil
+    @Published var lastComponentUpdateCheckAt: Date? = ComponentUpdatePolicy.lastCheckDate()
+    @Published var componentUpdateCheckError: String? = nil
+    @Published var skippedComponentVersions: [ManagedComponentID: String] = ComponentUpdatePolicy.skippedVersions()
+    @Published var dismissedComponentBannerSignature: String? = nil
+    var cachedComponentUpdateDoc: ComponentUpdateCacheDocument = ComponentUpdateCacheDocument()
+    var didLoadComponentUpdateCache: Bool = false
+    var activeComponentUpdateCheckTask: Task<Void, Never>? = nil
+    var activeComponentUpdateCheckForced: Bool = false
 
     var hasAvailableAppUpdate: Bool {
         if case .updateAvailable = appUpdateStatus {
             return true
         }
         return false
+    }
+
+    var engineComponentUpdates: [ComponentUpdateItem] {
+        availableComponentUpdates.filter { $0.settingsSection == .engines }
+    }
+
+    var layerComponentUpdates: [ComponentUpdateItem] {
+        availableComponentUpdates.filter { $0.settingsSection == .layers }
+    }
+
+    var totalAvailableUpdateCount: Int {
+        (hasAvailableAppUpdate ? 1 : 0) + availableComponentUpdates.count
+    }
+
+    var isComponentUpdateBannerDismissed: Bool {
+        guard !availableComponentUpdates.isEmpty else { return true }
+        let sig = ComponentUpdatePolicy.bannerSignature(for: availableComponentUpdates)
+        return dismissedComponentBannerSignature == sig
+    }
+
+    func componentUpdate(for id: ManagedComponentID) -> ComponentUpdateItem? {
+        availableComponentUpdates.first(where: { $0.componentID == id })
     }
 
     var isBusy: Bool {

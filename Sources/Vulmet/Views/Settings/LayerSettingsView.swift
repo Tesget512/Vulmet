@@ -16,6 +16,25 @@ struct LayerSettingsView: View {
                 Spacer(minLength: 0)
                 Button {
                     Task {
+                        await service.checkForComponentUpdates(force: true, silent: false)
+                    }
+                } label: {
+                    if service.isCheckingComponentUpdates {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(l10n.t("检查更新中…", "Checking…"))
+                        }
+                    } else {
+                        Label(l10n.t("检查更新", "Check Updates"), systemImage: "arrow.up.circle")
+                    }
+                }
+                .controlSize(.small)
+                .disabled(service.isCheckingComponentUpdates)
+                .help(l10n.t("检查已安装图形转译层的上游更新", "Check upstream updates for installed graphics layers"))
+
+                Button {
+                    Task {
                         await service.refreshLayers()
                     }
                 } label: {
@@ -198,6 +217,7 @@ struct LayerSettingsView: View {
 
     private var nvidiaNVKSection: some View {
         let inspect = service.nvkInspection
+        let nvkUpdate = service.componentUpdate(for: .nvidiaNVK)
         let statusLabel: String
         let statusOK: Bool
         switch inspect.readiness {
@@ -227,7 +247,12 @@ struct LayerSettingsView: View {
                             if let ver = inspect.version, !ver.isEmpty {
                                 BadgeChip(text: ver, tint: .blue)
                             }
-                            if inspect.hasUpstreamUpdate, let latest = inspect.latestUpstreamTag {
+                            if let nvkUpdate {
+                                BadgeChip(
+                                    text: "\(nvkUpdate.currentVersion) → \(nvkUpdate.latestVersion)",
+                                    tint: .green
+                                )
+                            } else if inspect.hasUpstreamUpdate, let latest = inspect.latestUpstreamTag {
                                 BadgeChip(
                                     text: l10n.t("有更新 \(latest)", "Update \(latest)"),
                                     tint: .green
@@ -279,6 +304,27 @@ struct LayerSettingsView: View {
                 }
 
                 HStack(spacing: 8) {
+                    if let nvkUpdate {
+                        Button {
+                            Task { _ = await service.updateComponent(nvkUpdate) }
+                        } label: {
+                            Label(
+                                nvkUpdate.canOneClickInstall
+                                    ? l10n.t("一键更新", "Update")
+                                    : l10n.t("前往发布页更新", "Update on GitHub"),
+                                systemImage: nvkUpdate.canOneClickInstall ? "arrow.down.circle.fill" : "safari"
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(service.isInstallingLayer || service.activeUpdatingComponentID != nil)
+
+                        Button(l10n.t("跳过此版本", "Skip")) {
+                            service.skipComponentUpdate(nvkUpdate)
+                        }
+                        .controlSize(.small)
+                    }
+
                     Button {
                         Task { await service.refreshNVIDIANVKStatus() }
                     } label: {
@@ -468,6 +514,7 @@ struct LayerSettingsView: View {
         releases: [GcenxRelease]
     ) -> some View {
         let layer = service.graphicsLayers.first(where: { $0.kind == kind.rawValue })
+        let componentUpdate = ManagedComponentID.from(layerKind: kind).flatMap { service.componentUpdate(for: $0) }
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
@@ -485,12 +532,39 @@ struct LayerSettingsView: View {
                                 : l10n.t("未安装", "Not Installed"),
                             ok: layer?.installed == true
                         )
+                        if let componentUpdate {
+                            BadgeChip(
+                                text: "\(componentUpdate.currentVersion) → \(componentUpdate.latestVersion)",
+                                tint: .green
+                            )
+                        }
                     }
                     Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if let componentUpdate {
+                    Button {
+                        Task { _ = await service.updateComponent(componentUpdate) }
+                    } label: {
+                        if service.activeUpdatingComponentID == componentUpdate.componentID {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label(l10n.t("一键更新", "Update"), systemImage: "arrow.down.circle.fill")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(service.isInstallingLayer || service.activeUpdatingComponentID != nil)
+
+                    Button(l10n.t("跳过", "Skip")) {
+                        service.skipComponentUpdate(componentUpdate)
+                    }
+                    .controlSize(.small)
+                    .help(l10n.t("跳过此版本提醒", "Skip reminder for this version"))
+                }
                 Button(l10n.t("导入本地", "Import")) {
                     importLayer(kind: kind.rawValue)
                 }

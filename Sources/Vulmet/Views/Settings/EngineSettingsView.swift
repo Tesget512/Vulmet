@@ -8,7 +8,7 @@ struct EngineSettingsView: View {
     @ObservedObject var store: LibraryStore
     @EnvironmentObject var l10n: L10n
 
-    @StateObject private var rebasedStore = WineCXRebasedCatalogStore()
+    @ObservedObject private var rebasedStore: WineCXRebasedCatalogStore
     @State private var pendingRemoveEngine: WineEngineInfo?
     @State private var pendingDefaultEngine: WineEngineInfo?
     @State private var pendingDefaultPlan: EngineMigrationPlanner.MigrationPlan?
@@ -18,6 +18,12 @@ struct EngineSettingsView: View {
     @State private var rebasedReleasesExpanded = true
     @State private var gcenxReleasesExpanded = true
     @State private var gcenxChannelFilter: GcenxReleaseChannelFilter = .all
+
+    init(service: BackendService, store: LibraryStore) {
+        self.service = service
+        self.store = store
+        self._rebasedStore = ObservedObject(wrappedValue: service.wineCXRebasedStore)
+    }
 
     private var hasInstalledGcenx: Bool {
         service.detectedWineEngines.contains { $0.engineFlavor == .gcenx }
@@ -43,6 +49,24 @@ struct EngineSettingsView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
+                Button {
+                    Task {
+                        await service.checkForComponentUpdates(force: true, silent: false)
+                    }
+                } label: {
+                    if service.isCheckingComponentUpdates {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(l10n.t("检查更新中…", "Checking…"))
+                        }
+                    } else {
+                        Label(l10n.t("检查更新", "Check Updates"), systemImage: "arrow.up.circle")
+                    }
+                }
+                .disabled(service.isCheckingComponentUpdates)
+                .help(l10n.t("检查已安装 Wine 引擎的上游更新", "Check upstream updates for installed Wine engines"))
+
                 Button {
                     Task {
                         await service.refreshEngines()
@@ -273,6 +297,7 @@ struct EngineSettingsView: View {
         let isPreferred = service.preferredWineEngine?.id == engine.id
         let flavor = engine.engineFlavor
         let caps = engine.resolvedCapabilities
+        let engineUpdate = matchingComponentUpdate(for: engine)
 
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: flavorSymbol(flavor))
@@ -290,6 +315,12 @@ struct EngineSettingsView: View {
                     BadgeChip(text: engine.flavorBadge(l10n), tint: flavorTint(flavor))
                     if engine.isDefault || isPreferred {
                         BadgeChip(text: l10n.t("默认", "Default"), tint: .accentColor)
+                    }
+                    if let engineUpdate {
+                        BadgeChip(
+                            text: "\(engineUpdate.currentVersion) → \(engineUpdate.latestVersion)",
+                            tint: .green
+                        )
                     }
                 }
 
@@ -313,6 +344,28 @@ struct EngineSettingsView: View {
             Spacer(minLength: 8)
 
             HStack(spacing: 6) {
+                if let engineUpdate {
+                    Button {
+                        Task { _ = await service.updateComponent(engineUpdate) }
+                    } label: {
+                        if service.activeUpdatingComponentID == engineUpdate.componentID {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label(l10n.t("一键更新", "Update"), systemImage: "arrow.down.circle.fill")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(service.isDownloadingEngine || service.activeUpdatingComponentID != nil)
+
+                    Button(l10n.t("跳过", "Skip")) {
+                        service.skipComponentUpdate(engineUpdate)
+                    }
+                    .controlSize(.small)
+                    .help(l10n.t("跳过此版本提醒", "Skip reminder for this version"))
+                }
+
                 if !engine.isDefault {
                     Button(l10n.t("设为默认", "Set Default")) {
                         let plan = service.buildEngineMigrationPlan(store: store)
@@ -439,7 +492,9 @@ struct EngineSettingsView: View {
 
     // MARK: - Section 2 Peer Entry B: WineCX Upstream Rebased (dappermint/winecx-gptk)
 
+    @ViewBuilder
     private var wineCXRebasedCatalogRow: some View {
+        let rebasedUpdate = service.componentUpdate(for: .wineCXRebased)
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "arrow.triangle.branch")
@@ -462,8 +517,25 @@ struct EngineSettingsView: View {
                         BadgeChip(text: l10n.t("已安装", "Installed"), tint: .accentColor)
                             .fixedSize(horizontal: true, vertical: false)
                     }
+                    if let rebasedUpdate {
+                        BadgeChip(
+                            text: "\(rebasedUpdate.currentVersion) → \(rebasedUpdate.latestVersion)",
+                            tint: .green
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
                 Spacer(minLength: 8)
+                if let rebasedUpdate {
+                    Button {
+                        Task { _ = await service.updateComponent(rebasedUpdate) }
+                    } label: {
+                        Label(l10n.t("一键更新", "Update"), systemImage: "arrow.down.circle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(service.isDownloadingEngine || service.activeUpdatingComponentID != nil)
+                }
                 Button {
                     rebasedReleasesExpanded = true
                     Task { await rebasedStore.fetchReleases(using: service) }
@@ -612,7 +684,23 @@ struct EngineSettingsView: View {
                 if hasInstalledGcenx {
                     BadgeChip(text: l10n.t("已安装", "Installed"), tint: .accentColor)
                 }
+                if let gcenxUpdate = service.componentUpdate(for: .wineGcenx) {
+                    BadgeChip(
+                        text: "\(gcenxUpdate.currentVersion) → \(gcenxUpdate.latestVersion)",
+                        tint: .green
+                    )
+                }
                 Spacer()
+                if let gcenxUpdate = service.componentUpdate(for: .wineGcenx) {
+                    Button {
+                        Task { _ = await service.updateComponent(gcenxUpdate) }
+                    } label: {
+                        Label(l10n.t("一键更新", "Update"), systemImage: "arrow.down.circle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(service.isDownloadingEngine || service.activeUpdatingComponentID != nil)
+                }
                 Button {
                     gcenxReleasesExpanded = true
                     Task { await service.fetchGcenxReleases() }
@@ -824,6 +912,32 @@ struct EngineSettingsView: View {
 
     private func formattedVersionTag(_ raw: String) -> String {
         DoctorPresentation.formatEngineVersion(raw)
+    }
+
+    private func matchingComponentUpdate(for engine: WineEngineInfo) -> ComponentUpdateItem? {
+        let isRebased = engine.resolvedCapabilities.channel == .winecxPatched
+            || (engine.engineId?.lowercased().hasPrefix("winecx-rebased-") == true)
+            || engine.wineRoot.lowercased().contains("/winecx-rebased-")
+        if isRebased, let update = service.componentUpdate(for: .wineCXRebased) {
+            let tag = ComponentVersionComparator.extractWineCXRebasedTag(
+                engineId: engine.engineId,
+                wineRoot: engine.wineRoot,
+                fallbackVersion: engine.version
+            )
+            if tag.caseInsensitiveCompare(update.currentVersion) == .orderedSame {
+                return update
+            }
+        }
+        if engine.engineFlavor == .gcenx, let update = service.componentUpdate(for: .wineGcenx) {
+            let ver = engine.version.trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = engine.engineId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if ver.caseInsensitiveCompare(update.currentVersion) == .orderedSame
+                || id.caseInsensitiveCompare(update.currentVersion) == .orderedSame
+                || engine.name.caseInsensitiveCompare(update.currentVersion) == .orderedSame {
+                return update
+            }
+        }
+        return nil
     }
 
     private func importLocalEngine() {
