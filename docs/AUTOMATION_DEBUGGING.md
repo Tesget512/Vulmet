@@ -20,13 +20,13 @@ This allows automated harnesses and external agents to drive XInput-compatible W
 
 | Category | Command | Purpose |
 |---|---|---|
-| **Workspace & Prefix** | `vulmet-cli status [--json]` | Inspect installed engines, layers (`AccelVK`), prefixes, and live `IOAccelerator` counters |
+| **Workspace & Prefix** | `vulmet-cli status [--json]` | Inspect installed engines, layers (`AccelVK`, `NVIDIA NVK`), prefixes, and live `IOAccelerator` counters |
 | | `vulmet-cli library list [--json]` / `show <query>` | List or inspect registered library targets (`id`, `steamAppID`, `title`) |
 | | `vulmet-cli prefix ps <prefix> [--json]` | Check running Wine/Steam processes in a prefix (`RESIDUAL_PROCESSES=NONE` check) |
 | | `vulmet-cli prefix kill <prefix> [--force] [--json]` | Run `wineserver -k` (and terminate lingering processes with `--force`) |
 | | `vulmet-cli prefix sync-gpu <prefix> [--json]` | Sync Display Class GPU registry metadata before launch |
 | **Launch & Env** | `vulmet-cli env <query-or-prefix> [flags] [--format shell\|json]` | Print resolved Wine launch command and environment without starting the game |
-| | `vulmet-cli launch <query> [flags] [--json]` | Launch a library entry headlessly with optional profiling, HUD, FSR 4, and virtual gamepad |
+| | `vulmet-cli launch <query> [flags] [--json]` | Launch a library entry headlessly with backend (`--backend accelvk\|nvidia-nvk`), NVK (`--nvk-dir`, `--nvk-hud`, `--nvk-dlss`, `--no-macdrv-input-shim`), profiling, HUD, FSR 4, and virtual gamepad flags |
 | | `vulmet-cli exec --prefix <name> --exe <path> [flags] [-- args...]` | Launch an arbitrary Windows executable inside a prefix |
 | **Virtual Gamepad** | `vulmet-cli gamepad status [--state <path>] [--json]` | Verify bundled `"Wine builtin DLL"` XInput DLLs and inspect current state file |
 | | `vulmet-cli gamepad reset [--state <path>] [--disconnected] [--json]` | Reset buttons/triggers/sticks to neutral (`connected=true` by default) |

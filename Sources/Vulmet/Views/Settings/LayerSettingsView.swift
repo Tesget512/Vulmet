@@ -51,8 +51,14 @@ struct LayerSettingsView: View {
                         LayerDownloadProgressSection(downloadProgress: service.downloadProgressStore)
                     }
 
-                    accelVKStackSection
-                    nvidiaNVKSection
+                    // Place NVIDIA NVK above AccelVK on pure NVIDIA discrete GPU hosts; keep AccelVK first on AMD/default.
+                    if service.nvidiaDetection.hasNVIDIAGPU && !service.rdnaDetection.isAMDRDNA {
+                        nvidiaNVKSection
+                        accelVKStackSection
+                    } else {
+                        accelVKStackSection
+                        nvidiaNVKSection
+                    }
                     d3dMetalSection
 
                     Section {

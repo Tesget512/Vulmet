@@ -915,7 +915,7 @@ extension BackendService {
             let request = DownloadSourceResolver.makeNoCacheURLRequest(
                 url: url,
                 timeout: requestTimeout,
-                additionalHeaders: ["User-Agent": "Vulmet/0.4.4"]
+                additionalHeaders: ["User-Agent": "Vulmet/0.5.0"]
             )
             let task = session.downloadTask(with: request)
             currentTask = task
