@@ -18,7 +18,7 @@ Vulmet centers on **WineCX Rebased** (`WINEMSYNC=1` by default) and **dual nativ
 - **Dual Native Mesa Vulkan Backends**:
   - **AMD AccelVK (`v0.2.2`, `WINEMSYNC=1` default)**: Pure user-space Vulkan 1.4 (`Mesa RADV + ACO` over `IOAccelerator`, zero `Metal.framework`) paired with bundled `vkd3d-proton-v3.2-vulmet.2` and upstream `DXVK`.
   - **NVIDIA NVK (`Beta`)**: Aligned with `HighDelay/nvidia-macos-driver-nvk` and `yaagl-nvk`, with dual-layer readiness detection (`/Library/GPUBundles/nvmtl/wine` + live IORegistry `NVAccel`/`NVRM`), optional SHA-256 verified standalone user-space `wine-nvk-provider-*.tar.gz` downloads, automatic cross-backend DLL/`NGXCore` cleanup, NVK native HUD, version-gated DLSS Super Resolution, and zero non-GPL binaries bundled inside `Vulmet.app`.
-- **Built-in Open-Source Companion Stack**: Bundles **`MangoHud-macOS v0.1.2-macos`** (live hot-reload, default non-game process blacklist, small-swapchain filtering), **`MacDrvInputShim v1.3.0`** (per-app independent HiDPI `RetinaMode`, windowed/borderless overflow clamping, relative mouse fixes), and **`AMDShim v1.0.1`** (open-source AGS/ADL2 shim).
+- **Built-in Open-Source Companion Stack**: Bundles **`MangoHud-macOS v0.1.3-macos`** (live hot-reload, default non-game process blacklist, small-swapchain filtering, NVIDIA `NVAccel` telemetry & unavailable-sensor guards), **`MacDrvInputShim v1.3.0`** (per-app independent HiDPI `RetinaMode`, windowed/borderless overflow clamping, relative mouse fixes), and **`AMDShim v1.0.1`** (open-source AGS/ADL2 shim).
 - **Container & Display Ergonomics**: Linked `Retina + DPI` presets, GPU-adaptive layer ordering, multi-drive Steam scanning with decoupled cold-start lifecycle tracking and Steam IPC forwarding, dynamic `winecfg` UTF-8 localization, 4-domain macOS proxy sync, and `vulmet-cli` automation.
 - **CJK & Desktop Software Support**: Zero-duplication `.ttc` CJK font pipeline with Visual Novel / Galgame overrides, native silent runtime installers, and Electron/Chromium software-rendering fallbacks.
 
@@ -26,7 +26,7 @@ Vulmet centers on **WineCX Rebased** (`WINEMSYNC=1` by default) and **dual nativ
 
 | Backend | Supported APIs | Underlying Pipeline | Best Fit | Key Characteristics |
 |---|---|---|---|---|
-| **AccelVK (RADV) `v0.2.2`** | Direct3D 9/10/11/12, Vulkan 1.4 | `DX9/10/11/12 -> DXVK / vkd3d-proton -> Mesa RADV -> IOAccelerator` | Default primary stack for AMD RDNA GPUs | Pure user-space Vulkan 1.4 with zero `Metal.framework`; default `WINEMSYNC=1`; ships bundled `vkd3d-proton-v3.2-vulmet.2` (`allow_fl_without_sparse`, `emulate_tiled_resources`), `AMDShim v1.0.1`, and `MangoHud-macOS v0.1.2-macos`. |
+| **AccelVK (RADV) `v0.2.2`** | Direct3D 9/10/11/12, Vulkan 1.4 | `DX9/10/11/12 -> DXVK / vkd3d-proton -> Mesa RADV -> IOAccelerator` | Default primary stack for AMD RDNA GPUs | Pure user-space Vulkan 1.4 with zero `Metal.framework`; default `WINEMSYNC=1`; ships bundled `vkd3d-proton-v3.2-vulmet.2` (`allow_fl_without_sparse`, `emulate_tiled_resources`), `AMDShim v1.0.1`, and `MangoHud-macOS v0.1.3-macos`. |
 | **NVIDIA NVK (`Beta`)** | Direct3D 10/11/12, Vulkan | `DX10/11/12 -> NVK patched DXVK / vkd3d-proton -> Mesa NVK -> NVMTL` | NVIDIA GPUs with `HighDelay/nvidia-macos-driver-nvk` installed | Dual-layer readiness check (disk manifest + live IORegistry `NVAccel`/`NVRM`); CoW runtime aliasing preventing MoltenVK fallback; WOW64-safe `n,b` overrides; isolated NVK shader cache; automatic cross-backend cleanup; NVK native HUD (`WINE_NVK_HUD`); version-gated DLSS Super Resolution; independent `MacDrvInputShim` toggle; skips `AMDShim` and `MangoHud-macOS`. |
 | **DXVK (DXVK-macOS)** | Direct3D 10/11 | `DX10/11 -> DXVK-macOS -> MoltenVK -> Metal` | DX10/11 fallback & Steam web UI isolation | Disables MoltenVK Argument Buffers to improve `steamwebhelper.exe` rendering stability. |
 | **DXMT** | Direct3D 10/11 | `DX10/11 -> DXMT -> Native Metal` | Experimental DX10/11 testing on Metal 3 Macs | Translates Direct3D 10/11 directly to Metal without MoltenVK. |
@@ -37,7 +37,7 @@ Vulmet centers on **WineCX Rebased** (`WINEMSYNC=1` by default) and **dual nativ
 
 | Component | Version | License | Role & Isolation |
 |---|---|---|---|
-| **MangoHud-macOS** | `v0.1.2-macos` | `MIT` | Real-time hot-reloading Vulkan HUD on AccelVK with live host-telemetry preview, default non-game process blacklist, small-swapchain filtering, zero `Metal.framework` linkage, and `RTLD_NOW` isolation (automatically skipped on NVIDIA NVK). |
+| **MangoHud-macOS** | `v0.1.3-macos` | `MIT` | Real-time hot-reloading Vulkan HUD on AccelVK with live host-telemetry preview, default non-game process blacklist, small-swapchain filtering, NVIDIA `NVAccel` telemetry & missing-metric guards, zero `Metal.framework` linkage, and `RTLD_NOW` isolation (automatically skipped by default on NVIDIA NVK, which uses `WINE_NVK_HUD`). |
 | **MacDrvInputShim** | `v1.3.0` | `LGPL-2.1-or-later` | Per-app independent HiDPI `RetinaMode`, logical windowed/borderless frame clamping to prevent screen overflow, and pinned/relative mouse cursor fixes (independently toggleable under NVIDIA NVK for troubleshooting). |
 | **AMDShim** | `v1.0.1` | `LGPL-2.1-or-later` | Open-source `amd_ags_x64.dll` and `atiadlxx.dll` / `atiadlxy.dll` shims for AMD AccelVK containers (strictly blocked from NVIDIA NVK containers). |
 | **vkd3d-proton (patched)** | `v3.2-vulmet.2` | `LGPL-2.1-or-later` | Bundled DX12-to-Vulkan layer for AccelVK with `allow_fl_without_sparse` and `emulate_tiled_resources` support. |
@@ -78,11 +78,11 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --install
 ```
 
-To set an explicit version tag for `.app` metadata and `.zip` output, prepend `RELEASE_VERSION=v0.5.1`.
+To set an explicit version tag for `.app` metadata and `.zip` output, prepend `RELEASE_VERSION=v0.5.2`.
 
 ### Performance HUD (MangoHud-macOS, NVK Native HUD & Metal HUD)
 
-Vulmet bundles the x86_64 **`MangoHud-macOS v0.1.2-macos`** Vulkan layer at app-build time; the compiled dylib is not committed to this repository. By default, `scripts/build-app.sh` reads `../MangoHud-macOS/dist/MangoHud-macos-layer/explicit_layer.d/`. Override with `MANGOHUD_LAYER_DIR` and `MANGOHUD_LICENSE` when packaging from a custom location.
+Vulmet bundles the x86_64 **`MangoHud-macOS v0.1.3-macos`** Vulkan layer at app-build time; the compiled dylib is not committed to this repository. By default, `scripts/build-app.sh` reads `../MangoHud-macOS/dist/MangoHud-macos-layer/explicit_layer.d/`. Override with `MANGOHUD_LAYER_DIR` and `MANGOHUD_LICENSE` when packaging from a custom location.
 
 On **AccelVK**, Settings > Performance HUD lets you toggle **Show in Game** live and edit presets, layout, position, font size, opacity, rounding, and metrics while games are running (atomically updating `MangoHud.conf` for instant hot-reload without restarting), alongside a live preview driven by host hardware telemetry. Non-game helper processes are excluded by default, and small swapchains are filtered out. `vulmet-cli hud status --json` inspects active HUD components, and launches accept `--hud-backend off|mangohud|mesa` and `--hud-preset minimal|horizontal|detailed|custom`.
 
@@ -110,7 +110,7 @@ On **Metal-presented fallback backends** (**`D3DMetal-x86`**, **`DXMT`**, **`DXV
 | `--out-dir <dir>` | Output directory for build artifacts and release `.zip` / `.sha256` archives (default: `./dist`). |
 | `--candidate <label>` | Build a side-by-side candidate bundle (`Vulmet (<label>).app`) with an isolated candidate Bundle ID. |
 | `--keep-dist-app` | Retain `dist/Vulmet.app` after `--install` instead of removing it. |
-| `RELEASE_VERSION=<tag>` | Set the explicit version tag for `Info.plist` metadata and release `.zip` / `.sha256` naming (for example `RELEASE_VERSION=v0.5.1`). |
+| `RELEASE_VERSION=<tag>` | Set the explicit version tag for `Info.plist` metadata and release `.zip` / `.sha256` naming (for example `RELEASE_VERSION=v0.5.2`). |
 | `MANGOHUD_LAYER_DIR` / `MANGOHUD_LICENSE` | Point to a custom `MangoHud-macOS` `explicit_layer.d` directory and matching MIT license file. |
 
 ## Ecosystem & Licensing
@@ -119,7 +119,7 @@ On **Metal-presented fallback backends** (**`D3DMetal-x86`**, **`DXMT`**, **`DXV
 |---|---|---|
 | **[Tesget512/Vulmet](https://github.com/Tesget512/Vulmet)** *(this repo)* | Native macOS SwiftUI launcher, Wine container manager, and graphics backend hub | [GPL-3.0-only](LICENSE) |
 | **[Tesget512/AccelVK](https://github.com/Tesget512/AccelVK)** | Pure user-space Vulkan 1.4 driver for AMD RDNA (`Mesa RADV + ACO` over `IOAccelerator`, zero `Metal.framework`) | `GPL-3.0-only` |
-| **[Tesget512/MangoHud-macOS](https://github.com/Tesget512/MangoHud-macOS)** | macOS Vulkan performance HUD layer bundled at build time (`v0.1.2-macos`) | `MIT` |
+| **[Tesget512/MangoHud-macOS](https://github.com/Tesget512/MangoHud-macOS)** | macOS Vulkan performance HUD layer bundled at build time (`v0.1.3-macos`) | `MIT` |
 | **[HighDelay/nvidia-macos-driver-nvk](https://github.com/HighDelay/nvidia-macos-driver-nvk)** *(external)* | External user-installed macOS NVIDIA NVK driver & Wine provider (detected at runtime, **never bundled** in `Vulmet.app`) | `PolyForm Noncommercial` |
 
 **Distribution & Licensing Note**: `Vulmet` is licensed under `GPL-3.0-only`. Official `Vulmet.app` releases bundle only open-source companion components (`MangoHud-macOS` under `MIT`, plus `MacDrvInputShim`, `AMDShim`, and patched `vkd3d-proton` under `LGPL-2.1-or-later`). No third-party non-GPL, proprietary, or NVIDIA NVK binaries are embedded in `Vulmet.app`.

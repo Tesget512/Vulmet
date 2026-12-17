@@ -18,7 +18,7 @@ Vulmet 以 **WineCX Rebased**（默认启用 `WINEMSYNC=1`）和**双原生 Mesa
 - **双原生 Mesa Vulkan 后端**：
   - **AMD AccelVK（`v0.2.2`，默认 `WINEMSYNC=1`）**：基于 `IOAccelerator` 的纯用户态 Vulkan 1.4（`Mesa RADV + ACO`，零 `Metal.framework`），搭配内置 `vkd3d-proton-v3.2-vulmet.2` 与上游 `DXVK`。
   - **NVIDIA NVK（`Beta`）**：对齐 `HighDelay/nvidia-macos-driver-nvk` 与 `yaagl-nvk`，支持 `/Library/GPUBundles/nvmtl/wine` 与 IORegistry（`NVAccel`/`NVRM`）双层就绪探测、可选纯用户态 `wine-nvk-provider-*.tar.gz` 拉取与 `SHA256SUMS` 校验、跨后端 DLL / `NGXCore` 自动清理、NVK 原生 HUD、版本门禁 DLSS Super Resolution，且 `Vulmet.app` 零内嵌非 GPL 二进制。
-- **内置开源伴生组件栈**：随包集成 **`MangoHud-macOS v0.1.2-macos`**（实时热更新、非游戏进程默认黑名单、小 Swapchain 过滤）、**`MacDrvInputShim v1.3.0`**（单应用独立 HiDPI `RetinaMode`、窗口/无边框防溢出约束、相对鼠标修复）与 **`AMDShim v1.0.1`**（开源 AGS/ADL2 兼容垫片）。
+- **内置开源伴生组件栈**：随包集成 **`MangoHud-macOS v0.1.3-macos`**（实时热更新、非游戏进程默认黑名单、小 Swapchain 过滤、NVIDIA `NVAccel` 遥测与不可用传感器隐藏保护）、**`MacDrvInputShim v1.3.0`**（单应用独立 HiDPI `RetinaMode`、窗口/无边框防溢出约束、相对鼠标修复）与 **`AMDShim v1.0.1`**（开源 AGS/ADL2 兼容垫片）。
 - **容器与交互体验增强**：关联 `Retina + DPI` 预设、按本机 GPU 自适应的图形层排序、多盘符 Steam 扫描与独立冷启动生命周期追踪及 Steam IPC 转发、`winecfg` 动态 UTF-8 本地化、4 域 macOS 系统代理同步，以及 `vulmet-cli` 自动化控制。
 - **中文字体与桌面软件适配**：零冗余 `.ttc` 中文字体管线与 Visual Novel / Galgame 字体替换、原生静默运行库安装器，以及 Electron / Chromium 软件渲染回退。
 
@@ -26,7 +26,7 @@ Vulmet 以 **WineCX Rebased**（默认启用 `WINEMSYNC=1`）和**双原生 Mesa
 
 | 后端 | 支持 API | 底层链路 | 适用场景 | 核心特性 |
 |---|---|---|---|---|
-| **AccelVK (RADV) `v0.2.2`** | Direct3D 9/10/11/12、Vulkan 1.4 | `DX9/10/11/12 -> DXVK / vkd3d-proton -> Mesa RADV -> IOAccelerator` | AMD RDNA 显卡默认主力图形栈 | 零 `Metal.framework` 纯用户态 Vulkan 1.4 驱动；默认启用 `WINEMSYNC=1`；内置 `vkd3d-proton-v3.2-vulmet.2`（`allow_fl_without_sparse`、`emulate_tiled_resources`）、`AMDShim v1.0.1` 与 `MangoHud-macOS v0.1.2-macos`。 |
+| **AccelVK (RADV) `v0.2.2`** | Direct3D 9/10/11/12、Vulkan 1.4 | `DX9/10/11/12 -> DXVK / vkd3d-proton -> Mesa RADV -> IOAccelerator` | AMD RDNA 显卡默认主力图形栈 | 零 `Metal.framework` 纯用户态 Vulkan 1.4 驱动；默认启用 `WINEMSYNC=1`；内置 `vkd3d-proton-v3.2-vulmet.2`（`allow_fl_without_sparse`、`emulate_tiled_resources`）、`AMDShim v1.0.1` 与 `MangoHud-macOS v0.1.3-macos`。 |
 | **NVIDIA NVK（`Beta`）** | Direct3D 10/11/12、Vulkan | `DX10/11/12 -> NVK patched DXVK / vkd3d-proton -> Mesa NVK -> NVMTL` | 已安装 `HighDelay/nvidia-macos-driver-nvk` 的 NVIDIA 显卡 | 磁盘 manifest + IORegistry（`NVAccel`/`NVRM`）双层就绪校验；CoW 运行时防 MoltenVK 回落；WOW64 安全 `n,b` 覆写；独立 NVK 着色器缓存；跨后端切换自动清理冲突 DLL 与 `NGXCore`；NVK 原生 HUD（`WINE_NVK_HUD`）；版本门禁 DLSS Super Resolution；`MacDrvInputShim` 独立开关；自动跳过 `AMDShim` 与 `MangoHud-macOS`。 |
 | **DXVK (DXVK-macOS)** | Direct3D 10/11 | `DX10/11 -> DXVK-macOS -> MoltenVK -> Metal` | DX10/11 兼容回退与 Steam 客户端界面隔离 | 自动关闭 MoltenVK Argument Buffers，改善 `steamwebhelper.exe` 商店与库界面渲染稳定性。 |
 | **DXMT** | Direct3D 10/11 | `DX10/11 -> DXMT -> 原生 Metal` | 支持 Metal 3 的 Intel Mac 实验性 DX10/11 后端 | 跳过 MoltenVK，将 Direct3D 10/11 直接转译至原生 Metal。 |
@@ -37,7 +37,7 @@ Vulmet 以 **WineCX Rebased**（默认启用 `WINEMSYNC=1`）和**双原生 Mesa
 
 | 组件 | 版本 | 许可证 | 作用与隔离边界 |
 |---|---|---|---|
-| **MangoHud-macOS** | `v0.1.2-macos` | `MIT` | AccelVK 下的实时热更新 Vulkan 性能浮层，支持宿主机遥测 1:1 预览、非游戏进程默认黑名单、小 Swapchain 过滤、零 `Metal.framework` 链接与 `RTLD_NOW` 隔离（NVIDIA NVK 下自动跳过）。 |
+| **MangoHud-macOS** | `v0.1.3-macos` | `MIT` | AccelVK 下的实时热更新 Vulkan 性能浮层，支持宿主机遥测 1:1 预览、非游戏进程默认黑名单、小 Swapchain 过滤、NVIDIA `NVAccel` 遥测与不可用传感器隐藏保护、零 `Metal.framework` 链接与 `RTLD_NOW` 隔离（NVIDIA NVK 下默认跳过并改用 `WINE_NVK_HUD`）。 |
 | **MacDrvInputShim** | `v1.3.0` | `LGPL-2.1-or-later` | 单应用独立 HiDPI `RetinaMode`、逻辑窗口/无边框防溢出约束与锁定/相对鼠标指针修复（NVIDIA NVK 下支持独立开关便于排障）。 |
 | **AMDShim** | `v1.0.1` | `LGPL-2.1-or-later` | 面向 AMD AccelVK 容器的开源 `amd_ags_x64.dll` 与 `atiadlxx.dll` / `atiadlxy.dll` 兼容垫片（严禁注入 NVIDIA NVK 容器）。 |
 | **vkd3d-proton（补丁版）** | `v3.2-vulmet.2` | `LGPL-2.1-or-later` | AccelVK 内置 DX12 转 Vulkan 层，支持 `allow_fl_without_sparse` 与 `emulate_tiled_resources`。 |
@@ -78,11 +78,11 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --install
 ```
 
-如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.5.1`。
+如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.5.2`。
 
 ### 性能浮层（MangoHud-macOS、NVK 原生 HUD 与 Metal HUD）
 
-Vulmet 在打包时内置 x86_64 **`MangoHud-macOS v0.1.2-macos`** Vulkan Layer；编译后的 dylib 不存入本仓库。默认从 `../MangoHud-macOS/dist/MangoHud-macos-layer/explicit_layer.d/` 读取，构建时可通过 `MANGOHUD_LAYER_DIR` 与 `MANGOHUD_LICENSE` 指定自定义来源。
+Vulmet 在打包时内置 x86_64 **`MangoHud-macOS v0.1.3-macos`** Vulkan Layer；编译后的 dylib 不存入本仓库。默认从 `../MangoHud-macOS/dist/MangoHud-macos-layer/explicit_layer.d/` 读取，构建时可通过 `MANGOHUD_LAYER_DIR` 与 `MANGOHUD_LICENSE` 指定自定义来源。
 
 在 **AccelVK** 下，「设置 > 性能浮层」支持在游戏运行期间随时开关「在游戏中显示」并实时编辑预设、布局、位置、字号、透明度、圆角与监控项（原子写入受管 `MangoHud.conf` 并实时热重载生效，无需重启游戏），同时提供接入宿主机真实遥测的 1:1 预览；默认自动过滤非游戏辅助进程与小尺寸 Swapchain。`vulmet-cli hud status --json` 可查看当前激活组件，启动支持 `--hud-backend off|mangohud|mesa` 与 `--hud-preset minimal|horizontal|detailed|custom`。
 
@@ -110,7 +110,7 @@ Vulmet 在打包时内置 x86_64 **`MangoHud-macOS v0.1.2-macos`** Vulkan Layer�
 | `--out-dir <dir>` | 指定打包产物及 `.zip` / `.sha256` 的输出目录（默认 `./dist`）。 |
 | `--candidate <label>` | 生成并行测试的候选版包（`Vulmet (<label>).app`），使用独立候选 Bundle ID。 |
 | `--keep-dist-app` | 执行 `--install` 后保留 `dist/Vulmet.app`，不自动清理。 |
-| `RELEASE_VERSION=<tag>` | 显式指定 `Info.plist` 版本元数据与 `.zip` / `.sha256` 发布归档命名（例如 `RELEASE_VERSION=v0.5.1`）。 |
+| `RELEASE_VERSION=<tag>` | 显式指定 `Info.plist` 版本元数据与 `.zip` / `.sha256` 发布归档命名（例如 `RELEASE_VERSION=v0.5.2`）。 |
 | `MANGOHUD_LAYER_DIR` / `MANGOHUD_LICENSE` | 指定自定义 `MangoHud-macOS` `explicit_layer.d` 目录及对应 MIT 许可文件。 |
 
 ## 关联项目与许可证
@@ -119,7 +119,7 @@ Vulmet 在打包时内置 x86_64 **`MangoHud-macOS v0.1.2-macos`** Vulkan Layer�
 |---|---|---|
 | **[Tesget512/Vulmet](https://github.com/Tesget512/Vulmet)** *（本仓库）* | macOS 原生 SwiftUI 启动器、Wine 容器与图形后端管理中心 | [GPL-3.0-only](LICENSE) |
 | **[Tesget512/AccelVK](https://github.com/Tesget512/AccelVK)** | AMD RDNA 纯用户态 Vulkan 1.4 驱动（基于 `IOAccelerator` 的 `Mesa RADV + ACO`，零 `Metal.framework`） | `GPL-3.0-only` |
-| **[Tesget512/MangoHud-macOS](https://github.com/Tesget512/MangoHud-macOS)** | 构建时随包集成的 macOS Vulkan 性能浮层（`v0.1.2-macos`） | `MIT` |
+| **[Tesget512/MangoHud-macOS](https://github.com/Tesget512/MangoHud-macOS)** | 构建时随包集成的 macOS Vulkan 性能浮层（`v0.1.3-macos`） | `MIT` |
 | **[HighDelay/nvidia-macos-driver-nvk](https://github.com/HighDelay/nvidia-macos-driver-nvk)** *（外部依赖）* | 用户自行安装的 macOS NVIDIA NVK 驱动与 Wine Provider（运行时按需探测，**绝不内嵌**进 `Vulmet.app`） | `PolyForm Noncommercial` |
 
 **分发与许可说明**：`Vulmet` 本体采用 `GPL-3.0-only` 许可证；官方发布的 `Vulmet.app` 仅随包分发开源伴生组件（`MIT` 许可的 `MangoHud-macOS` 以及 `LGPL-2.1-or-later` 许可的 `MacDrvInputShim`、`AMDShim` 与补丁版 `vkd3d-proton`），不包含任何第三方非 GPL、闭源或 NVIDIA NVK 二进制文件。
