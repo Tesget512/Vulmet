@@ -40,6 +40,9 @@
  *   matching HiDPI descriptors through untouched, and serves live HiDPI metadata after a
  *   mid-session 1x -> 2x switch. Syncs WineApplicationController setRetinaMode: on
  *   initial sharedController creation and display reconfiguration before UpdateDisplayDevices.
+ * - Dynamically falls back container-level high-DPI LogPixels / display-cache Dpi (>=144)
+ *   to 96 when RetinaMode=Y runs on a live 1x non-HiDPI main display, while preserving
+ *   144 DPI on true 2x HiDPI displays and never interfering with RetinaMode=N containers.
  */
 
 #import <AppKit/AppKit.h>
@@ -1194,6 +1197,9 @@ static BOOL lookup_hwnd_gwl_style(void *hwnd, uint32_t *styleOut) {
 }
 
 static BOOL g_explorerPublishedRetina = NO;
+/* Effective LogPixels most recently delivered to win32u.so in this process (atomic).
+ * Used to reconcile stale 1x display-cache "Dpi"=96 after a mid-session 1x -> 2x switch. */
+static uint32_t g_processEffectiveLogPixels = 0;
 
 static BOOL is_logical_scale_override_active(void) {
     return g_retinaResolved && g_retinaOverrideActive && g_containerRetina == 1 && g_effectiveRetina == 0;
@@ -1424,6 +1430,24 @@ static BOOL snapshot_live_display_mode(CGDirectDisplayID displayID,
     CGDisplayModeRelease(mode);
     return (outSnap->width > 0u && outSnap->height > 0u &&
             outSnap->pixelWidth > 0u && outSnap->pixelHeight > 0u);
+}
+
+/* Thread-safe CoreGraphics probe for whether the current main display is HiDPI (>1x).
+ * Returns NO if the live display mode cannot be queried so callers can fail safe. */
+static BOOL query_main_display_is_hidpi(BOOL *isHiDPIOut) {
+    if (!isHiDPIOut) return NO;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+    if (!mode) return NO;
+    uint32_t lw = (uint32_t)CGDisplayModeGetWidth(mode);
+    uint32_t lh = (uint32_t)CGDisplayModeGetHeight(mode);
+    uint32_t pw = (uint32_t)CGDisplayModeGetPixelWidth(mode);
+    uint32_t ph = (uint32_t)CGDisplayModeGetPixelHeight(mode);
+    CGDisplayModeRelease(mode);
+    if (lw == 0u || lh == 0u || pw == 0u || ph == 0u) {
+        return NO;
+    }
+    *isHiDPIOut = vulmet_display_mode_is_hidpi(lw, lh, pw, ph);
+    return YES;
 }
 
 static BOOL find_display_id_for_unit(uint32_t unitNumber, CGDirectDisplayID *displayOut) {
@@ -1860,15 +1884,64 @@ BOOL vulmet_scale_rcwork_if_retina_oversized(int32_t rect[4],
     return YES;
 }
 
+/* Computes the effective Win32 LogPixels DPI for a process in a Wine prefix:
+ * - Per-process AppDefaults\<exe>\Mac Driver\RetinaMode="N" inside a RetinaMode="Y"
+ *   container: drops >= 144 DPI to 96 so logical-1x scaling matches 100% DPI.
+ * - Container RetinaMode="Y" (effectiveRetina == 1) on a live 1x non-HiDPI display
+ *   (pixelWidth <= width && pixelHeight <= height): drops >= 144 DPI (configured for
+ *   2x Retina backing density) to 96 so Win32/CEF UIs do not render at 150%+ on 1x.
+ * - True HiDPI display (mainDisplayIsHiDPI == YES) with effectiveRetina == 1:
+ *   preserves rawDpi untouched (e.g. 144 stays 144).
+ * - Container RetinaMode="N" (containerRetina == 0): never modifies user-configured DPI. */
+__attribute__((visibility("default")))
+uint32_t vulmet_adjusted_logpixels_for_display(uint32_t rawDpi,
+                                               int containerRetina,
+                                               int effectiveRetina,
+                                               BOOL overrideActive,
+                                               BOOL mainDisplayIsHiDPI) {
+    if (containerRetina != 1 || rawDpi < 144u) {
+        return rawDpi;
+    }
+    if (overrideActive && effectiveRetina == 0) {
+        return 96u;
+    }
+    if (effectiveRetina == 1 && !mainDisplayIsHiDPI) {
+        return 96u;
+    }
+    return rawDpi;
+}
+
+/* Adjusts win32u.so's volatile per-source display-cache "Dpi" value (read by
+ * _update_display_cache_from_registry for GetDpiForMonitor / _monitor_dpi_from_rect):
+ * applies the same 1x / RetinaMode=N fallback, and if a long-lived explorer.exe started
+ * on 1x (writing stale Dpi=96) before a mid-session 1x -> 2x switch, reconciles it with
+ * this process's live 2x LogPixels (>= 144) without overriding a real user 96-DPI prefix. */
+__attribute__((visibility("default")))
+uint32_t vulmet_adjusted_monitor_dpi_for_display(uint32_t rawMonitorDpi,
+                                                 uint32_t processLogPixels,
+                                                 int containerRetina,
+                                                 int effectiveRetina,
+                                                 BOOL overrideActive,
+                                                 BOOL mainDisplayIsHiDPI) {
+    uint32_t adj = vulmet_adjusted_logpixels_for_display(rawMonitorDpi,
+                                                         containerRetina,
+                                                         effectiveRetina,
+                                                         overrideActive,
+                                                         mainDisplayIsHiDPI);
+    if (adj == 96u && containerRetina == 1 && effectiveRetina == 1 &&
+        mainDisplayIsHiDPI && processLogPixels >= 144u) {
+        return processLogPixels;
+    }
+    return adj;
+}
+
 __attribute__((visibility("default")))
 uint32_t vulmet_adjusted_logpixels_for_override(uint32_t rawDpi,
                                                 int containerRetina,
                                                 int effectiveRetina,
                                                 BOOL overrideActive) {
-    if (overrideActive && containerRetina == 1 && effectiveRetina == 0 && rawDpi >= 144u) {
-        return 96u;
-    }
-    return rawDpi;
+    return vulmet_adjusted_logpixels_for_display(rawDpi, containerRetina,
+                                                 effectiveRetina, overrideActive, YES);
 }
 
 static uintptr_t hooked_winemac_NtUserCallHwndParam(void *hwnd, intptr_t param, uint32_t code) {
@@ -2151,34 +2224,70 @@ static int32_t hooked_win32u_NtQueryValueKey(void *key_handle,
     size_t vlen = value_name ? (value_name->Length / 2) : 0;
 
     BOOL isLogPixels = (vbuf && utf16_equals_ascii_ci(vbuf, vlen, "LogPixels"));
+    BOOL isMonitorDpi = (vbuf && utf16_equals_ascii_ci(vbuf, vlen, "Dpi"));
     BOOL isSingleDevMode = (vbuf && (utf16_equals_ascii_ci(vbuf, vlen, "Current") ||
                                      utf16_equals_ascii_ci(vbuf, vlen, "Physical") ||
                                      utf16_equals_ascii_ci(vbuf, vlen, "Registry")));
     BOOL isModesArray = (vbuf && utf16_equals_ascii_ci(vbuf, vlen, "Modes"));
     BOOL isRcWork = (vlen == 0 && is_rcwork_handle(key_handle));
 
-    if (!isLogPixels && !isSingleDevMode && !isModesArray && !isRcWork) {
+    if (!isLogPixels && !isMonitorDpi && !isSingleDevMode && !isModesArray && !isRcWork) {
         return st;
     }
 
     if (!g_retinaResolved) {
         resolve_retina_from_hkcu_if_needed();
     }
-    if (!g_retinaResolved || g_effectiveRetina != 0) {
+    if (!g_retinaResolved) {
         return st;
     }
 
     vulmet_kv_partial_t *kv = (vulmet_kv_partial_t *)info;
 
-    if (isLogPixels && kv->Type == VULMET_REG_DWORD && kv->DataLength == 4) {
+    /* Handle LogPixels (read by _sysparams_init for _system_dpi / GetDpiForSystem /
+     * GetDeviceCaps(LOGPIXELSX/Y) and by _font_init) as well as volatile display-cache
+     * "Dpi" (read by _update_display_cache_from_registry for GetDpiForMonitor).
+     * Runs before the g_effectiveRetina != 0 guard so RetinaMode="Y" processes on a
+     * live 1x non-HiDPI display also fall back from >=144 DPI to 96 DPI. */
+    if ((isLogPixels || isMonitorDpi) && kv->Type == VULMET_REG_DWORD && kv->DataLength == 4) {
         uint32_t dpi = 0;
         memcpy(&dpi, kv->Data, 4);
-        uint32_t adj = vulmet_adjusted_logpixels_for_override(dpi, g_containerRetina,
-                                                              g_effectiveRetina, g_retinaOverrideActive);
+        /* Fail-safe to YES so an unreadable display mode never downgrades DPI. */
+        BOOL mainIsHiDPI = YES;
+        if (g_containerRetina == 1 && g_effectiveRetina == 1) {
+            (void)query_main_display_is_hidpi(&mainIsHiDPI);
+        }
+        uint32_t adj = dpi;
+        if (isLogPixels) {
+            adj = vulmet_adjusted_logpixels_for_display(dpi, g_containerRetina,
+                                                        g_effectiveRetina,
+                                                        g_retinaOverrideActive,
+                                                        mainIsHiDPI);
+            if (adj > 0u) {
+                __atomic_store_n(&g_processEffectiveLogPixels, adj, __ATOMIC_RELAXED);
+            }
+        } else {
+            uint32_t procLogPixels = __atomic_load_n(&g_processEffectiveLogPixels, __ATOMIC_RELAXED);
+            adj = vulmet_adjusted_monitor_dpi_for_display(dpi, procLogPixels,
+                                                          g_containerRetina,
+                                                          g_effectiveRetina,
+                                                          g_retinaOverrideActive,
+                                                          mainIsHiDPI);
+        }
         if (adj != dpi) {
             memcpy(kv->Data, &adj, 4);
-            shim_log("per-process logicalScale LogPixels adjusted %u -> %u", dpi, adj);
+            if (shim_should_log_event()) {
+                shim_log("%s %s adjusted %u -> %u (containerRetina=%d effectiveRetina=%d override=%d mainHiDPI=%d)",
+                         (g_retinaOverrideActive && g_effectiveRetina == 0) ? "per-process logicalScale" : "display-density",
+                         isLogPixels ? "LogPixels" : "display-cache Dpi",
+                         dpi, adj, g_containerRetina, g_effectiveRetina,
+                         g_retinaOverrideActive ? 1 : 0, mainIsHiDPI ? 1 : 0);
+            }
         }
+        return st;
+    }
+
+    if (g_effectiveRetina != 0) {
         return st;
     }
 

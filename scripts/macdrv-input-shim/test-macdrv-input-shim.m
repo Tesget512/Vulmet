@@ -22,6 +22,8 @@
 typedef BOOL (*scale_devmode_fn)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, BOOL);
 typedef BOOL (*scale_rcwork_fn)(int32_t[4], uint32_t, uint32_t, uint32_t, uint32_t, BOOL);
 typedef uint32_t (*adj_logpixels_fn)(uint32_t, int, int, BOOL);
+typedef uint32_t (*adj_logpixels_display_fn)(uint32_t, int, int, BOOL, BOOL);
+typedef uint32_t (*adj_monitor_dpi_display_fn)(uint32_t, uint32_t, int, int, BOOL, BOOL);
 typedef CGRect (*clamp_window_frame_fn)(CGRect, CGRect, CGRect, CGFloat, CGFloat, BOOL, BOOL);
 typedef BOOL (*is_decorated_windowed_fn)(BOOL, BOOL, BOOL, uint32_t);
 typedef BOOL (*display_mode_is_hidpi_fn)(uint32_t, uint32_t, uint32_t, uint32_t);
@@ -315,9 +317,13 @@ int main(void) {
         scale_devmode_fn scaleDevMode = (scale_devmode_fn)dlsym(RTLD_DEFAULT, "vulmet_scale_devmode_if_retina_oversized");
         scale_rcwork_fn scaleRcWork = (scale_rcwork_fn)dlsym(RTLD_DEFAULT, "vulmet_scale_rcwork_if_retina_oversized");
         adj_logpixels_fn adjLogPixels = (adj_logpixels_fn)dlsym(RTLD_DEFAULT, "vulmet_adjusted_logpixels_for_override");
+        adj_logpixels_display_fn adjLogPixelsDisp = (adj_logpixels_display_fn)dlsym(RTLD_DEFAULT, "vulmet_adjusted_logpixels_for_display");
+        adj_monitor_dpi_display_fn adjMonitorDpiDisp = (adj_monitor_dpi_display_fn)dlsym(RTLD_DEFAULT, "vulmet_adjusted_monitor_dpi_for_display");
         clamp_window_frame_fn clampFrame = (clamp_window_frame_fn)dlsym(RTLD_DEFAULT, "vulmet_clamp_window_frame_for_logical_screen");
         is_decorated_windowed_fn isDecoratedWindowed = (is_decorated_windowed_fn)dlsym(RTLD_DEFAULT, "vulmet_window_is_decorated_windowed");
-        check_cond(scaleDevMode != NULL && scaleRcWork != NULL && adjLogPixels != NULL && clampFrame != NULL && isDecoratedWindowed != NULL,
+        check_cond(scaleDevMode != NULL && scaleRcWork != NULL && adjLogPixels != NULL &&
+                   adjLogPixelsDisp != NULL && adjMonitorDpiDisp != NULL &&
+                   clampFrame != NULL && isDecoratedWindowed != NULL,
                    "retina_override_helpers_exported", "expected helper symbols from libvulmet_macdrv_input.dylib");
 
         if (scaleDevMode && scaleRcWork && adjLogPixels && clampFrame) {
@@ -419,6 +425,49 @@ int main(void) {
                        adjLogPixels(144, 1, 1, NO) == 144 &&
                        adjLogPixels(144, 0, 0, NO) == 144,
                        "logpixels_per_process_override_semantics", "unexpected LogPixels adjustment");
+
+            if (adjLogPixelsDisp && adjMonitorDpiDisp) {
+                /* 1x non-HiDPI + RetinaMode=Y container drops >=144 -> 96 (matching 100% DPI),
+                 * while leaving <144 (e.g. 96, 120) untouched. */
+                check_cond(adjLogPixelsDisp(144, 1, 1, NO, NO) == 96 &&
+                           adjLogPixelsDisp(192, 1, 1, NO, NO) == 96 &&
+                           adjLogPixelsDisp(120, 1, 1, NO, NO) == 120 &&
+                           adjLogPixelsDisp(96, 1, 1, NO, NO) == 96 &&
+                           adjLogPixelsDisp(144, 1, 1, YES, NO) == 96,
+                           "logpixels_1x_non_hidpi_retina_y_drops_to_96",
+                           "expected 1x non-HiDPI + RetinaMode=Y to fall back >=144 -> 96");
+
+                /* True 2x HiDPI + RetinaMode=Y preserves 144 / 192 untouched. */
+                check_cond(adjLogPixelsDisp(144, 1, 1, NO, YES) == 144 &&
+                           adjLogPixelsDisp(192, 1, 1, NO, YES) == 192 &&
+                           adjLogPixelsDisp(96, 1, 1, NO, YES) == 96 &&
+                           adjLogPixelsDisp(144, 1, 1, YES, YES) == 144,
+                           "logpixels_2x_hidpi_retina_y_preserves_144",
+                           "expected true 2x HiDPI + RetinaMode=Y to preserve 144/192");
+
+                /* RetinaMode=N container NEVER interferes with user-configured LogPixels on 1x or 2x. */
+                check_cond(adjLogPixelsDisp(144, 0, 0, NO, NO) == 144 &&
+                           adjLogPixelsDisp(192, 0, 0, NO, NO) == 192 &&
+                           adjLogPixelsDisp(144, 0, 0, NO, YES) == 144 &&
+                           adjLogPixelsDisp(144, 0, 1, YES, NO) == 144 &&
+                           adjLogPixelsDisp(144, 1, 0, YES, YES) == 96 &&
+                           adjLogPixelsDisp(144, 1, 0, YES, NO) == 96,
+                           "logpixels_retina_n_container_untouched_and_override_preserved",
+                           "RetinaMode=N container custom DPI must stay untouched and AppDefaults override must work");
+
+                /* Display-cache "Dpi" (used by GetDpiForMonitor) tracks live 1x/2x transitions:
+                 * - 2x -> 1x: stale Dpi=144 drops to 96.
+                 * - 1x -> 2x: stale Dpi=96 reconciles to processLogPixels=144 on 2x, while
+                 *   preserving genuine 96-DPI prefix (processLogPixels=96) and RetinaMode=N containers. */
+                check_cond(adjMonitorDpiDisp(144, 96, 1, 1, NO, NO) == 96 &&
+                           adjMonitorDpiDisp(96, 144, 1, 1, NO, YES) == 144 &&
+                           adjMonitorDpiDisp(96, 96, 1, 1, NO, YES) == 96 &&
+                           adjMonitorDpiDisp(144, 144, 1, 1, NO, YES) == 144 &&
+                           adjMonitorDpiDisp(144, 144, 0, 0, NO, NO) == 144 &&
+                           adjMonitorDpiDisp(144, 96, 1, 0, YES, YES) == 96,
+                           "monitor_dpi_cache_1x_2x_reconciliation",
+                           "unexpected display-cache Dpi adjustment across 1x/2x or RetinaMode=N");
+            }
 
             /* Window frame clamping on 1680x945 logical screen (30pt menu bar, 67pt Dock -> visibleFrame 1680x848). */
             CGRect scr = CGRectMake(0, 0, 1680, 945);
