@@ -132,17 +132,17 @@ if [ -n "${RELEASE_VERSION:-}" ]; then
 else
   if DESCR=$(git -C "$REPO_ROOT" describe --tags --match 'v*' --dirty 2>/dev/null); then
     case "$DESCR" in
-      *-*) VER="v0.5.3-preview-${SHORT_SHA}" ;;
+      *-*) VER="v0.5.4-preview-${SHORT_SHA}" ;;
       *) VER="$DESCR" ;;
     esac
   else
-    VER="v0.5.3-preview-${SHORT_SHA}"
+    VER="v0.5.4-preview-${SHORT_SHA}"
   fi
 fi
 VER_SAFE=$(printf "%s" "$VER" | tr '/' '_')
 SHORT_VER=$(printf "%s" "$VER" | sed 's/^v//' | cut -d'-' -f1)
 case "$SHORT_VER" in
-  ''|*[!0-9.]*) SHORT_VER="0.5.3" ;;
+  ''|*[!0-9.]*) SHORT_VER="0.5.4" ;;
 esac
 case "$COMMIT_COUNT" in
   ''|*[!0-9]*) COMMIT_COUNT="1" ;;

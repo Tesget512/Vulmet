@@ -18,9 +18,9 @@ Vulmet 以 **WineCX Rebased**（默认启用 `WINEMSYNC=1`）和**双原生 Mesa
 - **双原生 Mesa Vulkan 后端**：
   - **AMD AccelVK（`v0.2.3`，默认 `WINEMSYNC=1`）**：基于 `IOAccelerator` 的纯用户态 Vulkan 1.4（`Mesa RADV + ACO`，零 `Metal.framework`），搭配内置 `vkd3d-proton-v3.2-vulmet.2` 与上游 `DXVK`。
   - **NVIDIA NVK（`Beta`）**：对齐 `HighDelay/nvidia-macos-driver-nvk` 与 `yaagl-nvk`，支持 `/Library/GPUBundles/nvmtl/wine` 与 IORegistry（`NVAccel`/`NVRM`）双层就绪探测、可选纯用户态 `wine-nvk-provider-*.tar.gz` 拉取与 `SHA256SUMS` 校验、跨后端 DLL / `NGXCore` 自动清理、NVK 原生 HUD、版本门禁 DLSS Super Resolution，且 `Vulmet.app` 零内嵌非 GPL 二进制。
-- **内置开源伴生组件栈**：随包集成 **`MangoHud-macOS v0.1.3-macos`**（实时热更新、非游戏进程默认黑名单、小 Swapchain 过滤、NVIDIA `NVAccel` 遥测与不可用传感器隐藏保护）、**`MacDrvInputShim v1.3.0`**（单应用独立 HiDPI `RetinaMode`、窗口/无边框防溢出约束、相对鼠标修复）与 **`AMDShim v1.0.1`**（开源 AGS/ADL2 兼容垫片）。
+- **内置开源伴生组件栈**：随包集成 **`MangoHud-macOS v0.1.3-macos`**（实时热更新、非游戏进程默认黑名单、小 Swapchain 过滤、NVIDIA `NVAccel` 遥测与不可用传感器隐藏保护）、**`MacDrvInputShim v1.4.0`**（1x 非 HiDPI 防误翻倍与 1x/2x 动态 Retina/DPI 同步、单应用独立 HiDPI `RetinaMode`、窗口/无边框防溢出约束、相对鼠标修复）与 **`AMDShim v1.0.1`**（开源 AGS/ADL2 兼容垫片）。
 - **已安装组件自动更新提醒**：启动后在后台按 12 小时节流静默检查已安装的 Wine 引擎（`WineCX Rebased`、`Gcenx Wine`）、`AccelVK`、翻译层（`vkd3d-proton`、`DXVK`、`DXMT`）以及已安装或匹配硬件的 `NVIDIA NVK` 上游新版（统一复用 GitHub CDN 加速/镜像回退与 `ETag`/`304` 零配额校验），提供非侵入式徽标/横幅提示、跳过指定版本与 SHA-256 校验一键更新。
-- **容器与交互体验增强**：关联 `Retina + DPI` 预设、按本机 GPU 自适应的图形层排序、多盘符 Steam 扫描与独立冷启动生命周期追踪及 Steam IPC 转发、`winecfg` 动态 UTF-8 本地化、4 域 macOS 系统代理同步，以及 `vulmet-cli` 自动化控制。
+- **容器与交互体验增强**：关联 `Retina + DPI` 预设及按主屏 HiDPI 状态门控的 `.auto` Steam 界面缩放、按本机 GPU 自适应的图形层排序、多盘符 Steam 扫描与独立冷启动生命周期追踪及 Steam IPC 转发、`winecfg` 动态 UTF-8 本地化、4 域 macOS 系统代理同步，以及 `vulmet-cli` 自动化控制。
 - **中文字体与桌面软件适配**：零冗余 `.ttc` 中文字体管线与 Visual Novel / Galgame 字体替换、原生静默运行库安装器，以及 Electron / Chromium 软件渲染回退。
 
 ## 图形后端
@@ -39,7 +39,7 @@ Vulmet 以 **WineCX Rebased**（默认启用 `WINEMSYNC=1`）和**双原生 Mesa
 | 组件 | 版本 | 许可证 | 作用与隔离边界 |
 |---|---|---|---|
 | **MangoHud-macOS** | `v0.1.3-macos` | `MIT` | AccelVK 下的实时热更新 Vulkan 性能浮层，支持宿主机遥测 1:1 预览、非游戏进程默认黑名单、小 Swapchain 过滤、NVIDIA `NVAccel` 遥测与不可用传感器隐藏保护、零 `Metal.framework` 链接与 `RTLD_NOW` 隔离（NVIDIA NVK 下默认跳过并改用 `WINE_NVK_HUD`）。 |
-| **MacDrvInputShim** | `v1.3.0` | `LGPL-2.1-or-later` | 单应用独立 HiDPI `RetinaMode`、逻辑窗口/无边框防溢出约束与锁定/相对鼠标指针修复（NVIDIA NVK 下支持独立开关便于排障）。 |
+| **MacDrvInputShim** | `v1.4.0` | `LGPL-2.1-or-later` | 1x 非 HiDPI 防误翻倍、1x/2x 动态 Retina 与 96 DPI 回落同步、单应用独立 HiDPI `RetinaMode`、逻辑窗口/无边框防溢出约束与锁定/相对鼠标指针修复（NVIDIA NVK 下支持独立开关便于排障）。 |
 | **AMDShim** | `v1.0.1` | `LGPL-2.1-or-later` | 面向 AMD AccelVK 容器的开源 `amd_ags_x64.dll` 与 `atiadlxx.dll` / `atiadlxy.dll` 兼容垫片（严禁注入 NVIDIA NVK 容器）。 |
 | **vkd3d-proton（补丁版）** | `v3.2-vulmet.2` | `LGPL-2.1-or-later` | AccelVK 内置 DX12 转 Vulkan 层，支持 `allow_fl_without_sparse` 与 `emulate_tiled_resources`。 |
 
@@ -79,7 +79,7 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --install
 ```
 
-如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.5.3`。
+如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.5.4`。
 
 ### 性能浮层（MangoHud-macOS、NVK 原生 HUD 与 Metal HUD）
 
@@ -111,7 +111,7 @@ Vulmet 在打包时内置 x86_64 **`MangoHud-macOS v0.1.3-macos`** Vulkan Layer�
 | `--out-dir <dir>` | 指定打包产物及 `.zip` / `.sha256` 的输出目录（默认 `./dist`）。 |
 | `--candidate <label>` | 生成并行测试的候选版包（`Vulmet (<label>).app`），使用独立候选 Bundle ID。 |
 | `--keep-dist-app` | 执行 `--install` 后保留 `dist/Vulmet.app`，不自动清理。 |
-| `RELEASE_VERSION=<tag>` | 显式指定 `Info.plist` 版本元数据与 `.zip` / `.sha256` 发布归档命名（例如 `RELEASE_VERSION=v0.5.3`）。 |
+| `RELEASE_VERSION=<tag>` | 显式指定 `Info.plist` 版本元数据与 `.zip` / `.sha256` 发布归档命名（例如 `RELEASE_VERSION=v0.5.4`）。 |
 | `MANGOHUD_LAYER_DIR` / `MANGOHUD_LICENSE` | 指定自定义 `MangoHud-macOS` `explicit_layer.d` 目录及对应 MIT 许可文件。 |
 
 ## 关联项目与许可证
