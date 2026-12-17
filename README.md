@@ -78,9 +78,9 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --install
 ```
 
-To set an explicit version tag for `.app` metadata and `.zip` output, prepend `RELEASE_VERSION=v0.5.0`.
+To set an explicit version tag for `.app` metadata and `.zip` output, prepend `RELEASE_VERSION=v0.5.1`.
 
-### Performance HUD (MangoHud-macOS & NVK Native HUD)
+### Performance HUD (MangoHud-macOS, NVK Native HUD & Metal HUD)
 
 Vulmet bundles the x86_64 **`MangoHud-macOS v0.1.2-macos`** Vulkan layer at app-build time; the compiled dylib is not committed to this repository. By default, `scripts/build-app.sh` reads `../MangoHud-macOS/dist/MangoHud-macos-layer/explicit_layer.d/`. Override with `MANGOHUD_LAYER_DIR` and `MANGOHUD_LICENSE` when packaging from a custom location.
 
@@ -88,13 +88,15 @@ On **AccelVK**, Settings > Performance HUD lets you toggle **Show in Game** live
 
 On **NVIDIA NVK (Beta)**, `MangoHud-macOS` is automatically skipped to avoid AMD telemetry or Vulkan layer conflicts; use the built-in **NVK Native HUD** toggle (`WINE_NVK_HUD` / `NVK_HUD`, or `--nvk-hud` / `--no-nvk-hud` in `vulmet-cli`) instead.
 
+On **Metal-presented fallback backends** (**`D3DMetal-x86`**, **`DXMT`**, **`DXVK-macOS`**, and **`WineD3D`**), Vulmet uniformly supports macOS's native **Metal Performance HUD** (`MTL_HUD_ENABLED=1`) at both the container and per-app levels (as well as `--metal-hud` / `--no-metal-hud` in `vulmet-cli`), while strictly stripping `MTL_HUD_ENABLED` on `AccelVK` and `NVIDIA NVK` and preventing `MangoHud-macOS` or `WINE_NVK_HUD` leakage.
+
 ### CLI Control & Automation Debugging
 
 `Vulmet.app` ships a signed headless CLI controller at `/Applications/Vulmet.app/Contents/MacOS/vulmet-cli` alongside GUI automation hooks:
 
 - **Workspace & Library**: `vulmet-cli version [--json]`, `vulmet-cli status [--json]`, `vulmet-cli doctor [--json]`, `vulmet-cli library list [--json]`, `vulmet-cli library show <query> [--json]`
 - **Container & Runtime Control**: `vulmet-cli prefix list|ps|kill|sync-gpu <prefix>`, `vulmet-cli runtime prepare [--accelvk-dir <dir>] [--dll-overlay-dir <dir>]`, `vulmet-cli env <query-or-prefix> [flags] [--format shell|json]`
-- **Headless Launch & Backend Controls**: `vulmet-cli launch <query> [options]` and `vulmet-cli exec --prefix <name-or-path> --exe <path> [options] [-- args...]` supporting `--backend <accelvk|nvidia-nvk|...>`, `--nvk-dir <dir>`, `--nvk-hud` / `--no-nvk-hud`, `--nvk-dlss` / `--no-nvk-dlss`, `--no-macdrv-input-shim`, `--log-dir`, `--frame-prof`, `--perf-stats`, `--wsi-stats`, `--info-log`, `--wsi-dump-dir`, `--wsi-dump-trigger`, `--dll-overlay-dir`, `--virtual-gamepad <off|all|xinput13|xinput14>`, `--ensure-steam-host`, `--telemetry-csv`, `--circuit-breaker`, and `--timeout`
+- **Headless Launch & Backend Controls**: `vulmet-cli launch <query> [options]` and `vulmet-cli exec --prefix <name-or-path> --exe <path> [options] [-- args...]` supporting `--backend <accelvk|nvidia-nvk|...>`, `--nvk-dir <dir>`, `--nvk-hud` / `--no-nvk-hud`, `--nvk-dlss` / `--no-nvk-dlss`, `--no-macdrv-input-shim`, `--metal-hud` / `--no-metal-hud`, `--log-dir`, `--frame-prof`, `--perf-stats`, `--wsi-stats`, `--info-log`, `--wsi-dump-dir`, `--wsi-dump-trigger`, `--dll-overlay-dir`, `--virtual-gamepad <off|all|xinput13|xinput14>`, `--ensure-steam-host`, `--telemetry-csv`, `--circuit-breaker`, and `--timeout`
 - **Virtual Gamepad Automation**: `vulmet-cli gamepad status|reset|press|hold|stick` (using bundled `"Wine builtin DLL"`-stamped `xinput1_3`/`xinput1_4`/`xinput9_1_0` DLLs from `scripts/virtual-gamepad/`, zero game-folder invasion; see [docs/AUTOMATION_DEBUGGING.md](docs/AUTOMATION_DEBUGGING.md))
 - **GPU Telemetry, Frame Capture & Cache**: `vulmet-cli telemetry [--interval <s>] [--count <n>] [--csv <path>] [--circuit-breaker] [--json]`, `vulmet-cli capture --dump-dir <dir> --trigger <path> --out <png> [--10bit]`, `vulmet-cli cache inspect|prune-corrupt [--since <epoch>] [--until <epoch>] [--dry-run] [--json]`
 - **GUI Automation Env Vars**: `VULMET_AUTOLAUNCH_TARGET=<uuid|appID|title|steam>`, `VULMET_SESSION_LOG_FILE=<path>` / `VULMET_SESSION_LOG_DIR=<dir>`, `VULMET_LAUNCH_EXTRA_ARGS="<args>"`, `VULMET_AUTO_QUIT_ON_EXIT=1`
@@ -108,7 +110,7 @@ On **NVIDIA NVK (Beta)**, `MangoHud-macOS` is automatically skipped to avoid AMD
 | `--out-dir <dir>` | Output directory for build artifacts and release `.zip` / `.sha256` archives (default: `./dist`). |
 | `--candidate <label>` | Build a side-by-side candidate bundle (`Vulmet (<label>).app`) with an isolated candidate Bundle ID. |
 | `--keep-dist-app` | Retain `dist/Vulmet.app` after `--install` instead of removing it. |
-| `RELEASE_VERSION=<tag>` | Set the explicit version tag for `Info.plist` metadata and release `.zip` / `.sha256` naming (for example `RELEASE_VERSION=v0.5.0`). |
+| `RELEASE_VERSION=<tag>` | Set the explicit version tag for `Info.plist` metadata and release `.zip` / `.sha256` naming (for example `RELEASE_VERSION=v0.5.1`). |
 | `MANGOHUD_LAYER_DIR` / `MANGOHUD_LICENSE` | Point to a custom `MangoHud-macOS` `explicit_layer.d` directory and matching MIT license file. |
 
 ## Ecosystem & Licensing

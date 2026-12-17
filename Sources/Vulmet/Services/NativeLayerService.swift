@@ -255,7 +255,7 @@ extension BackendService {
             DownloadSourceResolver.applyNoCachePolicy(to: cfg)
             cfg.httpAdditionalHeaders = [
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "Vulmet/0.5.0",
+                "User-Agent": "Vulmet/0.5.1",
             ]
             switch mode {
             case .system:
@@ -276,7 +276,7 @@ extension BackendService {
                 timeout: timeout,
                 additionalHeaders: [
                     "Accept": "application/vnd.github+json",
-                    "User-Agent": "Vulmet/0.5.0",
+                    "User-Agent": "Vulmet/0.5.1",
                 ]
             )
             let (data, response) = try await session.data(for: request)

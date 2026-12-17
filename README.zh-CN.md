@@ -78,9 +78,9 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools PATH="/usr/bin:/bin:/usr/sbin:
   ./scripts/build-app.sh --install
 ```
 
-如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.5.0`。
+如需显式指定 `.app` 版本号与 `.zip` 产物名，可在命令前添加 `RELEASE_VERSION=v0.5.1`。
 
-### 性能浮层（MangoHud-macOS 与 NVK 原生 HUD）
+### 性能浮层（MangoHud-macOS、NVK 原生 HUD 与 Metal HUD）
 
 Vulmet 在打包时内置 x86_64 **`MangoHud-macOS v0.1.2-macos`** Vulkan Layer；编译后的 dylib 不存入本仓库。默认从 `../MangoHud-macOS/dist/MangoHud-macos-layer/explicit_layer.d/` 读取，构建时可通过 `MANGOHUD_LAYER_DIR` 与 `MANGOHUD_LICENSE` 指定自定义来源。
 
@@ -88,13 +88,15 @@ Vulmet 在打包时内置 x86_64 **`MangoHud-macOS v0.1.2-macos`** Vulkan Layer�
 
 在 **NVIDIA NVK（Beta）** 下，系统默认跳过 `MangoHud-macOS` 以避免 AMD 遥测或 Vulkan Layer 冲突，请直接使用内置的 **NVK 原生 HUD** 开关（`WINE_NVK_HUD` / `NVK_HUD`，或在 `vulmet-cli` 中使用 `--nvk-hud` / `--no-nvk-hud`）。
 
+在 **Metal 呈现回退后端**（**`D3DMetal-x86`**、**`DXMT`**、**`DXVK-macOS`** 与 **`WineD3D`**）下，Vulmet 统一支持 macOS 原生 **Metal 性能浮层**（`MTL_HUD_ENABLED=1`），支持容器级与单应用级双语开关（以及 `vulmet-cli` 的 `--metal-hud` / `--no-metal-hud`），并在 `AccelVK` 与 `NVIDIA NVK` 下严格剥离 `MTL_HUD_ENABLED`，同时避免 `MangoHud-macOS` 或 `WINE_NVK_HUD` 串流。
+
 ### CLI 控制与自动化测试调试接口
 
 `Vulmet.app` 内置签名命令行控制器 `/Applications/Vulmet.app/Contents/MacOS/vulmet-cli`，同时为 GUI 提供自动化调试环境变量钩子：
 
 - **工作区与库查询**：`vulmet-cli version [--json]`、`vulmet-cli status [--json]`、`vulmet-cli doctor [--json]`、`vulmet-cli library list [--json]`、`vulmet-cli library show <query> [--json]`
 - **容器与运行时控制**：`vulmet-cli prefix list|ps|kill|sync-gpu <prefix>`、`vulmet-cli runtime prepare [--accelvk-dir <dir>] [--dll-overlay-dir <dir>]`、`vulmet-cli env <query-or-prefix> [flags] [--format shell|json]`
-- **无头启动与后端控制**：`vulmet-cli launch <query> [options]` 与 `vulmet-cli exec --prefix <name-or-path> --exe <path> [options] [-- args...]`，支持 `--backend <accelvk|nvidia-nvk|...>`、`--nvk-dir <dir>`、`--nvk-hud` / `--no-nvk-hud`、`--nvk-dlss` / `--no-nvk-dlss`、`--no-macdrv-input-shim`、`--log-dir`、`--frame-prof`、`--perf-stats`、`--wsi-stats`、`--info-log`、`--wsi-dump-dir`、`--wsi-dump-trigger`、`--dll-overlay-dir`、`--virtual-gamepad <off|all|xinput13|xinput14>`、`--ensure-steam-host`、`--telemetry-csv`、`--circuit-breaker` 与 `--timeout`
+- **无头启动与后端控制**：`vulmet-cli launch <query> [options]` 与 `vulmet-cli exec --prefix <name-or-path> --exe <path> [options] [-- args...]`，支持 `--backend <accelvk|nvidia-nvk|...>`、`--nvk-dir <dir>`、`--nvk-hud` / `--no-nvk-hud`、`--nvk-dlss` / `--no-nvk-dlss`、`--no-macdrv-input-shim`、`--metal-hud` / `--no-metal-hud`、`--log-dir`、`--frame-prof`、`--perf-stats`、`--wsi-stats`、`--info-log`、`--wsi-dump-dir`、`--wsi-dump-trigger`、`--dll-overlay-dir`、`--virtual-gamepad <off|all|xinput13|xinput14>`、`--ensure-steam-host`、`--telemetry-csv`、`--circuit-breaker` 与 `--timeout`
 - **自动化虚拟手柄工具**：`vulmet-cli gamepad status|reset|press|hold|stick`（内置编译自 `scripts/virtual-gamepad/` 且带 `"Wine builtin DLL"` 签名的 `xinput1_3`/`xinput1_4`/`xinput9_1_0` DLL，零侵入游戏与容器目录；详见 [docs/AUTOMATION_DEBUGGING.md](docs/AUTOMATION_DEBUGGING.md)）
 - **GPU 遥测、无损抓帧与缓存维护**：`vulmet-cli telemetry [--interval <s>] [--count <n>] [--csv <path>] [--circuit-breaker] [--json]`、`vulmet-cli capture --dump-dir <dir> --trigger <path> --out <png> [--10bit]`、`vulmet-cli cache inspect|prune-corrupt [--since <epoch>] [--until <epoch>] [--dry-run] [--json]`
 - **GUI 自动化调试环境变量**：`VULMET_AUTOLAUNCH_TARGET=<uuid|appID|title|steam>`、`VULMET_SESSION_LOG_FILE=<path>` / `VULMET_SESSION_LOG_DIR=<dir>`、`VULMET_LAUNCH_EXTRA_ARGS="<args>"`、`VULMET_AUTO_QUIT_ON_EXIT=1`
@@ -108,7 +110,7 @@ Vulmet 在打包时内置 x86_64 **`MangoHud-macOS v0.1.2-macos`** Vulkan Layer�
 | `--out-dir <dir>` | 指定打包产物及 `.zip` / `.sha256` 的输出目录（默认 `./dist`）。 |
 | `--candidate <label>` | 生成并行测试的候选版包（`Vulmet (<label>).app`），使用独立候选 Bundle ID。 |
 | `--keep-dist-app` | 执行 `--install` 后保留 `dist/Vulmet.app`，不自动清理。 |
-| `RELEASE_VERSION=<tag>` | 显式指定 `Info.plist` 版本元数据与 `.zip` / `.sha256` 发布归档命名（例如 `RELEASE_VERSION=v0.5.0`）。 |
+| `RELEASE_VERSION=<tag>` | 显式指定 `Info.plist` 版本元数据与 `.zip` / `.sha256` 发布归档命名（例如 `RELEASE_VERSION=v0.5.1`）。 |
 | `MANGOHUD_LAYER_DIR` / `MANGOHUD_LICENSE` | 指定自定义 `MangoHud-macOS` `explicit_layer.d` 目录及对应 MIT 许可文件。 |
 
 ## 关联项目与许可证
