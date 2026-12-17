@@ -263,6 +263,7 @@ final class BackendService: ObservableObject {
     @Published var layersState: ResourceState<[GraphicsLayerStatus]> = .loading
     @Published var layersDir: String = ""
     @Published var accelvkReleases: [GcenxRelease] = []
+    @Published var nvkReleases: [GcenxRelease] = []
     @Published var vkd3dReleases: [GcenxRelease] = []
     @Published var dxvkUpstreamReleases: [GcenxRelease] = []
     @Published var d3dMetalReleases: [GcenxRelease] = []
@@ -287,6 +288,9 @@ final class BackendService: ObservableObject {
     @Published var isRefreshing: Bool = false
     @Published var hasCachedStartupSnapshot: Bool = false
     @Published var rdnaDetection: AMDRDNADetection = AMDRDNADetection(isAMDRDNA: false)
+    @Published var nvidiaDetection: NVIDIADriverDetection = NVIDIADriverDetection()
+    @Published var nvkInspection: NVIDIANVKProviderInspection = NVIDIANVKProviderInspection(readiness: .providerMissing)
+    @Published var preferredDiscreteGPUVendor: String? = nil
     @Published var steamHostsStatus: SteamHostsStatus = SteamHostsStatus(detected: false, matchedCount: 0, sampleDomains: [], markerHint: nil)
     @Published var globalSteamAntiFlicker: Bool = VulmetDefaults.bool(
         forKey: VulmetDefaults.Keys.globalSteamAntiFlicker,
@@ -741,11 +745,20 @@ final class BackendService: ObservableObject {
         if !resolvedRuntimePath.isEmpty {
             set.insert("d3dmetal")
         }
+        if nvkInspection.isUsableForLaunch {
+            set.insert(GraphicsBackendKind.nvidiaNVK.rawValue)
+        } else {
+            set.remove(GraphicsBackendKind.nvidiaNVK.rawValue)
+        }
         return set
     }
 
     var isAccelVKInstalled: Bool {
         graphicsLayers.first(where: { $0.kind == ManagedLayerKind.accelvk.rawValue })?.installed == true
+    }
+
+    var isNVIDIANVKReady: Bool {
+        nvkInspection.isUsableForLaunch
     }
 
     var isAccelVKStackComplete: Bool {
@@ -765,25 +778,32 @@ final class BackendService: ObservableObject {
             hasAMDRDNA: rdnaDetection.isAMDRDNA,
             accelVKInstalled: isAccelVKInstalled,
             d3dMetalAvailable: isD3DMetalAvailable,
-            isElectron: isElectron
+            isElectron: isElectron,
+            hasNVIDIAGPU: nvidiaDetection.hasNVIDIAGPU,
+            nvidiaNVKReady: isNVIDIANVKReady,
+            preferredDiscreteVendor: preferredDiscreteGPUVendor
         )
         return GraphicsBackend(rawValue: kind.rawValue) ?? .wineNative
     }
 
     var containerRecords: [ContainerRecord] {
-        prefixes.map {
+        let defaultBackend = LayerCatalog.defaultGraphicsBackend(
+            hasAMDRDNA: rdnaDetection.isAMDRDNA,
+            accelVKInstalled: isAccelVKInstalled,
+            d3dMetalAvailable: isD3DMetalAvailable,
+            isElectron: false,
+            hasNVIDIAGPU: nvidiaDetection.hasNVIDIAGPU,
+            nvidiaNVKReady: isNVIDIANVKReady,
+            preferredDiscreteVendor: preferredDiscreteGPUVendor
+        )
+        return prefixes.map {
             ContainerRecord(
                 id: .wine($0.path),
                 name: $0.name,
                 path: $0.path,
                 kind: .wine,
                 ready: $0.initialized,
-                backend: LayerCatalog.defaultGraphicsBackend(
-                    hasAMDRDNA: rdnaDetection.isAMDRDNA,
-                    accelVKInstalled: isAccelVKInstalled,
-                    d3dMetalAvailable: isD3DMetalAvailable,
-                    isElectron: false
-                )
+                backend: $0.preferredGraphicsBackend ?? defaultBackend
             )
         }
     }
@@ -925,8 +945,22 @@ final class BackendService: ObservableObject {
                 )
                 let hasLocal = Self.checkManagedContainersOnDisk(prefixesRoot: prefixesRoot)
                 let rdna = HardwareProbe.detectAMDRDNAViaIOKit()
+                let hwReport = HardwareProbe.probeSystem()
+                let nvidia = hwReport.nvidia
+                let preferredVendor = HardwareProbe.preferredDiscreteGPUVendor(
+                    gpus: hwReport.gpus,
+                    rdna: rdna,
+                    nvidia: nvidia
+                )
+                let managedNVKRoot = supportDir
+                    .appendingPathComponent("Layers", isDirectory: true)
+                    .appendingPathComponent(NVIDIANVKPaths.managedLayerFolderName, isDirectory: true)
+                let nvk = NVIDIANVKProviderInspector.inspect(
+                    managedLayerRoot: managedNVKRoot,
+                    driverDetection: nvidia
+                )
                 let hosts = SteamCompat.inspectHostsFile()
-                return (discovered, hasLocal, rdna, hosts)
+                return (discovered, hasLocal, rdna, nvidia, nvk, preferredVendor, hosts)
             }.value
             guard let self else { return }
             if self.resolvedRuntimePath.isEmpty {
@@ -937,7 +971,10 @@ final class BackendService: ObservableObject {
             }
             self.hasLocalContainersOnDisk = startupProbe.1 || !self.prefixes.isEmpty
             self.rdnaDetection = startupProbe.2
-            self.steamHostsStatus = startupProbe.3
+            self.nvidiaDetection = startupProbe.3
+            self.nvkInspection = startupProbe.4
+            self.preferredDiscreteGPUVendor = startupProbe.5
+            self.steamHostsStatus = startupProbe.6
         }
     }
 
@@ -1147,9 +1184,29 @@ final class BackendService: ObservableObject {
         defer { isRefreshing = false }
         lastError = nil
         await discoverPathsAsync()
-        rdnaDetection = await Task.detached(priority: .utility) {
-            HardwareProbe.detectAMDRDNAViaIOKit()
+        let supportDir = vulmetSupportDir
+        let prevLatestNVKTag = nvkInspection.latestUpstreamTag
+        let hwProbe = await Task.detached(priority: .utility) {
+            let report = HardwareProbe.probeSystem()
+            let preferredVendor = HardwareProbe.preferredDiscreteGPUVendor(
+                gpus: report.gpus,
+                rdna: report.rdna,
+                nvidia: report.nvidia
+            )
+            let managedNVKRoot = supportDir
+                .appendingPathComponent("Layers", isDirectory: true)
+                .appendingPathComponent(NVIDIANVKPaths.managedLayerFolderName, isDirectory: true)
+            let nvk = NVIDIANVKProviderInspector.inspect(
+                managedLayerRoot: managedNVKRoot,
+                driverDetection: report.nvidia,
+                latestUpstreamTag: prevLatestNVKTag
+            )
+            return (report.rdna, report.nvidia, nvk, preferredVendor)
         }.value
+        rdnaDetection = hwProbe.0
+        nvidiaDetection = hwProbe.1
+        nvkInspection = hwProbe.2
+        preferredDiscreteGPUVendor = hwProbe.3
         steamHostsStatus = await Task.detached(priority: .utility) {
             SteamCompat.inspectHostsFile()
         }.value

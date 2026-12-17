@@ -162,7 +162,62 @@ extension BackendService {
             fm.fileExists(atPath: dir.appendingPathComponent("i386-windows/d3d11.dll").path)
         })
 
-        return [accelvk, vkd3d, dxvkUpstream, d3dMetal, legacyDXVK, legacyDXMT]
+        let managedNVKRoot = layersRoot.appendingPathComponent(NVIDIANVKPaths.managedLayerFolderName, isDirectory: true)
+        let hwReport = HardwareProbe.probeSystem()
+        let nvkInspect = NVIDIANVKProviderInspector.inspect(
+            managedLayerRoot: managedNVKRoot,
+            driverDetection: hwReport.nvidia
+        )
+        var nvkErrors: [String] = []
+        switch nvkInspect.readiness {
+        case .ready, .providerMissing:
+            break
+        case .driverNotLoaded:
+            nvkErrors.append("NVIDIA driver kext (NVAccel/NVRM) is not loaded in IORegistry.")
+        case .providerIncomplete(let missing):
+            nvkErrors.append("Missing NVK provider files: \(missing.joined(separator: ", "))")
+        }
+        let nvidiaNVKLayer = GraphicsLayerStatus(
+            kind: ManagedLayerKind.nvidiaNVK.rawValue,
+            label: ManagedLayerKind.nvidiaNVK.displayLabel,
+            repo: ManagedLayerKind.nvidiaNVK.githubRepo,
+            path: nvkInspect.rootPath,
+            installed: nvkInspect.isUsableForLaunch,
+            builtin: false,
+            version: nvkInspect.version,
+            installedAt: nil,
+            sourceUrl: NVIDIANVKPaths.upstreamReleasesURL,
+            hasI386: nvkInspect.has32BitDXVK,
+            errors: nvkErrors
+        )
+
+        return [accelvk, nvidiaNVKLayer, vkd3d, dxvkUpstream, d3dMetal, legacyDXVK, legacyDXMT]
+    }
+
+    func refreshNVIDIANVKStatus() async {
+        let supportDir = vulmetSupportDir
+        let prevTag = nvkInspection.latestUpstreamTag
+        let probed = await Task.detached(priority: .userInitiated) {
+            let report = HardwareProbe.probeSystem()
+            let preferredVendor = HardwareProbe.preferredDiscreteGPUVendor(
+                gpus: report.gpus,
+                rdna: report.rdna,
+                nvidia: report.nvidia
+            )
+            let managedNVKRoot = supportDir
+                .appendingPathComponent("Layers", isDirectory: true)
+                .appendingPathComponent(NVIDIANVKPaths.managedLayerFolderName, isDirectory: true)
+            let inspection = NVIDIANVKProviderInspector.inspect(
+                managedLayerRoot: managedNVKRoot,
+                driverDetection: report.nvidia,
+                latestUpstreamTag: prevTag
+            )
+            return (report.rdna, report.nvidia, inspection, preferredVendor)
+        }.value
+        rdnaDetection = probed.0
+        nvidiaDetection = probed.1
+        nvkInspection = probed.2
+        preferredDiscreteGPUVendor = probed.3
     }
 
     func installedLayerPath(for kind: ManagedLayerKind) -> String? {
@@ -622,9 +677,12 @@ extension BackendService {
             let releases = try await fetchGitHubReleasesNative(repo: kind.githubRepo, perPage: 8)
             let filtered = releases.compactMap { rel -> GcenxRelease? in
                 let matched = rel.assets.filter { asset in
-                    LayerCatalog.matchesArchiveAsset(kind: kind, assetName: asset.name)
-                        || asset.name.lowercased().hasSuffix(".sha256")
-                        || asset.name.lowercased().hasSuffix(".sha256sum")
+                    let low = asset.name.lowercased()
+                    return LayerCatalog.matchesArchiveAsset(kind: kind, assetName: asset.name)
+                        || low.hasSuffix(".sha256")
+                        || low.hasSuffix(".sha256sum")
+                        || low == "sha256sums"
+                        || low == "sha256sums.txt"
                 }
                 let hasPrimary = matched.contains { LayerCatalog.matchesArchiveAsset(kind: kind, assetName: $0.name) }
                 guard hasPrimary else { return nil }
@@ -638,6 +696,9 @@ extension BackendService {
             }
             switch kind {
             case .accelvk: accelvkReleases = filtered
+            case .nvidiaNVK:
+                nvkReleases = filtered
+                nvkInspection = nvkInspection.withLatestUpstreamTag(filtered.first?.tagName)
             case .vkd3dProton: vkd3dReleases = filtered
             case .dxvkUpstream: dxvkUpstreamReleases = filtered
             case .d3dmetal: d3dMetalReleases = filtered
@@ -1522,6 +1583,20 @@ extension BackendService {
         }
 
         let versionDir = kindRoot.appendingPathComponent(safeVer, isDirectory: true)
+        if kind == .nvidiaNVK {
+            let check = NVIDIANVKProviderInspector.inspectDirectory(
+                at: payloadRoot,
+                source: .managed,
+                explicitVersion: version,
+                driverDetection: NVIDIADriverDetection(hasNVIDIAGPU: true, nvAccelLoaded: true),
+                fileManager: fm
+            )
+            guard check.isDiskProviderValid else {
+                throw NSError(domain: "VulmetNVIDIANVK", code: 10, userInfo: [
+                    NSLocalizedDescriptionKey: "压缩包不是有效的 Wine NVK Provider（缺少关键文件：\(check.missingFiles.joined(separator: ", "))）。"
+                ])
+            }
+        }
         try? fm.removeItem(at: versionDir)
         try fm.copyItem(at: payloadRoot, to: versionDir)
         _ = runProcessSync(executable: "/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", versionDir.path], environment: [:], currentDirectory: nil)
@@ -1577,5 +1652,107 @@ extension BackendService {
             wineserverPath: wineserverPath,
             frameworksDir: frameworksDir
         )
+    }
+
+    nonisolated static func deployNVKDLLsSync(
+        prefixPath: String,
+        providerRoot: String,
+        enableD3D12: Bool = true,
+        enableDLSS: Bool = false,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> NVIDIANVKDeployResult {
+        try NVIDIANVKPrefixDeployment.deploy(
+            prefixPath: prefixPath,
+            providerRoot: providerRoot,
+            enableD3D12: enableD3D12,
+            enableDLSS: enableDLSS,
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        )
+    }
+
+    nonisolated static func restoreNVKPrefixSync(
+        prefixPath: String,
+        wineBinaryPath: String? = nil,
+        wineserverPath: String? = nil,
+        frameworksDir: String? = nil
+    ) throws -> NVIDIANVKRestoreResult {
+        try NVIDIANVKPrefixDeployment.restorePrefix(
+            at: prefixPath,
+            wineBinaryPath: wineBinaryPath,
+            wineserverPath: wineserverPath,
+            frameworksDir: frameworksDir
+        )
+    }
+
+    func applyContainerGraphicsBackend(prefixPath: String, backend: GraphicsBackendKind?) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            ContainerNVKPolicy.savePreferredBackend(backend, prefixPath: prefixPath)
+        }.value
+        await refreshPrefixes()
+        return true
+    }
+
+    func applyContainerNVKSettings(
+        prefixPath: String,
+        nativeHUD: Bool? = nil,
+        dlssEnabled: Bool? = nil,
+        macDrvInputShimEnabled: Bool? = nil
+    ) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            ContainerNVKPolicy.saveSettings(
+                nativeHUD: nativeHUD,
+                dlssEnabled: dlssEnabled,
+                macDrvInputShimEnabled: macDrvInputShimEnabled,
+                prefixPath: prefixPath
+            )
+        }.value
+        await refreshPrefixes()
+        return true
+    }
+
+    func deployNVKToPrefix(prefixPath: String) async -> Bool {
+        guard nvkInspection.isUsableForLaunch, let providerRoot = nvkInspection.rootPath else {
+            lastError = "NVIDIA NVK 尚未就绪（需要有效 Provider 与已加载的 NVAccel/NVRM 驱动）。"
+            return false
+        }
+        let engine = prefixSummary(forPath: prefixPath).flatMap { resolveEffectiveEngine(for: $0).engine }
+            ?? preferredWineEngine
+        let wineserver = engine.map { URL(fileURLWithPath: $0.wineRoot, isDirectory: true).appendingPathComponent("bin/wineserver").path }
+        let dlssWanted = ContainerNVKPolicy.readDLSSEnabled(prefixPath: prefixPath) && nvkInspection.supportsDLSS
+        let supportsD3D12 = nvkInspection.supportsD3D12
+        isInstallingLayer = true
+        defer { isInstallingLayer = false }
+        do {
+            let deployed = try await Task.detached(priority: .userInitiated) { () throws -> NVIDIANVKDeployResult in
+                if AccelVKPrefixDeployment.hasActiveDeployment(at: prefixPath) {
+                    _ = try AccelVKPrefixDeployment.restorePrefix(
+                        at: prefixPath,
+                        wineBinaryPath: engine?.runner,
+                        wineserverPath: wineserver,
+                        frameworksDir: engine?.frameworksDir
+                    )
+                }
+                return try Self.deployNVKDLLsSync(
+                    prefixPath: prefixPath,
+                    providerRoot: providerRoot,
+                    enableD3D12: supportsD3D12,
+                    enableDLSS: dlssWanted,
+                    wineBinaryPath: engine?.runner,
+                    wineserverPath: wineserver,
+                    frameworksDir: engine?.frameworksDir
+                )
+            }.value
+            appendConsole("[Vulmet NVK] Deployed \(deployed.deployedCount) DLL(s) into \(prefixPath) (d3d12=\(deployed.manifest.d3d12Deployed), dlss=\(deployed.manifest.dlssDeployed))")
+            await refreshPrefixes()
+            return true
+        } catch {
+            lastError = error.localizedDescription
+            appendConsole("[Vulmet NVK] Deploy failed: \(error.localizedDescription)")
+            return false
+        }
     }
 }

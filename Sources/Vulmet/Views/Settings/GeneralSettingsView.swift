@@ -95,6 +95,12 @@ struct GeneralSettingsView: View {
                             if service.rdnaDetection.isAMDRDNA {
                                 BadgeChip(text: "AMD RDNA", tint: .green)
                             }
+                            if service.nvidiaDetection.hasNVIDIAGPU {
+                                BadgeChip(
+                                    text: service.isNVIDIANVKReady ? "NVIDIA NVK (Beta)" : "NVIDIA GPU",
+                                    tint: service.isNVIDIANVKReady ? .green : .orange
+                                )
+                            }
                         }
                     }
 
@@ -115,6 +121,11 @@ struct GeneralSettingsView: View {
                                    let enBadge = stackSummary.enAccelVKVersionBadge {
                                     BadgeChip(text: l10n.t(zhBadge, enBadge), tint: .blue)
                                 }
+                            } else if service.isNVIDIANVKReady {
+                                StatusPill(
+                                    label: l10n.t("NVIDIA NVK (Beta) 已就绪", "NVIDIA NVK (Beta) Ready"),
+                                    ok: true
+                                )
                             } else if stackSummary.d3dMetalInstalled {
                                 StatusPill(
                                     label: l10n.t("D3DMetal-x86 已就绪", "D3DMetal-x86 Ready"),

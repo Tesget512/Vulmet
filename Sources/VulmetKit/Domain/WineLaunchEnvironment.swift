@@ -37,6 +37,12 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
     public let emulateTiledResources: Bool
     public let amdShimDir: String?
     public let macDrvInputShimPath: String?
+    public let nvkProviderDir: String?
+    public let nvkSupportsD3D12: Bool
+    public let nvkSupportsDLSS: Bool
+    public let nvkNativeHUDEnabled: Bool
+    public let nvkDLSSEnabled: Bool
+    public let nvkMacDrvInputShimEnabled: Bool
 
     public init(
         backend: GraphicsBackendKind,
@@ -74,7 +80,13 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         systemProxy: SystemProxyConfiguration? = nil,
         emulateTiledResources: Bool = false,
         amdShimDir: String? = nil,
-        macDrvInputShimPath: String? = nil
+        macDrvInputShimPath: String? = nil,
+        nvkProviderDir: String? = nil,
+        nvkSupportsD3D12: Bool = false,
+        nvkSupportsDLSS: Bool = false,
+        nvkNativeHUDEnabled: Bool = false,
+        nvkDLSSEnabled: Bool = false,
+        nvkMacDrvInputShimEnabled: Bool = true
     ) {
         self.backend = backend
         self.wineRoot = wineRoot
@@ -112,6 +124,12 @@ public struct WineDirectLaunchInput: Equatable, Sendable {
         self.emulateTiledResources = emulateTiledResources
         self.amdShimDir = amdShimDir
         self.macDrvInputShimPath = macDrvInputShimPath
+        self.nvkProviderDir = nvkProviderDir
+        self.nvkSupportsD3D12 = nvkSupportsD3D12
+        self.nvkSupportsDLSS = nvkSupportsDLSS
+        self.nvkNativeHUDEnabled = nvkNativeHUDEnabled
+        self.nvkDLSSEnabled = nvkDLSSEnabled
+        self.nvkMacDrvInputShimEnabled = nvkMacDrvInputShimEnabled
     }
 }
 
@@ -955,7 +973,8 @@ public enum WineLaunchEnvironment {
         frameworksDir: String?,
         accelVKDir: String?,
         d3dMetalRuntimeDir: String?,
-        existingFallback: String?
+        existingFallback: String?,
+        nvkProviderDir: String? = nil
     ) -> String {
         var parts: [String] = []
         let appendUnique: (String?) -> Void = { raw in
@@ -967,6 +986,8 @@ public enum WineLaunchEnvironment {
 
         if backend == .accelvk {
             appendUnique(accelVKDir)
+        } else if backend == .nvidiaNVK, let nvkDir = nvkProviderDir, !nvkDir.isEmpty {
+            appendUnique(URL(fileURLWithPath: nvkDir, isDirectory: true).appendingPathComponent("lib").path)
         } else if backend == .d3dmetal, let rt = d3dMetalRuntimeDir, !rt.isEmpty {
             appendUnique(URL(fileURLWithPath: rt).appendingPathComponent("x86_64-unix").path)
             appendUnique(rt)
@@ -980,7 +1001,7 @@ public enum WineLaunchEnvironment {
 
         if let frameworksDir, !frameworksDir.isEmpty {
             appendUnique(frameworksDir)
-            if backend != .accelvk && backend != .wine {
+            if backend != .accelvk && backend != .nvidiaNVK && backend != .wine {
                 let mvkDir = URL(fileURLWithPath: frameworksDir).appendingPathComponent("moltenvkcx").path
                 appendUnique(mvkDir)
             }
@@ -988,7 +1009,7 @@ public enum WineLaunchEnvironment {
 
         if let existingFallback, !existingFallback.isEmpty {
             for item in existingFallback.split(separator: ":").map(String.init) {
-                if backend == .accelvk && item.localizedCaseInsensitiveContains("moltenvk") {
+                if (backend == .accelvk || backend == .nvidiaNVK) && item.localizedCaseInsensitiveContains("moltenvk") {
                     continue
                 }
                 if backend == .wine && item.localizedCaseInsensitiveContains("moltenvk") {
@@ -1210,7 +1231,7 @@ public enum WineLaunchEnvironment {
             legacyMSync: input.msync,
             legacyESync: input.esync,
             isElectronOrChromium: input.isElectronOrChromium,
-            defaultAutoMSync: input.backend == .accelvk,
+            defaultAutoMSync: input.backend == .accelvk || input.backend == .nvidiaNVK,
             to: &env
         )
         if input.isElectronOrChromium {
@@ -1335,6 +1356,122 @@ public enum WineLaunchEnvironment {
             if input.dxvkFrameRate > 0 {
                 env["DXVK_FRAME_RATE"] = "\(input.dxvkFrameRate)"
             }
+        case .nvidiaNVK:
+            // Upstream contract: HighDelay/nvidia-macos-driver-nvk (nvk/wine-macos/INSTALL.md, provider.py)
+            // & HighDelay/yaagl-nvk (src/wine/nvk-contract.ts).
+            // 1. Explicitly strip host-inherited Mesa / NVMTL / AccelVK / MangoHud variables so
+            //    host NVMTLDriver caches or AMD layers never contaminate NVK child processes.
+            for key in [
+                "MESA_SHADER_CACHE_DIR",
+                "MESA_SHADER_CACHE_DISABLE",
+                "MESA_SHADER_CACHE_MAX_SIZE",
+                "MESA_DISK_CACHE_SINGLE_FILE",
+                "MESA_GLSL_CACHE_DIR",
+                "MESA_GLSL_CACHE_DISABLE",
+                "RADV_DEBUG",
+                "VKD3D_CONFIG",
+                "VKD3D_SHADER_CACHE_PATH",
+                "DRIRC_CONFIGDIR",
+                "NVK_HUD",
+                "WINE_NVK_HUD",
+                "NVK_EXPERIMENTAL",
+                "WINE_NVK_EXPERIMENTAL",
+                "DXVK_ENABLE_NVAPI",
+                "DXVK_HUD",
+            ] {
+                env.removeValue(forKey: key)
+            }
+
+            // 2. WOW64-safe native,builtin overrides (`n,b`):
+            //    Upstream `/Library/GPUBundles/nvmtl/wine` ships x64 PE32+ DLLs only.
+            //    Using `n,b` ensures 64-bit games load NVK's patched system32 DLLs while 32-bit
+            //    WOW64 helpers (such as Steam's 32-bit processes) safely fall back to Wine builtins.
+            let activeDLSS = input.nvkDLSSEnabled && input.nvkSupportsDLSS
+            defaultOverrides = [
+                ("d3d11", "n,b"),
+                ("dxgi", "n,b"),
+            ]
+            if input.nvkSupportsD3D12 {
+                defaultOverrides.append((dll: "d3d12", mode: "n,b"))
+                defaultOverrides.append((dll: "d3d12core", mode: "n,b"))
+            }
+            if activeDLSS {
+                defaultOverrides.append((dll: "nvapi64", mode: "n,b"))
+                defaultOverrides.append((dll: "nvngx", mode: "n,b"))
+                defaultOverrides.append((dll: "_nvngx", mode: "n,b"))
+            }
+
+            // 3. Scoped DYLD_LIBRARY_PATH to `<nvkProviderDir>/lib` so `libMoltenVK.dylib`
+            //    resolves to `libnvk_wine.dylib` before any `@rpath` MoltenVK binary.
+            if let nvkDir = input.nvkProviderDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !nvkDir.isEmpty {
+                let nvkLibDir = URL(fileURLWithPath: nvkDir, isDirectory: true).appendingPathComponent("lib").path
+                var dyldParts: [String] = [nvkLibDir]
+                if let existing = env["DYLD_LIBRARY_PATH"], !existing.isEmpty {
+                    for entry in existing.split(separator: ":").map(String.init) where !entry.isEmpty {
+                        if !entry.localizedCaseInsensitiveContains("moltenvk"), !dyldParts.contains(entry) {
+                            dyldParts.append(entry)
+                        }
+                    }
+                }
+                env["DYLD_LIBRARY_PATH"] = dyldParts.joined(separator: ":")
+            }
+
+            // 4. Dedicated NVK Mesa / vkd3d shader caches (strictly separate from AccelVK RADV caches).
+            if let rawMesa = input.mesaShaderCacheDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawMesa.isEmpty {
+                env["MESA_SHADER_CACHE_DIR"] = rawMesa
+                env["MESA_DISK_CACHE_SINGLE_FILE"] = "0"
+            }
+            if let rawMaxSize = input.mesaShaderCacheMaxSize?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawMaxSize.isEmpty {
+                env["MESA_SHADER_CACHE_MAX_SIZE"] = rawMaxSize
+            }
+            if input.nvkSupportsD3D12 {
+                if let rawVKD3D = input.vkd3dCacheDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawVKD3D.isEmpty {
+                    env["VKD3D_SHADER_CACHE_PATH"] = rawVKD3D
+                }
+                // Upstream INSTALL.md:252 & nvk-contract.ts:84: disable DXR on NVK vkd3d-proton by default.
+                env["VKD3D_CONFIG"] = "nodxr"
+            }
+
+            // 5. Upstream DXVK descriptor-set requirement (INSTALL.md:184, provider.py:244):
+            //    descriptor-buffer path loses character geometry / HUD text on native NVK.
+            let baseDXVKConfig = "dxvk.enableDescriptorBuffer = False"
+            if let userDXVKConfig = input.userEnv["DXVK_CONFIG"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !userDXVKConfig.isEmpty {
+                if !userDXVKConfig.localizedCaseInsensitiveContains("enableDescriptorBuffer") {
+                    env["DXVK_CONFIG"] = "\(baseDXVKConfig);\(userDXVKConfig)"
+                } else {
+                    env["DXVK_CONFIG"] = userDXVKConfig
+                }
+            } else {
+                env["DXVK_CONFIG"] = baseDXVKConfig
+            }
+
+            // 6. DLSS Super Resolution opt-in (upstream INSTALL.md:300,321 & bridge.mm:412):
+            //    Wine PE child processes retain WINE_* vars; bridge.mm forwards WINE_NVK_EXPERIMENTAL to NVK_EXPERIMENTAL.
+            env["DXVK_ENABLE_NVAPI"] = activeDLSS ? "1" : "0"
+            if activeDLSS {
+                env["WINE_NVK_EXPERIMENTAL"] = "dlss"
+                env["NVK_EXPERIMENTAL"] = "dlss"
+            }
+
+            // 7. HUD routing: NEVER mount MangoHud-macOS or VK_LAYER_MESA_overlay on NVK.
+            //    Use upstream NVK native presentation HUD (`WINE_NVK_HUD` / `NVK_HUD`, present_hud.h:33).
+            if input.nvkNativeHUDEnabled {
+                env["WINE_NVK_HUD"] = "fps,frametimes"
+                env["NVK_HUD"] = "fps,frametimes"
+            } else {
+                env["WINE_NVK_HUD"] = "0"
+                env["NVK_HUD"] = "0"
+            }
+            let customDXVKHud = input.dxvkHud.trimmingCharacters(in: .whitespacesAndNewlines)
+            env["DXVK_HUD"] = customDXVKHud.isEmpty ? "0" : customDXVKHud
+            if input.dxvkFrameRate > 0 {
+                env["DXVK_FRAME_RATE"] = "\(input.dxvkFrameRate)"
+            }
         case .d3dmetal:
             defaultOverrides = d3dMetalModeDefaultOverrides
             if let rt = input.d3dMetalRuntimeDir, !rt.isEmpty {
@@ -1377,6 +1514,19 @@ public enum WineLaunchEnvironment {
         for (k, v) in input.userEnv where k != "WINEDLLOVERRIDES" && !k.isEmpty {
             if input.backend == .accelvk && HUDLayerEnvironment.listKeys.contains(k) {
                 env[k] = HUDLayerEnvironment.merge(env[k], v)
+            } else if input.backend == .nvidiaNVK && k == "DXVK_CONFIG" {
+                // Already merged with `dxvk.enableDescriptorBuffer = False` above.
+                continue
+            } else if input.backend == .nvidiaNVK && k == "VKD3D_CONFIG" {
+                let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    env.removeValue(forKey: "VKD3D_CONFIG")
+                } else if let current = env["VKD3D_CONFIG"], !current.isEmpty,
+                          !trimmed.localizedCaseInsensitiveContains("nodxr") {
+                    env["VKD3D_CONFIG"] = "\(current),\(trimmed)"
+                } else {
+                    env["VKD3D_CONFIG"] = trimmed
+                }
             } else if proxyKeySet.contains(k) && v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 env.removeValue(forKey: k)
             } else {
@@ -1425,10 +1575,13 @@ public enum WineLaunchEnvironment {
             frameworksDir: input.frameworksDir,
             accelVKDir: input.accelVKDir,
             d3dMetalRuntimeDir: input.d3dMetalRuntimeDir,
-            existingFallback: env["DYLD_FALLBACK_LIBRARY_PATH"]
+            existingFallback: env["DYLD_FALLBACK_LIBRARY_PATH"],
+            nvkProviderDir: input.nvkProviderDir
         )
 
-        if let macDrvInputShimPath = input.macDrvInputShimPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+        let allowMacDrvInputShim = input.backend != .nvidiaNVK || input.nvkMacDrvInputShimEnabled
+        if allowMacDrvInputShim,
+           let macDrvInputShimPath = input.macDrvInputShimPath?.trimmingCharacters(in: .whitespacesAndNewlines),
            !macDrvInputShimPath.isEmpty,
            !MacDrvInputShim.isDisabled(baseEnv: input.baseEnv, userEnv: input.userEnv) {
             let merged = MacDrvInputShim.mergeDYLDInsertLibraries(

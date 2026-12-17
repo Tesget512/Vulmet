@@ -97,7 +97,8 @@ public enum DoctorPresentation {
         dxvkInstalled: Bool,
         dxmtInstalled: Bool,
         toolVersion: String,
-        airconvVersion: Int
+        airconvVersion: Int,
+        nvidiaNVKReady: Bool = false
     ) -> DoctorGraphicsBadge {
         if d3dMetalInstalled && hardwareD3D12Ready {
             return DoctorGraphicsBadge(
@@ -115,6 +116,15 @@ public enum DoctorPresentation {
                 enLabel: "AccelVK (RADV) Ready",
                 zhSubtitle: "工具 \(toolVersion) · AccelVK / Vulkan",
                 enSubtitle: "Tool \(toolVersion) · AccelVK / Vulkan"
+            )
+        }
+        if nvidiaNVKReady {
+            return DoctorGraphicsBadge(
+                ok: true,
+                zhLabel: "NVIDIA NVK (Beta) 就绪",
+                enLabel: "NVIDIA NVK (Beta) Ready",
+                zhSubtitle: "工具 \(toolVersion) · NVIDIA NVK / Vulkan",
+                enSubtitle: "Tool \(toolVersion) · NVIDIA NVK / Vulkan"
             )
         }
         let optionalLayers: [String] = [

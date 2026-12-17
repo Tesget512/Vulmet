@@ -66,6 +66,144 @@ struct WineGraphicsDisplayCard: View {
             title: l10n.t("图形转译层与显示", "Graphics Layer & Display"),
             systemImage: "display"
         ) {
+            ContainerLabeledRow(
+                l10n.t("容器默认图形后端", "Container Graphics Backend"),
+                subtitle: l10n.t(
+                    "默认按本机 GPU 自动匹配（AMD → AccelVK，NVIDIA → NVK Beta），也可为此容器单独覆写。",
+                    "Auto-matches host GPU by default (AMD -> AccelVK, NVIDIA -> NVK Beta), or override per container."
+                )
+            ) {
+                Picker(
+                    "",
+                    selection: Binding<GraphicsBackendKind?>(
+                        get: { prefix.preferredGraphicsBackend },
+                        set: { chosen in
+                            Task { _ = await service.applyContainerGraphicsBackend(prefixPath: prefix.path, backend: chosen) }
+                        }
+                    )
+                ) {
+                    Text(l10n.t("自动跟随本机推荐", "Auto (Host Recommended)")).tag(GraphicsBackendKind?.none)
+                    Text("AccelVK (RADV)").tag(Optional(GraphicsBackendKind.accelvk))
+                    Text("NVIDIA NVK (Beta)").tag(Optional(GraphicsBackendKind.nvidiaNVK))
+                    if service.isD3DMetalAvailable {
+                        Text("D3DMetal-x86").tag(Optional(GraphicsBackendKind.d3dmetal))
+                    }
+                    Text(l10n.t("Wine 原生渲染", "WineD3D")).tag(Optional(GraphicsBackendKind.wine))
+                }
+                .labelsHidden()
+                .frame(width: 200)
+                .disabled(service.isBusy)
+            }
+
+            Divider()
+
+            if prefix.preferredGraphicsBackend == .nvidiaNVK || prefix.nvkDeployed || service.isNVIDIANVKReady || service.nvidiaDetection.hasNVIDIAGPU {
+                ContainerLabeledRow(
+                    "NVIDIA NVK (Beta)",
+                    subtitle: service.isNVIDIANVKReady
+                        ? l10n.t(
+                            "上游 Provider 就绪（\(service.nvkInspection.version ?? "-") · DXVK\(service.nvkInspection.supportsD3D12 ? " + D3D12" : "")\(service.nvkInspection.supportsDLSS ? " + DLSS" : "")）",
+                            "Upstream provider ready (\(service.nvkInspection.version ?? "-") · DXVK\(service.nvkInspection.supportsD3D12 ? " + D3D12" : "")\(service.nvkInspection.supportsDLSS ? " + DLSS" : ""))"
+                        )
+                        : l10n.t(
+                            "NVK 尚未就绪，请前往「设置 → 图形转译层」检查 /Library/GPUBundles/nvmtl/wine 与驱动状态",
+                            "NVK not ready; check /Library/GPUBundles/nvmtl/wine and driver state in Settings -> Graphics Layers"
+                        )
+                ) {
+                    HStack(spacing: 8) {
+                        StatusPill(
+                            label: prefix.nvkDeployed
+                                ? l10n.t("已部署 \(prefix.nvkVersion ?? "")", "Deployed \(prefix.nvkVersion ?? "")").trimmingCharacters(in: .whitespaces)
+                                : l10n.t("未部署", "Not Deployed"),
+                            ok: prefix.nvkDeployed
+                        )
+                        Button(
+                            prefix.nvkDeployed
+                                ? l10n.t("重新部署 NVK", "Redeploy NVK")
+                                : l10n.t("部署 NVK", "Deploy NVK")
+                        ) {
+                            Task { _ = await service.deployNVKToPrefix(prefixPath: prefix.path) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(service.isBusy || !service.isNVIDIANVKReady)
+                    }
+                }
+
+                ContainerLabeledRow(
+                    l10n.t("NVK 原生性能浮层（WINE_NVK_HUD）", "NVK Native HUD (WINE_NVK_HUD)"),
+                    subtitle: l10n.t(
+                        "NVK 后端默认不挂载 MangoHud-macOS，改用上游内置呈现浮层（fps,frametimes）。",
+                        "NVK skips MangoHud-macOS by default and uses the upstream presentation HUD (fps,frametimes)."
+                    )
+                ) {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { prefix.nvkNativeHUD },
+                            set: { enabled in
+                                Task { _ = await service.applyContainerNVKSettings(prefixPath: prefix.path, nativeHUD: enabled) }
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(service.isBusy)
+                }
+
+                ContainerLabeledRow(
+                    l10n.t("NVK DLSS Super Resolution（实验性）", "NVK DLSS Super Resolution (Experimental)"),
+                    subtitle: service.nvkInspection.supportsDLSS
+                        ? l10n.t(
+                            "注入上游 NGX/NVAPI 并设置 DXVK_ENABLE_NVAPI=1 与 WINE_NVK_EXPERIMENTAL=dlss。",
+                            "Injects upstream NGX/NVAPI with DXVK_ENABLE_NVAPI=1 and WINE_NVK_EXPERIMENTAL=dlss."
+                        )
+                        : l10n.t(
+                            "当前 Provider 不支持 DLSS（需 2.6.4+ 含 NGX/NVAPI 与 wine_child_options=1）。",
+                            "Current provider lacks DLSS support (requires 2.6.4+ with NGX/NVAPI and wine_child_options=1)."
+                        )
+                ) {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { prefix.nvkDLSSEnabled && service.nvkInspection.supportsDLSS },
+                            set: { enabled in
+                                Task { _ = await service.applyContainerNVKSettings(prefixPath: prefix.path, dlssEnabled: enabled) }
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(service.isBusy || !service.nvkInspection.supportsDLSS)
+                }
+
+                ContainerLabeledRow(
+                    l10n.t("NVK 启用 MacDrvInputShim（鼠标相对位移修复）", "NVK MacDrvInputShim (Relative Mouse Fix)"),
+                    subtitle: l10n.t(
+                        "可独立关闭用于 NVK Metal drawable 呈现链路实机排障。",
+                        "Can be toggled off independently when troubleshooting NVK Metal drawable presentation."
+                    )
+                ) {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { prefix.nvkMacDrvInputShimEnabled },
+                            set: { enabled in
+                                Task { _ = await service.applyContainerNVKSettings(prefixPath: prefix.path, macDrvInputShimEnabled: enabled) }
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(service.isBusy)
+                }
+
+                Divider()
+            }
+
             ContainerLabeledRow("AccelVK (RADV)", subtitle: accelVKHostHint) {
                 HStack(spacing: 8) {
                     StatusPill(

@@ -64,9 +64,12 @@ public struct ElectronDetectionResult: Equatable, Sendable {
     public func recommendedBackend(
         hasAMDRDNA: Bool,
         accelVKInstalled: Bool,
-        d3dMetalAvailable: Bool
+        d3dMetalAvailable: Bool,
+        hasNVIDIAGPU: Bool = false,
+        nvidiaNVKReady: Bool = false
     ) -> GraphicsBackendKind {
         if hasAMDRDNA && accelVKInstalled { return .accelvk }
+        if hasNVIDIAGPU && nvidiaNVKReady { return .nvidiaNVK }
         if d3dMetalAvailable { return .d3dmetal }
         return .wine
     }

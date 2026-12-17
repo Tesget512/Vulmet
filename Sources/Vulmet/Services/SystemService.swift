@@ -79,6 +79,8 @@ extension BackendService {
             return true
         case .accelvk:
             return graphicsLayers.first(where: { $0.kind == ManagedLayerKind.accelvk.rawValue })?.installed == true
+        case .nvidiaNVK:
+            return isNVIDIANVKReady
         case .d3dmetal:
             if let entry = graphicsLayers.first(where: { $0.kind == "d3dmetal" }) {
                 return entry.installed
@@ -302,9 +304,15 @@ extension BackendService {
 
         let backendKind = GraphicsBackendKind(rawValue: chosenBackend.rawValue) ?? .wine
         let accelVKDir = installedLayerPath(for: .accelvk)
+        let capturedNVKInspection = nvkInspection
         if backendKind == .accelvk && (accelVKDir?.isEmpty ?? true) {
             isRunningWin64Probe = false
             win64ProbeError = "尚未安装 AccelVK，请先在「设置 → 图形转译层」安装 AccelVK。"
+            return
+        }
+        if backendKind == .nvidiaNVK && !capturedNVKInspection.isUsableForLaunch {
+            isRunningWin64Probe = false
+            win64ProbeError = "NVIDIA NVK 尚未就绪（需要有效 Provider 且已加载 NVAccel/NVRM 驱动）。"
             return
         }
         let probeGeneration = refreshCoordinator.begin(.win64Probe)
@@ -343,6 +351,14 @@ extension BackendService {
                 }
 
                 if backendKind == .accelvk, let accelDir = accelVKDir {
+                    if NVIDIANVKPrefixDeployment.hasActiveDeployment(at: targetPrefix) {
+                        _ = try Self.restoreNVKPrefixSync(
+                            prefixPath: targetPrefix,
+                            wineBinaryPath: baseEngine.runner,
+                            wineserverPath: baseWineserverPath,
+                            frameworksDir: baseEngine.frameworksDir
+                        )
+                    }
                     var effectiveVKD3DDir = vkd3dDir
                     var effectiveVKD3DVer = vkd3dVer
                     if let patchedVKD3D = Self.ensurePatchedVKD3DProtonLayerSync(
@@ -387,12 +403,12 @@ extension BackendService {
                     launchWineBin = isolated.wineBinary
                 } else if AccelVKPrefixDeployment.hasActiveDeployment(at: targetPrefix) {
                     if WineRegistryCommandRunner.isPrefixOnline(targetPrefix) {
-                        if backendKind == .d3dmetal {
+                        if backendKind == .d3dmetal || backendKind == .nvidiaNVK {
                             throw NSError(
                                 domain: "VulmetProbe",
                                 code: 2,
                                 userInfo: [
-                                    NSLocalizedDescriptionKey: "目标容器存在活跃 AccelVK 进程，请先停止后再运行 D3DMetal-x86 探针。"
+                                    NSLocalizedDescriptionKey: "目标容器存在活跃 AccelVK 进程，请先停止后再运行 \(backendKind.rawValue) 探针。"
                                 ]
                             )
                         }
@@ -406,8 +422,41 @@ extension BackendService {
                     }
                 }
 
-                let mesaCache = ShaderCacheManager.defaultMesaCacheRoot()
-                let vkd3dCache = ShaderCacheManager.defaultVKD3DCacheRoot()
+                if backendKind == .nvidiaNVK, let nvkRoot = capturedNVKInspection.rootPath {
+                    _ = try Self.deployNVKDLLsSync(
+                        prefixPath: targetPrefix,
+                        providerRoot: nvkRoot,
+                        enableD3D12: capturedNVKInspection.supportsD3D12,
+                        enableDLSS: false,
+                        wineBinaryPath: baseEngine.runner,
+                        wineserverPath: baseWineserverPath,
+                        frameworksDir: baseEngine.frameworksDir
+                    )
+                    let isolatedNVK = try Self.prepareIsolatedNVKRuntimeSync(
+                        engine: baseEngine,
+                        nvkProviderDir: nvkRoot,
+                        supportDir: supportDir
+                    )
+                    launchWineRoot = isolatedNVK.wineRoot
+                    launchFWDir = isolatedNVK.frameworksDir
+                    launchWineBin = isolatedNVK.wineBinary
+                } else if backendKind != .nvidiaNVK && NVIDIANVKPrefixDeployment.hasActiveDeployment(at: targetPrefix) {
+                    if !WineRegistryCommandRunner.isPrefixOnline(targetPrefix) {
+                        _ = try Self.restoreNVKPrefixSync(
+                            prefixPath: targetPrefix,
+                            wineBinaryPath: baseEngine.runner,
+                            wineserverPath: baseWineserverPath,
+                            frameworksDir: baseEngine.frameworksDir
+                        )
+                    }
+                }
+
+                let mesaCache = backendKind == .nvidiaNVK
+                    ? ShaderCacheManager.defaultNVKMesaCacheRoot()
+                    : ShaderCacheManager.defaultMesaCacheRoot()
+                let vkd3dCache = backendKind == .nvidiaNVK
+                    ? ShaderCacheManager.defaultNVKVKD3DCacheRoot()
+                    : ShaderCacheManager.defaultVKD3DCacheRoot()
                 let built = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
                     backend: backendKind,
                     wineRoot: launchWineRoot,
@@ -421,7 +470,13 @@ extension BackendService {
                     userEnv: ["WINEDEBUG": "-all"],
                     baseEnv: ProcessInfo.processInfo.environment,
                     hudEnabled: false,
-                    syncMode: .auto
+                    syncMode: .auto,
+                    nvkProviderDir: backendKind == .nvidiaNVK ? capturedNVKInspection.rootPath : nil,
+                    nvkSupportsD3D12: backendKind == .nvidiaNVK && capturedNVKInspection.supportsD3D12,
+                    nvkSupportsDLSS: false,
+                    nvkNativeHUDEnabled: false,
+                    nvkDLSSEnabled: false,
+                    nvkMacDrvInputShimEnabled: false
                 ))
 
                 let res = Self.runProcessSync(
@@ -1466,6 +1521,7 @@ extension BackendService {
         graphicsLayers = scanned
         layersDir = defaultLayersRoot.path
         layersState = .ready(scanned)
+        await refreshNVIDIANVKStatus()
     }
 
     func fetchLayerReleases(kind: String) async {

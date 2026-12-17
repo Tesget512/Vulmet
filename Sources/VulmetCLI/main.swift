@@ -360,14 +360,91 @@ struct VulmetCLI {
             ])
         }
 
-        let accelvkDir = try resolveAccelVKDir(explicit: opts.accelvkDir, supportDir: supportDir)
-        let iso = try IsolatedAccelVKRuntimeBuilder.prepare(
-            sourceWineRoot: engine.wineRoot,
-            sourceRunner: engine.runner,
-            sourceFrameworksDir: engine.frameworksDir,
-            accelVKDir: accelvkDir,
-            cacheBaseDir: supportDir.appendingPathComponent("RuntimeCache", isDirectory: true)
-        )
+        let containerBackend = ContainerNVKPolicy.readPreferredBackend(prefixPath: resolvedPrefix)
+        let explicitBackend = opts.backend.flatMap { GraphicsBackendKind(rawValue: $0.lowercased()) }
+        let recordBackend = record.flatMap { GraphicsBackendKind(rawValue: $0.graphicsBackend.lowercased()) }
+        let resolvedBackend: GraphicsBackendKind
+        if let explicitBackend {
+            resolvedBackend = explicitBackend
+        } else if opts.nvkDir != nil {
+            resolvedBackend = .nvidiaNVK
+        } else if let recordBackend {
+            resolvedBackend = recordBackend
+        } else if let containerBackend {
+            resolvedBackend = containerBackend
+        } else {
+            let hwReport = HardwareProbe.probeSystem()
+            let layers = VulmetWorkspaceInspector.discoverLayers(supportDir: supportDir)
+            let hasAccelVK = layers.contains(where: { $0.kind == ManagedLayerKind.accelvk.rawValue })
+            let managedNVKRoot = supportDir
+                .appendingPathComponent("Layers", isDirectory: true)
+                .appendingPathComponent(NVIDIANVKPaths.managedLayerFolderName, isDirectory: true)
+            let nvkInspect = NVIDIANVKProviderInspector.inspect(
+                managedLayerRoot: managedNVKRoot,
+                driverDetection: hwReport.nvidia
+            )
+            let preferredVendor = HardwareProbe.preferredDiscreteGPUVendor(
+                gpus: hwReport.gpus,
+                rdna: hwReport.rdna,
+                nvidia: hwReport.nvidia
+            )
+            let picked = LayerCatalog.defaultGraphicsBackend(
+                hasAMDRDNA: hwReport.rdna.isAMDRDNA,
+                accelVKInstalled: hasAccelVK,
+                d3dMetalAvailable: false,
+                isElectron: false,
+                hasNVIDIAGPU: hwReport.nvidia.hasNVIDIAGPU,
+                nvidiaNVKReady: nvkInspect.isUsableForLaunch,
+                preferredDiscreteVendor: preferredVendor
+            )
+            resolvedBackend = (picked == .nvidiaNVK) ? .nvidiaNVK : .accelvk
+        }
+
+        var accelvkDir: String? = nil
+        var nvkInspection: NVIDIANVKProviderInspection? = nil
+        let iso: IsolatedAccelVKRuntimeResult
+        if resolvedBackend == .nvidiaNVK {
+            let driverDetection = HardwareProbe.detectNVIDIADriverViaIOKit()
+            let inspected: NVIDIANVKProviderInspection
+            if let explicitNVK = opts.nvkDir?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitNVK.isEmpty {
+                inspected = NVIDIANVKProviderInspector.inspectDirectory(
+                    at: URL(fileURLWithPath: explicitNVK, isDirectory: true),
+                    source: .custom,
+                    driverDetection: driverDetection
+                )
+            } else {
+                let managedNVKRoot = supportDir
+                    .appendingPathComponent("Layers", isDirectory: true)
+                    .appendingPathComponent(NVIDIANVKPaths.managedLayerFolderName, isDirectory: true)
+                inspected = NVIDIANVKProviderInspector.inspect(
+                    managedLayerRoot: managedNVKRoot,
+                    driverDetection: driverDetection
+                )
+            }
+            guard inspected.isDiskProviderValid, let nvkRoot = inspected.rootPath else {
+                throw NSError(domain: "VulmetCLI", code: 15, userInfo: [
+                    NSLocalizedDescriptionKey: "NVIDIA NVK provider not found or incomplete (expected /Library/GPUBundles/nvmtl/wine or --nvk-dir)."
+                ])
+            }
+            nvkInspection = inspected
+            iso = try IsolatedAccelVKRuntimeBuilder.prepareForNVK(
+                sourceWineRoot: engine.wineRoot,
+                sourceRunner: engine.runner,
+                sourceFrameworksDir: engine.frameworksDir,
+                nvkProviderDir: nvkRoot,
+                cacheBaseDir: supportDir.appendingPathComponent("RuntimeCache", isDirectory: true)
+            )
+        } else {
+            let resolvedAccel = try resolveAccelVKDir(explicit: opts.accelvkDir, supportDir: supportDir)
+            accelvkDir = resolvedAccel
+            iso = try IsolatedAccelVKRuntimeBuilder.prepare(
+                sourceWineRoot: engine.wineRoot,
+                sourceRunner: engine.runner,
+                sourceFrameworksDir: engine.frameworksDir,
+                accelVKDir: resolvedAccel,
+                cacheBaseDir: supportDir.appendingPathComponent("RuntimeCache", isDirectory: true)
+            )
+        }
 
         var effectiveWineRoot = iso.wineRoot
         var effectiveWineBin = iso.wineBinary
@@ -498,7 +575,7 @@ struct VulmetCLI {
             mergedFSR4Config = record?.fsr4Config
         }
         var fsr4ExtraWineDLLPaths: [String] = []
-        if !isSteamExe, let fsr4Cfg = mergedFSR4Config, fsr4Cfg.mode != .off {
+        if resolvedBackend == .accelvk, let accelvkDir, !isSteamExe, let fsr4Cfg = mergedFSR4Config, fsr4Cfg.mode != .off {
             if let probe = try? VulkanFSR4CapabilityProbe.probe(accelVKDir: accelvkDir, allowIGPU: fsr4Cfg.allowIGPU),
                probe.tier.isSupported {
                 let scanRoot = workDir ?? URL(fileURLWithPath: resolvedExe).deletingLastPathComponent().path
@@ -545,21 +622,37 @@ struct VulmetCLI {
         let hud = opts.resolvedHUD(global: global, record: record)
 
         let containerEmulateTiled = ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: resolvedPrefix)
-        let amdShimDir = AMDCompatibilityShim.resolveLayerRoot(supportDir: supportDir)
+        let amdShimDir = resolvedBackend == .accelvk
+            ? AMDCompatibilityShim.resolveLayerRoot(supportDir: supportDir)
+            : nil
         let macDrvInputShimPath = MacDrvInputShim.resolveDylibPath(supportDir: supportDir)
+        let effectiveMesaCache = resolvedBackend == .nvidiaNVK
+            ? ShaderCacheManager.defaultNVKMesaCacheRoot()
+            : mesaCache
+        let effectiveVKD3DCache = resolvedBackend == .nvidiaNVK
+            ? ShaderCacheManager.defaultNVKVKD3DCacheRoot()
+            : vkd3dCache
+        let effectiveNVKHUD = opts.nvkNativeHUD
+            ?? ((record?.options.nvkNativeHUD ?? false) || ContainerNVKPolicy.readNativeHUD(prefixPath: resolvedPrefix))
+        let effectiveNVKDLSS = (opts.nvkDLSS
+            ?? ((record?.options.nvkDLSSEnabled ?? false) || ContainerNVKPolicy.readDLSSEnabled(prefixPath: resolvedPrefix)))
+            && (nvkInspection?.supportsDLSS ?? false)
+        let effectiveNVKMacDrvShim = opts.nvkMacDrvInputShim
+            ?? ((record?.options.nvkMacDrvInputShimEnabled ?? true) && ContainerNVKPolicy.readMacDrvInputShimEnabled(prefixPath: resolvedPrefix))
+
         let built = WineLaunchEnvironment.buildWithAdaptation(WineDirectLaunchInput(
-            backend: .accelvk,
+            backend: resolvedBackend,
             wineRoot: effectiveWineRoot,
             frameworksDir: effectiveFrameworks,
             prefixPath: resolvedPrefix,
             accelVKDir: accelvkDir,
-            vkd3dCacheDir: vkd3dCache.path,
-            mesaShaderCacheDir: mesaCache.path,
+            vkd3dCacheDir: effectiveVKD3DCache.path,
+            mesaShaderCacheDir: effectiveMesaCache.path,
             locale: locale,
             userDLLOverrides: userDLLOverrides,
             userEnv: userEnv,
             baseEnv: ProcessInfo.processInfo.environment,
-            hudSettings: hud,
+            hudSettings: resolvedBackend == .accelvk ? hud : nil,
             extraWineDLLPaths: fsr4ExtraWineDLLPaths,
             syncMode: syncMode,
             msync: msync,
@@ -572,7 +665,13 @@ struct VulmetCLI {
             workingDir: workDir,
             emulateTiledResources: emulateTiled || containerEmulateTiled,
             amdShimDir: amdShimDir,
-            macDrvInputShimPath: macDrvInputShimPath
+            macDrvInputShimPath: macDrvInputShimPath,
+            nvkProviderDir: nvkInspection?.rootPath,
+            nvkSupportsD3D12: nvkInspection?.supportsD3D12 ?? false,
+            nvkSupportsDLSS: nvkInspection?.supportsDLSS ?? false,
+            nvkNativeHUDEnabled: resolvedBackend == .nvidiaNVK && effectiveNVKHUD,
+            nvkDLSSEnabled: resolvedBackend == .nvidiaNVK && effectiveNVKDLSS,
+            nvkMacDrvInputShimEnabled: effectiveNVKMacDrvShim
         ))
         var finalEnv = built.env
         for (k, v) in profile.toEnvironment() where k != "WINEDLLOVERRIDES" && !HUDLayerEnvironment.listKeys.contains(k) {
@@ -595,7 +694,7 @@ struct VulmetCLI {
             args = SteamCompat.applyWebViewPolicyArgs(
                 exePath: resolvedExe,
                 args: args,
-                policy: SteamWebViewPolicy.resolve(backend: .accelvk, antiFlickerEnabled: steamAntiFlicker)
+                policy: SteamWebViewPolicy.resolve(backend: resolvedBackend, antiFlickerEnabled: steamAntiFlicker)
             )
         }
         let wineArgs = WineCommandInvocation.buildWineArguments(
@@ -615,7 +714,7 @@ struct VulmetCLI {
             effectiveWineRoot: effectiveWineRoot,
             effectiveWineBinary: effectiveWineBin,
             effectiveFrameworksDir: effectiveFrameworks,
-            accelvkDir: accelvkDir,
+            accelvkDir: accelvkDir ?? nvkInspection?.rootPath ?? "",
             overlayDir: overlayOutPath,
             virtualGamepadMode: resolvedGamepadMode,
             gamepadStateFile: resolvedGamepadStatePath,

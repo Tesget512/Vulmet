@@ -52,6 +52,7 @@ struct LayerSettingsView: View {
                     }
 
                     accelVKStackSection
+                    nvidiaNVKSection
                     d3dMetalSection
 
                     Section {
@@ -185,6 +186,190 @@ struct LayerSettingsView: View {
                     "doitsujin/dxvk · Upstream DX9/10/11 → Vulkan (stored in DXVK-Upstream)"
                 ),
                 releases: service.dxvkUpstreamReleases
+            )
+        }
+    }
+
+    private var nvidiaNVKSection: some View {
+        let inspect = service.nvkInspection
+        let statusLabel: String
+        let statusOK: Bool
+        switch inspect.readiness {
+        case .ready:
+            statusLabel = l10n.t("已就绪", "Ready")
+            statusOK = true
+        case .driverNotLoaded:
+            statusLabel = l10n.t("驱动未加载", "Driver Not Loaded")
+            statusOK = false
+        case .providerIncomplete:
+            statusLabel = l10n.t("文件不完整", "Incomplete")
+            statusOK = false
+        case .providerMissing:
+            statusLabel = l10n.t("未检测到", "Not Detected")
+            statusOK = false
+        }
+
+        return Section(l10n.t("NVIDIA NVK (Beta / Experimental) · NVIDIA 独显原生 Vulkan", "NVIDIA NVK (Beta / Experimental) · Native NVIDIA Vulkan")) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text("NVIDIA NVK")
+                                .font(.headline)
+                            BadgeChip(text: "Beta", tint: .orange)
+                            StatusPill(label: statusLabel, ok: statusOK)
+                            if let ver = inspect.version, !ver.isEmpty {
+                                BadgeChip(text: ver, tint: .blue)
+                            }
+                            if inspect.hasUpstreamUpdate, let latest = inspect.latestUpstreamTag {
+                                BadgeChip(
+                                    text: l10n.t("有更新 \(latest)", "Update \(latest)"),
+                                    tint: .green
+                                )
+                            }
+                        }
+
+                        if inspect.isDiskProviderValid {
+                            HStack(spacing: 6) {
+                                BadgeChip(
+                                    text: "DXVK \(inspect.dxvkVersion ?? "OK")",
+                                    tint: .green
+                                )
+                                BadgeChip(
+                                    text: inspect.supportsD3D12
+                                        ? "D3D12 (\(inspect.vkd3dVersion ?? "vkd3d"))"
+                                        : l10n.t("D3D12 不可用", "No D3D12"),
+                                    tint: inspect.supportsD3D12 ? .green : .secondary
+                                )
+                                BadgeChip(
+                                    text: inspect.supportsDLSS
+                                        ? "DLSS SR (NGX \(inspect.ngxVersion ?? ""))".trimmingCharacters(in: .whitespaces)
+                                        : l10n.t("DLSS 不可用", "No DLSS"),
+                                    tint: inspect.supportsDLSS ? .green : .secondary
+                                )
+                                if inspect.driverDetection.driverLoaded {
+                                    let drv = [
+                                        inspect.driverDetection.nvAccelLoaded ? "NVAccel" : nil,
+                                        inspect.driverDetection.nvrmLoaded ? "NVRM" : nil,
+                                    ].compactMap { $0 }.joined(separator: "+")
+                                    BadgeChip(text: drv, tint: .teal)
+                                }
+                            }
+                        }
+
+                        Text(nvidiaNVKSubtitle(for: inspect))
+                            .font(.caption)
+                            .foregroundStyle(inspect.readiness == .driverNotLoaded ? .orange : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if let path = inspect.rootPath, !path.isEmpty {
+                            Text(path)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await service.refreshNVIDIANVKStatus() }
+                    } label: {
+                        Label(l10n.t("重新检测", "Re-detect"), systemImage: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+                    .disabled(service.isInstallingLayer)
+
+                    Button {
+                        Task { await service.fetchManagedLayerReleases(kind: .nvidiaNVK) }
+                    } label: {
+                        Label(l10n.t("检查上游版本", "Check Upstream"), systemImage: "arrow.down.circle")
+                    }
+                    .controlSize(.small)
+                    .disabled(service.isFetchingLayerReleases || service.isInstallingLayer)
+
+                    Button {
+                        if let url = URL(string: NVIDIANVKPaths.upstreamReleasesURL) {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } label: {
+                        Label(l10n.t("打开上游发布页", "Open Releases"), systemImage: "safari")
+                    }
+                    .controlSize(.small)
+
+                    if inspect.source == .managed {
+                        Button(l10n.t("移除托管副本", "Remove Managed Copy"), role: .destructive) {
+                            Task {
+                                _ = await service.removeLayer(kind: ManagedLayerKind.nvidiaNVK.rawValue)
+                                await service.refreshNVIDIANVKStatus()
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if !service.nvkReleases.isEmpty {
+                    Divider()
+                    Text(l10n.t(
+                        "可选纯用户态 Wine NVK Provider（不含系统 Kext 驱动；需先通过上游驱动包配置好 NVRM/NVAccel）：",
+                        "Optional standalone user-space Wine NVK provider (no kernel kexts; requires NVRM/NVAccel driver already installed):"
+                    ))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                    ForEach(service.nvkReleases.prefix(4)) { release in
+                        HStack {
+                            Text("\(release.tagName) · \(release.assets.first(where: { LayerCatalog.matchesArchiveAsset(kind: .nvidiaNVK, assetName: $0.name) })?.name ?? release.name)")
+                                .font(.caption2.monospaced())
+                                .lineLimit(1)
+                            Spacer()
+                            Button(l10n.t("安装用户态 Provider", "Install Provider")) {
+                                Task {
+                                    _ = await service.installManagedLayer(kind: .nvidiaNVK, release: release)
+                                    await service.refreshNVIDIANVKStatus()
+                                }
+                            }
+                            .controlSize(.mini)
+                            .disabled(service.isInstallingLayer)
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func nvidiaNVKSubtitle(for inspect: NVIDIANVKProviderInspection) -> String {
+        switch inspect.readiness {
+        case .ready:
+            let srcText = inspect.source == .managed
+                ? l10n.t("Vulmet 托管用户态 Provider", "Vulmet managed user-space provider")
+                : l10n.t("系统驱动目录", "system driver provider")
+            return l10n.t(
+                "已就绪（\(srcText) · 驱动已加载）。使用上游自带 patched DXVK / vkd3d-proton，自动隔离 AMDShim 与 MangoHud。",
+                "Ready (\(srcText) · kernel driver active). Uses upstream patched DXVK / vkd3d-proton with AMDShim and MangoHud disabled."
+            )
+        case .driverNotLoaded:
+            return l10n.t(
+                "告警：磁盘上检测到 NVK Provider 文件，但 macOS 未加载 NVAccel/NVRM 驱动内核扩展，当前不可启动。请确认 NVIDIA 驱动已正确安装并重启生效。",
+                "Warning: NVK provider files exist on disk, but NVAccel/NVRM kernel driver is not loaded in macOS IORegistry. Verify driver installation and reboot."
+            )
+        case .providerIncomplete(let missing):
+            return l10n.t(
+                "检测到 NVK 目录但缺少关键文件：\(missing.joined(separator: ", "))。请从上游发布页更新驱动或安装用户态 Provider。",
+                "NVK directory is incomplete (missing: \(missing.joined(separator: ", "))). Update from upstream releases or install the user-space provider."
+            )
+        case .providerMissing:
+            if inspect.driverDetection.hasNVIDIAGPU || inspect.driverDetection.driverLoaded {
+                return l10n.t(
+                    "检测到 NVIDIA 显卡/驱动，但缺少 /Library/GPUBundles/nvmtl/wine 运行时。请打开 HighDelay/nvidia-macos-driver-nvk 发布页更新驱动，或点击「检查上游版本」下载独立用户态 Provider。",
+                    "NVIDIA GPU/driver detected, but /Library/GPUBundles/nvmtl/wine is missing. Open HighDelay/nvidia-macos-driver-nvk releases or click Check Upstream for the standalone user-space provider."
+                )
+            }
+            return l10n.t(
+                "适用于已安装 HighDelay/nvidia-macos-driver-nvk 驱动的 Intel Mac（挂载 /Library/GPUBundles/nvmtl/wine）；当前本机未检测到 NVIDIA 驱动环境。",
+                "For Intel Macs with HighDelay/nvidia-macos-driver-nvk installed (/Library/GPUBundles/nvmtl/wine); no NVIDIA driver detected on this host."
             )
         }
     }

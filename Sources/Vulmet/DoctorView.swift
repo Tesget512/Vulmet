@@ -405,6 +405,7 @@ struct DoctorView: View {
         let d3dMetalInstalled = doc.runtime.ok
             || doc.graphicsLayers.first(where: { $0.kind == "d3dmetal" })?.installed == true
         let accelVKInstalled = doc.graphicsLayers.first(where: { $0.kind == ManagedLayerKind.accelvk.rawValue })?.installed == true
+        let nvidiaNVKReady = doc.graphicsLayers.first(where: { $0.kind == ManagedLayerKind.nvidiaNVK.rawValue })?.installed == true
         let dxvkInstalled = doc.graphicsLayers.first(where: { $0.kind == "dxvk" })?.installed == true
         let dxmtInstalled = doc.graphicsLayers.first(where: { $0.kind == "dxmt" })?.installed == true
         return DoctorPresentation.graphicsBadge(
@@ -414,7 +415,8 @@ struct DoctorView: View {
             dxvkInstalled: dxvkInstalled,
             dxmtInstalled: dxmtInstalled,
             toolVersion: doc.toolVersion,
-            airconvVersion: doc.airconvVersion
+            airconvVersion: doc.airconvVersion,
+            nvidiaNVKReady: nvidiaNVKReady
         )
     }
 

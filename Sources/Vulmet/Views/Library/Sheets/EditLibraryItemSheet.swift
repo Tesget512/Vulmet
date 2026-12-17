@@ -660,6 +660,42 @@ struct EditLibraryItemSheet: View {
                                 "Off by default. Enable only for games requiring CreateReservedResource (e.g. RE Engine) to append emulate_tiled_resources to VKD3D_CONFIG."
                             ))
                         }
+                    } else if draft.graphicsBackend == .nvidiaNVK {
+                        Section(l10n.t("NVIDIA NVK (Beta) 调优", "NVIDIA NVK (Beta) Options")) {
+                            Toggle(
+                                l10n.t("NVK 原生性能浮层 (WINE_NVK_HUD)", "NVK Native HUD (WINE_NVK_HUD)"),
+                                isOn: $draft.options.nvkNativeHUD
+                            )
+                            .help(l10n.t(
+                                "NVK 后端默认不挂载 MangoHud-macOS，开启此项将注入 WINE_NVK_HUD=fps,frametimes。",
+                                "MangoHud-macOS is skipped on NVK; enables upstream WINE_NVK_HUD=fps,frametimes instead."
+                            ))
+
+                            Toggle(
+                                l10n.t("DLSS Super Resolution（实验性）", "DLSS Super Resolution (Experimental)"),
+                                isOn: $draft.options.nvkDLSSEnabled
+                            )
+                            .disabled(!service.nvkInspection.supportsDLSS)
+                            .help(service.nvkInspection.supportsDLSS
+                                ? l10n.t(
+                                    "启用 DXVK_ENABLE_NVAPI=1、WINE_NVK_EXPERIMENTAL=dlss 并部署上游 NGX/NVAPI。",
+                                    "Enables DXVK_ENABLE_NVAPI=1, WINE_NVK_EXPERIMENTAL=dlss, and deploys upstream NGX/NVAPI."
+                                )
+                                : l10n.t(
+                                    "当前 NVK Provider 不支持 DLSS（需 2.6.4+ 含 NGX/NVAPI 与 wine_child_options=1）。",
+                                    "Current NVK provider does not support DLSS (requires 2.6.4+ with NGX/NVAPI and wine_child_options=1)."
+                                )
+                            )
+
+                            Toggle(
+                                l10n.t("启用 MacDrvInputShim（相对鼠标修复）", "Enable MacDrvInputShim (Relative Mouse Fix)"),
+                                isOn: $draft.options.nvkMacDrvInputShimEnabled
+                            )
+                            .help(l10n.t(
+                                "可在 NVK 呈现链路排障时独立关闭。",
+                                "Can be disabled independently when troubleshooting NVK presentation."
+                            ))
+                        }
                     } else if draft.graphicsBackend == .d3dmetal {
                         Section(l10n.t("D3DMetal-x86 调优", "D3DMetal-x86 Options")) {
                             Toggle("Metal HUD", isOn: $draft.options.hud)
@@ -996,6 +1032,8 @@ struct EditLibraryItemSheet: View {
             context: GameLaunchPresetContext(
                 hasAMDRDNA: hasAMDRDNA,
                 accelVKInstalled: accelVKInstalled,
+                hasNVIDIAGPU: service.nvidiaDetection.hasNVIDIAGPU,
+                nvidiaNVKReady: service.isNVIDIANVKReady,
                 engineSupportsMsync: engineCaps?.supportsMsync ?? true
             )
         )
@@ -1077,11 +1115,20 @@ struct EditLibraryItemSheet: View {
         let wineBin = baseEngine?.runner ?? "/path/to/wine"
         let wineRoot = baseEngine?.wineRoot ?? draft.wineRoot
         let accelVKDir = service.installedLayerPath(for: .accelvk)
-        let mesaCache = ShaderCacheManager.defaultMesaCacheRoot().path
-        let vkd3dCache = ShaderCacheManager.defaultVKD3DCacheRoot().path
+        let mesaCache = backendKind == .nvidiaNVK
+            ? ShaderCacheManager.defaultNVKMesaCacheRoot().path
+            : ShaderCacheManager.defaultMesaCacheRoot().path
+        let vkd3dCache = backendKind == .nvidiaNVK
+            ? ShaderCacheManager.defaultNVKVKD3DCacheRoot().path
+            : ShaderCacheManager.defaultVKD3DCacheRoot().path
         let d3dMetalRT = service.resolvedRuntimePath
         let containerEmulateTiled = service.prefixSummary(forPath: draft.winePrefix)?.emulateTiledResources ?? false
         let effectiveEmulateTiled = draft.options.emulateTiledResources || containerEmulateTiled
+        let prefixSnap = service.prefixSummary(forPath: draft.winePrefix)
+        let effectiveNVKHUD = draft.options.nvkNativeHUD || (prefixSnap?.nvkNativeHUD ?? false)
+        let effectiveNVKDLSS = (draft.options.nvkDLSSEnabled || (prefixSnap?.nvkDLSSEnabled ?? false))
+            && service.nvkInspection.supportsDLSS
+        let effectiveNVKShim = draft.options.nvkMacDrvInputShimEnabled && (prefixSnap?.nvkMacDrvInputShimEnabled ?? true)
 
         let env = WineLaunchEnvironment.build(WineDirectLaunchInput(
             backend: backendKind,
@@ -1089,14 +1136,14 @@ struct EditLibraryItemSheet: View {
             frameworksDir: baseEngine?.frameworksDir,
             prefixPath: draft.winePrefix,
             accelVKDir: accelVKDir,
-            vkd3dCacheDir: backendKind == .accelvk ? vkd3dCache : nil,
-            mesaShaderCacheDir: backendKind == .accelvk ? mesaCache : nil,
+            vkd3dCacheDir: (backendKind == .accelvk || backendKind == .nvidiaNVK) ? vkd3dCache : nil,
+            mesaShaderCacheDir: (backendKind == .accelvk || backendKind == .nvidiaNVK) ? mesaCache : nil,
             d3dMetalRuntimeDir: d3dMetalRT.isEmpty ? nil : d3dMetalRT,
             locale: draft.locale,
             userDLLOverrides: draft.dllOverrides,
             userEnv: draft.customEnv,
             baseEnv: [:],
-            hudSettings: hudSettings,
+            hudSettings: backendKind == .accelvk ? hudSettings : nil,
             syncMode: draft.options.syncMode,
             msync: draft.options.msync,
             esync: draft.options.esync,
@@ -1109,7 +1156,13 @@ struct EditLibraryItemSheet: View {
             engineCapabilities: baseEngine?.resolvedCapabilities,
             gamepadMode: draft.gamepadMode,
             sdlGameControllerConfig: draft.sdlGameControllerConfig,
-            emulateTiledResources: effectiveEmulateTiled
+            emulateTiledResources: effectiveEmulateTiled,
+            nvkProviderDir: backendKind == .nvidiaNVK ? service.nvkInspection.rootPath : nil,
+            nvkSupportsD3D12: backendKind == .nvidiaNVK && service.nvkInspection.supportsD3D12,
+            nvkSupportsDLSS: backendKind == .nvidiaNVK && service.nvkInspection.supportsDLSS,
+            nvkNativeHUDEnabled: backendKind == .nvidiaNVK && effectiveNVKHUD,
+            nvkDLSSEnabled: backendKind == .nvidiaNVK && effectiveNVKDLSS,
+            nvkMacDrvInputShimEnabled: effectiveNVKShim
         ))
 
         let appArgs = ChromiumCompatibility.mergeLaunchArguments(

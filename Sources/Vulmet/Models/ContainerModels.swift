@@ -15,6 +15,9 @@ struct WineLaunchOptions: Codable, Equatable {
     var esync: Bool = false
     var dxrEnabled: Bool = LibraryItemDefaultOptions.standard.dxrRaytracing
     var emulateTiledResources: Bool = false
+    var nvkNativeHUD: Bool = false
+    var nvkDLSSEnabled: Bool = false
+    var nvkMacDrvInputShimEnabled: Bool = true
     var gpuErrors: Bool = false
     var debugMetal: Bool = false
     var nativeVcruntime: Bool = false
@@ -39,6 +42,9 @@ struct WineLaunchOptions: Codable, Equatable {
         case esync
         case dxrEnabled = "dxr_enabled"
         case emulateTiledResources = "emulate_tiled_resources"
+        case nvkNativeHUD = "nvk_native_hud"
+        case nvkDLSSEnabled = "nvk_dlss_enabled"
+        case nvkMacDrvInputShimEnabled = "nvk_macdrv_input_shim"
         case gpuErrors = "gpu_errors"
         case debugMetal = "debug_metal"
         case nativeVcruntime = "native_vcruntime"
@@ -60,6 +66,9 @@ struct WineLaunchOptions: Codable, Equatable {
         dxrEnabled = try c.decodeIfPresent(Bool.self, forKey: .dxrEnabled)
             ?? LibraryItemDefaultOptions.standard.dxrRaytracing
         emulateTiledResources = try c.decodeIfPresent(Bool.self, forKey: .emulateTiledResources) ?? false
+        nvkNativeHUD = try c.decodeIfPresent(Bool.self, forKey: .nvkNativeHUD) ?? false
+        nvkDLSSEnabled = try c.decodeIfPresent(Bool.self, forKey: .nvkDLSSEnabled) ?? false
+        nvkMacDrvInputShimEnabled = try c.decodeIfPresent(Bool.self, forKey: .nvkMacDrvInputShimEnabled) ?? true
         gpuErrors = try c.decodeIfPresent(Bool.self, forKey: .gpuErrors)
             ?? LibraryItemDefaultOptions.standard.amdGPUErrors
         debugMetal = try c.decodeIfPresent(Bool.self, forKey: .debugMetal)
@@ -566,6 +575,12 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
     let accelvkVersion: String?
     let emulateTiledResources: Bool
     let networkProxyMode: NetworkProxyMode
+    let nvkDeployed: Bool
+    let nvkVersion: String?
+    let preferredGraphicsBackend: GraphicsBackendKind?
+    let nvkNativeHUD: Bool
+    let nvkDLSSEnabled: Bool
+    let nvkMacDrvInputShimEnabled: Bool
 
     var id: String { path }
     var resolvedFontMode: FontPolicyMode { FontPolicyMode.fromCLI(fontMode) }
@@ -596,6 +611,12 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         case accelvkVersion = "accelvk_version"
         case emulateTiledResources = "accelvk_emulate_tiled_resources"
         case networkProxyMode = "network_proxy_mode"
+        case nvkDeployed = "nvk_deployed"
+        case nvkVersion = "nvk_version"
+        case preferredGraphicsBackend = "graphics_backend"
+        case nvkNativeHUD = "nvk_native_hud"
+        case nvkDLSSEnabled = "nvk_dlss_enabled"
+        case nvkMacDrvInputShimEnabled = "nvk_macdrv_input_shim"
     }
 
     init(
@@ -621,7 +642,13 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         accelvkDeployed: Bool = false,
         accelvkVersion: String? = nil,
         emulateTiledResources: Bool = ContainerAccelVKPolicy.defaultEmulateTiledResources,
-        networkProxyMode: NetworkProxyMode = ContainerProxyPolicy.defaultMode
+        networkProxyMode: NetworkProxyMode = ContainerProxyPolicy.defaultMode,
+        nvkDeployed: Bool = false,
+        nvkVersion: String? = nil,
+        preferredGraphicsBackend: GraphicsBackendKind? = nil,
+        nvkNativeHUD: Bool = ContainerNVKPolicy.defaultNativeHUD,
+        nvkDLSSEnabled: Bool = ContainerNVKPolicy.defaultDLSSEnabled,
+        nvkMacDrvInputShimEnabled: Bool = ContainerNVKPolicy.defaultMacDrvInputShimEnabled
     ) {
         self.name = name
         self.path = path
@@ -647,6 +674,12 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
         self.accelvkVersion = accelvkVersion
         self.emulateTiledResources = emulateTiledResources
         self.networkProxyMode = networkProxyMode
+        self.nvkDeployed = nvkDeployed
+        self.nvkVersion = nvkVersion
+        self.preferredGraphicsBackend = preferredGraphicsBackend
+        self.nvkNativeHUD = nvkNativeHUD
+        self.nvkDLSSEnabled = nvkDLSSEnabled
+        self.nvkMacDrvInputShimEnabled = nvkMacDrvInputShimEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -682,6 +715,15 @@ struct PrefixSummary: Codable, Identifiable, Equatable {
             ?? ContainerAccelVKPolicy.defaultEmulateTiledResources
         networkProxyMode = try c.decodeIfPresent(NetworkProxyMode.self, forKey: .networkProxyMode)
             ?? ContainerProxyPolicy.defaultMode
+        nvkDeployed = try c.decodeIfPresent(Bool.self, forKey: .nvkDeployed) ?? false
+        nvkVersion = try c.decodeIfPresent(String.self, forKey: .nvkVersion)
+        preferredGraphicsBackend = try c.decodeIfPresent(GraphicsBackendKind.self, forKey: .preferredGraphicsBackend)
+        nvkNativeHUD = try c.decodeIfPresent(Bool.self, forKey: .nvkNativeHUD)
+            ?? ContainerNVKPolicy.defaultNativeHUD
+        nvkDLSSEnabled = try c.decodeIfPresent(Bool.self, forKey: .nvkDLSSEnabled)
+            ?? ContainerNVKPolicy.defaultDLSSEnabled
+        nvkMacDrvInputShimEnabled = try c.decodeIfPresent(Bool.self, forKey: .nvkMacDrvInputShimEnabled)
+            ?? ContainerNVKPolicy.defaultMacDrvInputShimEnabled
     }
 }
 

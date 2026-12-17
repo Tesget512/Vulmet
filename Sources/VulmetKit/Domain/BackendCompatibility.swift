@@ -43,6 +43,9 @@ public enum BackendCompatibility {
         if installedLayers.contains(GraphicsBackendKind.accelvk.rawValue) {
             allowed.append(.accelvk)
         }
+        if installedLayers.contains(GraphicsBackendKind.nvidiaNVK.rawValue) {
+            allowed.append(.nvidiaNVK)
+        }
         if d3dMetalAvailable || installedLayers.contains(GraphicsBackendKind.d3dmetal.rawValue) {
             allowed.append(.d3dmetal)
         }
@@ -63,6 +66,8 @@ public enum BackendCompatibility {
             fallback = .d3dmetal
         } else if allowed.contains(.accelvk) {
             fallback = .accelvk
+        } else if allowed.contains(.nvidiaNVK) {
+            fallback = .nvidiaNVK
         } else {
             fallback = .wine
         }

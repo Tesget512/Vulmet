@@ -20,6 +20,7 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
     public var exe: String?
     public var workingDir: String?
     public var accelvkDir: String?
+    public var nvkDir: String?
     public var dllOverlayDir: String?
     public var overrideArgs: String?
     public var appendArgs: String?
@@ -42,6 +43,9 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
     public var hudPreset: MangoHUDPreset?
     public var hudMode: HUDDisplayMode?
     public var hudCorner: HUDCorner?
+    public var nvkNativeHUD: Bool?
+    public var nvkDLSS: Bool?
+    public var nvkMacDrvInputShim: Bool?
     public var virtualGamepadMode: VirtualGamepadMode?
     public var virtualGamepadStatePath: String?
     public var virtualGamepadTracePath: String?
@@ -53,6 +57,7 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         exe: String? = nil,
         workingDir: String? = nil,
         accelvkDir: String? = nil,
+        nvkDir: String? = nil,
         dllOverlayDir: String? = nil,
         overrideArgs: String? = nil,
         appendArgs: String? = nil,
@@ -75,6 +80,9 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         hudPreset: MangoHUDPreset? = nil,
         hudMode: HUDDisplayMode? = nil,
         hudCorner: HUDCorner? = nil,
+        nvkNativeHUD: Bool? = nil,
+        nvkDLSS: Bool? = nil,
+        nvkMacDrvInputShim: Bool? = nil,
         virtualGamepadMode: VirtualGamepadMode? = nil,
         virtualGamepadStatePath: String? = nil,
         virtualGamepadTracePath: String? = nil,
@@ -85,6 +93,7 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         self.exe = exe
         self.workingDir = workingDir
         self.accelvkDir = accelvkDir
+        self.nvkDir = nvkDir
         self.dllOverlayDir = dllOverlayDir
         self.overrideArgs = overrideArgs
         self.appendArgs = appendArgs
@@ -107,6 +116,9 @@ public struct VulmetLaunchOptions: Equatable, Sendable {
         self.hudPreset = hudPreset
         self.hudMode = hudMode
         self.hudCorner = hudCorner
+        self.nvkNativeHUD = nvkNativeHUD
+        self.nvkDLSS = nvkDLSS
+        self.nvkMacDrvInputShim = nvkMacDrvInputShim
         self.virtualGamepadMode = virtualGamepadMode
         self.virtualGamepadStatePath = virtualGamepadStatePath
         self.virtualGamepadTracePath = virtualGamepadTracePath
@@ -455,6 +467,28 @@ public enum VulmetCLICommand: Equatable, Sendable {
                 guard i + 1 < args.count else { throw VulmetCLICommandError.usage("Missing value for --accelvk-dir") }
                 opts.accelvkDir = args[i + 1]
                 i += 2
+            case "--nvk-dir":
+                guard i + 1 < args.count else { throw VulmetCLICommandError.usage("Missing value for --nvk-dir") }
+                opts.nvkDir = args[i + 1]
+                i += 2
+            case "--nvk-hud":
+                opts.nvkNativeHUD = true
+                i += 1
+            case "--no-nvk-hud":
+                opts.nvkNativeHUD = false
+                i += 1
+            case "--nvk-dlss":
+                opts.nvkDLSS = true
+                i += 1
+            case "--no-nvk-dlss":
+                opts.nvkDLSS = false
+                i += 1
+            case "--no-macdrv-input-shim":
+                opts.nvkMacDrvInputShim = false
+                i += 1
+            case "--macdrv-input-shim":
+                opts.nvkMacDrvInputShim = true
+                i += 1
             case "--dll-overlay-dir":
                 guard i + 1 < args.count else { throw VulmetCLICommandError.usage("Missing value for --dll-overlay-dir") }
                 opts.dllOverlayDir = args[i + 1]

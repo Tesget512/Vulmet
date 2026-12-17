@@ -634,11 +634,17 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
         public var hud: Bool
         public var emulateTiledResources: Bool
         public var syncMode: String
+        public var nvkNativeHUD: Bool
+        public var nvkDLSSEnabled: Bool
+        public var nvkMacDrvInputShimEnabled: Bool
 
         enum CodingKeys: String, CodingKey {
             case msync, esync, hud
             case emulateTiledResources = "emulate_tiled_resources"
             case syncMode = "sync_mode"
+            case nvkNativeHUD = "nvk_native_hud"
+            case nvkDLSSEnabled = "nvk_dlss_enabled"
+            case nvkMacDrvInputShimEnabled = "nvk_macdrv_input_shim"
         }
 
         public init(
@@ -646,13 +652,19 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
             esync: Bool = false,
             hud: Bool = false,
             emulateTiledResources: Bool = false,
-            syncMode: String = "auto"
+            syncMode: String = "auto",
+            nvkNativeHUD: Bool = false,
+            nvkDLSSEnabled: Bool = false,
+            nvkMacDrvInputShimEnabled: Bool = true
         ) {
             self.msync = msync
             self.esync = esync
             self.hud = hud
             self.emulateTiledResources = emulateTiledResources
             self.syncMode = syncMode
+            self.nvkNativeHUD = nvkNativeHUD
+            self.nvkDLSSEnabled = nvkDLSSEnabled
+            self.nvkMacDrvInputShimEnabled = nvkMacDrvInputShimEnabled
         }
 
         public init(from decoder: Decoder) throws {
@@ -662,6 +674,9 @@ public struct VulmetLibraryRecord: Codable, Equatable, Sendable {
             hud = try c.decodeIfPresent(Bool.self, forKey: .hud) ?? false
             emulateTiledResources = try c.decodeIfPresent(Bool.self, forKey: .emulateTiledResources) ?? false
             syncMode = try c.decodeIfPresent(String.self, forKey: .syncMode) ?? "auto"
+            nvkNativeHUD = try c.decodeIfPresent(Bool.self, forKey: .nvkNativeHUD) ?? false
+            nvkDLSSEnabled = try c.decodeIfPresent(Bool.self, forKey: .nvkDLSSEnabled) ?? false
+            nvkMacDrvInputShimEnabled = try c.decodeIfPresent(Bool.self, forKey: .nvkMacDrvInputShimEnabled) ?? true
         }
     }
 
@@ -969,7 +984,7 @@ public enum VulmetWorkspaceInspector {
     public static func discoverLayers(supportDir: URL = VulmetPaths.supportDirectory()) -> [VulmetLayerSnapshot] {
         let layersRoot = supportDir.appendingPathComponent("Layers", isDirectory: true)
         var snapshots: [VulmetLayerSnapshot] = []
-        for kind in [ManagedLayerKind.accelvk, .vkd3dProton, .dxvkUpstream, .dxvk, .dxmt] {
+        for kind in [ManagedLayerKind.accelvk, .nvidiaNVK, .vkd3dProton, .dxvkUpstream, .dxvk, .dxmt] {
             let kindRoot = layersRoot.appendingPathComponent(kind.storageFolderName, isDirectory: true)
             let ptrURL = kindRoot.appendingPathComponent("current.json")
             guard let data = try? Data(contentsOf: ptrURL),
@@ -995,6 +1010,24 @@ public enum VulmetWorkspaceInspector {
                 radeonLibSha256: radeonSha,
                 radeonLibSize: radeonSize
             ))
+        }
+        if !snapshots.contains(where: { $0.kind == ManagedLayerKind.nvidiaNVK.rawValue }) {
+            let sysNVK = NVIDIANVKProviderInspector.inspectDirectory(
+                at: URL(fileURLWithPath: NVIDIANVKPaths.systemProviderRoot, isDirectory: true),
+                source: .system,
+                driverDetection: HardwareProbe.detectNVIDIADriverViaIOKit()
+            )
+            if sysNVK.isDiskProviderValid, let root = sysNVK.rootPath {
+                snapshots.append(VulmetLayerSnapshot(
+                    kind: ManagedLayerKind.nvidiaNVK.rawValue,
+                    version: sysNVK.version ?? sysNVK.runtimeID ?? "system",
+                    path: root,
+                    sha256: nil,
+                    sourceURL: NVIDIANVKPaths.upstreamReleasesURL,
+                    radeonLibSha256: nil,
+                    radeonLibSize: nil
+                ))
+            }
         }
         return snapshots
     }

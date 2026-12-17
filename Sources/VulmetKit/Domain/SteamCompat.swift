@@ -322,7 +322,7 @@ public struct SteamWebViewPolicy: Equatable, Sendable {
         antiFlickerEnabled: Bool
     ) -> SteamWebViewPolicy {
         switch backend {
-        case .accelvk, .dxvk, .d3dmetal, .dxmt:
+        case .accelvk, .nvidiaNVK, .dxvk, .d3dmetal, .dxmt:
             if antiFlickerEnabled {
                 return SteamWebViewPolicy(
                     mode: .hardwareAcceleratedSafeVideo,
@@ -658,14 +658,26 @@ public enum SteamCompat {
         dxvkUpstreamInstalled: Bool,
         d3dMetalAvailable: Bool,
         dxvkInstalled: Bool,
-        dxmtInstalled: Bool
+        dxmtInstalled: Bool,
+        hasNVIDIAGPU: Bool = false,
+        nvidiaNVKReady: Bool = false,
+        preferredDiscreteVendor: String? = nil
     ) -> (effective: GraphicsBackendKind, promotionReason: String?) {
         _ = dxvkInstalled
         _ = dxmtInstalled
+        let preferNVKFirst = preferredDiscreteVendor?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() == "0x10de"
         if requested == .dxvk || requested == .dxmt {
             let fallbackReason = "Legacy \(requested.rawValue.uppercased()) backend has no isolated WINEDLLPATH loader on x86_64 macOS Wine"
+            if preferNVKFirst && hasNVIDIAGPU && nvidiaNVKReady {
+                return (.nvidiaNVK, fallbackReason)
+            }
             if hasAMDRDNA && accelVKInstalled && dxvkUpstreamInstalled {
                 return (.accelvk, fallbackReason)
+            }
+            if hasNVIDIAGPU && nvidiaNVKReady {
+                return (.nvidiaNVK, fallbackReason)
             }
             if d3dMetalAvailable {
                 return (.d3dmetal, fallbackReason)
@@ -676,8 +688,14 @@ public enum SteamCompat {
             return (requested, nil)
         }
         let reason = "WineD3D GL triggers ANGLE D3D11 CreateQuery (0x8876086A) crash and CEF 126 software compositing renders solid black under winemac.drv"
+        if preferNVKFirst && hasNVIDIAGPU && nvidiaNVKReady {
+            return (.nvidiaNVK, reason)
+        }
         if hasAMDRDNA && accelVKInstalled && dxvkUpstreamInstalled {
             return (.accelvk, reason)
+        }
+        if hasNVIDIAGPU && nvidiaNVKReady {
+            return (.nvidiaNVK, reason)
         }
         if d3dMetalAvailable {
             return (.d3dmetal, reason)

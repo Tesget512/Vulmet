@@ -56,15 +56,21 @@ public enum GameLaunchPresetKind: String, CaseIterable, Identifiable, Equatable,
 public struct GameLaunchPresetContext: Equatable, Sendable {
     public let hasAMDRDNA: Bool
     public let accelVKInstalled: Bool
+    public let hasNVIDIAGPU: Bool
+    public let nvidiaNVKReady: Bool
     public let engineSupportsMsync: Bool
 
     public init(
         hasAMDRDNA: Bool = false,
         accelVKInstalled: Bool = false,
+        hasNVIDIAGPU: Bool = false,
+        nvidiaNVKReady: Bool = false,
         engineSupportsMsync: Bool = true
     ) {
         self.hasAMDRDNA = hasAMDRDNA
         self.accelVKInstalled = accelVKInstalled
+        self.hasNVIDIAGPU = hasNVIDIAGPU
+        self.nvidiaNVKReady = nvidiaNVKReady
         self.engineSupportsMsync = engineSupportsMsync
     }
 }
@@ -137,9 +143,14 @@ public enum GameLaunchPresets {
             )
 
         case .dx11dx12AAA:
-            let preferredBackend: GraphicsBackendKind = (context.hasAMDRDNA && context.accelVKInstalled)
-                ? .accelvk
-                : .d3dmetal
+            let preferredBackend: GraphicsBackendKind
+            if context.hasAMDRDNA && context.accelVKInstalled {
+                preferredBackend = .accelvk
+            } else if context.hasNVIDIAGPU && context.nvidiaNVKReady {
+                preferredBackend = .nvidiaNVK
+            } else {
+                preferredBackend = .d3dmetal
+            }
             let useMsync = context.engineSupportsMsync
             return GameLaunchPresetPatch(
                 kind: .dx11dx12AAA,

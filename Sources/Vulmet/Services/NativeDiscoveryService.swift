@@ -425,6 +425,15 @@ extension BackendService {
         let slotConfig = ContainerEngineSlotConfig.parse(metadata: meta)
         let emulateTiled = ContainerAccelVKPolicy.resolveEmulateTiledResources(metadata: meta)
         let proxyMode = ContainerProxyPolicy.resolve(metadata: meta)
+        let nvkManifest = NVIDIANVKPrefixDeployment.readManifest(prefixPath: path)
+        let nvkDeployed = nvkManifest != nil
+            && fm.fileExists(atPath: sys32.appendingPathComponent("d3d11.dll").path)
+            && fm.fileExists(atPath: sys32.appendingPathComponent("dxgi.dll").path)
+        let nvkVersion = nvkManifest?.version ?? nvkManifest?.runtimeID
+        let preferredBackend = ContainerNVKPolicy.resolvePreferredBackend(metadata: meta)
+        let nvkNativeHUD = ContainerNVKPolicy.resolveNativeHUD(metadata: meta)
+        let nvkDLSS = ContainerNVKPolicy.resolveDLSSEnabled(metadata: meta)
+        let nvkMacDrvShim = ContainerNVKPolicy.resolveMacDrvInputShimEnabled(metadata: meta)
 
         return PrefixSummary(
             name: dir.lastPathComponent,
@@ -449,7 +458,13 @@ extension BackendService {
             accelvkDeployed: accelvkDeployed,
             accelvkVersion: accelvkVersion,
             emulateTiledResources: emulateTiled,
-            networkProxyMode: proxyMode
+            networkProxyMode: proxyMode,
+            nvkDeployed: nvkDeployed,
+            nvkVersion: nvkVersion,
+            preferredGraphicsBackend: preferredBackend,
+            nvkNativeHUD: nvkNativeHUD,
+            nvkDLSSEnabled: nvkDLSS,
+            nvkMacDrvInputShimEnabled: nvkMacDrvShim
         )
     }
 

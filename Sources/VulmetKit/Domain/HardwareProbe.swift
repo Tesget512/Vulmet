@@ -15,6 +15,37 @@ public struct AMDRDNADetection: Equatable, Sendable {
     }
 }
 
+/// Runtime detection of NVIDIA GPUs (`0x10de`) and loaded macOS NVK/NullMoth kernel drivers
+/// (`NVAccel` / `NVRM` in IORegistry).
+public struct NVIDIADriverDetection: Equatable, Sendable {
+    public let hasNVIDIAGPU: Bool
+    public let nvAccelLoaded: Bool
+    public let nvrmLoaded: Bool
+    public let acceleratorClass: String?
+    public let metalPluginName: String?
+    public let gpuName: String?
+
+    public var driverLoaded: Bool {
+        nvAccelLoaded || nvrmLoaded
+    }
+
+    public init(
+        hasNVIDIAGPU: Bool = false,
+        nvAccelLoaded: Bool = false,
+        nvrmLoaded: Bool = false,
+        acceleratorClass: String? = nil,
+        metalPluginName: String? = nil,
+        gpuName: String? = nil
+    ) {
+        self.hasNVIDIAGPU = hasNVIDIAGPU
+        self.nvAccelLoaded = nvAccelLoaded
+        self.nvrmLoaded = nvrmLoaded
+        self.acceleratorClass = acceleratorClass
+        self.metalPluginName = metalPluginName
+        self.gpuName = gpuName
+    }
+}
+
 public struct NativeGPUProbeInfo: Equatable, Sendable {
     public let name: String
     public let vendorIDHex: String
@@ -64,6 +95,19 @@ public struct NativeHardwareReport: Equatable, Sendable {
     public let host: NativeHostProbeInfo
     public let gpus: [NativeGPUProbeInfo]
     public let rdna: AMDRDNADetection
+    public let nvidia: NVIDIADriverDetection
+
+    public init(
+        host: NativeHostProbeInfo,
+        gpus: [NativeGPUProbeInfo],
+        rdna: AMDRDNADetection,
+        nvidia: NVIDIADriverDetection = NVIDIADriverDetection()
+    ) {
+        self.host = host
+        self.gpus = gpus
+        self.rdna = rdna
+        self.nvidia = nvidia
+    }
 
     public var d3d12Ready: Bool {
         gpus.contains(where: { $0.metal3 || $0.mac2 || $0.apple7 })
@@ -101,6 +145,140 @@ public enum HardwareProbe {
             isAMDRDNA: false,
             acceleratorClass: classNames.first,
             metalPluginName: pluginNames.first
+        )
+    }
+
+    /// Pure, testable NVIDIA GPU & kernel driver classifier.
+    /// Mirrors upstream `nvidia-macos-driver-nvk/nvk/native-macos/bridge.mm` (`IOServiceMatching("NVAccel")`)
+    /// and `kexts/NVRM` (`NVRM` / `NVMTLDriver` / PCI vendor `0x10de`).
+    public static func detectNVIDIADriver(
+        classNames: [String],
+        pluginNames: [String],
+        serviceNames: [String] = [],
+        gpus: [NativeGPUProbeInfo] = []
+    ) -> NVIDIADriverDetection {
+        let nvidiaGPU = gpus.first(where: { isNVIDIAGPU($0) })
+        let accelClass = classNames.first(where: {
+            $0.localizedCaseInsensitiveContains("NVAccel")
+                || $0.localizedCaseInsensitiveContains("NVDA")
+        })
+        let nvmtlPlugin = pluginNames.first(where: {
+            $0.localizedCaseInsensitiveContains("NVMTL")
+                || $0.localizedCaseInsensitiveContains("NVDA")
+        })
+        let hasNVAccelService = serviceNames.contains(where: {
+            $0.caseInsensitiveCompare("NVAccel") == .orderedSame
+                || $0.localizedCaseInsensitiveContains("NVAccel")
+        }) || (accelClass?.localizedCaseInsensitiveContains("NVAccel") == true)
+        let hasNVRMService = serviceNames.contains(where: {
+            $0.caseInsensitiveCompare("NVRM") == .orderedSame
+        })
+        let hasGPU = nvidiaGPU != nil || hasNVAccelService || hasNVRMService || nvmtlPlugin != nil
+        return NVIDIADriverDetection(
+            hasNVIDIAGPU: hasGPU,
+            nvAccelLoaded: hasNVAccelService,
+            nvrmLoaded: hasNVRMService,
+            acceleratorClass: accelClass,
+            metalPluginName: nvmtlPlugin,
+            gpuName: nvidiaGPU?.name
+        )
+    }
+
+    public static func isNVIDIAGPU(_ gpu: NativeGPUProbeInfo) -> Bool {
+        let vid = gpu.vendorIDHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if vid == "0x10de" || vid == "10de" {
+            return true
+        }
+        let low = gpu.name.lowercased()
+        return low.contains("nvidia") || low.contains("geforce") || low.contains("quadro") || low.contains("rtx ") || low.contains("gtx ")
+    }
+
+    public static func isAMDGPU(_ gpu: NativeGPUProbeInfo) -> Bool {
+        let vid = gpu.vendorIDHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if vid == "0x1002" || vid == "1002" {
+            return true
+        }
+        let low = gpu.name.lowercased()
+        return gpu.isAMDRDNA || low.contains("amd") || low.contains("radeon")
+    }
+
+    /// Resolves the primary active discrete GPU vendor (`"0x1002"` AMD or `"0x10de"` NVIDIA)
+    /// on multi-GPU hosts by checking `isDefault` first, then discrete GPU entries.
+    public static func preferredDiscreteGPUVendor(
+        gpus: [NativeGPUProbeInfo],
+        rdna: AMDRDNADetection,
+        nvidia: NVIDIADriverDetection
+    ) -> String? {
+        if let defaultGPU = gpus.first(where: { $0.isDefault }) {
+            if isNVIDIAGPU(defaultGPU) { return "0x10de" }
+            if isAMDGPU(defaultGPU) { return "0x1002" }
+        }
+        let hasAMD = gpus.contains(where: { isAMDGPU($0) }) || rdna.isAMDRDNA
+        let hasNV = gpus.contains(where: { isNVIDIAGPU($0) }) || nvidia.hasNVIDIAGPU
+        if hasNV && !hasAMD { return "0x10de" }
+        if hasAMD && !hasNV { return "0x1002" }
+        if rdna.isAMDRDNA && !nvidia.driverLoaded { return "0x1002" }
+        if nvidia.driverLoaded && !rdna.isAMDRDNA { return "0x10de" }
+        return nil
+    }
+
+    private static func hasIOKitService(named name: String) -> Bool {
+        var iterator: io_iterator_t = 0
+        guard let matching = IOServiceMatching(name) else { return false }
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            return false
+        }
+        defer { IOObjectRelease(iterator) }
+        let first = IOIteratorNext(iterator)
+        if first != 0 {
+            IOObjectRelease(first)
+            return true
+        }
+        return false
+    }
+
+    public static func detectNVIDIADriverViaIOKit(gpus: [NativeGPUProbeInfo] = []) -> NVIDIADriverDetection {
+        var classNames: [String] = []
+        var pluginNames: [String] = []
+        var serviceNames: [String] = []
+
+        if hasIOKitService(named: "NVAccel") {
+            serviceNames.append("NVAccel")
+        }
+        if hasIOKitService(named: "NVRM") {
+            serviceNames.append("NVRM")
+        }
+
+        var iterator: io_iterator_t = 0
+        if let matching = IOServiceMatching("IOAccelerator"),
+           IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS {
+            defer { IOObjectRelease(iterator) }
+            var service = IOIteratorNext(iterator)
+            while service != 0 {
+                defer {
+                    IOObjectRelease(service)
+                    service = IOIteratorNext(iterator)
+                }
+                var nameBuf = [CChar](repeating: 0, count: 256)
+                if IOObjectGetClass(service, &nameBuf) == KERN_SUCCESS {
+                    let cls = String(cString: nameBuf)
+                    if !cls.isEmpty { classNames.append(cls) }
+                }
+                if let propsRef = IORegistryEntryCreateCFProperty(
+                    service,
+                    "MetalPluginName" as CFString,
+                    kCFAllocatorDefault,
+                    0
+                )?.takeRetainedValue() as? String, !propsRef.isEmpty {
+                    pluginNames.append(propsRef)
+                }
+            }
+        }
+        return detectNVIDIADriver(
+            classNames: classNames,
+            pluginNames: pluginNames,
+            serviceNames: serviceNames,
+            gpus: gpus
         )
     }
 
@@ -230,7 +408,8 @@ public enum HardwareProbe {
             )
         }
 
-        return NativeHardwareReport(host: host, gpus: gpus, rdna: rdna)
+        let nvidia = detectNVIDIADriverViaIOKit(gpus: gpus)
+        return NativeHardwareReport(host: host, gpus: gpus, rdna: rdna, nvidia: nvidia)
     }
 
     private static func probeHost() -> NativeHostProbeInfo {

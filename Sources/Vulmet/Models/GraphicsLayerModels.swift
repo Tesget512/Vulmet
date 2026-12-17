@@ -3,6 +3,7 @@ import VulmetKit
 
 enum GraphicsBackend: String, Codable, CaseIterable, Identifiable {
     case accelvk
+    case nvidiaNVK = "nvidia-nvk"
     case d3dmetal
     case dxvk
     case dxmt
@@ -11,13 +12,14 @@ enum GraphicsBackend: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     var requiresExternalLayer: Bool {
-        self == .accelvk || self == .dxvk || self == .dxmt
+        self == .accelvk || self == .nvidiaNVK || self == .dxvk || self == .dxmt
     }
 
     @MainActor
     func title(_ l10n: L10n) -> String {
         switch self {
         case .accelvk: return "AccelVK (RADV)"
+        case .nvidiaNVK: return "NVIDIA NVK (Beta)"
         case .d3dmetal: return "D3DMetal-x86"
         case .dxvk: return "DXVK-macOS"
         case .dxmt: return "DXMT"
@@ -30,6 +32,8 @@ enum GraphicsBackend: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .accelvk:
             return l10n.t("AMD RDNA 推荐 · DX10/11/12 → Vulkan 1.4 (RADV + vkd3d-proton / DXVK)", "AMD RDNA Recommended · DX10/11/12 → Vulkan 1.4 (RADV + vkd3d-proton / DXVK)")
+        case .nvidiaNVK:
+            return l10n.t("NVIDIA 独显（Beta / 实验性）· 经 /Library/GPUBundles/nvmtl/wine 原生 NVK 直通（DX11/12 + 可选 DLSS）", "NVIDIA GPU (Beta / Experimental) · Native NVK via /Library/GPUBundles/nvmtl/wine (DX11/12 + optional DLSS)")
         case .d3dmetal:
             return l10n.t("主力 · DX10/11/12 → Metal 3", "Primary · DX10/11/12 → Metal 3")
         case .dxvk:

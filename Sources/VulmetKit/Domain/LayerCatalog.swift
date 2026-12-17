@@ -2,6 +2,7 @@ import Foundation
 
 public enum ManagedLayerKind: String, CaseIterable, Sendable {
     case accelvk = "accelvk"
+    case nvidiaNVK = "nvidia-nvk"
     case vkd3dProton = "vkd3d-proton"
     case dxvkUpstream = "dxvk-upstream"
     case d3dmetal = "d3dmetal"
@@ -11,6 +12,7 @@ public enum ManagedLayerKind: String, CaseIterable, Sendable {
     public var githubRepo: String {
         switch self {
         case .accelvk: return "Tesget512/AccelVK"
+        case .nvidiaNVK: return "HighDelay/nvidia-macos-driver-nvk"
         case .vkd3dProton: return "HansKristian-Work/vkd3d-proton"
         case .dxvkUpstream: return "doitsujin/dxvk"
         case .d3dmetal: return "Tesget512/GPTK_For_x86"
@@ -22,6 +24,7 @@ public enum ManagedLayerKind: String, CaseIterable, Sendable {
     public var storageFolderName: String {
         switch self {
         case .accelvk: return "AccelVK"
+        case .nvidiaNVK: return "NVIDIA-NVK"
         case .vkd3dProton: return "vkd3d-proton"
         case .dxvkUpstream: return "DXVK-Upstream"
         case .d3dmetal: return "D3DMetal-x86"
@@ -33,6 +36,7 @@ public enum ManagedLayerKind: String, CaseIterable, Sendable {
     public var displayLabel: String {
         switch self {
         case .accelvk: return "AccelVK (RADV)"
+        case .nvidiaNVK: return "NVIDIA NVK (Beta)"
         case .vkd3dProton: return "vkd3d-proton"
         case .dxvkUpstream: return "DXVK (Upstream)"
         case .d3dmetal: return "D3DMetal-x86"
@@ -69,11 +73,30 @@ public enum LayerCatalog {
         hasAMDRDNA: Bool,
         accelVKInstalled: Bool,
         d3dMetalAvailable: Bool,
-        isElectron: Bool = false
+        isElectron: Bool = false,
+        hasNVIDIAGPU: Bool = false,
+        nvidiaNVKReady: Bool = false,
+        preferredDiscreteVendor: String? = nil
     ) -> GraphicsBackendKind {
         _ = isElectron
+        let normalizedVendor = preferredDiscreteVendor?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        // Multi-GPU machines: honor the active discrete GPU vendor when its backend is ready.
+        if normalizedVendor == "0x10de" && hasNVIDIAGPU && nvidiaNVKReady {
+            return .nvidiaNVK
+        }
+        if normalizedVendor == "0x1002" && hasAMDRDNA && accelVKInstalled {
+            return .accelvk
+        }
+
+        // Standard priority: AMD RDNA + AccelVK (100% preserved from v0.4.4), then NVIDIA + NVK.
         if hasAMDRDNA && accelVKInstalled {
             return .accelvk
+        }
+        if hasNVIDIAGPU && nvidiaNVKReady {
+            return .nvidiaNVK
         }
         if d3dMetalAvailable {
             return .d3dmetal
@@ -89,6 +112,10 @@ public enum LayerCatalog {
         switch kind {
         case .accelvk:
             return low.hasPrefix("accelvk-") && low.hasSuffix("-macos-x86_64.tar.gz")
+        case .nvidiaNVK:
+            // Strictly match ONLY the standalone user-space Wine/NVK provider archive (~13.6 MB).
+            // Never match the full kernel driver kext package (`nvidia-macos-driver-*.tar.gz`).
+            return low.hasPrefix("wine-nvk-provider-") && low.hasSuffix(".tar.gz")
         case .vkd3dProton:
             return low.hasPrefix("vkd3d-proton-") && low.hasSuffix(".tar.zst")
         case .dxvkUpstream:

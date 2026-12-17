@@ -292,6 +292,20 @@ extension BackendService {
         )
     }
 
+    nonisolated static func prepareIsolatedNVKRuntimeSync(
+        engine: WineEngineInfo,
+        nvkProviderDir: String,
+        supportDir: URL
+    ) throws -> IsolatedAccelVKRuntimeResult {
+        try IsolatedAccelVKRuntimeBuilder.prepareForNVK(
+            sourceWineRoot: engine.wineRoot,
+            sourceRunner: engine.runner,
+            sourceFrameworksDir: engine.frameworksDir,
+            nvkProviderDir: nvkProviderDir,
+            cacheBaseDir: supportDir.appendingPathComponent("RuntimeCache", isDirectory: true)
+        )
+    }
+
     func launchDirectWineItem(
         _ item: LibraryItem,
         store: LibraryStore? = nil,
@@ -416,6 +430,9 @@ extension BackendService {
         let steamGameAppID: String? = item.isSteamGame ? item.resolvedSteamAppID : nil
         let isSteamLaunch = SteamCompat.isSteamExecutable(exe)
         let hasAMDRDNA = rdnaDetection.isAMDRDNA
+        let hasNVIDIAGPU = nvidiaDetection.hasNVIDIAGPU
+        let capturedNVKInspection = nvkInspection
+        let capturedPreferredVendor = preferredDiscreteGPUVendor
         let hasD3DMetal = isD3DMetalAvailable
         let hasDXVKMacOS = installedLayerPath(for: .dxvk) != nil
         let hasDXMT = installedLayerPath(for: .dxmt) != nil
@@ -428,7 +445,10 @@ extension BackendService {
                 dxvkUpstreamInstalled: dxvkUpstreamDir != nil,
                 d3dMetalAvailable: hasD3DMetal,
                 dxvkInstalled: hasDXVKMacOS,
-                dxmtInstalled: hasDXMT
+                dxmtInstalled: hasDXMT,
+                hasNVIDIAGPU: hasNVIDIAGPU,
+                nvidiaNVKReady: capturedNVKInspection.isUsableForLaunch,
+                preferredDiscreteVendor: capturedPreferredVendor
             )
             : (requestedBackendKind, nil)
         let backendKind: GraphicsBackendKind
@@ -496,6 +516,61 @@ extension BackendService {
             let existingPrefixProcsBeforeLaunch = ContainerProcessMonitor.runningProcesses(forPrefix: item.winePrefix)
             var prefixHadRunningProcesses = !existingPrefixProcsBeforeLaunch.isEmpty
             var accelVKRestoreNote: String? = nil
+            var nvkRestoreNote: String? = nil
+            var nvkPreflightLog: String? = nil
+
+            let containerNVKNativeHUD = ContainerNVKPolicy.readNativeHUD(prefixPath: item.winePrefix)
+            let containerNVKDLSS = ContainerNVKPolicy.readDLSSEnabled(prefixPath: item.winePrefix)
+            let containerNVKMacDrvShim = ContainerNVKPolicy.readMacDrvInputShimEnabled(prefixPath: item.winePrefix)
+            let effectiveNVKNativeHUD = item.options.nvkNativeHUD || containerNVKNativeHUD
+            let effectiveNVKDLSS = (item.options.nvkDLSSEnabled || containerNVKDLSS) && capturedNVKInspection.supportsDLSS
+            let effectiveNVKMacDrvShim = item.options.nvkMacDrvInputShimEnabled && containerNVKMacDrvShim
+
+            // Switching away from NVIDIA NVK: restore NVK DLLs & NGXCore registry before any other backend runs.
+            if backendKind != .nvidiaNVK && NVIDIANVKPrefixDeployment.hasActiveDeployment(at: item.winePrefix) {
+                if prefixHadRunningProcesses {
+                    if backendKind == .accelvk || backendKind == .d3dmetal {
+                        let errMsg = "目标容器内仍有正在运行的 NVIDIA NVK 进程，无法在运行中清理 NVK DLL；请先停止该容器内运行中的应用后再切换至 \(backendKind.rawValue)。"
+                        await MainActor.run {
+                            self.appendSessionLog(itemID: itemID, text: "[Vulmet NVK] ERROR: \(errMsg)\n")
+                            self.lastError = errMsg
+                            if var s = self.appSessions[itemID] {
+                                s.isRunning = false
+                                s.exitCode = 1
+                                s.endedAt = Date()
+                                self.appSessions[itemID] = s
+                            }
+                        }
+                        return
+                    }
+                    nvkRestoreNote = "[Vulmet NVK] Warning: deferred NVK DLL restore while container has active process(es)."
+                } else {
+                    do {
+                        let restored = try Self.restoreNVKPrefixSync(
+                            prefixPath: item.winePrefix,
+                            wineBinaryPath: baseEngine.runner,
+                            wineserverPath: baseWineserverPath,
+                            frameworksDir: baseEngine.frameworksDir
+                        )
+                        if restored.didChange {
+                            nvkRestoreNote = "[Vulmet NVK] Cleaned up NVK prefix DLLs before \(backendKind.rawValue) launch (restored=\(restored.restoredFromBackupCount), removed=\(restored.removedDeployedCount), restoredNGX=\(restored.restoredNGXRegistry))"
+                        }
+                    } catch {
+                        let errMsg = "切换至 \(backendKind.rawValue) 前清理 NVK 残留 DLL 失败：\(error.localizedDescription)"
+                        await MainActor.run {
+                            self.appendSessionLog(itemID: itemID, text: "[Vulmet NVK] ERROR: \(errMsg)\n")
+                            self.lastError = errMsg
+                            if var s = self.appSessions[itemID] {
+                                s.isRunning = false
+                                s.exitCode = 1
+                                s.endedAt = Date()
+                                self.appSessions[itemID] = s
+                            }
+                        }
+                        return
+                    }
+                }
+            }
 
             if backendKind == .accelvk, let accelDir = accelVKDir {
                 var effectiveVKD3DDir = vkd3dDir
@@ -592,8 +667,8 @@ extension BackendService {
                 }
             } else if AccelVKPrefixDeployment.hasActiveDeployment(at: item.winePrefix) {
                 if prefixHadRunningProcesses {
-                    if backendKind == .d3dmetal {
-                        let errMsg = "目标容器内仍有正在运行的 AccelVK 进程，无法在运行中还原系统 DLL；请先停止该容器内运行中的应用后再切换至 D3DMetal-x86，或使用独立容器。"
+                    if backendKind == .d3dmetal || backendKind == .nvidiaNVK {
+                        let errMsg = "目标容器内仍有正在运行的 AccelVK 进程，无法在运行中还原系统 DLL；请先停止该容器内运行中的应用后再切换至 \(backendKind.rawValue)，或使用独立容器。"
                         await MainActor.run {
                             self.appendSessionLog(itemID: itemID, text: "[Vulmet AccelVK] ERROR: \(errMsg)\n")
                             self.lastError = errMsg
@@ -620,7 +695,7 @@ extension BackendService {
                         }
                     } catch {
                         let errMsg = "切换至 \(backendKind.rawValue) 前还原 AccelVK DLL 失败：\(error.localizedDescription)"
-                        if backendKind == .d3dmetal {
+                        if backendKind == .d3dmetal || backendKind == .nvidiaNVK {
                             await MainActor.run {
                                 self.appendSessionLog(itemID: itemID, text: "[Vulmet AccelVK] ERROR: \(errMsg)\n")
                                 self.lastError = errMsg
@@ -638,8 +713,103 @@ extension BackendService {
                 }
             }
 
-            let mesaCache = ShaderCacheManager.defaultMesaCacheRoot()
-            let vkd3dCache = ShaderCacheManager.defaultVKD3DCacheRoot()
+            if backendKind == .nvidiaNVK {
+                guard capturedNVKInspection.isUsableForLaunch,
+                      let nvkRoot = capturedNVKInspection.rootPath,
+                      let nvkRuntimeID = capturedNVKInspection.runtimeID else {
+                    let errMsg: String
+                    switch capturedNVKInspection.readiness {
+                    case .driverNotLoaded:
+                        errMsg = "检测到 NVIDIA NVK Provider 文件，但系统未加载 NVAccel/NVRM 驱动内核扩展，无法启动 NVK。"
+                    case .providerIncomplete(let missing):
+                        errMsg = "NVIDIA NVK Provider 缺少关键文件（\(missing.joined(separator: ", "))），请更新或重新安装上游驱动。"
+                    default:
+                        errMsg = "未检测到可用的 NVIDIA NVK 运行时（/Library/GPUBundles/nvmtl/wine），请在「设置 → 图形转译层」检查状态。"
+                    }
+                    await MainActor.run {
+                        self.appendSessionLog(itemID: itemID, text: "[Vulmet NVK] ERROR: \(errMsg)\n")
+                        self.lastError = errMsg
+                        if var s = self.appSessions[itemID] {
+                            s.isRunning = false
+                            s.exitCode = 1
+                            s.endedAt = Date()
+                            self.appSessions[itemID] = s
+                        }
+                    }
+                    return
+                }
+
+                let syncCheck = NVIDIANVKPrefixDeployment.evaluateSync(
+                    prefixPath: item.winePrefix,
+                    providerRoot: nvkRoot,
+                    runtimeID: nvkRuntimeID,
+                    wantD3D12: capturedNVKInspection.supportsD3D12,
+                    wantDLSS: effectiveNVKDLSS
+                )
+                if syncCheck.needsRedeploy {
+                    let reason = syncCheck.reason ?? "sync"
+                    do {
+                        let deployed = try Self.deployNVKDLLsSync(
+                            prefixPath: item.winePrefix,
+                            providerRoot: nvkRoot,
+                            enableD3D12: capturedNVKInspection.supportsD3D12,
+                            enableDLSS: effectiveNVKDLSS,
+                            wineBinaryPath: baseEngine.runner,
+                            wineserverPath: baseWineserverPath,
+                            frameworksDir: baseEngine.frameworksDir
+                        )
+                        Task { @MainActor [weak self] in
+                            self?.appendSessionLog(
+                                itemID: itemID,
+                                text: "[Vulmet NVK] Synced prefix DLLs (\(reason), \(deployed.deployedCount) files, removedStale=\(deployed.removedStaleCount)): runtime=\(nvkRuntimeID) d3d12=\(deployed.manifest.d3d12Deployed) dlss=\(deployed.manifest.dlssDeployed)\n"
+                            )
+                        }
+                    } catch {
+                        let errMsg = "NVIDIA NVK DLL 同步失败（\(reason)）：\(error.localizedDescription)"
+                        await MainActor.run {
+                            self.appendSessionLog(itemID: itemID, text: "[Vulmet NVK] ERROR: \(errMsg)\n")
+                            self.lastError = errMsg
+                            if var s = self.appSessions[itemID] {
+                                s.isRunning = false
+                                s.exitCode = 1
+                                s.endedAt = Date()
+                                self.appSessions[itemID] = s
+                            }
+                        }
+                        return
+                    }
+                }
+
+                do {
+                    let isolatedNVK = try Self.prepareIsolatedNVKRuntimeSync(
+                        engine: baseEngine,
+                        nvkProviderDir: nvkRoot,
+                        supportDir: supportDir
+                    )
+                    launchWineRoot = isolatedNVK.wineRoot
+                    launchFWDir = isolatedNVK.frameworksDir
+                    launchWineBin = isolatedNVK.wineBinary
+                } catch {
+                    await MainActor.run {
+                        self.appendSessionLog(itemID: itemID, text: "[Vulmet NVK] ERROR: \(error.localizedDescription)\n")
+                        self.lastError = error.localizedDescription
+                        if var s = self.appSessions[itemID] {
+                            s.isRunning = false
+                            s.exitCode = 1
+                            s.endedAt = Date()
+                            self.appSessions[itemID] = s
+                        }
+                    }
+                    return
+                }
+            }
+
+            let mesaCache = backendKind == .nvidiaNVK
+                ? ShaderCacheManager.defaultNVKMesaCacheRoot()
+                : ShaderCacheManager.defaultMesaCacheRoot()
+            let vkd3dCache = backendKind == .nvidiaNVK
+                ? ShaderCacheManager.defaultNVKVKD3DCacheRoot()
+                : ShaderCacheManager.defaultVKD3DCacheRoot()
 
             var displaySyncNote: String? = nil
             var appHiDPISyncNote: String? = nil
@@ -989,10 +1159,40 @@ extension BackendService {
                 systemProxy: effectiveAppProxy,
                 emulateTiledResources: effectiveEmulateTiled,
                 amdShimDir: amdShimDir,
-                macDrvInputShimPath: macDrvInputShimPath
+                macDrvInputShimPath: macDrvInputShimPath,
+                nvkProviderDir: backendKind == .nvidiaNVK ? capturedNVKInspection.rootPath : nil,
+                nvkSupportsD3D12: backendKind == .nvidiaNVK && capturedNVKInspection.supportsD3D12,
+                nvkSupportsDLSS: backendKind == .nvidiaNVK && capturedNVKInspection.supportsDLSS,
+                nvkNativeHUDEnabled: backendKind == .nvidiaNVK && effectiveNVKNativeHUD,
+                nvkDLSSEnabled: backendKind == .nvidiaNVK && effectiveNVKDLSS,
+                nvkMacDrvInputShimEnabled: effectiveNVKMacDrvShim
             ))
             var env = builtLaunch.env
             let engineAdaptation = builtLaunch.adaptation
+            if backendKind == .nvidiaNVK {
+                let wineSigning = NVIDIANVKWineSigningSummary.inspect(wineBinaryPath: launchWineBin)
+                nvkPreflightLog = NVIDIANVKPreflightDiagnostic.format(
+                    inspection: capturedNVKInspection,
+                    prefixPath: item.winePrefix,
+                    wineSigning: wineSigning,
+                    dlssRequested: item.options.nvkDLSSEnabled || containerNVKDLSS,
+                    nativeHUDRequested: effectiveNVKNativeHUD,
+                    macDrvInputShimEnabled: effectiveNVKMacDrvShim,
+                    environment: env
+                )
+            }
+            if let nvkRestoreNote {
+                Task { @MainActor [weak self] in
+                    self?.appendConsole(nvkRestoreNote)
+                    self?.appendSessionLog(itemID: itemID, text: nvkRestoreNote + "\n")
+                }
+            }
+            if let nvkPreflightLog {
+                Task { @MainActor [weak self] in
+                    self?.appendConsole(nvkPreflightLog)
+                    self?.appendSessionLog(itemID: itemID, text: nvkPreflightLog + "\n")
+                }
+            }
             var effectiveSteamIPCHandoff = steamIPCHandoff
             var steamAutoRestarted = false
             var steamAutoRestartNote: String? = nil

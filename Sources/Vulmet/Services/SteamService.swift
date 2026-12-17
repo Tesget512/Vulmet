@@ -763,7 +763,10 @@ extension BackendService {
             dxvkUpstreamInstalled: installedLayerPath(for: .dxvkUpstream) != nil,
             d3dMetalAvailable: isD3DMetalAvailable,
             dxvkInstalled: installedLayerPath(for: .dxvk) != nil,
-            dxmtInstalled: installedLayerPath(for: .dxmt) != nil
+            dxmtInstalled: installedLayerPath(for: .dxmt) != nil,
+            hasNVIDIAGPU: nvidiaDetection.hasNVIDIAGPU,
+            nvidiaNVKReady: isNVIDIANVKReady,
+            preferredDiscreteVendor: preferredDiscreteGPUVendor
         ).effective
         let webViewPolicy = SteamWebViewPolicy.resolve(
             backend: effectiveBackendKind,
@@ -857,7 +860,7 @@ extension BackendService {
         if customEnv["VULMET_PROVIDER"] == nil && customEnv["PORT86_PROVIDER"] == nil {
             customEnv["VULMET_PROVIDER"] = ProductProvider.steam.rawValue
         }
-        if !dxvkIsolated && backendKind != .accelvk && backendKind != .dxvk && customEnv["VULMET_CEF_MODE"] == nil && customEnv["PORT86_CEF_MODE"] == nil {
+        if !dxvkIsolated && backendKind != .accelvk && backendKind != .nvidiaNVK && backendKind != .dxvk && customEnv["VULMET_CEF_MODE"] == nil && customEnv["PORT86_CEF_MODE"] == nil {
             customEnv["VULMET_CEF_MODE"] = steamMode.rawValue
         }
         if let activeAppID {
@@ -941,7 +944,10 @@ extension BackendService {
             dxvkUpstreamInstalled: installedLayerPath(for: .dxvkUpstream) != nil,
             d3dMetalAvailable: isD3DMetalAvailable,
             dxvkInstalled: installedLayerPath(for: .dxvk) != nil,
-            dxmtInstalled: installedLayerPath(for: .dxmt) != nil
+            dxmtInstalled: installedLayerPath(for: .dxmt) != nil,
+            hasNVIDIAGPU: nvidiaDetection.hasNVIDIAGPU,
+            nvidiaNVKReady: isNVIDIANVKReady,
+            preferredDiscreteVendor: preferredDiscreteGPUVendor
         ).effective
         let antiFlickerPref = gameItem.steamAntiFlicker && (config?.steamAntiFlicker ?? globalSteamAntiFlicker)
         let webViewPolicy = SteamWebViewPolicy.resolve(
@@ -1050,7 +1056,7 @@ extension BackendService {
             mergedEnv["VULMET_PROVIDER"] = ProductProvider.steam.rawValue
         }
         mergedEnv["VULMET_STEAM_APPID"] = appID
-        if !prep.dxvkIsolated && backendKind != .accelvk && backendKind != .dxvk && mergedEnv["VULMET_CEF_MODE"] == nil && mergedEnv["PORT86_CEF_MODE"] == nil {
+        if !prep.dxvkIsolated && backendKind != .accelvk && backendKind != .nvidiaNVK && backendKind != .dxvk && mergedEnv["VULMET_CEF_MODE"] == nil && mergedEnv["PORT86_CEF_MODE"] == nil {
             mergedEnv["VULMET_CEF_MODE"] = steamMode.rawValue
         }
 
@@ -1234,7 +1240,7 @@ extension BackendService {
             var gameEnv: [String: String] = [
                 "VULMET_STEAM_APPID": game.appid,
             ]
-            if defaultBackendKind != .accelvk && defaultBackendKind != .dxvk {
+            if defaultBackendKind != .accelvk && defaultBackendKind != .nvidiaNVK && defaultBackendKind != .dxvk {
                 gameEnv["VULMET_CEF_MODE"] = steamMode.rawValue
             }
             store.add(LibraryItem(

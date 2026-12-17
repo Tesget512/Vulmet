@@ -404,6 +404,7 @@ extension BackendService {
         )
         let supportDir = vulmetSupportDir
         let accelVKDir = installedLayerPath(for: .accelvk)
+        let capturedNVKInspection = nvkInspection
         let d3dMetalRT = resolvedRuntimePath
         let baseEngine = resolveEffectiveEngine(for: item).engine
 
@@ -455,12 +456,31 @@ extension BackendService {
                         launchWineRoot = isolated.wineRoot
                         launchFWDir = isolated.frameworksDir
                         launchWineBin = isolated.wineBinary
+                    } else if backendKind == .nvidiaNVK, let nvkRoot = capturedNVKInspection.rootPath {
+                        let isolated = try Self.prepareIsolatedNVKRuntimeSync(
+                            engine: baseEngine,
+                            nvkProviderDir: nvkRoot,
+                            supportDir: supportDir
+                        )
+                        launchWineRoot = isolated.wineRoot
+                        launchFWDir = isolated.frameworksDir
+                        launchWineBin = isolated.wineBinary
                     }
 
-                    let mesaCache = ShaderCacheManager.defaultMesaCacheRoot().path
-                    let vkd3dCache = ShaderCacheManager.defaultVKD3DCacheRoot().path
+                    let mesaCache = backendKind == .nvidiaNVK
+                        ? ShaderCacheManager.defaultNVKMesaCacheRoot().path
+                        : ShaderCacheManager.defaultMesaCacheRoot().path
+                    let vkd3dCache = backendKind == .nvidiaNVK
+                        ? ShaderCacheManager.defaultNVKVKD3DCacheRoot().path
+                        : ShaderCacheManager.defaultVKD3DCacheRoot().path
                     let effectiveEmulateTiled = item.options.emulateTiledResources
                         || ContainerAccelVKPolicy.readEmulateTiledResources(prefixPath: item.winePrefix)
+                    let effectiveNVKNativeHUD = item.options.nvkNativeHUD
+                        || ContainerNVKPolicy.readNativeHUD(prefixPath: item.winePrefix)
+                    let effectiveNVKDLSS = (item.options.nvkDLSSEnabled || ContainerNVKPolicy.readDLSSEnabled(prefixPath: item.winePrefix))
+                        && capturedNVKInspection.supportsDLSS
+                    let effectiveNVKMacDrvShim = item.options.nvkMacDrvInputShimEnabled
+                        && ContainerNVKPolicy.readMacDrvInputShimEnabled(prefixPath: item.winePrefix)
                     let amdShimDir = backendKind == .accelvk
                         ? AMDCompatibilityShim.resolveLayerRoot(supportDir: supportDir)
                         : nil
@@ -471,8 +491,8 @@ extension BackendService {
                         frameworksDir: launchFWDir,
                         prefixPath: item.winePrefix,
                         accelVKDir: accelVKDir,
-                        vkd3dCacheDir: backendKind == .accelvk ? vkd3dCache : nil,
-                        mesaShaderCacheDir: backendKind == .accelvk ? mesaCache : nil,
+                        vkd3dCacheDir: (backendKind == .accelvk || backendKind == .nvidiaNVK) ? vkd3dCache : nil,
+                        mesaShaderCacheDir: (backendKind == .accelvk || backendKind == .nvidiaNVK) ? mesaCache : nil,
                         d3dMetalRuntimeDir: d3dMetalRT.isEmpty ? nil : d3dMetalRT,
                         locale: item.locale,
                         userDLLOverrides: item.dllOverrides,
@@ -494,7 +514,13 @@ extension BackendService {
                         workingDir: workDir,
                         emulateTiledResources: effectiveEmulateTiled,
                         amdShimDir: amdShimDir,
-                        macDrvInputShimPath: macDrvInputShimPath
+                        macDrvInputShimPath: macDrvInputShimPath,
+                        nvkProviderDir: backendKind == .nvidiaNVK ? capturedNVKInspection.rootPath : nil,
+                        nvkSupportsD3D12: backendKind == .nvidiaNVK && capturedNVKInspection.supportsD3D12,
+                        nvkSupportsDLSS: backendKind == .nvidiaNVK && capturedNVKInspection.supportsDLSS,
+                        nvkNativeHUDEnabled: backendKind == .nvidiaNVK && effectiveNVKNativeHUD,
+                        nvkDLSSEnabled: backendKind == .nvidiaNVK && effectiveNVKDLSS,
+                        nvkMacDrvInputShimEnabled: effectiveNVKMacDrvShim
                     ))
                     let exportedEnv = DesktopAppShortcutBuilder.selectExportedEnvironment(
                         from: fullEnv,

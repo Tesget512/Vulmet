@@ -114,6 +114,7 @@ public enum ShaderCacheError: LocalizedError, Equatable {
 /// Supported graphics shader / pipeline cache categories managed by Vulmet.
 public enum ShaderCacheCategory: String, Codable, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
     case mesaRADV = "mesa_radv"
+    case mesaNVK = "mesa_nvk"
     case vkd3dProton = "vkd3d_proton"
     case dxvk = "dxvk"
     case d3dMetal = "d3dmetal"
@@ -123,6 +124,7 @@ public enum ShaderCacheCategory: String, Codable, CaseIterable, Identifiable, Eq
     public var titleZH: String {
         switch self {
         case .mesaRADV: return "Mesa RADV (AccelVK)"
+        case .mesaNVK: return "Mesa NVK (NVIDIA NVK)"
         case .vkd3dProton: return "vkd3d-proton (DX12)"
         case .dxvk: return "DXVK (DX9–11)"
         case .d3dMetal: return "D3DMetal / AIRCONV"
@@ -132,6 +134,7 @@ public enum ShaderCacheCategory: String, Codable, CaseIterable, Identifiable, Eq
     public var titleEN: String {
         switch self {
         case .mesaRADV: return "Mesa RADV (AccelVK)"
+        case .mesaNVK: return "Mesa NVK (NVIDIA NVK)"
         case .vkd3dProton: return "vkd3d-proton (DX12)"
         case .dxvk: return "DXVK (DX9–11)"
         case .d3dMetal: return "D3DMetal / AIRCONV"
@@ -141,6 +144,7 @@ public enum ShaderCacheCategory: String, Codable, CaseIterable, Identifiable, Eq
     public var engineBadge: String {
         switch self {
         case .mesaRADV: return "Vulkan / RADV"
+        case .mesaNVK: return "Vulkan / NVK"
         case .vkd3dProton: return "Direct3D 12"
         case .dxvk: return "Direct3D 9–11"
         case .d3dMetal: return "Metal / AIRCONV"
@@ -150,6 +154,7 @@ public enum ShaderCacheCategory: String, Codable, CaseIterable, Identifiable, Eq
     public var symbolName: String {
         switch self {
         case .mesaRADV: return "cpu"
+        case .mesaNVK: return "cpu.fill"
         case .vkd3dProton: return "square.stack.3d.up"
         case .dxvk: return "cube.transparent"
         case .d3dMetal: return "sparkles.rectangle.stack"
@@ -160,6 +165,8 @@ public enum ShaderCacheCategory: String, Codable, CaseIterable, Identifiable, Eq
         switch self {
         case .mesaRADV:
             return "AccelVK 使用 Mesa 上游默认多文件磁盘缓存（上限 12G），同时兼容扫描旧默认路径 ~/.cache/mesa_shader_cache 与 ~/.cache/radv_builtin_shaders。"
+        case .mesaNVK:
+            return "NVIDIA NVK 独立 Mesa 着色器磁盘缓存（与 AccelVK 及宿主 NVMTLDriver 缓存隔离，仅目录存在且包含缓存时展示）。"
         case .vkd3dProton:
             return "vkd3d-proton Direct3D 12 着色器与管线状态缓存（VKD3D_SHADER_CACHE_PATH）。"
         case .dxvk:
@@ -173,6 +180,8 @@ public enum ShaderCacheCategory: String, Codable, CaseIterable, Identifiable, Eq
         switch self {
         case .mesaRADV:
             return "AccelVK uses Mesa upstream default multi-file disk cache (12G cap) and also scans legacy ~/.cache/mesa_shader_cache and ~/.cache/radv_builtin_shaders."
+        case .mesaNVK:
+            return "Isolated NVIDIA NVK Mesa shader disk cache (separate from AccelVK and host NVMTLDriver; shown only when present)."
         case .vkd3dProton:
             return "vkd3d-proton Direct3D 12 shader & pipeline caches stored under VKD3D_SHADER_CACHE_PATH."
         case .dxvk:
@@ -281,23 +290,29 @@ public struct ShaderCacheInventory: Codable, Equatable, Sendable {
 
 public struct ShaderCacheScanConfig: Equatable, Sendable {
     public let mesaCacheRoot: URL
+    public let mesaNVKCacheRoot: URL
     public let legacyMesaCacheRoots: [URL]
     public let vkd3dCacheRoot: URL
+    public let vkd3dNVKCacheRoot: URL
     public let prefixRoots: [URL]
     public let extraDXVKCacheDirs: [URL]
     public let d3dMetalCacheRoot: URL
 
     public init(
         mesaCacheRoot: URL = ShaderCacheManager.defaultMesaCacheRoot(),
+        mesaNVKCacheRoot: URL = ShaderCacheManager.defaultNVKMesaCacheRoot(),
         legacyMesaCacheRoots: [URL] = ShaderCacheManager.legacyMesaCacheRoots(),
         vkd3dCacheRoot: URL = ShaderCacheManager.defaultVKD3DCacheRoot(),
+        vkd3dNVKCacheRoot: URL = ShaderCacheManager.defaultNVKVKD3DCacheRoot(),
         prefixRoots: [URL] = [],
         extraDXVKCacheDirs: [URL] = [],
         d3dMetalCacheRoot: URL = ShaderCacheManager.defaultD3DMetalCacheRoot()
     ) {
         self.mesaCacheRoot = mesaCacheRoot.standardizedFileURL
+        self.mesaNVKCacheRoot = mesaNVKCacheRoot.standardizedFileURL
         self.legacyMesaCacheRoots = legacyMesaCacheRoots.map(\.standardizedFileURL)
         self.vkd3dCacheRoot = vkd3dCacheRoot.standardizedFileURL
+        self.vkd3dNVKCacheRoot = vkd3dNVKCacheRoot.standardizedFileURL
         self.prefixRoots = prefixRoots.map(\.standardizedFileURL)
         self.extraDXVKCacheDirs = extraDXVKCacheDirs.map(\.standardizedFileURL)
         self.d3dMetalCacheRoot = d3dMetalCacheRoot.standardizedFileURL
@@ -312,6 +327,16 @@ public enum ShaderCacheManager {
     ) -> URL {
         homeDirectory
             .appendingPathComponent("Library/Caches/Vulmet/mesa-shader-cache", isDirectory: true)
+            .standardizedFileURL
+    }
+
+    /// Dedicated Mesa shader cache directory for NVIDIA NVK, isolated from AccelVK RADV
+    /// and host NVMTLDriver caches.
+    public static func defaultNVKMesaCacheRoot(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        homeDirectory
+            .appendingPathComponent("Library/Caches/Vulmet/mesa-shader-cache-nvk", isDirectory: true)
             .standardizedFileURL
     }
 
@@ -333,6 +358,15 @@ public enum ShaderCacheManager {
     ) -> URL {
         homeDirectory
             .appendingPathComponent("Library/Caches/Vulmet/vkd3d-proton", isDirectory: true)
+            .standardizedFileURL
+    }
+
+    /// Dedicated vkd3d-proton shader cache directory for NVIDIA NVK.
+    public static func defaultNVKVKD3DCacheRoot(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        homeDirectory
+            .appendingPathComponent("Library/Caches/Vulmet/vkd3d-proton-nvk", isDirectory: true)
             .standardizedFileURL
     }
 
@@ -753,11 +787,15 @@ public enum ShaderCacheManager {
 
     public static func scanInventory(config: ShaderCacheScanConfig = ShaderCacheScanConfig()) -> ShaderCacheInventory {
         let mesa = scanMesaRADVCache(config: config)
+        let mesaNVK = scanMesaNVKCache(config: config)
         let vkd3d = scanVKD3DCache(config: config)
         let dxvk = scanDXVKCaches(config: config)
         let d3dMetal = scanD3DMetalCache(config: config)
 
         var categories: [ShaderCacheCategorySummary] = [mesa, vkd3d, dxvk]
+        if let mesaNVK {
+            categories.insert(mesaNVK, at: 1)
+        }
         if let d3dMetal {
             categories.append(d3dMetal)
         }
@@ -819,6 +857,8 @@ public enum ShaderCacheManager {
 
         if item.category == .d3dMetal {
             removeDirectoryIfEmpty(config.d3dMetalCacheRoot)
+        } else if item.category == .mesaNVK {
+            removeDirectoryIfEmpty(config.mesaNVKCacheRoot)
         }
         return ShaderCacheCleanResult(removedCount: removedCount, freedBytes: freedBytes)
     }
@@ -841,6 +881,8 @@ public enum ShaderCacheManager {
         }
         if category == .d3dMetal {
             removeDirectoryIfEmpty(config.d3dMetalCacheRoot)
+        } else if category == .mesaNVK {
+            removeDirectoryIfEmpty(config.mesaNVKCacheRoot)
         }
         return ShaderCacheCleanResult(removedCount: removedCount, freedBytes: freedBytes)
     }
@@ -860,7 +902,41 @@ public enum ShaderCacheManager {
             }
         }
         removeDirectoryIfEmpty(config.d3dMetalCacheRoot)
+        removeDirectoryIfEmpty(config.mesaNVKCacheRoot)
         return ShaderCacheCleanResult(removedCount: removedCount, freedBytes: freedBytes)
+    }
+
+    private static func scanMesaNVKCache(config: ShaderCacheScanConfig) -> ShaderCacheCategorySummary? {
+        let fm = FileManager.default
+        let root = config.mesaNVKCacheRoot
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        let stats = directoryStats(at: root)
+        guard stats.fileCount > 0 || stats.totalBytes > 0 else {
+            return nil
+        }
+        let entry = ShaderCacheItem(
+            id: "mesa_nvk:\(root.path)",
+            category: .mesaNVK,
+            name: root.lastPathComponent,
+            path: root.path,
+            isDirectory: true,
+            isLegacy: false,
+            detailNote: "NVIDIA NVK Mesa Shader Cache",
+            fileCount: stats.fileCount,
+            sizeBytes: stats.totalBytes
+        )
+        return ShaderCacheCategorySummary(
+            category: .mesaNVK,
+            primaryPath: root.path,
+            scannedPaths: [root.path],
+            exists: true,
+            entries: [entry],
+            totalBytes: stats.totalBytes,
+            totalFileCount: stats.fileCount
+        )
     }
 
     private static func scanMesaRADVCache(config: ShaderCacheScanConfig) -> ShaderCacheCategorySummary {
@@ -1222,8 +1298,10 @@ public enum ShaderCacheManager {
         switch category {
         case .mesaRADV:
             return [config.mesaCacheRoot] + config.legacyMesaCacheRoots
+        case .mesaNVK:
+            return [config.mesaNVKCacheRoot]
         case .vkd3dProton:
-            return [config.vkd3dCacheRoot]
+            return [config.vkd3dCacheRoot, config.vkd3dNVKCacheRoot]
         case .dxvk:
             return config.prefixRoots + config.extraDXVKCacheDirs
         case .d3dMetal:

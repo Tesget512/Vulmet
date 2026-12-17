@@ -64,6 +64,7 @@ public struct ContainerID: RawRepresentable, Codable, Hashable, Identifiable, Se
 
 public enum GraphicsBackendKind: String, Codable, CaseIterable, Sendable {
     case accelvk
+    case nvidiaNVK = "nvidia-nvk"
     case d3dmetal
     case dxvk
     case dxmt
