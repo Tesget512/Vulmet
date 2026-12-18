@@ -297,7 +297,7 @@ extension BackendService {
             DownloadSourceResolver.applyNoCachePolicy(to: cfg)
             cfg.httpAdditionalHeaders = [
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "Vulmet/0.5.4",
+                "User-Agent": "Vulmet/0.5.5",
             ]
             switch mode {
             case .system:
@@ -319,7 +319,7 @@ extension BackendService {
             defer { session.invalidateAndCancel() }
             var headers: [String: String] = [
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "Vulmet/0.5.4",
+                "User-Agent": "Vulmet/0.5.5",
             ]
             if let effectiveIfNoneMatch {
                 headers["If-None-Match"] = effectiveIfNoneMatch

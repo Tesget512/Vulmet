@@ -63,11 +63,11 @@ public struct LayerReleaseAssetCandidate: Equatable, Sendable {
 }
 
 public enum LayerCatalog {
-    /// Recommended AccelVK release aligned with upstream AccelVK v0.2.3.
-    public static let recommendedAccelVKVersion = "v0.2.3"
-    public static let recommendedAccelVKArchiveName = "AccelVK-v0.2.3-macos-x86_64.tar.gz"
-    public static let recommendedAccelVKArchiveSHA256 = "f89a4b4e3f60881ce8924f3cb13df9db261eb68a571d35e7dcc2897bf0b5a186"
-    public static let recommendedAccelVKDownloadURL = "https://github.com/Tesget512/AccelVK/releases/download/v0.2.3/AccelVK-v0.2.3-macos-x86_64.tar.gz"
+    /// Recommended AccelVK release aligned with upstream AccelVK v0.2.4.
+    public static let recommendedAccelVKVersion = "v0.2.4"
+    public static let recommendedAccelVKArchiveName = "AccelVK-v0.2.4-macos-x86_64.tar.gz"
+    public static let recommendedAccelVKArchiveSHA256 = "08f9751fa0d8b2c36af86ecfa0abb710a4b7187a34f0bf55372aee01dffa2186"
+    public static let recommendedAccelVKDownloadURL = "https://github.com/Tesget512/AccelVK/releases/download/v0.2.4/AccelVK-v0.2.4-macos-x86_64.tar.gz"
 
     public static func defaultGraphicsBackend(
         hasAMDRDNA: Bool,
