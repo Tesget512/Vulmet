@@ -67,6 +67,7 @@ struct ContainerSectionCard<HeaderAccessory: View, Content: View>: View {
                     isDestructive ? Color.red.opacity(0.28) : Color.primary.opacity(0.08),
                     lineWidth: 1
                 )
+                .allowsHitTesting(false)
         )
     }
 }

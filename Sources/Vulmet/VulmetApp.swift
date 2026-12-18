@@ -675,8 +675,17 @@ private struct MainWindowView: View {
             let isColdMount = routeMountState.select(newRoute)
             RouteSwitchPerfLogger.trackSwitch(from: oldRoute, to: newRoute, isColdMount: isColdMount)
         }
+        .onChange(of: service.requestedSettingsSection) { _, requested in
+            guard let requested else { return }
+            settingsSection = requested
+            service.requestedSettingsSection = nil
+        }
         .onChange(of: service.requestedTab) { _, nextTab in
             guard let nextTab else { return }
+            if let requested = service.requestedSettingsSection {
+                settingsSection = requested
+                service.requestedSettingsSection = nil
+            }
             selectedRoute = switch nextTab {
             case .library: .library
             case .containers: .containers
@@ -752,21 +761,29 @@ private struct MainWindowView: View {
                         .font(.caption)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Button(l10n.t("关闭", "Dismiss")) {
+                    Button {
                         service.lastError = nil
+                    } label: {
+                        Text(l10n.t("关闭", "Dismiss"))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .font(.caption)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
-                .background(.bar)
-                .overlay(Color.orange.opacity(0.10))
+                .background(Color.orange.opacity(0.10), ignoresSafeAreaEdges: [])
+                .background(.bar, ignoresSafeAreaEdges: [])
+                .zIndex(1)
                 Divider()
             }
 
             if !service.isComponentUpdateBannerDismissed {
                 ComponentUpdateBannerView(service: service)
+                    .zIndex(1)
                 Divider()
             }
 
@@ -913,6 +930,7 @@ private struct ComponentUpdateBannerView: View {
             .font(.caption)
             .lineLimit(1)
             .truncationMode(.tail)
+            .layoutPriority(0)
             Spacer(minLength: 8)
             if isUpdatingThis {
                 ProgressView()
@@ -930,34 +948,50 @@ private struct ComponentUpdateBannerView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(service.activeUpdatingComponentID != nil || service.isInstallingLayer || service.isDownloadingEngine)
             }
-            Button(l10n.t("查看", "View")) {
+            Button {
                 service.navigateToComponentUpdate(update)
+            } label: {
+                Text(l10n.t("查看", "View"))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .font(.caption)
-            Button(l10n.t("跳过此版本", "Skip Version")) {
+            .fixedSize(horizontal: true, vertical: false)
+            Button {
                 service.skipComponentUpdate(update)
+            } label: {
+                Text(l10n.t("跳过此版本", "Skip Version"))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .font(.caption)
             .foregroundStyle(.secondary)
+            .fixedSize(horizontal: true, vertical: false)
             Button {
                 service.dismissComponentUpdateBanner()
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
+            .fixedSize(horizontal: true, vertical: false)
             .help(l10n.t("关闭本次提示", "Dismiss for now"))
             .accessibilityLabel(l10n.t("关闭本次提示", "Dismiss for now"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
-        .background(.bar)
-        .overlay(Color.accentColor.opacity(0.08))
+        .background(Color.accentColor.opacity(0.08), ignoresSafeAreaEdges: [])
+        .background(.bar, ignoresSafeAreaEdges: [])
     }
 
     private func multiUpdateBanner(_ updates: [ComponentUpdateItem]) -> some View {
@@ -974,6 +1008,7 @@ private struct ComponentUpdateBannerView: View {
             .font(.caption)
             .lineLimit(1)
             .truncationMode(.tail)
+            .layoutPriority(0)
             Spacer(minLength: 8)
             Button {
                 service.navigateToPendingComponentUpdates()
@@ -982,20 +1017,24 @@ private struct ComponentUpdateBannerView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.mini)
+            .fixedSize(horizontal: true, vertical: false)
             Button {
                 service.dismissComponentUpdateBanner()
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
+            .fixedSize(horizontal: true, vertical: false)
             .help(l10n.t("关闭本次提示", "Dismiss for now"))
             .accessibilityLabel(l10n.t("关闭本次提示", "Dismiss for now"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
-        .background(.bar)
-        .overlay(Color.accentColor.opacity(0.08))
+        .background(Color.accentColor.opacity(0.08), ignoresSafeAreaEdges: [])
+        .background(.bar, ignoresSafeAreaEdges: [])
     }
 }

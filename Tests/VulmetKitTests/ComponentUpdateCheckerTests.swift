@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 @testable import VulmetKit
 
@@ -386,5 +388,217 @@ final class ComponentUpdateCheckerTests: XCTestCase {
         )
         let stagingUpdate = ComponentUpdatePolicy.evaluateUpdate(for: stagingTarget, releases: gcenxReleases)
         XCTAssertEqual(stagingUpdate?.latestVersion, "wine-11.20-staging")
+    }
+
+    func testAccelVKv023ToV024UpdateContractAndNoBlockingBannerOverlay() throws {
+        let suiteName = "org.vulmet.tests.banner-contract.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let release = ComponentReleaseRecord(
+            tagName: "v0.2.4",
+            name: "AccelVK v0.2.4",
+            htmlURL: "https://github.com/Tesget512/AccelVK/releases/tag/v0.2.4",
+            publishedAt: "2026-12-18T06:00:00Z",
+            prerelease: false,
+            assets: [
+                ComponentReleaseAssetRecord(
+                    name: "AccelVK-v0.2.4-macos-x86_64.tar.gz",
+                    browserDownloadURL: "https://github.com/Tesget512/AccelVK/releases/download/v0.2.4/AccelVK-v0.2.4-macos-x86_64.tar.gz",
+                    size: 6_558_195
+                ),
+                ComponentReleaseAssetRecord(
+                    name: "AccelVK-v0.2.4-macos-x86_64.tar.gz.sha256",
+                    browserDownloadURL: "https://github.com/Tesget512/AccelVK/releases/download/v0.2.4/AccelVK-v0.2.4-macos-x86_64.tar.gz.sha256",
+                    size: 101
+                ),
+            ]
+        )
+        let target = EligibleComponentTarget(componentID: .accelvk, installedVersion: "v0.2.3")
+        let update = try XCTUnwrap(ComponentUpdatePolicy.evaluateUpdate(
+            for: target,
+            releases: [release],
+            skippedVersions: ComponentUpdatePolicy.skippedVersions(in: defaults)
+        ))
+        XCTAssertEqual(update.currentVersion, "v0.2.3")
+        XCTAssertEqual(update.latestVersion, "v0.2.4")
+        XCTAssertTrue(update.canOneClickInstall)
+        XCTAssertEqual(update.settingsSection, .layers)
+        XCTAssertEqual(ComponentUpdatePolicy.bannerSignature(for: [update]), "accelvk=v0.2.4")
+
+        // Skip version suppresses banner and clearing restores it.
+        ComponentUpdatePolicy.skipVersion(update.latestVersion, for: update.componentID, in: defaults)
+        XCTAssertNil(ComponentUpdatePolicy.evaluateUpdate(
+            for: target,
+            releases: [release],
+            skippedVersions: ComponentUpdatePolicy.skippedVersions(in: defaults)
+        ))
+        ComponentUpdatePolicy.clearAllSkippedVersions(in: defaults)
+        XCTAssertNotNil(ComponentUpdatePolicy.evaluateUpdate(
+            for: target,
+            releases: [release],
+            skippedVersions: ComponentUpdatePolicy.skippedVersions(in: defaults)
+        ))
+
+        // Source guard: top banners in VulmetApp.swift must never place a hit-testing Color in `.overlay(...)`.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let vulmetAppURL = repoRoot.appendingPathComponent("Sources/Vulmet/VulmetApp.swift")
+        let source = try String(contentsOf: vulmetAppURL, encoding: .utf8)
+        XCTAssertFalse(
+            source.contains(".overlay(Color.accentColor"),
+            "ComponentUpdateBannerView must tint via .background(..., ignoresSafeAreaEdges: []) instead of a hit-blocking .overlay(Color...)."
+        )
+        XCTAssertFalse(
+            source.contains(".overlay(Color.orange"),
+            "Top error banner must tint via .background(..., ignoresSafeAreaEdges: []) instead of a hit-blocking .overlay(Color...)."
+        )
+    }
+
+    @MainActor
+    func testTopBannerBackgroundTintAllowsAllFourControlsToReceiveClicks() {
+        final class ActionRecorder {
+            var fired: [String] = []
+        }
+
+        struct ProbeBanner: View {
+            let recorder: ActionRecorder
+            var body: some View {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.up.circle.fill")
+                    Text("组件可更新：AccelVK (RADV) v0.2.3 → v0.2.4")
+                        .font(.caption)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(0)
+                    Spacer(minLength: 8)
+                    Button {
+                        recorder.fired.append("update")
+                    } label: {
+                        Label("一键更新", systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .fixedSize(horizontal: true, vertical: false)
+                    Button {
+                        recorder.fired.append("view")
+                    } label: {
+                        Text("查看")
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .fixedSize(horizontal: true, vertical: false)
+                    Button {
+                        recorder.fired.append("skip")
+                    } label: {
+                        Text("跳过此版本")
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .fixedSize(horizontal: true, vertical: false)
+                    Button {
+                        recorder.fired.append("dismiss")
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.accentColor.opacity(0.08), ignoresSafeAreaEdges: [])
+                .background(.bar, ignoresSafeAreaEdges: [])
+            }
+        }
+
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        for width in [CGFloat(960), CGFloat(620)] {
+            let recorder = ActionRecorder()
+            let win = NSWindow(
+                contentRect: NSRect(x: 100, y: 100, width: width, height: 180),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            let host = NSHostingView(
+                rootView: VStack(spacing: 0) {
+                    ProbeBanner(recorder: recorder)
+                    Divider()
+                    Spacer()
+                }
+                .frame(width: width, height: 180)
+            )
+            win.contentView = host
+            win.makeKeyAndOrderFront(nil)
+            win.layoutIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+            let sortedControlViews = host.subviews.sorted { $0.frame.minX < $1.frame.minX }
+            XCTAssertGreaterThanOrEqual(sortedControlViews.count, 4, "All 4 banner controls must lay out at width \(width)")
+
+            for (idx, sub) in sortedControlViews.enumerated() {
+                XCTAssertLessThanOrEqual(sub.frame.maxX, width, "Control \(idx) must stay within banner width \(width)")
+                let ptInWin = host.convert(NSPoint(x: sub.frame.midX, y: sub.frame.midY), to: nil)
+                let target = host.hitTest(ptInWin)
+                XCTAssertNotNil(target)
+                let t0 = ProcessInfo.processInfo.systemUptime
+                guard let down = NSEvent.mouseEvent(
+                    with: .leftMouseDown,
+                    location: ptInWin,
+                    modifierFlags: [],
+                    timestamp: t0,
+                    windowNumber: win.windowNumber,
+                    context: nil,
+                    eventNumber: 200 + idx * 2,
+                    clickCount: 1,
+                    pressure: 1
+                ),
+                let up = NSEvent.mouseEvent(
+                    with: .leftMouseUp,
+                    location: ptInWin,
+                    modifierFlags: [],
+                    timestamp: t0 + 0.02,
+                    windowNumber: win.windowNumber,
+                    context: nil,
+                    eventNumber: 201 + idx * 2,
+                    clickCount: 1,
+                    pressure: 0
+                ) else {
+                    XCTFail("Failed to construct synthetic NSEvent")
+                    continue
+                }
+                if target is NSControl {
+                    NSApp.postEvent(up, atStart: true)
+                    win.sendEvent(down)
+                } else {
+                    win.sendEvent(down)
+                    win.sendEvent(up)
+                }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+
+            let firedSet = Set(recorder.fired)
+            XCTAssertEqual(
+                firedSet,
+                Set(["update", "view", "skip", "dismiss"]),
+                "All 4 banner actions must fire on real clicks at width \(width), got \(recorder.fired)"
+            )
+            win.close()
+        }
     }
 }
